@@ -5,6 +5,7 @@ on:
       - 'apps/web/**'
       - 'services/dev/**'
       - 'services/identity/**'
+      - 'experiments/mls/**'
       - 'packages/contracts/**'
       - 'package*.json'
       - 'tests/**'
@@ -31,5 +32,10 @@ jobs:
         env:
           CHROME_PATH: /usr/bin/google-chrome
       - run: npm run devices:smoke
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+
+      - run: npm ci --prefix experiments/mls --ignore-scripts
+      - run: npm test --prefix experiments/mls
         env:
           CHROME_PATH: /usr/bin/google-chrome

@@ -32,6 +32,7 @@ type Contact = { id: string; alias: string };
 type State = {
   status: "initial" | "out" | "enroll" | "pending" | "trusted";
   alias?: string;
+  session?: string;
   existing?: boolean;
   devices?: Device[];
   friends?: Contact[];
@@ -40,6 +41,7 @@ type State = {
 };
 const fixture = document.body.dataset.mode === "fixture";
 const labels: Record<string, string> = {
+  session_changed: "Your session changed. Reload and try again.",
   slow_down: "Too many attempts. Wait a minute.",
   sign_in: "Sign in again to continue.",
   expired: "That check expired. Try again.",
@@ -106,7 +108,12 @@ function App() {
     try {
       const next = await request("state");
       if (v !== version.current) return;
-      if (s.status === "pending" && next.status === "trusted") {
+      if (s.session && next.session !== s.session) reset();
+      if (
+        s.status === "pending" &&
+        next.status === "trusted" &&
+        s.session === next.session
+      ) {
         reset();
         say("Device approved");
       }
@@ -127,7 +134,7 @@ function App() {
     if (!["pending", "trusted"].includes(s.status) || busy) return;
     const id = setInterval(sync, s.status === "pending" ? 1200 : 2800);
     return () => clearInterval(id);
-  }, [s.status, busy]);
+  }, [s.status, s.session, busy]);
   async function run(fn: () => Promise<void>) {
     if (busy) return;
     version.current++;
@@ -171,7 +178,12 @@ function App() {
   }
   function action(op: string, id?: string, value?: string) {
     run(async () => {
-      const r = await request("action", { op, id, code: value });
+      const r = await request("action", {
+        op,
+        id,
+        code: value,
+        session: s.session,
+      });
       if (op === "logout") {
         reset();
         show({ status: "out" });
@@ -283,10 +295,13 @@ function App() {
             </button>
             <button
               className="quiet"
-              onClick={() => {
-                reset();
-                show({ status: "out" });
-              }}
+              onClick={() =>
+                run(async () => {
+                  await request("cancel");
+                  reset();
+                  show({ status: "out" });
+                })
+              }
             >
               Use another account
             </button>

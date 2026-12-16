@@ -22,7 +22,7 @@ test("pairing needs the same account and a trusted approver with the exact unexp
   const { s, uid, a, b, advance } = setup(t);
   const phone = s.register(uid, cred(), "new"),
     p = phone.tokens.access;
-  assert.deepEqual(Object.keys(s.state(p)), ["status", "deadline"]);
+  assert.deepEqual(Object.keys(s.state(p)), ["status", "deadline", "session"]);
   const id = s.state(a).devices.find((d) => !d.current).id;
   const accept = { op: "approve", id, code: phone.code };
   for (const k of [p, b]) assert.throws(() => s.mutate(k, accept));

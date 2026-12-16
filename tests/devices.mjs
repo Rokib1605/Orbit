@@ -53,6 +53,23 @@ try {
   await shot(laptop, "accounts");
   await enroll(laptop, "Rokib", "Home computer");
   await btn(laptop, "Friends").waitFor();
+  // A stale tab must not perform a mutation under another active sign-in.
+  assert.equal(
+    await laptop.evaluate(
+      async () =>
+        (
+          await fetch("/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ op: "invite", session: "outdated" }),
+          })
+        ).status,
+    ),
+    409,
+  );
+  await laptop.context().clearCookies({ name: "__Host-orbit-fixture-access" });
+  await laptop.reload();
+  await btn(laptop, "Friends").waitFor();
   await enroll(phone, "Rokib", "New phone", true);
   const code = await phone.locator("output").innerText();
   assert.match(code, /^[0-9]{6}$/);

@@ -193,9 +193,10 @@ export function store(path = ":memory:", now = Date.now) {
   function state(access) {
     const a = actor(access, true);
     if (a.status === "pending")
-      return { status: a.status, deadline: a.deadline };
+      return { status: a.status, deadline: a.deadline, session: a.sid };
     return {
       status: a.status,
+      session: a.sid,
       alias: a.alias,
       uid: a.uid,
       devices: devices(a.uid).map(({ id, label, status, seen, deadline }) => ({

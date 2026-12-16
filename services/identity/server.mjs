@@ -148,6 +148,11 @@ export async function identity({
         }
         return json(db.state(access));
       }
+      if (route === "/cancel") {
+        flows.delete(digest(key("flow") || ""));
+        set(cookie("flow", "", 0, "Lax"));
+        return json({ ok: true });
+      }
       if (route === "/refresh") {
         rate("renew:" + req.socket.remoteAddress, 30);
         const tokens = db.rotate(key("refresh"));
@@ -243,6 +248,7 @@ export async function identity({
       }
       check(route === "/action", 404);
       const a = db.actor(access, true);
+      check(data.session === a.sid, 409, "session_changed");
       rate("device:" + a.device, 36);
       rate("user:" + a.uid, 70);
       if (data.op === "approve") rate("approve:" + a.uid, 5);
