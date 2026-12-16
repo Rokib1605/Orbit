@@ -30,3 +30,12 @@ const html =
   "--></body></html>";
 await mkdir("dist", { recursive: true });
 await writeFile("dist/ORBIT.html", html);
+await build({
+  entryPoints: ["apps/web/src/identity/index.tsx"],
+  bundle: true,
+  outfile: "dist/identity.js",
+  minify: true,
+  legalComments: "inline",
+  loader: { ".woff2": "dataurl" },
+});
+await writeFile("dist/OFL.txt", license + "\n" + space);

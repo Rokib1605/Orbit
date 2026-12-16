@@ -4,6 +4,10 @@ Private messaging for close friends in Bangladesh. **CP01 browser pilot** • fi
 
 [Roadmap and release gates](ROADMAP.md) · [Android task for Muse](MUSE.md) · [Shared example](packages/contracts/pilot.json)
 
+## New · Account and device lab
+
+Run **npm ci** and **npm run devices** for the local passkey lab. Use a separate test browser profile. Read [setup, test commands and remaining gates](docs/CP02.md) first. The [three-client MLS experiment](experiments/mls/README.md) runs separately. Neither changes the security of the chat demo.
+
 ## Try the preview
 
 Use Node.js 24.4 or newer in the 24 series and npm. From the repository root run
