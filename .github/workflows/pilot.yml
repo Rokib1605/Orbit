@@ -1,0 +1,31 @@
+name: Browser pilot
+on:
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'services/dev/**'
+      - 'packages/contracts/**'
+      - 'package*.json'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'tsconfig.json'
+      - '.github/workflows/pilot.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run smoke
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
