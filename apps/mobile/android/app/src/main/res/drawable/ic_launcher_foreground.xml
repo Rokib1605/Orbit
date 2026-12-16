@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- ORBIT ringed planet, drawn as vector so no binary icon is needed. -->
+    <path
+        android:fillColor="#A1F7D2"
+        android:pathData="M54,34 m-17,0 a17,17 0 1,0 34,0 a17,17 0 1,0 -34,0" />
+    <path
+        android:fillColor="#C4B3FF"
+        android:pathData="M46,40 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <path
+        android:strokeColor="#F9DA82"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M18,64 C34,50 74,50 90,64 C74,78 34,78 18,64" />
+    <path
+        android:fillColor="#F9DA82"
+        android:pathData="M88,58 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+</vector>
