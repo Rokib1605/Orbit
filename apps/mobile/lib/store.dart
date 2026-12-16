@@ -208,6 +208,11 @@ class OrbitStore extends ChangeNotifier {
     _debounce = Timer(const Duration(milliseconds: 220), flush);
   }
 
+  bool get revoked => _flags.contains("revoked:$me");
+  void revoke() {
+    if (!revoked) toggle("revoked:$me");
+  }
+
   bool muted(String id) => _flags.contains('mute:$me:$id');
   bool saved(String id) => _flags.contains('save:$me:$id');
   bool pinned(String id) => _flags.contains('pin:$me:$id');

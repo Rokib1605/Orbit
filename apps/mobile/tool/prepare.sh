@@ -5,7 +5,7 @@ cmp ../../packages/contracts/pilot.json assets/pilot.json
 if [[ ! -d android ]]; then
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
-  flutter create --platforms=android --no-pub --org dev.orbit.friends --project-name orbit "$work/orbit"
+  flutter create --offline --platforms=android --no-pub --org dev.orbit.friends --project-name orbit "$work/orbit"
   cp -R "$work/orbit/android" .
 fi
 manifest=android/app/src/main/AndroidManifest.xml
@@ -14,4 +14,4 @@ if ! grep -q 'android:allowBackup' "$manifest"; then
   sed -i 's/<application$/<application android:allowBackup="false"/' "$manifest"
 fi
 cp tool/orbit_icon.xml android/app/src/main/res/drawable/
-flutter pub get
+flutter pub get --enforce-lockfile

@@ -1,0 +1,584 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'art.dart';
+import 'store.dart';
+
+part 'thread.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final seed = await rootBundle.loadString('assets/pilot.json');
+  const key = 'orbit.local.v1';
+  final prefs = SharedPreferencesAsync();
+  OrbitStore store;
+  try {
+    final data = await prefs.getString(key);
+    store = OrbitStore(seed, saved: data, save: (v) => prefs.setString(key, v));
+  } catch (_) {
+    store = OrbitStore(seed)..failed = true;
+  }
+  runApp(preview(store));
+}
+
+Widget preview(OrbitStore store) => ProviderScope(
+  overrides: [storeProvider.overrideWith((_) => store)],
+  child: const OrbitApp(),
+);
+
+class OrbitApp extends StatelessWidget {
+  const OrbitApp({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    debugShowCheckedModeBanner: false,
+    title: 'ORBIT Preview',
+    theme: ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: mint,
+        brightness: Brightness.dark,
+        primary: mint,
+        onPrimary: night,
+        surface: night,
+        secondary: lilac,
+      ),
+      scaffoldBackgroundColor: night,
+      appBarTheme: const AppBarTheme(
+        backgroundColor: night,
+        surfaceTintColor: Colors.transparent,
+      ),
+      navigationBarTheme: const NavigationBarThemeData(
+        backgroundColor: night,
+        indicatorColor: mint,
+        height: 72,
+        labelTextStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: panel,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide.none,
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: panel,
+        showDragHandle: true,
+      ),
+    ),
+    home: const Home(),
+  );
+}
+
+String timeOf(BuildContext c, Message m) =>
+    TimeOfDay.fromDateTime(m.time).format(c);
+Text line(String text, [TextStyle? style]) =>
+    Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
+void openChat(BuildContext c, OrbitStore s, String id) async {
+  if (s.room(id) == null) return;
+  FocusManager.instance.primaryFocus?.unfocus();
+  s.mark(id);
+  await Navigator.push(c, MaterialPageRoute<void>(builder: (_) => Thread(id)));
+  s.mark(id);
+}
+
+Future<bool> confirm(
+  BuildContext c,
+  String title,
+  String detail,
+  String action,
+) async =>
+    await showDialog<bool>(
+      context: c,
+      builder: (d) => AlertDialog(
+        title: Text(title),
+        content: Text(detail),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(d),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, true),
+            child: Text(action),
+          ),
+        ],
+      ),
+    ) ??
+    false;
+const sections = ['Chats', 'Live', 'Moments', 'Spaces', 'Profile'];
+const icons = [
+  Icons.forum_outlined,
+  Icons.graphic_eq,
+  Icons.bookmarks_outlined,
+  Icons.grid_view_rounded,
+  Icons.person_outline,
+];
+
+class Home extends ConsumerStatefulWidget {
+  const Home({super.key});
+  @override
+  ConsumerState<Home> createState() => _HomeState();
+}
+
+class _HomeState extends ConsumerState<Home> {
+  int tab = 0;
+  final query = TextEditingController();
+  void go(int i) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => tab = i);
+  }
+
+  void restart() {
+    query.clear();
+    go(0);
+  }
+
+  @override
+  void dispose() {
+    query.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(storeProvider);
+    return Scaffold(
+      appBar: AppBar(
+        titleSpacing: 12,
+        title: Row(
+          children: [
+            portrait('brand', 37),
+            const SizedBox(width: 6),
+            const Expanded(
+              child: Text(
+                'ORBIT',
+                style: TextStyle(
+                  letterSpacing: 3,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () => go(4),
+            icon: portrait(s.me, 30),
+            label: Text(s.names[s.me]!),
+          ),
+          const SizedBox(width: 6),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            Container(
+              width: double.infinity,
+              color: s.failed ? coral : const Color(0xff192630),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+              child: Text(
+                s.failed
+                    ? 'Storage error · Changes may be lost'
+                    : 'Local preview  ·  Sample friends on this phone',
+                style: TextStyle(fontSize: 12, color: s.failed ? night : muted),
+              ),
+            ),
+            Expanded(
+              child: ListView(
+                key: ValueKey(tab),
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          sections[tab],
+                          style: const TextStyle(
+                            fontSize: 29,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -.9,
+                          ),
+                        ),
+                      ),
+                      if (tab == 0)
+                        IconButton.filled(
+                          tooltip: 'New group',
+                          onPressed: () => newGroup(context, s),
+                          icon: const Icon(Icons.group_add_outlined),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  ...switch (tab) {
+                    0 => inbox(s),
+                    1 => [
+                      const _Empty(
+                        Icons.headphones_rounded,
+                        'No live rooms',
+                        'Voice and video are unavailable in this preview.',
+                      ),
+                    ],
+                    2 => [
+                      if (s.bookmarks.isEmpty)
+                        const _Empty(
+                          Icons.bookmark_border,
+                          'Save a moment',
+                          'Hold any message and choose Save.',
+                        ),
+                      for (final m in s.bookmarks)
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: portrait(m.from, 38),
+                          title: Text(
+                            m.text,
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: line(s.title(s.room(m.room)!)),
+                          onTap: () => openChat(context, s, m.room),
+                          trailing: IconButton(
+                            tooltip: 'Unsave',
+                            icon: const Icon(Icons.bookmark, color: gold),
+                            onPressed: () => s.bookmark(m.id),
+                          ),
+                        ),
+                    ],
+                    3 => [
+                      lake(),
+                      const SizedBox(height: 10),
+                      plan(s),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Friday Adda'),
+                        subtitle: Text(
+                          s.going.isEmpty
+                              ? 'No one going yet'
+                              : s.going.map((u) => s.names[u]).join('  ·  '),
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => openChat(context, s, 'friday'),
+                      ),
+                      const Text(
+                        'Sample plan only. No alarms or notifications.',
+                        style: small,
+                      ),
+                    ],
+                    _ => profile(s),
+                  },
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: tab,
+        onDestinationSelected: go,
+        destinations: [
+          for (int i = 0; i < sections.length; i++)
+            NavigationDestination(
+              icon: Icon(icons[i]),
+              selectedIcon: Icon(icons[i], color: night),
+              label: sections[i],
+            ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> inbox(OrbitStore s) {
+    final list = s.inbox;
+    return [
+      TextField(
+        controller: query,
+        onChanged: s.setSearch,
+        decoration: InputDecoration(
+          hintText: 'Search chats and messages',
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: s.search.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Clear search',
+                  onPressed: () {
+                    query.clear();
+                    s.setSearch('');
+                  },
+                  icon: const Icon(Icons.close),
+                ),
+        ),
+      ),
+      const SizedBox(height: 8),
+      SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final name in ['All', 'Groups', 'Direct', 'Unread'])
+              Padding(
+                padding: const EdgeInsets.only(right: 7),
+                child: ChoiceChip(
+                  showCheckmark: false,
+                  selected: s.filter == name,
+                  label: Text(name),
+                  selectedColor: mint,
+                  labelStyle: TextStyle(
+                    color: s.filter == name ? night : muted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  onSelected: (_) => s.setFilter(name),
+                ),
+              ),
+          ],
+        ),
+      ),
+      if (s.search.isEmpty && s.filter == 'All')
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: InkWell(
+            onTap: () => openChat(context, s, 'friday'),
+            child: plan(s),
+          ),
+        ),
+      if (list.isEmpty)
+        const _Empty(
+          Icons.search_off,
+          'No chats here',
+          'Try a different filter or search.',
+        ),
+      for (final r in list) roomRow(s, r),
+    ];
+  }
+
+  Widget roomRow(OrbitStore s, Room r) {
+    final id = r.id,
+        m = s.messages(r.id).lastOrNull,
+        count = s.unread(id),
+        draft = s.draft(id);
+    return InkWell(
+      onTap: () => openChat(context, s, id),
+      onLongPress: () => roomMenu(context, s, r),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            portrait(r.group ? r.id : s.peer(r)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 2,
+                        child: line(
+                          s.title(r),
+                          const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 17,
+                          ),
+                        ),
+                      ),
+                      if (s.pinned(id))
+                        const Icon(Icons.push_pin, size: 16, color: gold),
+                      if (s.muted(id))
+                        const Icon(Icons.volume_off, size: 16, color: muted),
+                      if (m != null)
+                        Flexible(
+                          flex: 1,
+                          fit: FlexFit.loose,
+                          child: line(timeOf(context, m), small),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: line(
+                          draft.isNotEmpty
+                              ? 'Draft · $draft'
+                              : m == null
+                              ? 'Start a conversation'
+                              : '${m.from == s.me
+                                    ? "You: "
+                                    : r.group
+                                    ? "${s.names[m.from]}: "
+                                    : ""}${m.text}',
+                          TextStyle(
+                            fontSize: 14,
+                            color: draft.isNotEmpty ? gold : muted,
+                          ),
+                        ),
+                      ),
+                      if (count > 0)
+                        Badge(
+                          backgroundColor: s.muted(id) ? muted : mint,
+                          textColor: night,
+                          label: Text('$count'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> profile(OrbitStore s) => [
+    const Text('Switch sample profile', style: bold),
+    const SizedBox(height: 8),
+    Wrap(
+      spacing: 8,
+      children: [
+        for (final u in s.names.keys)
+          ChoiceChip(
+            avatar: portrait(u, 28),
+            showCheckmark: false,
+            label: Text(s.names[u]!),
+            selected: u == s.me,
+            onSelected: (_) {
+              s.switchTo(u);
+              restart();
+            },
+          ),
+      ],
+    ),
+    const Divider(height: 30),
+    const Text('Friends', style: bold),
+    const Text(
+      'Blocking stops direct chats. Shared groups stay visible.',
+      style: small,
+    ),
+    for (final u in s.names.keys.where((u) => u != s.me))
+      Row(
+        children: [
+          portrait(u, 32),
+          const SizedBox(width: 8),
+          Expanded(child: line(s.names[u]!)),
+          if (!s.unavailable(u))
+            TextButton(
+              onPressed: () {
+                final id = s.direct(u);
+                if (id == null) {
+                  s.request(u);
+                } else {
+                  openChat(context, s, id);
+                }
+              },
+              child: Text(
+                s.direct(u) != null
+                    ? 'Chat'
+                    : s.incoming(u)
+                    ? 'Accept'
+                    : s.sent(u)
+                    ? 'Cancel'
+                    : 'Add',
+              ),
+            ),
+          IconButton(
+            tooltip: '${s.blocked(u) ? "Unblock" : "Block"} ${s.names[u]}',
+            icon: Icon(
+              s.blocked(u) ? Icons.lock_open : Icons.block,
+              color: s.blocked(u) ? mint : muted,
+            ),
+            onPressed: () async {
+              if (s.blocked(u) ||
+                  await confirm(
+                    context,
+                    'Block ${s.names[u]}?',
+                    'This hides your direct chat and clears your draft.',
+                    'Block',
+                  ))
+                s.block(u);
+            },
+          ),
+        ],
+      ),
+    const Divider(height: 30),
+    ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: const Icon(Icons.laptop),
+      title: const Text('Sample laptop'),
+      subtitle: Text(s.revoked ? 'Session revoked' : 'Simulated session'),
+      trailing: s.revoked
+          ? null
+          : TextButton(onPressed: s.revoke, child: const Text('Revoke')),
+    ),
+    const Text(
+      'All profiles share this device. Use fictional messages only. Data is stored locally without end-to-end encryption.',
+      style: small,
+    ),
+    TextButton(
+      onPressed: () async {
+        if (await confirm(
+              context,
+              'Reset preview?',
+              'Erase all local messages and restore the samples?',
+              'Reset',
+            ) &&
+            mounted) {
+          s.reset();
+          restart();
+        }
+      },
+      child: const Text('Reset sample data', style: TextStyle(color: coral)),
+    ),
+  ];
+}
+
+Widget plan(OrbitStore s) {
+  final joined = s.going.contains(s.me);
+  return Container(
+    padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(18),
+      gradient: const LinearGradient(
+        colors: [Color(0xff2c2844), Color(0xff1e3137)],
+      ),
+    ),
+    child: Row(
+      children: [
+        const Icon(Icons.wb_twilight, color: gold),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Chikli Lake', style: bold),
+              Text('5 PM  ·  ${s.going.length} going', style: small),
+            ],
+          ),
+        ),
+        TextButton(onPressed: s.rsvp, child: Text(joined ? 'Going ✓' : 'Join')),
+      ],
+    ),
+  );
+}
+
+class _Empty extends StatelessWidget {
+  final IconData icon;
+  final String title, hint;
+  const _Empty(this.icon, this.title, this.hint);
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 16),
+    child: Column(
+      children: [
+        Icon(icon, size: 40, color: lilac),
+        const SizedBox(height: 12),
+        Text(title, style: bold),
+        Text(hint, textAlign: TextAlign.center, style: small),
+      ],
+    ),
+  );
+}
