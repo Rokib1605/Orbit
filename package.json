@@ -10,7 +10,10 @@
     "build": "node scripts/build.mjs",
     "test": "node --test tests/*.test.mjs",
     "check": "tsc --noEmit && npm test && npm run build",
-    "smoke": "node tests/browser.mjs"
+    "smoke": "node tests/browser.mjs",
+    "devices": "npm run build && node services/identity/server.mjs --fixture",
+    "devices:oidc": "npm run build && node services/identity/server.mjs",
+    "devices:smoke": "node tests/devices.mjs"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "5.2.8",
