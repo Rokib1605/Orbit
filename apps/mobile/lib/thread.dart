@@ -1,0 +1,497 @@
+part of 'main.dart';
+
+Future<void> newGroup(BuildContext c, OrbitStore s) async {
+  final users = s.names.keys.where((u) => s.direct(u) != null);
+  final selected = <String>{};
+  String title = '';
+  final id = await showModalBottomSheet<String>(
+    context: c,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (b) => StatefulBuilder(
+      builder: (b, refresh) => SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          0,
+          20,
+          24 + MediaQuery.viewInsetsOf(b).bottom,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'New group',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 22),
+            ),
+            const Text(
+              'Choose at least two friends. Add friends in Profile.',
+              style: small,
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              maxLength: 48,
+              decoration: const InputDecoration(hintText: 'Group name'),
+              onChanged: (v) => refresh(() => title = v),
+            ),
+            for (final u in users)
+              CheckboxListTile(
+                value: selected.contains(u),
+                secondary: portrait(u, 32),
+                title: Text(s.names[u]!),
+                onChanged: (v) => refresh(() {
+                  if (v == true) {
+                    selected.add(u);
+                  } else {
+                    selected.remove(u);
+                  }
+                }),
+              ),
+            FilledButton(
+              onPressed: title.trim().isEmpty || selected.length < 2
+                  ? null
+                  : () => Navigator.pop(b, s.createGroup(title, selected)),
+              child: const Text('Create group'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  if (id != null && c.mounted) {
+    s.setFilter('All');
+    openChat(c, s, id);
+  }
+}
+
+typedef Option = (IconData, String, VoidCallback);
+void sheet(BuildContext c, String title, List<Option> items) {
+  showModalBottomSheet<void>(
+    context: c,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (b) => SafeArea(
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+              child: line(title, bold),
+            ),
+            for (final (icon, label, action) in items)
+              ListTile(
+                leading: Icon(icon, color: mint),
+                title: Text(label),
+                onTap: () {
+                  Navigator.pop(b);
+                  action();
+                },
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+void roomMenu(BuildContext c, OrbitStore s, Room r) {
+  final id = r.id;
+  sheet(c, s.title(r), [
+    (
+      Icons.push_pin_outlined,
+      s.pinned(id) ? 'Unpin' : 'Pin to top',
+      () => s.pin(id),
+    ),
+    (
+      Icons.volume_off_outlined,
+      s.muted(id) ? 'Unmute' : 'Mute',
+      () => s.mute(id),
+    ),
+  ]);
+}
+
+class Thread extends ConsumerStatefulWidget {
+  final String id;
+  const Thread(this.id, {super.key});
+  @override
+  ConsumerState<Thread> createState() => _ThreadState();
+}
+
+class _ThreadState extends ConsumerState<Thread> {
+  final field = TextEditingController(), scroll = ScrollController();
+  final focus = FocusNode();
+  String? reply, edit;
+  late final AppLifecycleListener lifecycle;
+  String get id => widget.id;
+  @override
+  void initState() {
+    super.initState();
+    final s = ref.read(storeProvider);
+    field.text = s.draft(id);
+    lifecycle = AppLifecycleListener(onInactive: s.flush);
+  }
+
+  @override
+  void dispose() {
+    lifecycle.dispose();
+    scroll.dispose();
+    focus.dispose();
+    field.dispose();
+    super.dispose();
+  }
+
+  void endMode(OrbitStore s) {
+    if (edit != null) field.text = s.draft(id);
+    setState(() {
+      edit = null;
+      reply = null;
+    });
+  }
+
+  void submit(OrbitStore s) {
+    final editing = edit != null;
+    if (editing
+        ? s.revise(edit!, field.text)
+        : s.send(id, field.text, reply: reply)) {
+      if (!editing) field.clear();
+      endMode(s);
+      if (!editing && scroll.hasClients)
+        scroll.animateTo(
+          0,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+    } else if (field.text.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Enter a message up to 4,000 characters.'),
+        ),
+      );
+    }
+  }
+
+  void actions(OrbitStore s, Message m) {
+    sheet(context, s.names[m.from]!, [
+      (
+        Icons.reply,
+        'Reply',
+        () {
+          endMode(s);
+          setState(() => reply = m.id);
+          focus.requestFocus();
+        },
+      ),
+      (
+        Icons.favorite_border,
+        s.hearts(m.id).contains(s.me) ? 'Remove heart' : 'Heart',
+        () => s.react(m.id),
+      ),
+      (
+        Icons.bookmark_border,
+        s.saved(m.id) ? 'Unsave' : 'Save',
+        () => s.bookmark(m.id),
+      ),
+      if (m.from == s.me) ...[
+        (
+          Icons.edit_outlined,
+          'Edit',
+          () {
+            setState(() {
+              reply = null;
+              edit = m.id;
+              field.text = m.text;
+            });
+            focus.requestFocus();
+          },
+        ),
+        (
+          Icons.delete_outline,
+          'Delete',
+          () async {
+            if (await confirm(
+                  context,
+                  'Delete message?',
+                  'Remove this message for every sample profile?',
+                  'Delete',
+                ) &&
+                mounted) {
+              if (reply == m.id || edit == m.id) endMode(s);
+              s.remove(m.id);
+            }
+          },
+        ),
+      ],
+    ]);
+  }
+
+  Widget bubble(OrbitStore s, Message m, bool group) {
+    final mine = m.from == s.me;
+    final quote = s.message(m.reply), hearts = s.hearts(m.id);
+    final tint = mine ? const Color(0xff193e39) : panel;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Row(
+        mainAxisAlignment: mine
+            ? MainAxisAlignment.end
+            : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (!mine && group) ...[
+            portrait(m.from, 30),
+            const SizedBox(width: 7),
+          ],
+          Flexible(
+            child: GestureDetector(
+              onLongPress: () => actions(s, m),
+              onDoubleTap: () => s.react(m.id),
+              child: Container(
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width * .74,
+                ),
+                decoration: BoxDecoration(
+                  color: tint,
+                  borderRadius: BorderRadius.only(
+                    topLeft: const Radius.circular(20),
+                    topRight: const Radius.circular(20),
+                    bottomLeft: Radius.circular(mine ? 20 : 5),
+                    bottomRight: Radius.circular(mine ? 5 : 20),
+                  ),
+                ),
+                padding: const EdgeInsets.fromLTRB(13, 9, 13, 7),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (group && !mine)
+                      Text(
+                        s.names[m.from]!,
+                        style: TextStyle(
+                          color: tones[m.from],
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13,
+                        ),
+                      ),
+                    if (m.reply != null)
+                      Container(
+                        decoration: const BoxDecoration(
+                          border: Border(
+                            left: BorderSide(color: lilac, width: 2),
+                          ),
+                        ),
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        padding: const EdgeInsets.only(left: 8),
+                        child: Text(
+                          quote == null
+                              ? 'Message deleted'
+                              : '${s.names[quote.from]} · ${quote.text}',
+                          style: small,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    if (m.lake)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Semantics(
+                          label: 'Sailboat at sunset',
+                          image: true,
+                          child: lake(),
+                        ),
+                      ),
+                    Text(
+                      m.text,
+                      style: const TextStyle(fontSize: 16, height: 1.35),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (hearts.isNotEmpty)
+                          Text(
+                            '♥ ${hearts.length}',
+                            style: const TextStyle(color: coral),
+                          ),
+                        if (s.saved(m.id))
+                          const Icon(Icons.bookmark, size: 14, color: gold),
+                        Text(
+                          '${m.edited ? "Edited · " : ""}${timeOf(context, m)}',
+                          style: const TextStyle(fontSize: 11, color: muted),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = ref.watch(storeProvider), r = s.room(id);
+    if (r == null)
+      return Scaffold(
+        appBar: AppBar(),
+        body: const Center(child: Text('Chat unavailable')),
+      );
+    final items = s.messages(id).reversed.toList();
+    return Scaffold(
+      appBar: AppBar(
+        titleSpacing: 0,
+        title: Row(
+          children: [
+            portrait(r.group ? r.id : s.peer(r), 36),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  line(
+                    s.title(r),
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                  line(
+                    r.group
+                        ? '${r.members.length} friends · Local only'
+                        : 'Local only',
+                    small,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Chat settings',
+            onPressed: () => roomMenu(context, s, r),
+            icon: const Icon(Icons.more_horiz),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: LayoutBuilder(
+          builder: (context, space) {
+            final compact = space.maxHeight < 390;
+            return Column(
+              children: [
+                if (id == 'friday' && !compact)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                    child: plan(s),
+                  ),
+                Expanded(
+                  child: items.isEmpty
+                      ? const Center(child: Text('Say hello 👋'))
+                      : ListView.builder(
+                          controller: scroll,
+                          reverse: true,
+                          keyboardDismissBehavior:
+                              ScrollViewKeyboardDismissBehavior.onDrag,
+                          padding: const EdgeInsets.fromLTRB(12, 14, 12, 0),
+                          itemCount: items.length,
+                          itemBuilder: (_, i) => bubble(s, items[i], r.group),
+                        ),
+                ),
+                if (edit != null || reply != null)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: line(
+                            edit != null
+                                ? 'Editing message'
+                                : 'Reply · ${s.message(reply)?.text}',
+                            small,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Cancel action',
+                          onPressed: () => endMode(s),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 4, 8, 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      IconButton(
+                        tooltip: 'Magic',
+                        onPressed: () => sheet(context, 'Magic', [
+                          if (id == 'friday')
+                            (
+                              Icons.wb_twilight,
+                              s.going.contains(s.me)
+                                  ? 'Leave lake plan'
+                                  : 'Join lake plan',
+                              s.rsvp,
+                            ),
+                          (
+                            Icons.waving_hand_outlined,
+                            'Insert a wave',
+                            () {
+                              field.text += '👋';
+                              if (edit == null) s.type(id, field.text);
+                              focus.requestFocus();
+                            },
+                          ),
+                          (
+                            Icons.push_pin_outlined,
+                            s.pinned(id) ? 'Unpin' : 'Pin to top',
+                            () => s.pin(id),
+                          ),
+                          (
+                            Icons.volume_off,
+                            s.muted(id) ? 'Unmute' : 'Mute',
+                            () => s.mute(id),
+                          ),
+                        ]),
+                        icon: const Icon(Icons.auto_awesome, color: lilac),
+                      ),
+                      Expanded(
+                        child: TextField(
+                          focusNode: focus,
+                          controller: field,
+                          minLines: 1,
+                          maxLines: compact ? 2 : 4,
+                          keyboardType: TextInputType.multiline,
+                          onChanged: (v) {
+                            if (edit == null) s.type(id, v);
+                          },
+                          decoration: const InputDecoration(
+                            hintText: 'Message',
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 12,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.filled(
+                        tooltip: edit == null ? 'Send' : 'Apply edit',
+                        onPressed: () => submit(s),
+                        icon: Icon(
+                          edit == null ? Icons.arrow_upward : Icons.check,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}

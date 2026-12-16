@@ -1,0 +1,50 @@
+name: Android preview
+on:
+  push:
+    branches: [codex/android-preview]
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', '.github/workflows/android.yml']
+  pull_request:
+    branches: [main]
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', '.github/workflows/android.yml']
+permissions:
+  contents: read
+concurrency:
+  group: android-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - run: bash tool/prepare.sh
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build apk --debug
+      - name: Check APK and record digest
+        run: |
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Android-preview.apk
+          unzip -tq ORBIT-Android-preview.apk
+          sha256sum ORBIT-Android-preview.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-Android-preview
+          path: |
+            apps/mobile/ORBIT-Android-preview.apk
+            apps/mobile/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
