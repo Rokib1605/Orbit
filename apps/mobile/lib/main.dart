@@ -34,6 +34,7 @@ class OrbitApp extends StatelessWidget {
     debugShowCheckedModeBanner: false,
     title: 'ORBIT Preview',
     theme: ThemeData(
+      fontFamilyFallback: const ['Noto Sans Bengali', 'Noto Color Emoji'],
       useMaterial3: true,
       brightness: Brightness.dark,
       colorScheme: ColorScheme.fromSeed(
@@ -393,7 +394,10 @@ class _HomeState extends ConsumerState<Home> {
                         Flexible(
                           flex: 1,
                           fit: FlexFit.loose,
-                          child: line(timeOf(context, m), small),
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: line(timeOf(context, m), small),
+                          ),
                         ),
                     ],
                   ),
