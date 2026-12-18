@@ -1,3 +1,4 @@
+import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 export const secret = () => randomBytes(32).toString("base64url");
@@ -13,7 +14,7 @@ export class Rejected extends Error {
 export function check(ok, status = 403, code = "unavailable") {
   if (!ok) throw new Rejected(status, code);
 }
-export function store(path = ":memory:", now = Date.now) {
+export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}) {
   const db = new DatabaseSync(path);
   db.exec(`
  PRAGMA foreign_keys=ON;
@@ -325,6 +326,7 @@ export function store(path = ":memory:", now = Date.now) {
     });
   }
   return {
+    ...(alpha1 ? { deliver: installDelivery({ db, get, all, run, check, actor, now, tx }) } : {}),
     account,
     devices,
     register,

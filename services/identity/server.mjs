@@ -1,13 +1,6 @@
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
-import {
-  generateRegistrationOptions,
-  verifyRegistrationResponse,
-  generateAuthenticationOptions,
-  verifyAuthenticationResponse,
-} from "@simplewebauthn/server";
 import { check, Rejected, store, secret, digest } from "./store.mjs";
-import { provider } from "./provider.mjs";
 
 const cookie = (name, value, age, same = "Strict") =>
   "__Host-orbit-" +
@@ -22,13 +15,27 @@ const sessionCookies = (t) => [
   cookie("access", t?.access || "", t ? 600 : 0),
   cookie("refresh", t?.refresh || "", t ? 86400 : 0),
 ];
-export async function identity({
-  fixture = false,
-  path = ":memory:",
-  port = 0,
-} = {}) {
-  const auth = await provider(fixture);
-  const db = store(path),
+export async function identity(options = {}) {
+  const { provider } = await import("./provider.mjs");
+  const webauthn = await import("@simplewebauthn/server");
+  const auth = await provider(options.fixture ?? false);
+  return listenLab(options, auth, webauthn);
+}
+
+// Transport tests use pre-enrolled fixture credentials in a disposable store.
+export async function listenLab(
+  { fixture = false, path = ":memory:", port = 0, alpha1 = false },
+  auth,
+  webauthn,
+) {
+  check(!alpha1 || fixture === true, 400, "fixture_required");
+  const {
+    generateRegistrationOptions,
+    verifyRegistrationResponse,
+    generateAuthenticationOptions,
+    verifyAuthenticationResponse,
+  } = webauthn;
+  const db = store(path, Date.now, { alpha1 }),
     flows = new Map(),
     rates = new Map();
   const expiry = () => Date.now() + 300000;
@@ -56,7 +63,7 @@ export async function identity({
     const cookies = Object.fromEntries(
       (req.headers.cookie || "").split(/; */).map((pair) => pair.split("=")),
     );
-    const scope = fixture ? "fixture-" : "oidc-";
+    const scope = alpha1 ? "alpha1-" : fixture ? "fixture-" : "oidc-";
     const key = (k) => cookies["__Host-orbit-" + scope + k];
     const json = (body, status = 200) => {
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -246,6 +253,10 @@ export async function identity({
         set(...sessionCookies(tokens), cookie("flow", "", 0, "Lax"));
         return json({ code });
       }
+      if (alpha1 && route === "/v1/alpha/delivery") {
+        rate("delivery:" + req.socket.remoteAddress, 300);
+        return json(db.deliver(access, data));
+      }
       check(route === "/action", 404);
       const a = db.actor(access, true);
       check(data.session === a.sid, 409, "session_changed");
@@ -268,16 +279,18 @@ export async function identity({
 }
 if (import.meta.main) {
   const fixture = process.argv.includes("--fixture");
+  const alpha1 = process.argv.includes("--alpha1");
   process.umask(0o077);
   mkdirSync(".local", { recursive: true, mode: 0o700 });
   const { origin } = await identity({
-    port: fixture ? 4182 : 4183,
+    alpha1,
+    port: alpha1 ? 4184 : fixture ? 4182 : 4183,
     fixture,
-    path: ".local/" + (fixture ? "sample" : "provider") + ".sqlite",
+    path: ".local/" + (alpha1 ? "alpha1" : fixture ? "sample" : "provider") + ".sqlite",
   });
   console.log(
     "ORBIT · " +
-      (fixture ? "Synthetic provider" : "Configured provider") +
+      (alpha1 ? "Alpha 1 sample delivery" : fixture ? "Synthetic provider" : "Configured provider") +
       " · " +
       origin,
   );

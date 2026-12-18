@@ -1,0 +1,227 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID as uuid } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { store } from "../services/identity/store.mjs";
+import { listenLab } from "../services/identity/server.mjs";
+
+const credential = () => ({ id: uuid(), publicKey: new Uint8Array(32), counter: 0 });
+const encode = (text) => Buffer.from(text).toString("base64url");
+const send = (room, text = "চলো! 🌊") => ({
+  op: "send", room, rev: 1, clientId: uuid(), payload: encode(text),
+});
+const sync = (room, after = 0, limit = 50) => ({ op: "sync", room, after, limit });
+function setup(t, persist = false) {
+  const dir = persist ? mkdtempSync(join(tmpdir(), "orbit-alpha-")) : null;
+  const path = dir ? join(dir, "test.sqlite") : ":memory:";
+  let time = Date.now();
+  const open = () => store(path, () => time, { alpha1: true });
+  let s = open();
+  t.after(() => {
+    s.close();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+  const enroll = (id) => {
+    const { tokens, code } = s.register(id, credential(), "Test");
+    const { access, refresh } = tokens;
+    return { id, access, refresh, code, session: s.state(access).session };
+  };
+  const profiles = ["Rokib", "Nila", "Farhan", "Maya", "Ayan", "Guest"]
+    .map((name) => enroll(s.account("fixture", name, name).id));
+  const [a,b,c,d,e,x] = profiles;
+  function connect(one, two) {
+    const { token } = s.mutate(one.access, { op: "invite" });
+    s.mutate(two.access, { op: "accept", code: token });
+  }
+  for (const p of [b,c,d,e]) connect(a, p);
+  const call = (user, data) => s.deliver(user.access, { session: user.session, ...data });
+  const create = (...peers) => call(a, {
+    op: "create", room: uuid(), members: peers.map((p) => p.id),
+  }).room;
+  return {
+    a,b,c,d,e,x,profiles,enroll,connect,call,create,path,
+    get s() { return s; },
+    restart() { s.close(); s = open(); },
+    advance(ms) { time += ms; },
+  };
+}
+
+test("five people converge across pagination, replies, a lost response and restart", (t) => {
+  const { a,b,c,d,e,call,create,restart,profiles } = setup(t, true);
+  const room = create(b,c,d,e);
+  const original = send(room);
+  const { event } = call(a, original);
+  const reply = { ...send(room, "I’m in"), reply: event.id };
+  const answer = call(b, reply);
+  const first = call(e, sync(room, 0, 1));
+  assert.equal(first.more, true);
+  assert.equal(first.next, 1);
+  assert.equal(first.events[0].sender, a.id);
+  restart();
+  assert.equal(call(b, reply).event.id, answer.event.id);
+  for (const p of [c,d,e]) call(p, send(room));
+  const page = call(e, sync(room, first.next));
+  assert.equal(page.next, 5);
+  assert.equal(page.more, false);
+  assert.equal(page.events[0].reply, event.id);
+  assert.equal(call(e, sync(room, page.next)).events.length, 0);
+  const combined = first.events.concat(page.events);
+  for (const p of profiles.slice(0, 5))
+    assert.deepEqual(call(p, sync(room)).events, combined);
+  assert.equal(Buffer.from(combined[0].payload, "base64url").toString(), "চলো! 🌊");
+});
+
+test("retry keys distinguish identical intentional sends, conflicts and different senders", (t) => {
+  const { a,b,c,call,create } = setup(t);
+  const room = create(b,c);
+  const data = { ...send(room), clientId: "c".repeat(32) };
+  const first = call(a, data).event;
+  assert.equal(call(a, data).event.id, first.id);
+  assert.throws(() => call(a, { ...data, payload: encode("edited") }), /id_conflict/);
+  assert.throws(() => call(a, { ...data, room: create(b) }), /id_conflict/);
+  assert.equal(call(a, send(room)).event.seq, 2);
+  assert.equal(call(b, data).event.seq, 3);
+  assert.deepEqual(call(c, sync(room)).events.map((m) => m.seq), [1,2,3]);
+});
+
+test("create is retryable, only friends qualify, outsiders and cross-room replies fail", (t) => {
+  const { a,b,c,x,call,create } = setup(t);
+  const room = create(b,c);
+  const retry = { op: "create", members: [c.id,b.id], room };
+  assert.equal(call(a, retry).room, room);
+  assert.throws(() => call(a, { ...retry, members: [b.id] }), /room_conflict/);
+  assert.throws(() => create(x), /unavailable/);
+  assert.throws(() => create(b,b), /invalid_request/);
+  assert.throws(() => create(a), /invalid_request/);
+  const direct = create(b);
+  const message = call(a, send(direct)).event;
+  assert.deepEqual(call(x, { op: "list" }).rooms, []);
+  for (const op of [send(room), sync(room), sync(direct)])
+    assert.throws(() => call(x, op), /unavailable/);
+  assert.throws(() => call(a, { ...send(room), reply: message.id }), /bad_reply/);
+  assert.throws(() => call(c, { ...send(room), sender: a.id }), /invalid_request/);
+  assert.equal(call(b, sync(room)).next, 0);
+});
+
+test("a block retires the direct thread and preserves the existing shared group", (t) => {
+  const { a,b,c,s,call,create,connect } = setup(t);
+  const direct = create(b), group = create(b,c);
+  assert.equal(call(b, { op: "create", members: [a.id], room: uuid() }).room, direct);
+  call(b, send(direct));
+  s.mutate(a.access, { op: "block", id: b.id });
+  for (const p of [a,b]) {
+    assert.throws(() => call(p, sync(direct)), /unavailable/);
+    assert.throws(() => call(p, send(direct)), /unavailable/);
+    assert.deepEqual(call(p, { op: "list" }).rooms.map((r) => r.room), [group]);
+    call(p, send(group));
+  }
+  assert.throws(() => create(b));
+  s.mutate(a.access, { op: "unblock", id: b.id });
+  assert.throws(() => create(b));
+  connect(a,b);
+  assert.throws(() => call(a, sync(direct)));
+  assert.equal(call(b, sync(create(b))).next, 0);
+});
+
+test("removed members lose reads and writes, stale sends stop, small groups close", (t) => {
+  const { a,b,c,d,call,create } = setup(t);
+  const room = create(b,c,d);
+  const data = send(room);
+  call(d, data);
+  const remove = { op: "remove", rev: 1, room, member: d.id };
+  assert.throws(() => call(b, remove));
+  assert.throws(() => call(a, { ...remove, member: a.id }));
+  assert.equal(call(a, remove).rev, 2);
+  assert.throws(() => call(d, sync(room)), /unavailable/);
+  assert.throws(() => call(d, data), /unavailable/);
+  assert.throws(() => call(b, send(room)), /roster_changed/);
+  assert.equal(call(b, { ...send(room), rev: 2 }).event.seq, 2);
+  assert.ok(call(c, { ...remove, member: c.id, rev: 2 }).closed);
+  assert.throws(() => call(a, sync(room)), /unavailable/);
+});
+
+test("pending, revoked, expired and stale sessions cannot deliver", (t) => {
+  const { a,b,s,call,create,enroll,advance } = setup(t);
+  const room = create(b), phone = enroll(a.id);
+  assert.throws(() => call(phone, sync(room)), /awaiting_approval/);
+  const id = s.state(a.access).devices.find((d) => !d.current).id;
+  s.mutate(a.access, { op: "approve", id, code: phone.code });
+  call(phone, send(room));
+  assert.throws(() => call(phone, { ...send(room), session: a.session }), /session_changed/);
+  s.mutate(a.access, { op: "revoke", id });
+  assert.throws(() => call(phone, sync(room)), /sign_in/);
+  assert.throws(() => call(phone, send(room)), /sign_in/);
+  assert.equal(call(a, sync(room)).next, 1);
+  advance(600001);
+  assert.throws(() => call(a, { op: "list" }), /sign_in/);
+  assert.equal(call({ ...a, ...s.rotate(a.refresh) }, sync(room)).next, 1);
+});
+
+test("malformed sizes, fields and cursors fail without allocating a sequence", (t) => {
+  const { a,b,call,create } = setup(t);
+  const room = create(b);
+  for (const payload of ["", "abc=", "a", 1, null, "A".repeat(10924)])
+    assert.throws(() => call(a, { ...send(room), payload }), /invalid_request/);
+  for (const bad of [sync(room,-1), sync(room,0,0), sync(room,0,101), sync(room,0.3),
+    { ...send(room), clientId: "bad" }, { ...send(room), text: "unexpected" }])
+    assert.throws(() => call(a, bad), /invalid_request/);
+  assert.throws(() => call(a, sync(room, 1)), /cursor_ahead/);
+  assert.equal(call(a, { ...send(room), payload: encode("x".repeat(8192)) }).event.seq, 1);
+});
+
+async function httpLab(t, path, alpha1) {
+  // Existing test sessions come from setup(). No OAuth or WebAuthn calls here.
+  const { server, origin } = await listenLab({ fixture: true, path, alpha1 }, {}, {});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return async (p, data, overrides = {}) => {
+    const scope = alpha1 ? "alpha1" : "fixture";
+    const res = await fetch(origin + "/v1/alpha/delivery", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        origin,
+        cookie: "__Host-orbit-" + scope + "-access=" + p.access,
+        ...overrides,
+      },
+      body: JSON.stringify({ session: p.session, ...data }),
+    });
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    return { status: res.status, body: await res.json() };
+  };
+}
+
+test("HTTP is opt-in, fixture only and bound to the matching session and origin", async (t) => {
+  const { a,b,path } = setup(t, true);
+  await assert.rejects(listenLab({ alpha1: true }, {}, {}), /fixture_required/);
+  const disabled = await httpLab(t, path, false);
+  const list = { op: "list" };
+  assert.equal((await disabled(a, list)).status, 404);
+  const call = await httpLab(t, path, true);
+  assert.equal((await call(a, list, { origin: "https://example.invalid" })).status, 403);
+  assert.equal((await call(a, list, { cookie: "" })).status, 401);
+  assert.equal((await call(a, list, { cookie: "__Host-orbit-fixture-access=" + a.access })).status, 401);
+  assert.equal((await call(a, { ...list, session: b.session })).status, 409);
+  assert.equal((await call(a, list)).status, 200);
+});
+
+test("HTTP simultaneous retries commit once and a second session catches up", async (t) => {
+  const { a,b,c,d,e,x,path } = setup(t, true);
+  const call = await httpLab(t, path, true);
+  const room = uuid();
+  const created = await call(a, { op: "create", room, members: [b,c,d,e].map((p) => p.id) });
+  assert.equal(created.status, 200);
+  const data = send(room);
+  const replies = await Promise.all(Array.from({ length: 8 }, () => call(a, data)));
+  assert.ok(replies.every((r) => r.status === 200));
+  assert.equal(new Set(replies.map((r) => r.body.event.id)).size, 1);
+  const sent = await Promise.all([b,c,d,e].map((p) => call(p, send(room))));
+  assert.deepEqual(sent.map((r) => r.body.event.seq).sort(), [2,3,4,5]);
+  for (const p of [a,b,c,d,e]) {
+    const response = await call(p, sync(room));
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.events.map((m) => m.seq), [1,2,3,4,5]);
+  }
+  assert.equal((await call(x, sync(room))).status, 403);
+});
