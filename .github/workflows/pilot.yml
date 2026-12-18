@@ -10,6 +10,7 @@ on:
       - 'services/identity/**'
       - 'experiments/mls/**'
       - 'packages/contracts/**'
+      - 'packages/alpha_dart/**'
       - 'package*.json'
       - 'tests/**'
       - 'scripts/**'
@@ -46,3 +47,18 @@ jobs:
       - run: npm test --prefix experiments/mls
         env:
           CHROME_PATH: /usr/bin/google-chrome
+  dart-delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: '3.10.7'
+      - run: dart analyze packages/alpha_dart
+      - run: node tests/alpha-dart.mjs
