@@ -211,10 +211,17 @@ async function loop() {
       $("connection").textContent = "Live";
       retryDelay = 1000;
       render();
-      watch = new AbortController();
-      const signal = AbortSignal.any([watch.signal,AbortSignal.timeout(30000)]);
-      const next = await call({op:"watch",stamp:snapshot.stamp},signal);
-      if (next.changed && version === revision) accept(next);
+      // Do not rebuild the live region on idle timeouts. This keeps the
+      // current focus, reading position and selection intact.
+      while (!stopped && version === revision) {
+        watch = new AbortController();
+        const signal = AbortSignal.any([watch.signal,AbortSignal.timeout(30000)]);
+        const next = await call({op:"watch",stamp:snapshot.stamp},signal);
+        if (next.changed) {
+          if (version === revision) accept(next);
+          break;
+        }
+      }
     } catch (error) {
       if (stopped) return;
       if (version !== revision || error.name === "AbortError") continue;
@@ -290,9 +297,11 @@ $("new").onclick = async () => {
     if (!$("picker").open || generation !== dialogVersion) return;
     const ids = new Set();
     let room = crypto.randomUUID();
-    if (!state.friends.length) $("choices").append(el("a","Invite a friend in Devices"));
-    const link = $("choices").querySelector("a");
-    if (link) link.href = "/";
+    if (!state.friends.length) {
+      const link = el("a","Invite a friend in Devices");
+      link.href = "/";
+      $("choices").append(link);
+    }
     for (const person of state.friends) {
       const label = el("label",person.alias,"contact"), box = el("input","");
       box.type = "checkbox";

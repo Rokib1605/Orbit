@@ -1,6 +1,21 @@
-# ORBIT Alpha 1 · First delivery checkpoint
+# ORBIT Alpha 1 · Five-account rehearsal
 
-This is an opt-in, local test of membership and message delivery. Use fictional data only. The existing Android and web chat previews still use their own sample stores. This checkpoint has no chat UI or native network adapter.
+Alpha 1 is a loopback-only browser chat with fictional test identities and a persistent local SQLite database. Use fictional messages only. The separate Android and CP01 previews use their own sample stores. A [Dart client](../packages/alpha_dart/README.md) exercises this API independently of the Android UI.
+
+## Try the five-person flow
+
+1. Run `npm ci` and `npm run alpha1` in the repository root. Open http://localhost:4184 in separate browser profiles for Rokib, Nila, Farhan, Maya and Ayan. Two profiles are enough for direct messaging. Ordinary tabs in one profile share cookies. Use a dedicated test machine or disposable profiles.
+2. Choose a different account in each profile, create a test passkey and open Friends. Generate a separate invitation for each friend. Paste each code into the intended recipient's Friends panel, then accept it. The first eligible account using the invitation receives the friend link.
+3. Open chats and choose New chat. Select one friend to start a direct thread or several for a group. Send a fictional Bangla message, reply from another profile and select Mark as read. Check the read count on the sender. Use People to review members, leave or remove a member.
+4. Disconnect an open chat using browser offline mode. Send a sample, then restore connectivity. A reload after reconnect should show exactly one copy. The page itself requires the local server to load. Switching rooms keeps unsent composer text in memory. Only submitted drafts are queued across reloads.
+5. In a group, choose Plan a meetup. Enter a sample name and future time in Dhaka. Have another member choose Going. The proposer can now confirm. Reopen the activity to check responses or mute reminders on this browser. The proposer can cancel. Cancel and propose again to change the time.
+6. Remove a participant and verify their group disappears. Block a friend under Devices → Friends and check that the direct thread disappears in both profiles. Existing shared groups remain visible. Use fictional data throughout.
+
+## What is saved
+
+The browser keeps a maximum of 100 queued items per session in localStorage. Reload uses the same client IDs. A removed room is purged on resync. Explicit logout clears the current session's queued data when storage is available. Expired sessions in closed tabs can leave old local records behind. Clear site data after testing. The open chat history and applied cursor live in memory and replay from zero after a reload. The server uses .local/alpha1.sqlite. Nothing here provides end-to-end encryption.
+
+Meetups use versioned group activity payloads in the ordered room stream. Only one proposal is active at a time. RSVPs are visible to members and replace each person's previous answer. The proposer starts as Going. Confirmation requires two Going responses. A new membership revision retires the prior plan. Invalid or superseded activities have no effect on the current plan. The reminder strip runs only in an open group, for a confirmed attendee who has not muted reminders. It uses the device clock and changes at 30 and 10 minutes. It cannot wake a sleeping phone or send an OS notification.
 
 ## Verify the backend
 
@@ -8,19 +23,20 @@ Use Node 24.24 from the repository root. The following checks need no package in
 
 ~~~sh
 npm run alpha1:test
-node --test tests/alpha1.test.mjs tests/identity.test.mjs tests/pilot.test.mjs tests/bluff-meter.test.mjs
+node --test tests/alpha*.test.mjs tests/identity.test.mjs tests/pilot.test.mjs tests/bluff-meter.test.mjs
 ~~~
 
-The delivery tests create temporary accounts through the identity store. They cover five members, replies, lost responses, restart, cursor recovery, blocks, session expiry, device revocation, membership changes, HTTP retries and an outsider. The HTTP tests pre-enroll synthetic credentials. They do not run the interactive sign-in flow. Use the full [device lab checks](CP02.md) for provider and browser validation.
+The delivery tests create temporary accounts through the identity store. They cover five members, replies, lost responses, restart, cursor recovery, blocks, session expiry, device revocation, membership changes, HTTP retries and an outsider. The retry test sends 30 intentional messages across five accounts. Each message is submitted five times concurrently. It checks all 150 responses, then opens a fresh store connection and compares the 30 events for each participant. This is a regression test for duplicate handling, not a throughput estimate. The HTTP tests pre-enroll synthetic credentials. They do not run the interactive sign-in flow. Use the full [device lab checks](CP02.md) for provider and browser validation.
 
-For the optional account UI and API, use a dedicated test browser profile.
+For browser automation with Chrome, run the following from the root. Set CHROME_PATH to the executable on your system.
 
 ~~~sh
 npm ci
-npm run alpha1
+npm run check
+CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke
 ~~~
 
-Open http://localhost:4184 and follow the account and friend steps in CP02. This command uses the synthetic identity provider, its own cookie prefix and .local/alpha1.sqlite. It binds to loopback. Keep this test service private. The normal device lab and external provider mode do not expose delivery. The account UI has no send button. The tests demonstrate the HTTP calls.
+The browser check uses five isolated contexts, virtual passkeys, friend invitations, direct and group conversations, a 360px viewport, offline replay, RSVP changes, cancellation, member removal and blocking. The test server has its own temporary store. The normal device lab and external provider mode do not expose the chat UI or delivery endpoint.
 
 ## Contract for the next adapter
 
@@ -57,6 +73,6 @@ Both tasks branch from codex/android-preview at 5b4c9ab8f0710bdda537b7444454f651
 
 ## Limits and rollback
 
-This SQLite prototype uses foreground long polling. Native identity, consent for group invitations, end-to-end encryption, coordinated device removal and rekeying, encrypted on-device storage, durable offline client queues, delivery acknowledgements from other devices, retention controls and production deployment remain open. Room revision is a concurrency check. It offers no cryptographic protection.
+This SQLite prototype uses foreground long polling. Native identity, consent for group invitations, end-to-end encryption, coordinated device removal and rekeying, encrypted on-device storage, encrypted native offline queues, delivery acknowledgements from other devices, retention controls and production deployment remain open. Room revision is a concurrency check. It offers no cryptographic protection.
 
-Starting the opt-in lab adds four alpha tables, an index and a friendship deletion trigger in the separate lab database. To disable it, stop the process and use the normal device lab. To revert the code, revert this isolated checkpoint. Keep the test database separate from provider and production data.
+Starting the opt-in lab adds four alpha tables, an index and a friendship deletion trigger in the separate lab database. To disable it, stop the process and use the normal device lab. Keep the test database separate from provider and production data.

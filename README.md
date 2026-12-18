@@ -4,11 +4,21 @@ Private messaging for close friends in Bangladesh. **CP01 browser pilot** • fi
 
 [Roadmap and release gates](ROADMAP.md) · [Android task for Muse](MUSE.md) · [Shared example](packages/contracts/pilot.json)
 
-## New · Account and device lab
+## Alpha 1 · Live rehearsal
+
+This branch adds a local five-account chat lab. Use Node 24, run `npm ci` and `npm run alpha1`, then open http://localhost:4184 in separate test profiles. Choose sample accounts, create passkeys, add friends and select **Open chats**. Only use fictional data. Messages and queued drafts lack end-to-end encryption.
+
+- [Rehearse live chat and a Friday meetup](docs/ALPHA1.md) with Bangla messages, replies, offline retry, group membership, read receipts and quiet reminder settings.
+- [Run the Dart client against the Node lab](packages/alpha_dart/README.md). The Android preview remains separate.
+- [Follow the Alpha 1 branch checks](https://github.com/Rokib1605/Orbit/actions/workflows/pilot.yml?query=branch%3Acodex%2Falpha1-backend).
+
+The earlier browser pilot, identity lab and MLS experiment are still available separately.
+
+## Account and device lab
 
 Run **npm ci** and **npm run devices** for the local passkey lab. Use a separate test browser profile. Read [setup, test commands and remaining gates](docs/CP02.md) first. The [three-client MLS experiment](experiments/mls/README.md) runs separately. Neither changes the security of the chat demo.
 
-## Try the preview
+## Try the earlier CP01 preview
 
 Use Node.js 24.4 or newer in the 24 series and npm. From the repository root run
 
@@ -21,7 +31,7 @@ Open **http://127.0.0.1:4173**. Use two independent windows (normal and incognit
 
 For a single-file demo, run **npm run build** and open **dist/ORBIT.html** directly. Its five fictional personas share one in-memory store in the current tab. No server or network is needed after the build. Reload resets it. The server mode keeps changes across refreshes until it stops. Use the exact loopback address above.
 
-## Boundaries
+## CP01 preview boundaries
 
 The demo session picker lets anyone using this local preview choose any sample account. Revocation ends a session but cannot prevent starting another demo. No real authentication, encryption, durable storage, operating system alerts, calling or push exists here. Do not use personal messages or expose the dev server. The mute preference is stored and shown as an icon. There are no alerts to silence yet. Live is an empty state. Meetup attendance is an example, not a scheduled alarm. The roadmap records what still needs to ship.
 

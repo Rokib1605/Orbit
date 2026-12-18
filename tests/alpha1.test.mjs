@@ -327,3 +327,44 @@ test("chat assets are limited to the synthetic Alpha 1 origin", async (t) => {
     assert.equal((await fetch(origin+"/alpha/unknown")).status,404);
   }
 });
+
+test("150 HTTP sends in retry bursts yield 30 durable events, one per intent, across five accounts", async (t) => {
+  const { a,b,c,d,e,path,create,restart,call } = setup(t,true);
+  const room = create(b,c,d,e), peers = [a,b,c,d,e];
+  const http = await httpLab(t,path,true);
+  const unique = new Set();
+  const expected = [];
+  for (let i=0; i<30; ++i) {
+    const sender = peers[i % peers.length];
+    const data = send(room,"শুক্রবার " + i);
+    const burst = await Promise.all(Array.from({length:5},() => http(sender,data)));
+    assert.deepEqual(burst.map((r) => r.status),[200,200,200,200,200]);
+    const first = burst[0].body.event;
+    assert.equal(first.seq,i+1);
+    assert.equal(first.sender,sender.id);
+    assert.equal(first.payload,data.payload);
+    for (const r of burst) assert.deepEqual(r.body.event,first);
+    unique.add(first.id);
+    expected.push(first);
+  }
+  assert.equal(unique.size,30);
+  restart();
+  for (const peer of peers) assert.deepEqual(call(peer,sync(room)).events.map((row) => ({...row})),expected);
+});
+
+test("simultaneous two-sided direct opens and out-of-order read updates converge", async (t) => {
+  const { a,b,path } = setup(t,true);
+  const call = await httpLab(t,path,true);
+  const opened = await Promise.all([a,b,a,b].map((who) =>
+    call(who,{op:"create",room:uuid(),members:[who === a ? b.id : a.id]})));
+  const room = opened[0].body.room;
+  assert.ok(room);
+  assert.ok(opened.every((r) => r.status === 200 && r.body.room === room));
+  await Promise.all(Array.from({length:5},() => call(a,send(room))));
+  await Promise.all([3,2,5,1,4].map((through) =>
+    call(b,{op:"read",room,rev:1,through})));
+  const view = (await call(b,{op:"list"})).body;
+  assert.equal(view.rooms.length,1);
+  assert.equal(view.rooms[0].seen,5);
+  assert.equal(view.rooms[0].unread,0);
+});

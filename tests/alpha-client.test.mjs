@@ -93,3 +93,19 @@ test("a partial page, wrong room, gap or stalled pagination cannot advance the c
   ]) assert.throws(()=>applyPage(events,room,page),/sync_gap/);
   assert.equal(events.length,1);
 });
+
+test("preserve leading byte-order marks and Bangla in queued drafts on reload", () => {
+  const storage = memory(), session = id(), room = id(), text = "\uFEFFবাংলা\n🙂";
+  outbox(storage,session).enqueue(room,1,text);
+  const restored = outbox(storage,session).pending();
+  assert.equal(restored.length,1);
+  assert.equal(decode(restored[0].payload),text);
+});
+
+test("a stale room list cannot discard a send created in another tab while fetching", async () => {
+  const storage = memory(), session = id(), q = outbox(storage,session);
+  const batch = q.pending(), other = outbox(storage,session);
+  other.enqueue(id(),1,"just created");
+  await q.drain([],() => assert.fail("No send in this batch"),batch);
+  assert.equal(q.pending().length,1);
+});

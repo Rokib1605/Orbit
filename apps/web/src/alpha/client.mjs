@@ -7,7 +7,7 @@ export function encode(text) {
 export function decode(payload) {
   try {
     const binary = atob(payload.replaceAll("-","+").replaceAll("_","/"));
-    return new TextDecoder("utf-8", { fatal:true }).decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+    return new TextDecoder("utf-8", { fatal:true, ignoreBOM:true }).decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
   } catch { return "[Unsupported sample]"; }
 }
 
