@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+  <title>ORBIT · Chats</title>
+  <link rel="stylesheet" href="/alpha/chat.css">
+  <script type="module" src="/alpha/ui.mjs"></script>
+</head>
+<body>
+  <header>
+    <a href="/" aria-label="Devices and friends"><span class="orbit"></span> ORBIT</a>
+    <span id="connection" role="status">Connecting…</span>
+    <a href="/" id="account">Devices</a>
+  </header>
+  <div class="warning">Alpha 1 · Fictional messages only. No encryption. Queued text stays on this browser.</div>
+  <main>
+    <aside>
+      <div class="line"><h1>Chats</h1><button id="new" class="accent" disabled>+ New chat</button></div>
+      <input type="search" id="filter" aria-label="Search chats" placeholder="Find a conversation">
+      <nav aria-label="Conversations" id="rooms"></nav>
+      <a href="/">Manage friends and devices ↗</a>
+    </aside>
+    <section aria-label="Conversation">
+      <div id="welcome"><span class="orbit"></span><h2>Plan your next adda</h2>
+        <p>Pick a chat, or start one with a friend.</p></div>
+      <div id="thread" hidden>
+        <div class="line">
+          <button id="back" aria-label="Back to chats">←</button>
+          <div class="grow"><h2 id="name"></h2><small id="subtitle"></small></div>
+          <button id="members">People</button>
+        </div>
+        <div id="timeline" role="log" aria-live="polite" aria-label="Messages"></div>
+        <button id="read" hidden>Mark as read</button>
+        <div id="reply" hidden></div>
+        <form id="compose">
+          <textarea rows="2" aria-label="Message" placeholder="Message · বাংলা or English" maxlength="8192" required></textarea>
+          <button class="accent" id="send">Send ↑</button>
+        </form>
+      </div>
+    </section>
+  </main>
+  <div id="notice" role="alert" hidden></div>
+  <dialog id="picker" aria-labelledby="pickerTitle">
+    <div class="line"><h2 id="pickerTitle">New chat</h2><button id="cancel">Close</button></div>
+    <p id="instructions"></p>
+    <div id="choices"></div>
+    <p id="problem" role="alert"></p>
+    <button id="start" class="accent">Start chat</button>
+  </dialog>
+</body>
+</html>

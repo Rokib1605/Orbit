@@ -105,11 +105,19 @@ export async function listenLab(
             return redirect("/?failed");
           }
         }
+        if (alpha1 && ["/alpha", "/alpha/ui.mjs", "/alpha/client.mjs", "/alpha/chat.css"].includes(route)) {
+          const page = route === "/alpha";
+          const path = page ? "/alpha/chat.html" : route;
+          const type = page ? "text/html" : route.endsWith(".css") ? "text/css" : "text/javascript";
+          res.setHeader("Content-Type", type + "; charset=utf-8");
+          return res.end(readFileSync(new URL("../../apps/web/src" + path, import.meta.url)));
+        }
         if (route === "/") {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           return res.end(
             '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ORBIT · Devices</title><link rel="stylesheet" href="/identity.css"></head><body data-mode="' +
               (fixture ? "fixture" : "provider") +
+              (alpha1 ? '" data-alpha="1' : '') +
               '"><div id="root"></div><script src="/identity.js"></script></body></html>',
           );
         }

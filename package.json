@@ -12,7 +12,8 @@
     "check": "tsc --noEmit && npm test && npm run build",
     "smoke": "node tests/browser.mjs",
     "alpha1": "npm run build && node services/identity/server.mjs --fixture --alpha1",
-    "alpha1:test": "node --test tests/alpha1.test.mjs",
+    "alpha1:test": "node --test tests/alpha*.test.mjs",
+    "alpha1:smoke": "node tests/alpha-browser.mjs",
     "devices": "npm run build && node services/identity/server.mjs --fixture",
     "devices:oidc": "npm run build && node services/identity/server.mjs",
     "devices:smoke": "node tests/devices.mjs"

@@ -1,9 +1,12 @@
 name: Browser pilot
 on:
+  push:
+    branches: [codex/alpha1-backend]
   pull_request:
     paths:
       - 'apps/web/**'
       - 'services/dev/**'
+      - 'services/alpha/**'
       - 'services/identity/**'
       - 'experiments/mls/**'
       - 'packages/contracts/**'
@@ -32,6 +35,10 @@ jobs:
         env:
           CHROME_PATH: /usr/bin/google-chrome
       - run: npm run devices:smoke
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+
+      - run: npm run alpha1:smoke
         env:
           CHROME_PATH: /usr/bin/google-chrome
 

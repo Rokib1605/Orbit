@@ -308,3 +308,22 @@ test("bounded watchers release disconnected clients, reject excess and skip unre
   assert.equal(live.size,0);
   assert.equal(res.listenerCount("close"),0);
 });
+
+test("chat assets are limited to the synthetic Alpha 1 origin", async (t) => {
+  for (const alpha1 of [true,false]) {
+    const { server, origin } = await listenLab({ fixture:true,alpha1 }, {}, {});
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const home = await (await fetch(origin)).text();
+    assert.equal(home.includes('data-alpha="1"'),alpha1);
+    for (const path of ["/alpha","/alpha/ui.mjs","/alpha/client.mjs","/alpha/chat.css"]) {
+      const res = await fetch(origin+path);
+      assert.equal(res.status,alpha1 ? 200 : 404);
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      if (alpha1) {
+        assert.match(res.headers.get("content-type"),/text\/(javascript|css|html)/);
+        assert.ok((await res.text()).length > 100);
+      }
+    }
+    assert.equal((await fetch(origin+"/alpha/unknown")).status,404);
+  }
+});

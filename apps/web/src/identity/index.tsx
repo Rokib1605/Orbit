@@ -94,6 +94,13 @@ function App() {
     [note, say] = useState("");
   const version = useRef(0);
   function reset() {
+    if (document.body.dataset.alpha === "1" && s.session) {
+      try {
+        const prefix = "orbit.alpha1.queue." + s.session + ".";
+        for (const k of Object.keys(localStorage))
+          if (k.startsWith(prefix)) localStorage.removeItem(k);
+      } catch { /* Storage may be unavailable in a private profile. */ }
+    }
     setCode("");
     sessionStorage.removeItem("orbit.pending");
     fill("");
@@ -343,6 +350,11 @@ function App() {
                 <LogOut size={21} />
               </button>
             </div>
+            {document.body.dataset.alpha === "1" && (
+              <button className="primary" disabled={busy} onClick={() => location.assign("/alpha")}>
+                Open chats <ArrowRight size={18} />
+              </button>
+            )}
             <div className="filters">
               {["Devices", "Friends"].map((name, i) => (
                 <button
