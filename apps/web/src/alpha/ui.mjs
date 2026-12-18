@@ -1,4 +1,5 @@
-import { outbox, applyPage, decode } from "./client.mjs";
+import { dhaka, localTime, planText, project, proposal, reminder, summarize } from "./plan.mjs";
+import { outbox, applyPage } from "./client.mjs";
 const $ = (id) => document.getElementById(id);
 const input = document.querySelector("textarea");
 const el = (tag, text, cls) => {
@@ -84,6 +85,8 @@ function wake() {
 }
 function choose(room) {
   active = room;
+  activity = null;
+  if (!room) planStrip();
   document.body.classList.toggle("open",!!room);
   $("thread").hidden = !room;
   $("welcome").hidden = !!room;
@@ -111,7 +114,7 @@ function showReply() {
   const row = $("reply"), target = replies.get(active);
   row.replaceChildren();
   row.hidden = !target;
-  if (target) row.append("Replying to “" + decode(target.payload).slice(0,72) + "”",
+  if (target) row.append("Replying to “" + summarize(target.payload).slice(0,72) + "”",
     button("Cancel reply",() => { replies.delete(active); showReply(); input.focus(); }));
 }
 function render(scroll = false) {
@@ -123,6 +126,9 @@ function render(scroll = false) {
   const list = $("timeline"), nearEnd = list.scrollHeight-list.scrollTop-list.clientHeight < 72;
   const before = list.scrollTop, content = document.createDocumentFragment();
   const messages = events(), byId = new Map(messages.map((m) => [m.id,m]));
+  const {plan,captions} = project(messages,r,Date.now());
+  activity = plan;
+  planStrip();
   const names = new Map(r.people.map((p) => [p.uid,p.alias]));
   const pending = queue.pending().filter((p) => p.room === active);
   const confirmed = new Set(messages.filter((m) => mine(m.sender)).map((m) => m.clientId));
@@ -131,8 +137,8 @@ function render(scroll = false) {
     const entry = el("article","",own ? "mine" : "");
     entry.append(el("b",own ? "You" : names.get(m.sender) || "Former member"));
     const parent = byId.get(m.reply);
-    if (parent) entry.append(el("blockquote",decode(parent.payload).slice(0,120)));
-    entry.append(el("p",decode(m.payload)));
+    if (parent) entry.append(el("blockquote",summarize(parent.payload).slice(0,120)));
+    entry.append(el("p",captions.get(m.id) ?? summarize(m.payload)));
     const readers = r.people.filter((p) => !mine(p.uid) && p.through >= m.seq).length;
     entry.append(el("small",clock.format(m.at) + (own ? readers ? " · Read by "+readers : " · Sent" : "")),
       button("Reply",() => { replies.set(active,m); showReply(); input.focus(); }));
@@ -141,7 +147,7 @@ function render(scroll = false) {
   for (const m of pending) {
     if (confirmed.has(m.clientId) && !issues.has(m.clientId)) continue;
     const entry = el("article","","mine");
-    entry.append(el("p",decode(m.payload)),el("small",labels[issues.get(m.clientId)] ||
+    entry.append(el("p",summarize(m.payload)),el("small",labels[issues.get(m.clientId)] ||
       (issues.has(m.clientId) ? "Could not send" : "Queued")),
       button("Discard",() => { queue.discard(m.clientId); render(); wake(); }));
     content.append(entry);
@@ -161,6 +167,8 @@ function accept(snapshot) {
   }
   if (active && !current()) {
     $("picker").close();
+    $("choices").replaceChildren();
+    $("pickerTitle").textContent = "";
     $("name").textContent = "";
     $("timeline").replaceChildren();
     $("reply").replaceChildren();
@@ -239,6 +247,7 @@ $("compose").onsubmit = (e) => {
       notice("Members changed. Check People and press Send again to confirm.");
       return;
     }
+    if (input.value.includes("\0")) { notice("Unsupported text character."); return; }
     queue.enqueue(active,room.rev,input.value,replies.get(active)?.id);
     drafts.delete(active); draftsRevision.delete(active); replies.delete(active);
     input.value = "";
@@ -330,6 +339,80 @@ $("members").onclick = () => {
     $("choices").append(row);
   }
 };
+let activity = null;
+const muteKey = (room) => "orbit.alpha1.muted." + account.uid + "." + room;
+function planStrip() {
+  const r = current(), strip = $("plan");
+  strip.hidden = r?.kind !== "group";
+  if (strip.hidden) { strip.textContent = ""; return; }
+  const plan = activity;
+  if (plan && plan.when <= Date.now()) { render(); return; }
+  const muted = localStorage.getItem(muteKey(active)) === "1";
+  const due = reminder(plan,account.uid,Date.now(),muted);
+  strip.classList.toggle("due",!!due);
+  strip.textContent = plan ? (due || (plan.confirmed ? "Confirmed" : "RSVP")) + " · " +
+    plan.title + " · " + dhaka.format(plan.when) + " Dhaka" : "+ Plan a meetup";
+}
+setInterval(planStrip,15000);
+$("plan").onclick = () => {
+  const room = current(), plan = activity;
+  if (!room || room.kind !== "group") return;
+  const choices = $("choices");
+  picker(plan ? plan.title : "Plan a meetup", plan ?
+    dhaka.format(plan.when) + " · Dhaka time" : "Suggest a time in Dhaka for this group.");
+  function submit(data) {
+    if (current()?.room !== room.room || current().rev !== room.rev ||
+        activity?.id !== plan?.id || (plan && plan.when <= Date.now())) {
+      $("problem").textContent = "The plan or group changed. Close and reopen.";
+      return;
+    }
+    try {
+      queue.enqueue(room.room,room.rev,planText(data));
+      $("picker").close(); render(true); wake();
+    } catch (e) { $("problem").textContent = labels[e.message] || "Cannot queue the update."; }
+  }
+  if (!plan) {
+    const title = el("input",""), time = el("input","");
+    title.maxLength = 80; time.type = "datetime-local";
+    const a = el("label","Meetup name"), b = el("label","Date and time");
+    a.append(title); b.append(time); choices.append(a,b);
+    const invite = button("Suggest plan",() => {
+      try { submit(proposal(title.value,localTime(time.value),Date.now())); }
+      catch { $("problem").textContent = "Enter a name and a future date within one year."; }
+    });
+    invite.className = "accent";
+    choices.append(invite);
+    title.focus();
+    return;
+  }
+  const action = (type, choice) => submit({type,id:plan.id,choice});
+  const options = {yes:"Going", maybe:"Maybe", no:"Can’t go"};
+  for (const [choice,label] of Object.entries(options)) {
+    const vote = button(label,() => action("vote",choice));
+    vote.setAttribute("aria-pressed",String(plan.votes.get(account.uid) === choice));
+    choices.append(vote);
+  }
+  const attending = [...plan.votes.values()].filter((x) => x === "yes").length;
+  choices.append(el("p",room.people.map((p) => p.alias+" · "+(options[plan.votes.get(p.uid)] || "No reply")).join("\n")));
+  choices.append(el("p","RSVPs are visible to this group. Reopen to refresh. Reminders appear in this chat when you’re going."));
+  const key = muteKey(room.room), muted = localStorage.getItem(key) === "1";
+  choices.append(button(muted ? "Unmute reminders" : "Mute reminders",() => {
+    if (muted) localStorage.removeItem(key); else localStorage.setItem(key,"1");
+    $("picker").close(); planStrip();
+  }));
+  if (mine(plan.owner)) {
+    if (!plan.confirmed) {
+      const confirmPlan = button("Confirm plan",() => action("confirm"));
+      confirmPlan.disabled = attending < 2;
+      if (confirmPlan.disabled) choices.append(el("p","At least two people must be going to confirm."));
+      choices.append(confirmPlan);
+    }
+    choices.append(button("Cancel plan",() => {
+      if (confirm("Cancel this meetup for everyone?")) action("cancel");
+    }));
+  }
+};
+
 window.addEventListener("online",wake);
 window.addEventListener("offline",() => { $("connection").textContent = "Offline"; wake(); });
 window.addEventListener("storage",(e) => { if (queue && e.key?.startsWith(queue.prefix)) wake(); });

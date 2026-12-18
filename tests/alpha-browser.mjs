@@ -64,9 +64,63 @@ try {
     assert.equal(await page.locator("article p").filter({hasText:"Queued on the phone"}).count(),1);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+  let previousToken = token;
+  const peers = [b];
   await a.goto(origin);
   await tap(a,"Friends");
-  await tap(a,"Block");
+  for (const name of ["Farhan","Maya","Ayan"]) {
+    const friend = await enroll(name,390);
+    await tap(a,"Create invite");
+    await a.waitForFunction((last) => {
+      const value = document.querySelector('input[aria-label="Your invite"]')?.value;
+      return value && value !== last;
+    },previousToken);
+    previousToken = await a.getByLabel("Your invite").inputValue();
+    await friend.getByPlaceholder("Paste invite").fill(previousToken);
+    await tap(friend,"Accept invite");
+    await wait(friend,"Block");
+    await tap(friend,"Open chats");
+    peers.push(friend);
+  }
+  await a.getByRole("button",{name:"Block",exact:true}).nth(3).waitFor();
+  await tap(a,"Open chats");
+  await tap(a,"+ New chat");
+  for (const name of ["Nila","Farhan","Maya","Ayan"])
+    await a.getByRole("checkbox",{name}).check();
+  await tap(a,"Start chat");
+  await tap(b,"Back to chats");
+  await Promise.all(peers.map((p) => p.locator("nav button").filter({hasText:"5 people"}).click()));
+  await tap(a,"+ Plan a meetup");
+  await a.getByLabel("Meetup name").fill("শুক্রবারের আড্ডা");
+  const when = new Date(Date.now()+86400000+6*3600000).toISOString().slice(0,16);
+  await a.getByLabel("Date and time").fill(when);
+  await tap(a,"Suggest plan");
+  const openPlan = (p) => p.locator("#plan").filter({hasText:"শুক্রবারের আড্ডা"}).click();
+  await openPlan(b);
+  await tap(b,"Going");
+  await visible(a,"RSVP · Going");
+  await openPlan(a);
+  await tap(a,"Confirm plan");
+  await Promise.all([a,...peers].map((p) => p.locator("#plan").filter({hasText:"Confirmed"}).waitFor()));
+  await openPlan(b);
+  await tap(b,"Mute reminders");
+  await openPlan(b);
+  await wait(b,"Unmute reminders");
+  await tap(b,"Close");
+  await openPlan(a);
+  a.once("dialog",(d) => d.accept());
+  await tap(a,"Cancel plan");
+  await Promise.all(peers.map((p) => wait(p,"+ Plan a meetup")));
+  await tap(a,"People");
+  a.once("dialog",(d) => d.accept());
+  await a.locator(".contact").filter({hasText:"Nila"}).getByRole("button",{name:"Remove"}).click();
+  await b.getByText("This conversation is no longer available.").waitFor();
+  await b.locator("nav button").filter({hasText:"Direct"}).click();
+  await visible(b,"Yes, Friday!");
+  console.log("PASS five accounts, Dhaka plan, RSVP, confirm, mute, cancel and removal");
+  await a.goto(origin);
+  await tap(a,"Friends");
+  await a.locator(".heading").filter({hasText:"Nila"}).getByRole("button",{name:"Block",exact:true}).click();
   await b.getByText("This conversation is no longer available.").waitFor();
   assert.equal(await b.locator("article").count(),0);
   assert.deepEqual(faults,[]);

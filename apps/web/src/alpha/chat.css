@@ -61,3 +61,10 @@ dialog p{margin:12px 0}
   header{gap:6px}#connection{font-size:12px;text-align:center}header a:first-child{font-size:15px}
   .warning{font-size:12px;padding:0 4px 6px}button{padding:8px 11px}
 }
+#plan{margin:6px 9px 0;padding:8px 12px;background:#272442;color:#e5dcff;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#plan.due{background:#4b3b17;color:#ffe2a6}
+#choices>label:not(.contact){display:block;margin-block:16px;color:var(--dim)}
+#choices>label:not(.contact) input{display:block;width:100%;margin-top:5px}
+#choices>button{margin:3px 4px 3px 0;font-size:15px}
+#choices>button[aria-pressed=true]{background:#a1f7d2;color:#082d23}
+#choices>p{color:var(--ink);white-space:pre-wrap}

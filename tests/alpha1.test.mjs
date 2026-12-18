@@ -315,7 +315,7 @@ test("chat assets are limited to the synthetic Alpha 1 origin", async (t) => {
     t.after(() => new Promise((resolve) => server.close(resolve)));
     const home = await (await fetch(origin)).text();
     assert.equal(home.includes('data-alpha="1"'),alpha1);
-    for (const path of ["/alpha","/alpha/ui.mjs","/alpha/client.mjs","/alpha/chat.css"]) {
+    for (const path of ["/alpha","/alpha/ui.mjs","/alpha/client.mjs","/alpha/plan.mjs","/alpha/chat.css"]) {
       const res = await fetch(origin+path);
       assert.equal(res.status,alpha1 ? 200 : 404);
       assert.equal(res.headers.get("cache-control"),"no-store");

@@ -105,7 +105,7 @@ export async function listenLab(
             return redirect("/?failed");
           }
         }
-        if (alpha1 && ["/alpha", "/alpha/ui.mjs", "/alpha/client.mjs", "/alpha/chat.css"].includes(route)) {
+        if (alpha1 && ["/alpha", "/alpha/ui.mjs", "/alpha/client.mjs", "/alpha/plan.mjs", "/alpha/chat.css"].includes(route)) {
           const page = route === "/alpha";
           const path = page ? "/alpha/chat.html" : route;
           const type = page ? "text/html" : route.endsWith(".css") ? "text/css" : "text/javascript";
