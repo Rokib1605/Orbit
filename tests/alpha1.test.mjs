@@ -171,9 +171,9 @@ test("malformed sizes, fields and cursors fail without allocating a sequence", (
   assert.equal(call(a, { ...send(room), payload: encode("x".repeat(8192)) }).event.seq, 1);
 });
 
-async function httpLab(t, path, alpha1) {
+async function httpLab(t, path, alpha1, watchTimeout) {
   // Existing test sessions come from setup(). No OAuth or WebAuthn calls here.
-  const { server, origin } = await listenLab({ fixture: true, path, alpha1 }, {}, {});
+  const { server, origin } = await listenLab({ fixture: true, path, alpha1, watchTimeout }, {}, {});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return async (p, data, overrides = {}) => {
     const scope = alpha1 ? "alpha1" : "fixture";
@@ -224,4 +224,87 @@ test("HTTP simultaneous retries commit once and a second session catches up", as
     assert.deepEqual(response.body.events.map((m) => m.seq), [1,2,3,4,5]);
   }
   assert.equal((await call(x, sync(room))).status, 403);
+});
+
+test("receipts survive restart, ignore older devices and count only unread incoming messages", (t) => {
+  const { a,b,c,d,x,call,create,restart } = setup(t, true);
+  const room = create(b,c,d);
+  const read = (through) => ({ op: "read", room, rev: 1, through });
+  const list = (u) => call(u, { op: "list" }).rooms[0];
+  for (const p of [a,b,a,c]) call(p, send(room));
+  assert.equal(list(a).unread, 2);
+  for (const bad of [-1,0,1.25,5,"1"]) assert.throws(() => call(a, read(bad)), /invalid_request/);
+  assert.throws(() => call(x, read(1)), /unavailable/);
+  assert.throws(() => call(a, { ...read(1), uid:b.id }), /invalid_request/);
+  assert.equal(call(a, read(3)).through, 3);
+  restart();
+  assert.equal(call(a, read(1)).through, 3);
+  assert.equal(list(a).unread, 1);
+  assert.equal(list(b).people.find((p) => p.uid === a.id).through, 3);
+  call(d, read(4));
+  assert.equal(list(d).unread, 0);
+  call(a, { op: "remove", room, rev: 1, member:d.id });
+  assert.ok(!list(b).people.some((p) => p.uid === d.id));
+  assert.throws(() => call(d, read(4)), /unavailable/);
+  assert.throws(() => call(a, read(4)), /roster_changed/);
+});
+
+test("live HTTP wakes on send, receipt and removal, without disclosing another room", async (t) => {
+  const { a,b,c,d,x,path,create } = setup(t, true);
+  const room = create(b,c,d), secret = create(c);
+  const call = await httpLab(t,path,true,700);
+  const stamp = async (p) => (await call(p,{ op:"list" })).body.stamp;
+  const watch = (p, value) => call(p, { op:"watch", stamp:value });
+  const initial = await stamp(d);
+  const waiting = watch(d,initial);
+  await call(a, send(secret));
+  assert.equal(await stamp(d), initial);
+  await call(b, send(room));
+  const result = (await waiting).body;
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.rooms.map((r) => r.room),[room]);
+  assert.equal(result.rooms[0].unread, 1);
+  assert.ok(!JSON.stringify(result).includes("payload"));
+  const receipt = watch(b, await stamp(b));
+  await call(d,{ op:"read", room, rev:1, through:1 });
+  assert.equal((await receipt).body.rooms[0].people.find((p) => p.uid === d.id).through,1);
+  const removed = watch(d,await stamp(d));
+  await call(a,{ op:"remove", room, rev:1, member:d.id });
+  assert.deepEqual((await removed).body.rooms, []);
+  const outsider = await stamp(x);
+  assert.deepEqual((await watch(x, outsider)).body,{changed:false, stamp:outsider});
+  assert.equal((await watch(x, "bad")).status,400);
+  assert.equal((await call(x, { op:"watch", stamp:outsider, session:a.session })).status,409);
+});
+
+test("an in-flight watch rechecks the session at timeout even for out-of-process revocation", async (t) => {
+  const { a,s,path } = setup(t,true);
+  const call = await httpLab(t,path,true,150);
+  const { stamp } = (await call(a,{op:"list"})).body;
+  const pending = call(a,{op:"watch",stamp});
+  await new Promise((resolve) => setTimeout(resolve,30));
+  s.mutate(a.access,{op:"logout"});
+  const res = await pending;
+  assert.equal(res.status,401);
+  assert.equal(res.body.code,"sign_in");
+});
+
+test("bounded watchers release disconnected clients, reject excess and skip unrelated wakeups", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { watchers } = await import("../services/alpha/watch.mjs");
+  const live = watchers(1000), res = new EventEmitter();
+  let changed = false;
+  const start = () => live.wait("session", () => ({changed}), res);
+  const first = [start(),start(),start(),start()];
+  assert.throws(start, /slow_down/);
+  live.notify();
+  assert.equal(live.size,4);
+  res.emit("close");
+  assert.deepEqual(await Promise.all(first),[null,null,null,null]);
+  const next = start();
+  changed = true;
+  live.notify();
+  assert.deepEqual(await next,{changed:true});
+  assert.equal(live.size,0);
+  assert.equal(res.listenerCount("close"),0);
 });

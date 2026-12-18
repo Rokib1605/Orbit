@@ -1,6 +1,6 @@
 // Opt-in local lab. The payload is opaque, not proof of encryption.
 // Execute all operations inside the identity store's transaction.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const uuid = (v) => typeof v === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
@@ -26,6 +26,11 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
       client_id TEXT NOT NULL, rev INTEGER NOT NULL, payload TEXT NOT NULL,
       reply TEXT REFERENCES alpha_events(id), at INTEGER NOT NULL,
       PRIMARY KEY(room,seq), UNIQUE(sender,client_id)
+    );
+    CREATE TABLE IF NOT EXISTS alpha_reads (
+      room TEXT NOT NULL, uid TEXT NOT NULL, through INTEGER NOT NULL CHECK(through>0),
+      PRIMARY KEY(room,uid),
+      FOREIGN KEY(room,uid) REFERENCES alpha_members(room,uid) ON DELETE CASCADE
     );
     -- Retire the old direct thread permanently, even if users reconnect later.
     CREATE TRIGGER IF NOT EXISTS alpha_close_direct AFTER DELETE ON friends
@@ -59,12 +64,33 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
       (k) => k === "op" || k === "session" || allowed.includes(k),
     ));
     const { op, room, rev } = data;
-    if (op === "list") {
-      fields();
-      return { rooms: all(
-        `SELECT r.* FROM alpha_rooms r JOIN alpha_members m ON r.id=m.room
-         WHERE m.uid=? AND r.closed=0 ORDER BY r.id`, uid,
-      ).map(roomInfo) };
+    if (op === "list" || op === "watch") {
+      if (op === "watch") {
+        fields("stamp");
+        valid(typeof data.stamp === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.stamp));
+      } else fields();
+      const rooms = all(
+        `SELECT r.*, COALESCE(me.through,0) AS seen,
+                (SELECT COUNT(*) FROM alpha_events e WHERE e.room=r.id AND
+                 e.seq>COALESCE(me.through,0) AND e.sender<>?) AS unread
+         FROM alpha_rooms r JOIN alpha_members m ON r.id=m.room
+         LEFT JOIN alpha_reads me ON me.room=r.id AND me.uid=m.uid
+         WHERE m.uid=? AND r.closed=0 ORDER BY r.id`, uid, uid,
+      ).map((r) => {
+        const people = all(
+          `SELECT m.uid, u.alias, COALESCE(a.through,0) AS through
+           FROM alpha_members m JOIN users u ON u.id=m.uid
+           LEFT JOIN alpha_reads a ON a.room=m.room AND a.uid=m.uid
+           WHERE m.room=? ORDER BY m.uid`, r.id,
+        );
+        return { room: r.id, kind: r.kind, owner: r.owner, rev: r.rev, seq: r.seq,
+          members: people.map((p) => p.uid), people, seen: r.seen, unread: r.unread };
+      });
+      // Only a member's own snapshot affects the stamp. Traffic in an
+      // unrelated room must neither wake the request nor leak a global count.
+      const stamp = createHash("sha256").update(JSON.stringify([uid, rooms])).digest("base64url");
+      if (op === "watch" && stamp === data.stamp) return { changed: false, stamp };
+      return { rooms, stamp, ...(op === "watch" ? { changed: true } : {}) };
     }
     if (op === "create") {
       fields("members", "room");
@@ -116,6 +142,17 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
 
     valid(Number.isSafeInteger(rev) && rev > 0);
     check(rev === r.rev, 409, "roster_changed");
+    if (op === "read") {
+      fields("room", "rev", "through");
+      const { through } = data;
+      valid(Number.isSafeInteger(through) && through > 0 && through <= r.seq);
+      const row = get(
+        `INSERT INTO alpha_reads(room,uid,through) VALUES(?,?,?)
+         ON CONFLICT(room,uid) DO UPDATE SET through=max(through,excluded.through)
+         RETURNING through`, room, uid, through,
+      );
+      return { room, through: row.through };
+    }
     if (op === "remove") {
       fields("room", "rev", "member");
       const { member } = data;

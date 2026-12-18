@@ -1,3 +1,4 @@
+import { watchers } from "../alpha/watch.mjs";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
 import { check, Rejected, store, secret, digest } from "./store.mjs";
@@ -24,7 +25,7 @@ export async function identity(options = {}) {
 
 // Transport tests use pre-enrolled fixture credentials in a disposable store.
 export async function listenLab(
-  { fixture = false, path = ":memory:", port = 0, alpha1 = false },
+  { fixture = false, path = ":memory:", port = 0, alpha1 = false, watchTimeout = 20000 },
   auth,
   webauthn,
 ) {
@@ -38,6 +39,7 @@ export async function listenLab(
   const db = store(path, Date.now, { alpha1 }),
     flows = new Map(),
     rates = new Map();
+  const live = alpha1 ? watchers(watchTimeout) : null;
   const expiry = () => Date.now() + 300000;
   function rate(key, max) {
     const now = Date.now();
@@ -255,7 +257,16 @@ export async function listenLab(
       }
       if (alpha1 && route === "/v1/alpha/delivery") {
         rate("delivery:" + req.socket.remoteAddress, 300);
-        return json(db.deliver(access, data));
+        const snapshot = () => db.deliver(access, data);
+        if (data.op === "watch") {
+          // Registration and the first check are synchronous.
+          const result = await live.wait(data.session, snapshot, res);
+          if (result && !res.destroyed) json(result);
+          return;
+        }
+        const result = snapshot();
+        if (["create", "send", "remove", "read"].includes(data.op)) live.notify();
+        return json(result);
       }
       check(route === "/action", 404);
       const a = db.actor(access, true);
@@ -264,9 +275,11 @@ export async function listenLab(
       rate("user:" + a.uid, 70);
       if (data.op === "approve") rate("approve:" + a.uid, 5);
       const result = db.mutate(access, data);
+      live?.notify();
       if (data.op === "logout") set(...sessionCookies(null));
       return json(result);
     } catch (e) {
+      if (res.destroyed) return;
       if (e instanceof Rejected) return json({ code: e.message }, e.status);
       return json({ code: "request_failed" }, 400);
     }
