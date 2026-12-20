@@ -3,6 +3,7 @@
 // Authentication is resolved again inside each delivery transaction.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { delivery, NetworkFailure } from "./delivery.mjs";
+import { relationships } from "./relationships.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -93,5 +94,9 @@ export function sessions(database, clock = Date.now) {
 
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
-  return {issue,rotate,logout,delivery:delivery(database,resolve)};
+  return {
+    issue, rotate, logout,
+    delivery: delivery(database, resolve),
+    relationships: relationships(database, resolve, clock),
+  };
 }

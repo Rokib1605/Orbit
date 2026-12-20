@@ -17,7 +17,7 @@ if (real) {
 }
 // A disposable schema is created and dropped by this test only. Never
 // point the runner at production. The local default is embedded PostgreSQL.
-async function harness(t) {
+async function harness(t, seedRooms = true) {
   let open, cleanup;
   if (real) {
     const schema = "orbit_test_" + uuid().replaceAll("-", "");
@@ -52,7 +52,8 @@ async function harness(t) {
       await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",[p.accountId,p.accountId]);
       await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[p.deviceId,p.accountId]);
     }
-    for (const [room,kind,members] of [[group,"group",people.slice(0,5)],[direct,"direct",[a,b]]]) {
+    for (const [room,kind,members] of seedRooms ?
+      [[group,"group",people.slice(0,5)],[direct,"direct",[a,b]]] : []) {
       await c.query("INSERT INTO orbit_rooms(id,kind,owner) VALUES($1,$2,$3)",[room,kind,a.accountId]);
       for (const p of members) await c.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)",[room,p.accountId]);
     }
@@ -218,4 +219,51 @@ test("session-bound delivery, token rotation, reuse detection and device revocat
   now+=24*60*60_000;
   await assert.rejects(s.rotate(sixth.refresh),rejected("sign_in"));
   await assert.rejects(s.delivery.sync(sixth.access,{room:group}),rejected("sign_in"));
+});
+
+test("session-bound invitations, direct-room convergence, blocking and group isolation", async t => {
+  const {sessions}=await import("../sessions.mjs");
+  const h=await harness(t,false),{a,b,c,d,x}=h;
+  let now=Date.now();
+  const s=sessions({transaction:h.transaction},()=>now);
+  const issue=async p=>(await s.issue({issuer:"test",subject:p.accountId,deviceId:p.deviceId})).access;
+  const [A,B,C,D,X]=await Promise.all([a,b,c,d,x].map(issue));
+  const f=s.relationships;
+  const connect=async(p,q)=>f.accept(q,(await f.invite(p)).code);
+  const i=await f.invite(A);
+  await assert.rejects(f.accept(A,i.code),rejected("invite_unavailable"));
+  const race=await Promise.allSettled([f.accept(B,i.code),f.accept(X,i.code)]);
+  assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
+  assert.equal(race.find(r=>r.status==="rejected").reason.code,"invite_unavailable");
+  if (!(await f.profile(A)).friends.includes(b.accountId)) await connect(A,B);
+  await connect(A,C);
+  await connect(A,D);
+  const same=await Promise.all([f.create(A,{room:uuid(),members:[b.accountId]}),
+    f.create(B,{room:uuid(),members:[a.accountId]})]);
+  assert.equal(same[0].room,same[1].room);
+  const direct=same[0].room;
+  const group=await f.create(A,{room:uuid(),members:[b.accountId,c.accountId,d.accountId]});
+  assert.equal((await f.create(A,{room:group.room,members:[d.accountId,c.accountId,b.accountId]})).room,group.room);
+  await assert.rejects(f.create(C,{room:group.room,members:[a.accountId,b.accountId]}),rejected("room_conflict"));
+  const old=(await f.invite(B)).code;
+  await s.delivery.send(B,packet(direct));
+  await f.block(A,b.accountId);
+  assert.ok((await f.profile(A)).blocked.includes(b.accountId));
+  assert.ok(!(await f.rooms(B)).some(r=>r.room===direct));
+  assert.ok((await f.rooms(B)).some(r=>r.room===group.room));
+  await assert.rejects(s.delivery.sync(B,{room:direct}),rejected("unavailable"));
+  await assert.rejects(s.delivery.send(A,packet(direct)),rejected("unavailable"));
+  await assert.rejects(f.accept(A,old),rejected("invite_unavailable"));
+  await assert.rejects(f.create(A,{room:uuid(),members:[b.accountId]}),rejected("unavailable"));
+  await f.unblock(A,b.accountId);
+  await assert.rejects(f.accept(A,old),rejected("invite_unavailable"));
+  await connect(B,A);
+  const fresh=await f.create(A,{room:uuid(),members:[b.accountId]});
+  assert.notEqual(fresh.room,direct);
+  assert.deepEqual((await s.delivery.sync(B,{room:fresh.room})).events,[]);
+  const expiring=await f.invite(A);
+  now+=10*60_000;
+  await assert.rejects(f.accept(B,expiring.code),rejected("sign_in"));
+  const newB=await issue(b);
+  await assert.rejects(f.accept(newB,expiring.code),rejected("invite_unavailable"));
 });

@@ -36,11 +36,17 @@ The authenticated delivery entry resolves the opaque access token inside the sam
 
 The direct `delivery(database)` entry is an internal storage interface for testing and must never be routed directly from an HTTP request. Use the session-bound entry only after completing the provider and device proof gates.
 
+## Relationship and room boundary
+
+Migration 003 adds single-use hashed invitations, friendship pairs, directional blocks, invitation invalidation and direct-thread mappings. The authenticated session entry can issue/accept an invite, block/unblock, create a direct or group room, and list current rooms. The same friend invitation and shared-group policy as the USB lab is applied. The old direct room is permanently retired on block. The small pilot serializes graph mutations with a database advisory lock. Delivery is serialized per room. Future load tests must determine a finer-grained graph lock strategy.
+
+A direct chat opens under a unique sorted friendship pair. Concurrent requests from either side converge on one room. Group creation needs an existing friendship with each invitee, and no blocked pair in the selected membership. This stage has no group-add or owner-transfer flow. All methods are internal until the verified provider and device boundary is available.
+
 ## Remaining network work
 
-- NestJS transport, managed provider and device verification, refresh and logout endpoints, expiry pruning, friend invitations, block enforcement, room creation and adding members.
+- NestJS transport, managed provider and device verification, refresh and logout endpoints, expiry pruning, expose the internal friend and room operations through the authenticated transport, add group members and transfer ownership.
 - Real device registration, encrypted stores and interoperable MLS with independently reviewed libraries. Membership changes must retire the correct encryption keys before further sends.
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
 - Edit/delete, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migrations 001 and 002 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 through 003 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
