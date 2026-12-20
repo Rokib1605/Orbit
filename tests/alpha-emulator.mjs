@@ -1,9 +1,11 @@
 // Run only on an isolated CI emulator. Exercise the same APK that gets uploaded.
 // Never print the UI hierarchy, a pairing code, or a credential.
+import { encode } from "../apps/web/src/alpha/client.mjs";
+import { planText, project, proposal } from "../apps/web/src/alpha/plan.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -76,6 +78,18 @@ async function type(text) {
   }
   throw Error("Emulator did not enter expected text");
 }
+// Capture only synthetic chats after successful pairing. Never capture the code field.
+async function capture(view) {
+  const nodes=await hierarchy();
+  if (!nodes.length || nodes.some(n=>/Link your phone|Phone pairing code/.test(n))) {
+    throw Error("Unexpected screen during post-link check");
+  }
+  const {stdout}=await exec("adb",["exec-out","screencap","-p"],{
+    encoding:"buffer",maxBuffer:8*1024*1024,timeout:15000,
+  });
+  assert.equal(stdout.subarray(1,4).toString(),"PNG");
+  writeFileSync("M01-"+view+".png",stdout);
+}
 function account(alias) {
   const id = db.account("fixture",alias,alias).id;
   const {access} = db.register(id,{id:randomUUID(),publicKey:new Uint8Array(32),counter:0},"emulator").tokens;
@@ -109,6 +123,9 @@ try {
   await adb("reverse","tcp:4184","tcp:4184");
   assert.ok((await adb("reverse","--list")).includes("tcp:4184 tcp:4184"));
   await tap("link",/Link phone/);
+  await find("M01 navigation",/Spaces/);
+  await find("live preview",/OrbitInbox/);
+  await capture("inbox");
   await tap("direct thread",/Nila/);
   await find("first message",/OrbitInbox/);
   console.log("PASS USB pairing and inbound history");
@@ -122,7 +139,29 @@ try {
   assert.equal(Buffer.from(events[0].payload,"base64url").toString(),"orbitandroid");
   publish("OrbitAnswer");
   await find("live reply",/OrbitAnswer/);
-  console.log("PASS Android send and live peer response");
+  await capture("conversation");
+  console.log("PASS M01 navigation, Android send and live peer response");
+  // Plan an event as a second user while the phone has a direct chat open.
+  const c=account("Maya");
+  const invite=db.mutate(b.access,{op:"invite"});
+  db.mutate(c.access,{op:"accept",code:invite.token});
+  const group=peer({op:"create",room:randomUUID(),members:[a.id,c.id]});
+  const meetup=proposal("Friday at the lake",Date.now()+3600000,Date.now());
+  peer({op:"send",room:group.room,rev:1,clientId:randomUUID(),payload:encode(planText(meetup))});
+  await shell("input","keyevent","KEYCODE_BACK");
+  await sleep(1200);
+  if (!(await hierarchy()).some(n=>n.includes("Spaces"))) {
+    await shell("input","keyevent","KEYCODE_BACK");
+  }
+  await tap("M01 Spaces",/Spaces/);
+  await find("shared meetup",/Friday at the lake/);
+  await tap("open RSVP",/RSVP/);
+  await tap("respond to meetup",/Going/);
+  await find("updated attendance",/2 going/);
+  const history=peer({op:"sync",room:group.room,after:0,limit:10}).events;
+  assert.equal(project(history,group,Date.now()).plan.votes.get(a.id),"yes");
+  await capture("spaces");
+  console.log("PASS M01 Spaces sends an RSVP recognized by the web client");
   db.phone.manage(a.access,{op:"disconnect",session:a.session});
   await find("return to pairing",/Phone disconnected/);
   console.log("PASS revoked session exits chat");

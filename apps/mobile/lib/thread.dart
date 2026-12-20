@@ -176,31 +176,36 @@ class _ThreadState extends ConsumerState<Thread> {
   Future<void> submit(OrbitStore s) async {
     if (sending) return;
     if (s.connected) {
-      final text=field.text.trim();
-      final current=s.phone!.current;
-      if (text.isEmpty || current==null || current['room']!=id) return;
-      if (text.runes.length>OrbitStore.maxRunes || utf8.encode(text).length>8192) {
-        setState(()=>sendError='Shorten the message to 4,000 characters and 8,192 bytes.');
+      final text = field.text.trim();
+      final current = s.phone!.current;
+      if (text.isEmpty || current == null || current['room'] != id) return;
+      if (text.runes.length > OrbitStore.maxRunes ||
+          utf8.encode(text).length > 8192) {
+        setState(
+          () => sendError =
+              'Shorten the message to 4,000 characters and 8,192 bytes.',
+        );
         return;
       }
-      final target=reply;
-      setState(()=>sending=true);
+      final target = reply;
+      setState(() => sending = true);
       try {
-        await s.phone!.send(id,current['rev'],text,reply:target);
+        await s.phone!.send(id, current['rev'], text, reply: target);
         if (!mounted) return;
-        if (field.text.trim()==text) {
+        if (field.text.trim() == text) {
           field.clear();
-          s.type(id,'');
+          s.type(id, '');
         }
-        if (target==reply) reply=null;
-        sendError=null;
-        if(scroll.hasClients) scroll.jumpTo(0);
+        if (target == reply) reply = null;
+        sendError = null;
+        if (scroll.hasClients) scroll.jumpTo(0);
       } catch (e) {
         if (!mounted) return;
-        sendError=e is DeliveryFailure && e.code=='queue_full' ?
-          'Queue full. Sync or discard an older draft.' : 'Could not queue. Your text is kept here.';
+        sendError = e is DeliveryFailure && e.code == 'queue_full'
+            ? 'Queue full. Sync or discard an older draft.'
+            : 'Could not queue. Your text is kept here.';
       } finally {
-        if(mounted) setState(()=>sending=false);
+        if (mounted) setState(() => sending = false);
       }
       return;
     }
@@ -234,19 +239,27 @@ class _ThreadState extends ConsumerState<Thread> {
   }
 
   void actions(OrbitStore s, Message m) {
-    if(s.queued.containsKey(m.id)) {
-      final clientId=s.queued[m.id]!;
-      sheet(context,'Pending message',[
-        if(s.delivery[m.id]!='Review required') (Icons.sync,'Retry sync',s.phone!.refresh),
-        (Icons.delete_outline,'Discard queued message',() async {
-          try {
-            await s.phone!.client.discard(clientId);
-            s.synchronize();
-            await s.phone!.refresh();
-          } catch (_) {
-            if (mounted) setState(()=>sendError='Cannot discard. Check device storage.');
-          }
-        }),
+    if (s.queued.containsKey(m.id)) {
+      final clientId = s.queued[m.id]!;
+      sheet(context, 'Pending message', [
+        if (s.delivery[m.id] != 'Review required')
+          (Icons.sync, 'Retry sync', s.phone!.refresh),
+        (
+          Icons.delete_outline,
+          'Discard queued message',
+          () async {
+            try {
+              await s.phone!.client.discard(clientId);
+              s.synchronize();
+              await s.phone!.refresh();
+            } catch (_) {
+              if (mounted)
+                setState(
+                  () => sendError = 'Cannot discard. Check device storage.',
+                );
+            }
+          },
+        ),
       ]);
       return;
     }
@@ -260,11 +273,12 @@ class _ThreadState extends ConsumerState<Thread> {
           focus.requestFocus();
         },
       ),
-      if (!s.connected) (
-        Icons.favorite_border,
-        s.hearts(m.id).contains(s.me) ? 'Remove heart' : 'Heart',
-        () => s.react(m.id),
-      ),
+      if (!s.connected)
+        (
+          Icons.favorite_border,
+          s.hearts(m.id).contains(s.me) ? 'Remove heart' : 'Heart',
+          () => s.react(m.id),
+        ),
       (
         Icons.bookmark_border,
         s.saved(m.id) ? 'Unsave' : 'Save',
@@ -332,11 +346,12 @@ class _ThreadState extends ConsumerState<Thread> {
             child: Semantics(
               label: '${s.names[m.from] ?? ''}: ${m.text}',
               customSemanticsActions: {
-                if (!s.queued.containsKey(m.id)) CustomSemanticsAction(label: 'Reply'): () {
-                  endMode(s);
-                  setState(() => reply = m.id);
-                  focus.requestFocus();
-                },
+                if (!s.queued.containsKey(m.id))
+                  CustomSemanticsAction(label: 'Reply'): () {
+                    endMode(s);
+                    setState(() => reply = m.id);
+                    focus.requestFocus();
+                  },
                 CustomSemanticsAction(label: 'Message actions'): () =>
                     actions(s, m),
               },
@@ -345,10 +360,12 @@ class _ThreadState extends ConsumerState<Thread> {
                   HapticFeedback.selectionClick();
                   actions(s, m);
                 },
-                onDoubleTap: s.connected ? null : () {
-                  HapticFeedback.selectionClick();
-                  s.react(m.id);
-                },
+                onDoubleTap: s.connected
+                    ? null
+                    : () {
+                        HapticFeedback.selectionClick();
+                        s.react(m.id);
+                      },
                 child: Container(
                   constraints: BoxConstraints(
                     maxWidth: MediaQuery.sizeOf(context).width * .74,
@@ -418,8 +435,15 @@ class _ThreadState extends ConsumerState<Thread> {
                               style: const TextStyle(color: coral),
                             ),
                           if (s.delivery.containsKey(m.id))
-                            Text(s.delivery[m.id]!,style:TextStyle(fontSize:11,
-                              color:s.queued.containsKey(m.id)?gold:muted)),
+                            Text(
+                              s.delivery[m.id]!,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: s.queued.containsKey(m.id)
+                                    ? gold
+                                    : muted,
+                              ),
+                            ),
                           if (s.saved(m.id))
                             const Icon(Icons.bookmark, size: 14, color: gold),
                           Text(
@@ -473,7 +497,13 @@ class _ThreadState extends ConsumerState<Thread> {
     final items = s.messages(id).reversed.toList();
     return Scaffold(
       appBar: AppBar(
-        leading: s.connected ? IconButton(tooltip:'Chats',icon:const Icon(Icons.arrow_back),onPressed:()=>s.phone!.select(null)) : null,
+        leading: s.connected
+            ? IconButton(
+                tooltip: 'Chats',
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => s.phone!.select(null),
+              )
+            : null,
         titleSpacing: 0,
         title: Row(
           children: [
@@ -488,8 +518,9 @@ class _ThreadState extends ConsumerState<Thread> {
                     const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                   ),
                   line(
-                    s.connected ? '${s.phone!.status} · ${r.members.length} people' :
-                    r.group
+                    s.connected
+                        ? '${s.phone!.status} · ${r.members.length} people'
+                        : r.group
                         ? '${r.members.length} friends · Local only'
                         : 'Local only',
                     small,
@@ -500,7 +531,12 @@ class _ThreadState extends ConsumerState<Thread> {
           ],
         ),
         actions: [
-          if(s.connected) IconButton(tooltip:'Retry sync',onPressed:s.phone!.refresh,icon:const Icon(Icons.sync)),
+          if (s.connected)
+            IconButton(
+              tooltip: 'Retry sync',
+              onPressed: s.phone!.refresh,
+              icon: const Icon(Icons.sync),
+            ),
           IconButton(
             tooltip: 'Chat settings',
             onPressed: () => roomMenu(context, s, r),
@@ -516,9 +552,14 @@ class _ThreadState extends ConsumerState<Thread> {
             return Column(
               children: [
                 if (s.connected && r.group && !compact)
-                  if (s.plans[id]!=null) linkedPlan(context,s,s.plans[id]!)
-                  else TextButton.icon(onPressed:()=>proposePlan(context,s,id),
-                    icon:const Icon(Icons.event_outlined),label:const Text('Plan a meetup')),
+                  if (s.plans[id] != null)
+                    linkedPlan(context, s, s.plans[id]!)
+                  else
+                    TextButton.icon(
+                      onPressed: () => proposePlan(context, s, id),
+                      icon: const Icon(Icons.event_outlined),
+                      label: const Text('Plan a meetup'),
+                    ),
                 if (id == 'friday' && !compact)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
@@ -538,10 +579,20 @@ class _ThreadState extends ConsumerState<Thread> {
                               bubble(s, items[i], r.group, newest: i == 0),
                         ),
                 ),
-                if (s.connected && s.unread(id)>0 && items.isNotEmpty && !compact)
-                  TextButton(onPressed:() async {
-                    try { await s.phone!.markRead(); } catch (_) { await s.phone!.refresh(); }
-                  },child:const Text('Mark as read')),
+                if (s.connected &&
+                    s.unread(id) > 0 &&
+                    items.isNotEmpty &&
+                    !compact)
+                  TextButton(
+                    onPressed: () async {
+                      try {
+                        await s.phone!.markRead();
+                      } catch (_) {
+                        await s.phone!.refresh();
+                      }
+                    },
+                    child: const Text('Mark as read'),
+                  ),
                 if (edit != null || reply != null)
                   Padding(
                     padding: const EdgeInsets.only(left: 12),

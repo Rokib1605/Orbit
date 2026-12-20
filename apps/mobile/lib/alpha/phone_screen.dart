@@ -73,20 +73,21 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
     final s = inbox;
     if (s == null) return;
     if (s.closed) {
-      Navigator.of(context).popUntil((route)=>route.isFirst);
+      Navigator.of(context).popUntil((route) => route.isFirst);
       connection?.close();
       inbox = null;
-      view=null;
-      lastRoom=null;
+      view = null;
+      lastRoom = null;
       createId = null;
 
       error = 'Phone disconnected. Generate a new code in your browser.';
     } else {
-      if (lastRoom != null && (lastRoom != s.active || lastRevision != s.current?['rev'])) {
-        Navigator.of(context).popUntil((route)=>route.isFirst);
+      if (lastRoom != null &&
+          (lastRoom != s.active || lastRevision != s.current?['rev'])) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
       }
-      lastRoom=s.active;
-      lastRevision=s.current?['rev'];
+      lastRoom = s.active;
+      lastRevision = s.current?['rev'];
       view?.synchronize();
     }
     setState(() {});
@@ -294,21 +295,32 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
     final s = inbox;
     if (s == null) return pairing();
     final model = view!;
-    final r=s.current;
+    final r = s.current;
     return ProviderScope(
       key: ObjectKey(s),
       overrides: [storeProvider.overrideWith((_) => model)],
-      child: Stack(children: [
-        Offstage(offstage:r!=null,child:Home(
-          startChat:busy?null:()=>newChat(s),
-          disconnect:()=>disconnect(s),
-        )),
-        if (r!=null) PopScope(
-          canPop:false,
-          onPopInvokedWithResult:(didPop,_) {if(!didPop) s.select(null);},
-          child:Thread(r['room'],key:ValueKey('${r["room"]}:${r["rev"]}')),
-        ),
-      ]),
+      child: Stack(
+        children: [
+          Offstage(
+            offstage: r != null,
+            child: Home(
+              startChat: busy ? null : () => newChat(s),
+              disconnect: () => disconnect(s),
+            ),
+          ),
+          if (r != null)
+            PopScope(
+              canPop: false,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop) s.select(null);
+              },
+              child: Thread(
+                r['room'],
+                key: ValueKey('${r["room"]}:${r["rev"]}'),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

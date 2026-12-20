@@ -188,7 +188,12 @@ class _HomeState extends ConsumerState<Home> {
           ],
         ),
         actions: [
-          if (s.connected) IconButton(tooltip:'Sync now',onPressed:s.phone!.refresh,icon:const Icon(Icons.sync)),
+          if (s.connected)
+            IconButton(
+              tooltip: 'Sync now',
+              onPressed: s.phone!.refresh,
+              icon: const Icon(Icons.sync),
+            ),
           TextButton.icon(
             onPressed: () => go(4),
             icon: portrait(s.avatar(s.me), 30),
@@ -208,7 +213,8 @@ class _HomeState extends ConsumerState<Home> {
               child: Text(
                 s.failed
                     ? 'Storage error · Changes may be lost'
-                    : s.connected ? 'USB · ${s.phone!.status} · Fictional data only'
+                    : s.connected
+                    ? 'USB · ${s.phone!.status} · Fictional data only'
                     : 'Local preview  ·  Sample friends on this phone',
                 style: TextStyle(fontSize: 12, color: s.failed ? night : muted),
               ),
@@ -235,7 +241,9 @@ class _HomeState extends ConsumerState<Home> {
                       if (tab == 0)
                         IconButton.filled(
                           tooltip: s.connected ? 'New chat' : 'New group',
-                          onPressed: s.connected ? widget.startChat : () => newGroup(context, s),
+                          onPressed: s.connected
+                              ? widget.startChat
+                              : () => newGroup(context, s),
                           icon: const Icon(Icons.group_add_outlined),
                         ),
                     ],
@@ -275,27 +283,39 @@ class _HomeState extends ConsumerState<Home> {
                           ),
                         ),
                     ],
-                    3 => s.connected ? linkedSpaces(context,s) : [
-                      lake(),
-                      const SizedBox(height: 10),
-                      plan(s),
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Friday Adda'),
-                        subtitle: Text(
-                          s.going.isEmpty
-                              ? 'No one going yet'
-                              : s.going.map((u) => s.names[u]).join('  ·  '),
-                        ),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => openChat(context, s, 'friday'),
-                      ),
-                      const Text(
-                        'Sample plan only. No alarms or notifications.',
-                        style: small,
-                      ),
-                    ],
-                    _ => s.connected ? linkedProfile(s,widget.disconnect,widget.startChat) : profile(s),
+                    3 =>
+                      s.connected
+                          ? linkedSpaces(context, s)
+                          : [
+                              lake(),
+                              const SizedBox(height: 10),
+                              plan(s),
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Friday Adda'),
+                                subtitle: Text(
+                                  s.going.isEmpty
+                                      ? 'No one going yet'
+                                      : s.going
+                                            .map((u) => s.names[u])
+                                            .join('  ·  '),
+                                ),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: () => openChat(context, s, 'friday'),
+                              ),
+                              const Text(
+                                'Sample plan only. No alarms or notifications.',
+                                style: small,
+                              ),
+                            ],
+                    _ =>
+                      s.connected
+                          ? linkedProfile(
+                              s,
+                              widget.disconnect,
+                              widget.startChat,
+                            )
+                          : profile(s),
                   },
                 ],
               ),
@@ -362,8 +382,11 @@ class _HomeState extends ConsumerState<Home> {
           ],
         ),
       ),
-      if (s.connected && s.search.isEmpty && s.filter == 'All' && s.plans.isNotEmpty)
-        linkedPlan(context,s,s.plans.values.first),
+      if (s.connected &&
+          s.search.isEmpty &&
+          s.filter == 'All' &&
+          s.plans.isNotEmpty)
+        linkedPlan(context, s, s.plans.values.first),
       if (!s.connected && s.search.isEmpty && s.filter == 'All')
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),

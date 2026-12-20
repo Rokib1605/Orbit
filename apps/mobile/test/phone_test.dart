@@ -112,8 +112,8 @@ void main() {
       await t.pumpAndSettle();
       await t.tap(find.text('Nila'));
       await t.pumpAndSettle();
-      expect(find.text('Switch sample profile'),findsNothing);
-      expect(find.text('Friday Adda'),findsNothing);
+      expect(find.text('Switch sample profile'), findsNothing);
+      expect(find.text('Friday Adda'), findsNothing);
       await t.tap(find.byTooltip('Message actions'));
       await t.pumpAndSettle();
       await t.tap(find.text('Reply'));

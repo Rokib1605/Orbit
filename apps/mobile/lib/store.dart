@@ -107,7 +107,9 @@ class OrbitStore extends ChangeNotifier {
   String avatar(String id) => connected ? (names[id]?.toLowerCase() ?? id) : id;
 
   OrbitStore.linked(PhoneInbox link)
-      : seed = '', save = null, clock = DateTime.now {
+    : seed = '',
+      save = null,
+      clock = DateTime.now {
     _phone = link;
     me = link.uid;
     _flags = {};
@@ -126,16 +128,18 @@ class OrbitStore extends ChangeNotifier {
   void synchronize() {
     final link = _phone;
     if (_disposed || link == null) return;
-    final previous = {for (final e in serverRooms.entries) e.key:e.value['rev']};
+    final previous = {
+      for (final e in serverRooms.entries) e.key: e.value['rev'],
+    };
     serverRooms.clear();
     plans.clear();
     queued.clear();
     delivery.clear();
-    names = {me:link.identity['alias']};
+    names = {me: link.identity['alias']};
     _rooms = [];
     _messages = [];
     final now = clock().millisecondsSinceEpoch;
-    final captions = <String,String>{};
+    final captions = <String, String>{};
     final confirmed = <String>{};
     for (final room in link.rooms) {
       final String id = room['room'];
@@ -145,46 +149,79 @@ class OrbitStore extends ChangeNotifier {
       for (final person in people) {
         names[person['uid']] = person['alias'];
       }
-      final title = room['kind']=='group' ? link.title(room) : '';
-      _rooms.add(Room(id,title,members));
+      final title = room['kind'] == 'group' ? link.title(room) : '';
+      _rooms.add(Room(id, title, members));
       final events = link.history(id);
       final plan = projectMeetup(events, room, now, captions);
-      if (plan!=null) plans[id] = plan;
+      if (plan != null) plans[id] = plan;
       for (final event in events) {
         final String author = event['sender'], mid = event['id'];
-        names.putIfAbsent(author, ()=>'Former member');
+        names.putIfAbsent(author, () => 'Former member');
         String body;
-        try { body = captions[mid] ?? decodeMessage(event['payload']); }
-        on FormatException { body = '[Unsupported message]'; }
-        _messages.add(Message(mid,id,author,body,
+        try {
+          body = captions[mid] ?? decodeMessage(event['payload']);
+        } on FormatException {
+          body = '[Unsupported message]';
+        }
+        _messages.add(
+          Message(
+            mid,
+            id,
+            author,
+            body,
             DateTime.fromMillisecondsSinceEpoch(event['at']),
-            reply:event['reply'],clientId:event['clientId']));
-        if (author==me) {
+            reply: event['reply'],
+            clientId: event['clientId'],
+          ),
+        );
+        if (author == me) {
           final clientId = event['clientId'];
           if (clientId is String) confirmed.add(clientId);
-          final reads = people.where((p)=>p['uid']!=me && p['through']>=event['seq']).length;
-          delivery[mid] = reads==0 ? 'Sent' : 'Read by $reads';
+          final reads = people
+              .where((p) => p['uid'] != me && p['through'] >= event['seq'])
+              .length;
+          delivery[mid] = reads == 0 ? 'Sent' : 'Read by $reads';
         }
       }
     }
-    _messages.sort((a,b)=>a.time.compareTo(b.time));
+    _messages.sort((a, b) => a.time.compareTo(b.time));
     for (final item in link.client.pending) {
-      if (link.closed || !serverRooms.containsKey(item.room) || confirmed.contains(item.clientId)) continue;
+      if (link.closed ||
+          !serverRooms.containsKey(item.room) ||
+          confirmed.contains(item.clientId))
+        continue;
       final id = 'queued-${item.clientId}';
       queued[id] = item.clientId;
-      _messages.add(Message(id,item.room,me,decodeMessage(item.payload),clock(),
-          reply:item.reply,clientId:item.clientId));
-      delivery[id] = link.issues.containsKey(item.room) || item.rev != serverRooms[item.room]?['rev']
-          ? 'Review required' : 'Queued';
+      _messages.add(
+        Message(
+          id,
+          item.room,
+          me,
+          decodeMessage(item.payload),
+          clock(),
+          reply: item.reply,
+          clientId: item.clientId,
+        ),
+      );
+      delivery[id] =
+          link.issues.containsKey(item.room) ||
+              item.rev != serverRooms[item.room]?['rev']
+          ? 'Review required'
+          : 'Queued';
     }
     bool invalid(String key) {
       final id = key.split(':').last;
-      return !serverRooms.containsKey(id) || previous[id]!=serverRooms[id]?['rev'];
+      return !serverRooms.containsKey(id) ||
+          previous[id] != serverRooms[id]?['rev'];
     }
-    _draft.removeWhere((k,v)=>invalid(k));
-    _pending.removeWhere((k,v)=>invalid(k));
-    _flags.removeWhere((k)=>k.startsWith('save:') ? message(k.split(':').last)==null :
-        !serverRooms.containsKey(k.split(':').last));
+
+    _draft.removeWhere((k, v) => invalid(k));
+    _pending.removeWhere((k, v) => invalid(k));
+    _flags.removeWhere(
+      (k) => k.startsWith('save:')
+          ? message(k.split(':').last) == null
+          : !serverRooms.containsKey(k.split(':').last),
+    );
     notifyListeners();
   }
 

@@ -1,85 +1,208 @@
 part of '../main.dart';
 
-List<Widget> linkedProfile(OrbitStore s,VoidCallback? disconnect,VoidCallback? start) => [
-  ListTile(contentPadding:EdgeInsets.zero, leading:portrait(s.avatar(s.me)),
-    title:Text(s.names[s.me]!), subtitle:Text('USB · ${s.phone!.status}')),
-  const Text('Your browser controls this phone link. Manage friends and devices there.',style:small),
-  const SizedBox(height:12),
-  FilledButton.icon(onPressed:start,icon:const Icon(Icons.person_outline),label:const Text('Chat with friends')),
-  const SizedBox(height:20),
-  const Text('Fictional data only. Messages and the saved queue are unencrypted. Pins, mutes and saved moments stay in this app session.',style:small),
-  TextButton.icon(onPressed:disconnect,icon:const Icon(Icons.link_off),label:const Text('Disconnect phone')),
+List<Widget> linkedProfile(
+  OrbitStore s,
+  VoidCallback? disconnect,
+  VoidCallback? start,
+) => [
+  ListTile(
+    contentPadding: EdgeInsets.zero,
+    leading: portrait(s.avatar(s.me)),
+    title: Text(s.names[s.me]!),
+    subtitle: Text('USB · ${s.phone!.status}'),
+  ),
+  const Text(
+    'Your browser controls this phone link. Manage friends and devices there.',
+    style: small,
+  ),
+  const SizedBox(height: 12),
+  FilledButton.icon(
+    onPressed: start,
+    icon: const Icon(Icons.person_outline),
+    label: const Text('Chat with friends'),
+  ),
+  const SizedBox(height: 20),
+  const Text(
+    'Fictional data only. Messages and the saved queue are unencrypted. Pins, mutes and saved moments stay in this app session.',
+    style: small,
+  ),
+  TextButton.icon(
+    onPressed: disconnect,
+    icon: const Icon(Icons.link_off),
+    label: const Text('Disconnect phone'),
+  ),
 ];
 
-List<Widget> linkedSpaces(BuildContext context,OrbitStore s) => [
-  if(s.plans.isEmpty) const Text('No upcoming meetups. Open a group to suggest a time.',style:small),
+List<Widget> linkedSpaces(BuildContext context, OrbitStore s) => [
+  if (s.plans.isEmpty)
+    const Text(
+      'No upcoming meetups. Open a group to suggest a time.',
+      style: small,
+    ),
   for (final plan in s.plans.values) ...[
-    ListTile(contentPadding:EdgeInsets.zero,title:line(s.title(s.room(plan.room)!),bold),
-      trailing:const Icon(Icons.chevron_right),
-      onTap:()=>openChat(context,s,plan.room)),
-    linkedPlan(context,s,plan),
+    ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: line(s.title(s.room(plan.room)!), bold),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => openChat(context, s, plan.room),
+    ),
+    linkedPlan(context, s, plan),
   ],
-  const SizedBox(height:14),
-  const Text('Times use Dhaka local time. Reminders appear in the app only.',style:small),
+  const SizedBox(height: 14),
+  const Text(
+    'Times use Dhaka local time. Reminders appear in the app only.',
+    style: small,
+  ),
 ];
 
-Future<void> activity(BuildContext context, OrbitStore s,String id,int rev,Json item) async {
+Future<void> activity(
+  BuildContext context,
+  OrbitStore s,
+  String id,
+  int rev,
+  Json item,
+) async {
   try {
-    await s.phone!.activity(id,rev,item);
+    await s.phone!.activity(id, rev, item);
   } catch (_) {
-    if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content:Text('Could not queue this change. Check group membership and storage.')));
+    if (context.mounted)
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not queue this change. Check group membership and storage.',
+          ),
+        ),
+      );
   }
 }
 
-Future<void> proposePlan(BuildContext context,OrbitStore s,String id) async {
-  final int rev=s.serverRooms[id]!['rev'];
-  final now=DateTime.now().toUtc().add(const Duration(hours:6));
-  final day=await showDatePicker(context:context,firstDate:DateTime(now.year,now.month,now.day),
-    lastDate:DateTime(now.year,now.month,now.day+365),helpText:'Meetup date · Dhaka');
-  if (day==null || !context.mounted) return;
-  final time=await showTimePicker(context:context,initialTime:const TimeOfDay(hour:17,minute:0),helpText:'Meetup time · Dhaka');
-  if(time==null || !context.mounted) return;
-  final when=DateTime.utc(day.year,day.month,day.day,time.hour,time.minute).subtract(const Duration(hours:6)).millisecondsSinceEpoch;
-  if(when<=DateTime.now().millisecondsSinceEpoch){
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Choose a future time in Dhaka.')));
+Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
+  final int rev = s.serverRooms[id]!['rev'];
+  final now = DateTime.now().toUtc().add(const Duration(hours: 6));
+  final day = await showDatePicker(
+    context: context,
+    firstDate: DateTime(now.year, now.month, now.day),
+    lastDate: DateTime(now.year, now.month, now.day + 365),
+    helpText: 'Meetup date · Dhaka',
+  );
+  if (day == null || !context.mounted) return;
+  final time = await showTimePicker(
+    context: context,
+    initialTime: const TimeOfDay(hour: 17, minute: 0),
+    helpText: 'Meetup time · Dhaka',
+  );
+  if (time == null || !context.mounted) return;
+  final when = DateTime.utc(
+    day.year,
+    day.month,
+    day.day,
+    time.hour,
+    time.minute,
+  ).subtract(const Duration(hours: 6)).millisecondsSinceEpoch;
+  if (when <= DateTime.now().millisecondsSinceEpoch) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Choose a future time in Dhaka.')),
+    );
     return;
   }
-  String name='';
-  final title=await showDialog<String>(context:context,builder:(c)=>StatefulBuilder(builder:(ctx,update)=>
-    AlertDialog(scrollable:true,title:const Text('Plan a meetup'),content:Column(mainAxisSize:MainAxisSize.min,children:[
-      Text(dhakaTime(when),style:small),
-      TextField(autofocus:true,maxLength:80,decoration:const InputDecoration(labelText:'Meetup name'),
-        onChanged:(v)=>update(()=>name=v)),
-    ]),actions:[
-      TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),
-      FilledButton(onPressed:validTitle(name)?()=>Navigator.pop(c,name.trim()):null,child:const Text('Suggest plan')),
-    ])));
-  if(title==null || !context.mounted || s.plans.containsKey(id)) return;
-  await activity(context,s,id,rev,{'type':'propose','title':title,'when':when});
+  String name = '';
+  final title = await showDialog<String>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (ctx, update) => AlertDialog(
+        scrollable: true,
+        title: const Text('Plan a meetup'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(dhakaTime(when), style: small),
+            TextField(
+              autofocus: true,
+              maxLength: 80,
+              decoration: const InputDecoration(labelText: 'Meetup name'),
+              onChanged: (v) => update(() => name = v),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: validTitle(name)
+                ? () => Navigator.pop(c, name.trim())
+                : null,
+            child: const Text('Suggest plan'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (title == null || !context.mounted || s.plans.containsKey(id)) return;
+  await activity(context, s, id, rev, {
+    'type': 'propose',
+    'title': title,
+    'when': when,
+  });
 }
 
-Widget linkedPlan(BuildContext context,OrbitStore s,Meetup p) {
-  final due=p.reminder(s.me,DateTime.now().millisecondsSinceEpoch,s.muted(p.room));
-  final vote=p.votes[s.me];
-  void send(String type,[String? choice]) {
-    if(s.plans[p.room]?.id != p.id) return;
-    activity(context,s,p.room,p.rev,{'type':type,'id':p.id,if(choice!=null)'choice':choice});
+Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
+  final due = p.reminder(
+    s.me,
+    DateTime.now().millisecondsSinceEpoch,
+    s.muted(p.room),
+  );
+  final vote = p.votes[s.me];
+  void send(String type, [String? choice]) {
+    if (s.plans[p.room]?.id != p.id) return;
+    activity(context, s, p.room, p.rev, {
+      'type': type,
+      'id': p.id,
+      if (choice != null) 'choice': choice,
+    });
   }
-  void details()=>sheet(context,p.title,[
-    for(final e in choices.entries) (vote==e.key?Icons.check_circle:Icons.circle_outlined,e.value,()=>send('vote',e.key)),
-    if(s.me==p.owner && !p.confirmed && p.attending>=2)
-      (Icons.event_available,'Confirm plan',()=>send('confirm')),
-    if(s.me==p.owner) (Icons.event_busy,'Cancel plan',()=>send('cancel')),
-    (Icons.notifications_off_outlined,s.muted(p.room)?'Unmute reminders':'Mute reminders',()=>s.mute(p.room)),
+
+  void details() => sheet(context, p.title, [
+    for (final e in choices.entries)
+      (
+        vote == e.key ? Icons.check_circle : Icons.circle_outlined,
+        e.value,
+        () => send('vote', e.key),
+      ),
+    if (s.me == p.owner && !p.confirmed && p.attending >= 2)
+      (Icons.event_available, 'Confirm plan', () => send('confirm')),
+    if (s.me == p.owner)
+      (Icons.event_busy, 'Cancel plan', () => send('cancel')),
+    (
+      Icons.notifications_off_outlined,
+      s.muted(p.room) ? 'Unmute reminders' : 'Mute reminders',
+      () => s.mute(p.room),
+    ),
   ]);
   return Container(
-    margin:const EdgeInsets.symmetric(vertical:6,horizontal:6),
-    decoration:BoxDecoration(borderRadius:BorderRadius.circular(18),
-      gradient:const LinearGradient(colors:[Color(0xff2a273e),Color(0xff1c3337)])),
-    child:ListTile(onTap:details,
-      title:line(p.title,bold),
-      subtitle:Text('${dhakaTime(p.when)}\n${due.isNotEmpty?due:p.confirmed?"Confirmed":"Proposed"} · ${p.attending} going',style:small),
-      trailing:TextButton(onPressed:details,child:Text(vote=='yes'?'Going ✓':'RSVP'))),
+    margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(18),
+      gradient: const LinearGradient(
+        colors: [Color(0xff2a273e), Color(0xff1c3337)],
+      ),
+    ),
+    child: ListTile(
+      onTap: details,
+      title: line(p.title, bold),
+      subtitle: Text(
+        '${dhakaTime(p.when)}\n${due.isNotEmpty
+            ? due
+            : p.confirmed
+            ? "Confirmed"
+            : "Proposed"} · ${p.attending} going',
+        style: small,
+      ),
+      trailing: TextButton(
+        onPressed: details,
+        child: Text(vote == 'yes' ? 'Going ✓' : 'RSVP'),
+      ),
+    ),
   );
 }

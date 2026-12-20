@@ -17,11 +17,15 @@ final class DeliveryFailure implements Exception {
 
 String newClientId() {
   final random = Random.secure();
-  return List.generate(16, (_) =>
-      random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  return List.generate(
+    16,
+    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
 }
 
-final _uuid = RegExp(r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$');
+final _uuid = RegExp(
+  r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$',
+);
 final _clientId = RegExp(r'^[a-f0-9]{32}$');
 void _require(bool value, String code) {
   if (!value) throw DeliveryFailure(code);
@@ -29,8 +33,13 @@ void _require(bool value, String code) {
 
 String encodeMessage(String text) {
   final bytes = utf8.encode(text);
-  _require(text.trim().isNotEmpty && !text.contains('\u0000') &&
-      bytes.length <= 8192 && utf8.decode(bytes) == text, 'invalid_text');
+  _require(
+    text.trim().isNotEmpty &&
+        !text.contains('\u0000') &&
+        bytes.length <= 8192 &&
+        utf8.decode(bytes) == text,
+    'invalid_text',
+  );
   return base64Url.encode(bytes).replaceAll('=', '');
 }
 
@@ -45,21 +54,39 @@ final class Outgoing {
   final int rev;
 
   Outgoing._(this.clientId, this.room, this.rev, this.payload, this.reply) {
-    _require(_uuid.hasMatch(room) && rev > 0 && _clientId.hasMatch(clientId)
-        && (reply == null || _uuid.hasMatch(reply!)), 'invalid_draft');
+    _require(
+      _uuid.hasMatch(room) &&
+          rev > 0 &&
+          _clientId.hasMatch(clientId) &&
+          (reply == null || _uuid.hasMatch(reply!)),
+      'invalid_draft',
+    );
     _require(payload.length <= 10923, 'invalid_draft');
     final activity = planBody(payload);
     if (activity == null) {
-      _require(encodeMessage(decodeMessage(payload)) == payload, 'invalid_draft');
+      _require(
+        encodeMessage(decodeMessage(payload)) == payload,
+        'invalid_draft',
+      );
     } else {
       final item = jsonDecode(activity);
-      _require(reply == null && item is Json && validActivity(item) &&
-          activityPayload(item) == payload, 'invalid_draft');
+      _require(
+        reply == null &&
+            item is Json &&
+            validActivity(item) &&
+            activityPayload(item) == payload,
+        'invalid_draft',
+      );
     }
   }
 
-  Json toJson() => {'clientId':clientId,'room':room,'rev':rev,
-    'payload':payload,'reply':reply};
+  Json toJson() => {
+    'clientId': clientId,
+    'room': room,
+    'rev': rev,
+    'payload': payload,
+    'reply': reply,
+  };
 }
 
 /// Create one instance per signed-in session. Save must atomically replace
@@ -76,13 +103,21 @@ final class DeliveryClient {
     _require(_uuid.hasMatch(session), 'invalid_session');
     if (snapshot == null) return;
     final data = jsonDecode(snapshot) as Json;
-    _require(data['session'] == session && data['version'] == 1, 'wrong_snapshot');
+    _require(
+      data['session'] == session && data['version'] == 1,
+      'wrong_snapshot',
+    );
     final rows = data['queue'] as List;
     _require(rows.length <= 100, 'invalid_queue');
     final ids = <String>{};
     for (final row in rows) {
-      final item = Outgoing._(row['clientId'], row['room'], row['rev'],
-          row['payload'], row['reply']);
+      final item = Outgoing._(
+        row['clientId'],
+        row['room'],
+        row['rev'],
+        row['payload'],
+        row['reply'],
+      );
       _require(ids.add(item.clientId), 'duplicate_draft');
       _queue.add(item);
     }
@@ -92,45 +127,66 @@ final class DeliveryClient {
 
   Future<T> _serial<T>(Future<T> Function() work) {
     final result = _tail.then<T>((_) => work());
-    _tail = result.then<void>((_) {}, onError:(Object _) {});
+    _tail = result.then<void>((_) {}, onError: (Object _) {});
     return result;
   }
 
   Future<void> _commit(List<Outgoing> items) async {
-    await _save(jsonEncode({'version':1, 'session':session,
-      'queue':items.map((m) => m.toJson()).toList()}));
+    await _save(
+      jsonEncode({
+        'version': 1,
+        'session': session,
+        'queue': items.map((m) => m.toJson()).toList(),
+      }),
+    );
     _queue = items;
   }
 
   Future<Json> _call(Json fields) async {
     _require(!_closed, 'session_ended');
-    final result = await _rpc({...fields, 'session':session});
+    final result = await _rpc({...fields, 'session': session});
     _require(!_closed, 'session_ended');
     return result;
   }
 
-  Future<Json> list() => _call({'op':'list'});
-  Future<Json> watch(String stamp) => _call({'op':'watch','stamp':stamp});
+  Future<Json> list() => _call({'op': 'list'});
+  Future<Json> watch(String stamp) => _call({'op': 'watch', 'stamp': stamp});
   Future<Json> create(String room, List<String> members) =>
-      _call({'op':'create','room':room,'members':members});
+      _call({'op': 'create', 'room': room, 'members': members});
   Future<Json> read(String room, int rev, int through) =>
-      _call({'op':'read','room':room,'rev':rev,'through':through});
+      _call({'op': 'read', 'room': room, 'rev': rev, 'through': through});
 
-  Future<Outgoing> enqueue(String room, int rev, String text, {String? reply}) =>
-      _serial(() async {
-        _require(!_closed, 'session_ended');
-        _require(_queue.length < 100, 'queue_full');
-        final draft = Outgoing._(newClientId(), room, rev, encodeMessage(text), reply);
-        await _commit([..._queue,draft]);
-        return draft;
-      });
+  Future<Outgoing> enqueue(
+    String room,
+    int rev,
+    String text, {
+    String? reply,
+  }) => _serial(() async {
+    _require(!_closed, 'session_ended');
+    _require(_queue.length < 100, 'queue_full');
+    final draft = Outgoing._(
+      newClientId(),
+      room,
+      rev,
+      encodeMessage(text),
+      reply,
+    );
+    await _commit([..._queue, draft]);
+    return draft;
+  });
 
   Future<Outgoing> enqueueActivity(String room, int rev, Json item) =>
       _serial(() async {
         _require(!_closed, 'session_ended');
         _require(_queue.length < 100, 'queue_full');
-        final draft = Outgoing._(newClientId(), room, rev, activityPayload(item), null);
-        await _commit([..._queue,draft]);
+        final draft = Outgoing._(
+          newClientId(),
+          room,
+          rev,
+          activityPayload(item),
+          null,
+        );
+        await _commit([..._queue, draft]);
         return draft;
       });
 
@@ -154,23 +210,38 @@ final class DeliveryClient {
     for (final m in batch) {
       if (!_queue.contains(m)) continue;
       _require(m.rev == rev, 'roster_changed');
-      final body = await _call({'op':'send', ...m.toJson()});
+      final body = await _call({'op': 'send', ...m.toJson()});
       final event = body['event'];
-      _require(event is Json && m.toJson().entries.every((p) => event[p.key] == p.value)
-          && event['seq'] is int && event['seq'] > 0 && event['id'] is String &&
-          _uuid.hasMatch(event['id']), 'bad_ack');
+      _require(
+        event is Json &&
+            m.toJson().entries.every((p) => event[p.key] == p.value) &&
+            event['seq'] is int &&
+            event['seq'] > 0 &&
+            event['id'] is String &&
+            _uuid.hasMatch(event['id']),
+        'bad_ack',
+      );
       await discard(m.clientId);
     }
   }
 
   // The caller persists a whole page with its cursor in one transaction.
   // A failed page leaves the previous durable cursor replayable.
-  Future<int> catchUp(String room, int rev, int after,
-      Future<void> Function(List<Json> events, int next) apply,
-      {int limit = 50}) async {
+  Future<int> catchUp(
+    String room,
+    int rev,
+    int after,
+    Future<void> Function(List<Json> events, int next) apply, {
+    int limit = 50,
+  }) async {
     var cursor = after;
     while (true) {
-      final page = await _call({'op':'sync','room':room,'after':cursor,'limit':limit});
+      final page = await _call({
+        'op': 'sync',
+        'room': room,
+        'after': cursor,
+        'limit': limit,
+      });
       _require(page['rev'] == rev, 'roster_changed');
       final events = (page['events'] as List).cast<Json>();
       var next = cursor;
@@ -178,8 +249,12 @@ final class DeliveryClient {
         next++;
         _require(e['room'] == room && e['seq'] == next, 'sync_gap');
       }
-      _require(page['next'] == next && page['more'] is bool &&
-          (events.isNotEmpty || page['more'] == false), 'sync_gap');
+      _require(
+        page['next'] == next &&
+            page['more'] is bool &&
+            (events.isNotEmpty || page['more'] == false),
+        'sync_gap',
+      );
       if (events.isNotEmpty) await apply(events, next);
       cursor = next;
       if (!page['more']) return cursor;
