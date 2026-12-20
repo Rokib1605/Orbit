@@ -7,9 +7,15 @@ export ANDROID_USER_HOME="$RUNNER_TEMP/orbit-android"
 export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
 mkdir -p "$ANDROID_AVD_HOME"
-image="system-images;android-34;google_apis;x86_64"
+# This loopback-only test does not use Play services. Keep the guest
+# small enough for a cold boot alongside the host on a two-core runner.
+image="system-images;android-34;default;x86_64"
 sudo chown "$(id -un)" /dev/kvm
-sdkmanager --install "$image" >/dev/null
+if ! sdkmanager --install "$image" >/dev/null || [[ ! -d "$ANDROID_HOME/system-images/android-34/default/x86_64" ]]; then
+  image="system-images;android-34;google_apis;x86_64"
+  sdkmanager --install "$image" >/dev/null
+fi
+echo "Android test image $image"
 echo no | avdmanager create avd --force --name orbit --package "$image" --device pixel_6 --path "$ANDROID_AVD_HOME/orbit.avd"
 if [[ ! -f "$ANDROID_AVD_HOME/orbit.ini" ]]; then
   test -s "$ANDROID_AVD_HOME/orbit.avd/config.ini"
@@ -22,7 +28,7 @@ sed -i -E '/^(hw.lcd.(width|height|density)|hw.keyboard|skin.name|skin.path)[[:s
 printf '\nhw.lcd.width=720\nhw.lcd.height=1500\nhw.lcd.density=280\nhw.keyboard=yes\nskin.name=720x1500\nskin.path=_no_skin\n' >> "$config"
 emulator -list-avds | grep -Fx orbit
 adb start-server
-emulator -avd orbit -cores 2 -memory 3072 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
+emulator -avd orbit -accel on -cores 2 -memory 2560 -camera-back none -camera-front none -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 for i in {1..120}; do
@@ -40,7 +46,12 @@ for i in {1..120}; do
     adb shell settings put global animator_duration_scale 0
     adb shell settings put secure show_ime_with_hard_keyboard 0
     timeout 25 adb shell am wait-for-broadcast-idle >/dev/null || sleep 3
-    node tests/alpha-emulator.mjs
+    sleep 12
+    if ! node tests/alpha-emulator.mjs; then
+      # List stalled process names only. No UI dumps or pairing codes.
+      adb logcat -b events -d -s am_anr | awk -F, '/am_anr/ {print "Android stalled process", $3}' | tail -10
+      exit 1
+    fi
     exit 0
   fi
   sleep 2

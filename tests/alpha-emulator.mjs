@@ -51,7 +51,9 @@ async function hierarchy(retry=0) {
     const resources=nodes.map(n=>n.match(/resource-id="android:id\/([a-zA-Z_]+)"/)?.[1]).filter(Boolean);
     console.log("Waiting for Android window",resources.slice(-6).join(","));
     // Back dismisses a system hint without selecting or granting anything.
-    if (!wait && retry===1) await shell("input","keyevent","KEYCODE_BACK");
+    if (!wait && retry===1 && resources.includes("button2")) {
+      await shell("input","keyevent","KEYCODE_BACK");
+    }
     await sleep(900);
     return hierarchy(retry+1);
   }
@@ -156,10 +158,7 @@ async function type(text) {
       await sleep(600);
     }
     if (attempt===0) await shell("input","text",target);
-    else for (const char of target) {
-      await shell("input","keyevent","KEYCODE_"+char.toUpperCase());
-      await sleep(100);
-    }
+    else await shell("input","keyevent",...[...target].map(c=>"KEYCODE_"+c.toUpperCase()));
     // An empty hierarchy can mean a busy emulator. Never type twice on a single stale dump.
     for (let sample=0;sample<3;sample++) {
       await sleep(800);
