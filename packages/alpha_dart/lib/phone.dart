@@ -93,6 +93,10 @@ final class PhoneInbox {
   String get uid => identity['uid'];
   Json? get current => rooms.where((r) => r['room'] == active).firstOrNull;
   List<Json> get events => List.unmodifiable(_logs[active] ?? const <Json>[]);
+  List<Json> history(String room) =>
+      List.unmodifiable(_logs[room] ?? const <Json>[]);
+  // Enable only in the small fixture lab for inbox search and meetup cards.
+  bool syncInbox = false;
   String title(Json room) => (room['people'] as List)
       .where((p) => p['uid'] != uid)
       .map((p) => p['alias'])
@@ -159,14 +163,20 @@ final class PhoneInbox {
             issues[room] = e.code;
           }
         }
-        final r = current;
-        if (r == null || closed) continue;
-        final key = r['room'] as String;
-        final log = _logs.putIfAbsent(key, () => <Json>[]);
-        if (log.length < r['seq']) {
-          await client.catchUp(key, r['rev'], log.length, (page, next) async {
-            if (!closed) log.addAll(page);
-          });
+        final selected = current;
+        final targets = <Json>[
+          if (selected != null) selected,
+          if (syncInbox) ...rooms.where((r) => r['room'] != active),
+        ];
+        for (final r in targets) {
+          if (closed || _paused) return;
+          final key = r['room'] as String;
+          final log = _logs.putIfAbsent(key, () => <Json>[]);
+          if (log.length < r['seq']) {
+            await client.catchUp(key, r['rev'], log.length, (page, next) async {
+              if (!closed) log.addAll(page);
+            });
+          }
         }
       }
       if (closed || _paused) return;
@@ -225,6 +235,17 @@ final class PhoneInbox {
       throw const DeliveryFailure('roster_changed');
     }
     await client.enqueue(room, rev, text, reply: reply);
+    if (closed) return;
+    changed();
+    unawaited(refresh());
+  }
+
+  Future<void> activity(String room, int rev, Json item) async {
+    final target = rooms.where((r) => r['room'] == room).firstOrNull;
+    if (closed || target?['rev'] != rev || target?['kind'] != 'group') {
+      throw const DeliveryFailure('roster_changed');
+    }
+    await client.enqueueActivity(room, rev, item);
     if (closed) return;
     changed();
     unawaited(refresh());

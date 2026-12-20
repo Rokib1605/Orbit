@@ -2,6 +2,7 @@
 // and durable storage. Never put access or refresh tokens in the outbox.
 import 'dart:convert';
 import 'dart:math';
+import 'meetup.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef Rpc = Future<Json> Function(Json request);
@@ -46,8 +47,15 @@ final class Outgoing {
   Outgoing._(this.clientId, this.room, this.rev, this.payload, this.reply) {
     _require(_uuid.hasMatch(room) && rev > 0 && _clientId.hasMatch(clientId)
         && (reply == null || _uuid.hasMatch(reply!)), 'invalid_draft');
-    _require(payload.length <= 10923 &&
-        encodeMessage(decodeMessage(payload)) == payload, 'invalid_draft');
+    _require(payload.length <= 10923, 'invalid_draft');
+    final activity = planBody(payload);
+    if (activity == null) {
+      _require(encodeMessage(decodeMessage(payload)) == payload, 'invalid_draft');
+    } else {
+      final item = jsonDecode(activity);
+      _require(reply == null && item is Json && validActivity(item) &&
+          activityPayload(item) == payload, 'invalid_draft');
+    }
   }
 
   Json toJson() => {'clientId':clientId,'room':room,'rev':rev,
@@ -113,6 +121,15 @@ final class DeliveryClient {
         _require(!_closed, 'session_ended');
         _require(_queue.length < 100, 'queue_full');
         final draft = Outgoing._(newClientId(), room, rev, encodeMessage(text), reply);
+        await _commit([..._queue,draft]);
+        return draft;
+      });
+
+  Future<Outgoing> enqueueActivity(String room, int rev, Json item) =>
+      _serial(() async {
+        _require(!_closed, 'session_ended');
+        _require(_queue.length < 100, 'queue_full');
+        final draft = Outgoing._(newClientId(), room, rev, activityPayload(item), null);
         await _commit([..._queue,draft]);
         return draft;
       });

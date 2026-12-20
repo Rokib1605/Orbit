@@ -61,9 +61,12 @@ jobs:
           flutter-version: 3.38.9
           cache: true
       - run: bash tool/prepare_alpha.sh
-      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: |
+          dart format lib test ../../packages/alpha_dart/lib/{phone,delivery,meetup}.dart
+          git diff -- lib test ../../packages/alpha_dart/lib
       - run: flutter analyze
       - run: flutter test
+      - run: git diff --exit-code --quiet -- lib test ../../packages/alpha_dart/lib
       - run: flutter build apk --debug --dart-define=ORBIT_USB=true
       - name: Check APK and record digest
         run: |

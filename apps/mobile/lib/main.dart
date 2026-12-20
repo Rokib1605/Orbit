@@ -1,12 +1,17 @@
+import 'dart:convert';
+import 'package:orbit_delivery/meetup.dart';
+import 'package:orbit_delivery/delivery.dart' show DeliveryFailure;
+import 'alpha/phone_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'art.dart';
-import 'alpha/phone_screen.dart';
 import 'store.dart';
 
 part 'thread.dart';
+part 'alpha/linked_widgets.dart';
 
 const usbLab = bool.fromEnvironment('ORBIT_USB');
 
@@ -17,12 +22,17 @@ Future<void> main() async {
     return;
   }
   final seed = await rootBundle.loadString('assets/pilot.json');
-  const key = 'orbit.local.v1';
   final prefs = SharedPreferencesAsync();
   OrbitStore store;
   try {
-    final data = await prefs.getString(key);
-    store = OrbitStore(seed, saved: data, save: (v) => prefs.setString(key, v));
+    final data = await prefs.getString(OrbitStore.historyKey);
+    final meta = await prefs.getString(OrbitStore.metaKey);
+    store = OrbitStore(
+      seed,
+      saved: data,
+      savedMeta: meta,
+      save: (key, v) => prefs.setString(key, v),
+    );
   } catch (_) {
     store = OrbitStore(seed)..failed = true;
   }
@@ -87,6 +97,10 @@ Text line(String text, [TextStyle? style]) =>
 void openChat(BuildContext c, OrbitStore s, String id) async {
   if (s.room(id) == null) return;
   FocusManager.instance.primaryFocus?.unfocus();
+  if (s.connected) {
+    await s.phone!.select(id);
+    return;
+  }
   s.mark(id);
   await Navigator.push(c, MaterialPageRoute<void>(builder: (_) => Thread(id)));
   s.mark(id);
@@ -126,7 +140,8 @@ const icons = [
 ];
 
 class Home extends ConsumerStatefulWidget {
-  const Home({super.key});
+  final VoidCallback? startChat, disconnect;
+  const Home({super.key, this.startChat, this.disconnect});
   @override
   ConsumerState<Home> createState() => _HomeState();
 }
@@ -173,9 +188,10 @@ class _HomeState extends ConsumerState<Home> {
           ],
         ),
         actions: [
+          if (s.connected) IconButton(tooltip:'Sync now',onPressed:s.phone!.refresh,icon:const Icon(Icons.sync)),
           TextButton.icon(
             onPressed: () => go(4),
-            icon: portrait(s.me, 30),
+            icon: portrait(s.avatar(s.me), 30),
             label: Text(s.names[s.me]!),
           ),
           const SizedBox(width: 6),
@@ -192,6 +208,7 @@ class _HomeState extends ConsumerState<Home> {
               child: Text(
                 s.failed
                     ? 'Storage error · Changes may be lost'
+                    : s.connected ? 'USB · ${s.phone!.status} · Fictional data only'
                     : 'Local preview  ·  Sample friends on this phone',
                 style: TextStyle(fontSize: 12, color: s.failed ? night : muted),
               ),
@@ -217,8 +234,8 @@ class _HomeState extends ConsumerState<Home> {
                       ),
                       if (tab == 0)
                         IconButton.filled(
-                          tooltip: 'New group',
-                          onPressed: () => newGroup(context, s),
+                          tooltip: s.connected ? 'New chat' : 'New group',
+                          onPressed: s.connected ? widget.startChat : () => newGroup(context, s),
                           icon: const Icon(Icons.group_add_outlined),
                         ),
                     ],
@@ -243,7 +260,7 @@ class _HomeState extends ConsumerState<Home> {
                       for (final m in s.bookmarks)
                         ListTile(
                           contentPadding: EdgeInsets.zero,
-                          leading: portrait(m.from, 38),
+                          leading: portrait(s.avatar(m.from), 38),
                           title: Text(
                             m.text,
                             maxLines: 3,
@@ -258,7 +275,7 @@ class _HomeState extends ConsumerState<Home> {
                           ),
                         ),
                     ],
-                    3 => [
+                    3 => s.connected ? linkedSpaces(context,s) : [
                       lake(),
                       const SizedBox(height: 10),
                       plan(s),
@@ -278,7 +295,7 @@ class _HomeState extends ConsumerState<Home> {
                         style: small,
                       ),
                     ],
-                    _ => profile(s),
+                    _ => s.connected ? linkedProfile(s,widget.disconnect,widget.startChat) : profile(s),
                   },
                 ],
               ),
@@ -345,7 +362,9 @@ class _HomeState extends ConsumerState<Home> {
           ],
         ),
       ),
-      if (s.search.isEmpty && s.filter == 'All')
+      if (s.connected && s.search.isEmpty && s.filter == 'All' && s.plans.isNotEmpty)
+        linkedPlan(context,s,s.plans.values.first),
+      if (!s.connected && s.search.isEmpty && s.filter == 'All')
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),
           child: InkWell(
@@ -357,7 +376,7 @@ class _HomeState extends ConsumerState<Home> {
         const _Empty(
           Icons.search_off,
           'No chats here',
-          'Try a different filter or search.',
+          'Start a chat or try another filter.',
         ),
       for (final r in list) roomRow(s, r),
     ];
@@ -375,7 +394,7 @@ class _HomeState extends ConsumerState<Home> {
         padding: const EdgeInsets.symmetric(vertical: 12),
         child: Row(
           children: [
-            portrait(r.group ? r.id : s.peer(r)),
+            portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id)),
             const SizedBox(width: 12),
             Expanded(
               child: Column(

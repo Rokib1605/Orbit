@@ -112,7 +112,11 @@ void main() {
       await t.pumpAndSettle();
       await t.tap(find.text('Nila'));
       await t.pumpAndSettle();
-      await t.tap(find.byTooltip('Reply'));
+      expect(find.text('Switch sample profile'),findsNothing);
+      expect(find.text('Friday Adda'),findsNothing);
+      await t.tap(find.byTooltip('Message actions'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Reply'));
       await t.pumpAndSettle();
       t.view.viewInsets = const FakeViewPadding(bottom: 280);
       await t.enterText(find.byType(TextField), 'শুক্রবার');
@@ -127,7 +131,7 @@ void main() {
       await t.pumpAndSettle();
       expect(inbox.events, isEmpty);
       expect(find.text('শুক্রবার'), findsNothing);
-      expect(find.text('Chats'), findsOneWidget);
+      expect(find.text('Chats'), findsWidgets);
       expect(t.takeException(), isNull);
     },
   );
