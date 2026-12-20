@@ -96,17 +96,33 @@ async function find(label,match,position) {
 }
 const tap = async (label,pattern) => shell("input","tap",...await find(label,pattern));
 const editor = async () => (await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
-async function focusEditor() {
-  for (let attempt=0;attempt<4;attempt++) {
-    await tap("input",/class="android.widget.EditText"/);
+async function focusEditor(pairing=false) {
+  // Android 14 can report a stale focus bit. Verify a real keystroke
+  // before starting the short lifetime of the one-use fixture code.
+  for (let attempt=0;attempt<6;attempt++) {
+    if (attempt && pairing && attempt%2===0) {
+      await shell("am","force-stop",app);
+      await launch();
+      await find("pairing screen",/Link your phone/);
+    }
+    const [x,y]=await find("input",/class="android.widget.EditText"/);
+    await shell("input","tap",x,y);
     await sleep(1000);
+    if (!pairing) return;
+    await shell("input","keyevent","KEYCODE_7");
+    await sleep(700);
     const field=await editor();
-    if (field?.includes('focused="true"')) return;
-    // Some Android bridges report accessibility focus separately from input focus.
-    const ime=await shell("dumpsys","input_method").catch(()=>"");
-    if (ime.split("\n").some(line=>line.includes("mCurFocusedWindow=") && line.includes(app))) return;
+    const marker=/(?:text|content-desc)="[^"]*7/;
+    const entered=field && marker.test(field);
+    await shell("input","keyevent","KEYCODE_MOVE_END","KEYCODE_DEL");
+    if (entered) {
+      await sleep(500);
+      const cleared=await editor();
+      if (cleared && !marker.test(cleared)) return;
+    }
+    console.log("Waiting for editable pairing field",x,y,foreground,!!field,field?.includes('focused="true"'));
   }
-  throw Error("No input focus on the emulator");
+  throw Error("Could not verify pairing field text entry");
 }
 async function type(text) {
   const target=text.toLowerCase();
@@ -179,7 +195,7 @@ try {
     throw error;
   }
   console.log("PASS installed APK boots to USB pairing");
-  await focusEditor();
+  await focusEditor(true);
   const {code} = db.phone.manage(a.access,{op:"issue",session:a.session});
   await type(code.toLowerCase());
   console.log("PASS pairing field contains the issued code");

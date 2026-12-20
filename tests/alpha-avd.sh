@@ -15,16 +15,21 @@ if [[ ! -f "$ANDROID_AVD_HOME/orbit.ini" ]]; then
   test -s "$ANDROID_AVD_HOME/orbit.avd/config.ini"
   printf 'avd.ini.encoding=UTF-8\npath=%s/orbit.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/orbit.ini"
 fi
+# Start at the test resolution and avoid changing density while Android
+# initializes its keyboard and system windows on a cold CI device.
+config="$ANDROID_AVD_HOME/orbit.avd/config.ini"
+sed -i -E '/^(hw.lcd.(width|height|density)|hw.keyboard|skin.name|skin.path)[[:space:]]*=/d' "$config"
+printf '\nhw.lcd.width=720\nhw.lcd.height=1500\nhw.lcd.density=280\nhw.keyboard=yes\nskin.name=720x1500\nskin.path=_no_skin\n' >> "$config"
 emulator -list-avds | grep -Fx orbit
 adb start-server
-emulator -avd orbit -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
+emulator -avd orbit -cores 2 -memory 3072 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 for i in {1..120}; do
   if ! kill -0 "$pid" 2>/dev/null; then tail -30 "$RUNNER_TEMP/avd.log"; exit 1; fi
   if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
-    adb shell wm size 720x1500
-    adb shell wm density 280
+    adb shell wm size | grep -F '720x1500' || adb shell wm size 720x1500
+    adb shell wm density | grep -F 280 || adb shell wm density 280
     adb shell settings put system screen_off_timeout 1800000
     adb shell svc power stayon true
     adb shell input keyevent KEYCODE_WAKEUP
@@ -33,6 +38,8 @@ for i in {1..120}; do
     adb shell settings put global window_animation_scale 0
     adb shell settings put global transition_animation_scale 0
     adb shell settings put global animator_duration_scale 0
+    adb shell settings put secure show_ime_with_hard_keyboard 0
+    timeout 25 adb shell am wait-for-broadcast-idle >/dev/null || sleep 3
     node tests/alpha-emulator.mjs
     exit 0
   fi
