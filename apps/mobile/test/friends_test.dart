@@ -6,6 +6,9 @@ import 'package:orbit_delivery/phone.dart';
 
 void main() {
   testWidgets('friends actions use paired session and server state', (t) async {
+    t.view.physicalSize = const Size(412, 915);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
     final id = newRoomId(), session = newRoomId();
     final requests = <Json>[];
     final token = List.filled(43, 'a').join();
@@ -60,7 +63,9 @@ void main() {
     await tap('Create friend invite');
     expect(find.text(token), findsOneWidget);
     await t.enterText(find.byType(TextField), token);
+    await t.pumpAndSettle();
     await tap('Accept invite');
+    expect(requests.where((r) => r['op'] == 'accept'), hasLength(1));
     expect(find.text('Friend added.'), findsOneWidget);
     await tap('Block');
     expect(find.text('Block Nila?'), findsOneWidget);

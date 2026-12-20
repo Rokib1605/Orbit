@@ -1,0 +1,60 @@
+name: PostgreSQL network core
+on:
+  push:
+    branches: [codex/alpha1-android-integration]
+    paths: ['services/network/**', '.github/workflows/network-core.yml']
+  pull_request:
+    paths: ['services/network/**', '.github/workflows/network-core.yml']
+permissions:
+  contents: read
+jobs:
+  embedded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: services/network
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: services/network/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: orbit_test
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: orbit_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orbit_test -d orbit_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: services/network
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: services/network/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+        env:
+          ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-ci-only@127.0.0.1:5432/orbit_test

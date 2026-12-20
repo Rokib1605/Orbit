@@ -1,0 +1,146 @@
+// Internal, isolated delivery core. The caller MUST verify the account session
+// and device before constructing the principal. No listener, public routes,
+// identity enrolment, encryption implementation or real user data in this slice.
+import { randomUUID } from "node:crypto";
+
+const uuid = v => typeof v === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
+const number = (v, min = 0, max = 2147483647) =>
+  Number.isInteger(v) && v >= min && v <= max;
+const envelope = v => typeof v === "string" && v.length > 0 && v.length <= 16384 &&
+  /^[A-Za-z0-9_-]+$/.test(v) && Buffer.from(v, "base64url").toString("base64url") === v;
+
+export class NetworkFailure extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+const check = (condition, code = "invalid_request") => {
+  if (!condition) throw new NetworkFailure(code);
+};
+const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
+const selectEvent = `id, room_id AS room, seq, sender,
+    device_id AS "deviceId", client_id AS "clientId", revision AS rev,
+    envelope, reply, created_at AS at`;
+const fields = (data, required, optional = []) => {
+  check(data && typeof data === "object" && !Array.isArray(data) &&
+    required.every(k => Object.hasOwn(data, k)) &&
+    Object.keys(data).every(k => required.includes(k) || optional.includes(k)));
+};
+
+export function delivery(database) {
+  async function authorize(db, principal, room, write = false) {
+    check(uuid(principal?.accountId) && uuid(principal?.deviceId), "sign_in");
+    check(uuid(room));
+    const device = await one(db, `SELECT id FROM orbit_devices
+      WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,
+      [principal.deviceId, principal.accountId]);
+    check(device, "sign_in");
+    // All room mutations (including membership) acquire this lock. Re-read
+    // membership after obtaining it rather than authorize on a stale join.
+    const r = await one(db, `SELECT * FROM orbit_rooms
+      WHERE id=$1 AND NOT closed ${write ? "FOR UPDATE" : "FOR SHARE"}`, [room]);
+    check(r, "unavailable");
+    const member = await one(db, `SELECT joined_after FROM orbit_members
+      WHERE room_id=$1 AND account_id=$2 AND active`, [room, principal.accountId]);
+    check(member, "unavailable");
+    return { r, member };
+  }
+
+  async function send(principal, data) {
+    fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
+    const { room, rev, clientId, envelope: packet, reply = null } = data;
+    check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
+      (reply === null || uuid(reply)));
+    return database.transaction(async db => {
+      const { r, member } = await authorize(db, principal, room, true);
+      check(r.revision === rev, "roster_changed");
+      const key = [principal.accountId, clientId];
+      const prior = () => one(db, `SELECT ${selectEvent} FROM orbit_events
+        WHERE sender=$1 AND client_id=$2`, key);
+      const replay = event => {
+        check(event.room === room && event.rev === rev &&
+          event.deviceId === principal.deviceId && event.envelope === packet &&
+          event.reply === reply && event.seq > member.joined_after, "id_conflict");
+        return { event, duplicate: true };
+      };
+      const existing = await prior();
+      if (existing) return replay(existing);
+      if (reply !== null) {
+        check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3",
+          [room, reply, member.joined_after]), "bad_reply");
+      }
+      check(r.last_seq < 2147483647, "room_full");
+      const seq = r.last_seq + 1;
+      const event = await one(db, `INSERT INTO orbit_events(
+        room_id,seq,id,sender,device_id,client_id,revision,envelope,reply)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT(sender,client_id) DO NOTHING RETURNING ${selectEvent}`,
+        [room,seq,randomUUID(),principal.accountId,principal.deviceId,clientId,rev,packet,reply]);
+      // Cross-room requests with the same ID can race. ON CONFLICT waits
+      // for the winning transaction. Never increment the losing room cursor.
+      if (!event) {
+        const winner = await prior();
+        check(winner, "id_conflict");
+        return replay(winner);
+      }
+      await db.query("UPDATE orbit_rooms SET last_seq=$2 WHERE id=$1", [room, seq]);
+      return { event, duplicate: false };
+    });
+  }
+
+  async function sync(principal, data) {
+    fields(data, ["room"], ["after", "limit"]);
+    const { room, after = 0, limit = 50 } = data;
+    check(number(after) && number(limit, 1, 100));
+    return database.transaction(async db => {
+      const { r, member } = await authorize(db, principal, room);
+      check(after <= r.last_seq, "cursor_ahead");
+      const floor = member.joined_after, start = Math.max(after, floor);
+      const { rows: events } = await db.query(`SELECT ${selectEvent}
+        FROM orbit_events WHERE room_id=$1 AND seq>$2 ORDER BY seq LIMIT $3`,
+        [room, start, limit]);
+      const next = events.at(-1)?.seq ?? start;
+      return { rev: r.revision, floor, events, next, more: next < r.last_seq };
+    });
+  }
+
+  async function read(principal, data) {
+    fields(data, ["room", "rev", "through"]);
+    const { room, rev, through } = data;
+    check(number(rev,1) && number(through,1));
+    return database.transaction(async db => {
+      const { r, member } = await authorize(db, principal, room, true);
+      check(r.revision === rev, "roster_changed");
+      check(through > member.joined_after && through <= r.last_seq);
+      return one(db, `INSERT INTO orbit_receipts(room_id,account_id,through)
+        VALUES($1,$2,$3) ON CONFLICT(room_id,account_id)
+        DO UPDATE SET through=GREATEST(orbit_receipts.through,EXCLUDED.through)
+        RETURNING through`, [room, principal.accountId, through]);
+    });
+  }
+
+  async function remove(principal, data) {
+    fields(data, ["room", "rev", "member"]);
+    const { room, rev, member } = data;
+    check(number(rev,1) && uuid(member));
+    return database.transaction(async db => {
+      const { r } = await authorize(db, principal, room, true);
+      check(r.revision === rev, "roster_changed");
+      check(r.kind === "group" && member !== r.owner &&
+        (principal.accountId === r.owner || principal.accountId === member), "unavailable");
+      const updated = await one(db, `UPDATE orbit_members SET active=false
+        WHERE room_id=$1 AND account_id=$2 AND active RETURNING account_id`, [room, member]);
+      check(updated, "unavailable");
+      await db.query("DELETE FROM orbit_receipts WHERE room_id=$1 AND account_id=$2", [room,member]);
+      const { n } = await one(db, "SELECT count(*)::int AS n FROM orbit_members WHERE room_id=$1 AND active", [room]);
+      const closed = n < 3;
+      const row = await one(db, `UPDATE orbit_rooms SET revision=revision+1,closed=$2
+        WHERE id=$1 RETURNING revision AS rev,closed`, [room,closed]);
+      return row;
+    });
+  }
+
+  return { send, sync, read, remove };
+}

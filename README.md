@@ -48,3 +48,7 @@ The browser and loopback service share one state model. The server derives the a
 ## Working together
 
 Keep main as the shared starting point. Codex owns web, root tooling, contracts and services on codex/cp01-foundation. Muse owns apps/mobile on muse/cp01-mobile. Pull requests target main. Keep generated output and secrets out of the repository.
+
+## Network foundation in development
+
+The isolated [PostgreSQL delivery core](services/network/README.md) adds durable ordered events, receipt cursors, retry keys and membership checks for future authenticated network delivery. It has no public listener and is not connected to the APK. Follow [current progress](docs/ORBIT_PROGRESS.md) for the remaining gates. Preview and USB remain separate fictional test modes.

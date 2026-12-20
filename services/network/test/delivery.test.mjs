@@ -1,0 +1,171 @@
+import { randomUUID as uuid } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import test from "node:test";
+import pg from "pg";
+import { PGlite } from "@electric-sql/pglite";
+import { migrate, postgres } from "../database.mjs";
+import { delivery } from "../delivery.mjs";
+
+const real = process.env.ORBIT_TEST_DATABASE_URL;
+if (real) {
+  const url = new URL(real);
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
+    throw new Error("Use a local disposable PostgreSQL test database");
+}
+// A disposable schema is created and dropped by this test only. Never
+// point the runner at production. The local default is embedded PostgreSQL.
+async function harness(t) {
+  let open, cleanup;
+  if (real) {
+    const schema = "orbit_test_" + uuid().replaceAll("-", "");
+    const admin = new pg.Client({connectionString:real, connectionTimeoutMillis:5000});
+    await admin.connect();
+    try { await admin.query("CREATE SCHEMA " + schema); }
+    catch (e) { await admin.end(); throw e; }
+    open = () => postgres(real,{schema});
+    cleanup = async () => {
+      try { await admin.query("DROP SCHEMA " + schema + " CASCADE"); }
+      finally { await admin.end(); }
+    };
+  } else {
+    const dir = await mkdtemp(join(tmpdir(),"orbit-pg-"));
+    open = () => {
+      const db = new PGlite(dir);
+      return {transaction: work => db.transaction(work), close: () => db.close()};
+    };
+    cleanup = () => rm(dir,{recursive:true,force:true});
+  }
+  let db = open();
+  t.after(async () => {
+    try { await db.close(); } finally { await cleanup(); }
+  });
+  await migrate(db);
+  await migrate(db);
+  const people = Array.from({length:6},()=>({accountId:uuid(),deviceId:uuid()}));
+  const [a,b,c,d,e,x] = people;
+  const group = uuid(), direct = uuid();
+  await db.transaction(async c => {
+    for (const p of people) {
+      await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",[p.accountId,p.accountId]);
+      await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[p.deviceId,p.accountId]);
+    }
+    for (const [room,kind,members] of [[group,"group",people.slice(0,5)],[direct,"direct",[a,b]]]) {
+      await c.query("INSERT INTO orbit_rooms(id,kind,owner) VALUES($1,$2,$3)",[room,kind,a.accountId]);
+      for (const p of members) await c.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)",[room,p.accountId]);
+    }
+  });
+  return {
+    a,b,c,d,e,x,group,direct,
+    get api() {return delivery(db);},
+    transaction: work => db.transaction(work),
+    async restart() {await db.close(); db=open(); await migrate(db);},
+  };
+}
+const packet = (room, rev=1) => ({room,rev,clientId:uuid(),envelope:Buffer.from("synthetic opaque packet").toString("base64url")});
+const rejected = (code) => error => error.code === code;
+
+test("network PostgreSQL migration, durable sequence, five participants and idempotent retries", async t => {
+  const h=await harness(t), {a,b,c,d,e,group,direct}=h;
+  const first=packet(group);
+  const results=await Promise.all(Array.from({length:12},()=>h.api.send(a,first)));
+  assert.equal(new Set(results.map(v=>v.event.id)).size,1);
+  assert.equal(results.filter(v=>!v.duplicate).length,1);
+  const reply={...packet(group),reply:results[0].event.id};
+  const second=await h.api.send(b,reply);
+  await assert.rejects(h.api.send(a,{...first,room:direct}),rejected("id_conflict"));
+  await assert.rejects(h.api.send(a,{...first,envelope:"YWJj"}),rejected("id_conflict"));
+  await assert.rejects(h.api.send(a,{...packet(direct),reply:results[0].event.id}),rejected("bad_reply"));
+  const sameId=uuid();
+  const race=await Promise.allSettled([
+    h.api.send(a,{...packet(group),clientId:sameId}),
+    h.api.send(a,{...packet(direct),clientId:sameId}),
+  ]);
+  assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
+  assert.equal(race.find(r=>r.status==="rejected").reason.code,"id_conflict");
+  const others=await Promise.all([c,d,e].map(p=>h.api.send(p,packet(group))));
+  assert.equal(new Set(others.map(r=>r.event.seq)).size,3);
+  const firstPage=await h.api.sync(e,{room:group,limit:2});
+  assert.equal(firstPage.next,2);
+  assert.equal(firstPage.more,true);
+  await h.restart();
+  const again=await h.api.send(b,reply);
+  assert.equal(again.event.id,second.event.id);
+  assert.equal(again.duplicate,true);
+  const rest=await h.api.sync(e,{room:group,after:firstPage.next});
+  const all=firstPage.events.concat(rest.events);
+  assert.deepEqual(all.map(v=>v.seq),Array.from({length:all.length},(_,i)=>i+1));
+  for (const p of [a,b,c,d,e]) {
+    const full=await h.api.sync(p,{room:group});
+    assert.deepEqual(full.events,all);
+    assert.equal(full.more,false);
+  }
+  const separate=await h.api.sync(a,{room:direct});
+  assert.deepEqual(separate.events.map(e=>e.seq),separate.events.length?[1]:[]);
+  assert.equal(rest.next,all.length);
+  t.diagnostic(real?"PostgreSQL server with separate connections":"Embedded PostgreSQL; server concurrency is covered by separate CI");
+});
+
+test("authorization, current membership, invisible history and receipt monotonicity", async t => {
+  const h=await harness(t),{a,b,c,d,e,x,group,direct}=h;
+  const p=packet(group);
+  const sent=await h.api.send(a,p);
+  await h.api.send(b,packet(group));
+  await assert.rejects(h.api.sync(x,{room:group}),rejected("unavailable"));
+  await assert.rejects(h.api.send({...a,deviceId:x.deviceId},packet(group)),rejected("sign_in"));
+  await assert.rejects(h.api.send(a,{...packet(group),sender:b.accountId}),rejected("invalid_request"));
+  await assert.rejects(h.api.send(a,{...packet(group),envelope:"a!"}),rejected("invalid_request"));
+  await assert.rejects(h.api.sync(a,{room:group,after:100}),rejected("cursor_ahead"));
+  assert.equal((await h.api.read(b,{room:group,rev:1,through:2})).through,2);
+  assert.equal((await h.api.read(b,{room:group,rev:1,through:1})).through,2);
+  await assert.rejects(h.api.remove(b,{room:group,rev:1,member:c.accountId}),rejected("unavailable"));
+  await assert.rejects(h.api.remove(a,{room:group,rev:1,member:a.accountId}),rejected("unavailable"));
+  await assert.rejects(h.api.remove(a,{room:direct,rev:1,member:b.accountId}),rejected("unavailable"));
+  assert.deepEqual(await h.api.remove(a,{room:group,rev:1,member:b.accountId}),{rev:2,closed:false});
+  for (const action of [
+    ()=>h.api.sync(b,{room:group}),()=>h.api.send(b,packet(group,2)),
+    ()=>h.api.read(b,{room:group,rev:2,through:2}),
+  ]) await assert.rejects(action(),rejected("unavailable"));
+  await assert.rejects(h.api.send(a,p),rejected("roster_changed"));
+  await h.api.send(a,packet(group,2));
+  // Simulate a future invite acceptance at sequence 3. A production add
+  // operation must acquire the room lock and perform rekeying before sends.
+  await h.transaction(async db=>{
+    await db.query("UPDATE orbit_rooms SET revision=3 WHERE id=$1",[group]);
+    await db.query("INSERT INTO orbit_members(room_id,account_id,joined_after) VALUES($1,$2,3)",[group,x.accountId]);
+  });
+  const empty=await h.api.sync(x,{room:group});
+  assert.deepEqual(empty,{rev:3,floor:3,events:[],next:3,more:false});
+  await assert.rejects(h.api.send(x,{...packet(group,3),reply:sent.event.id}),rejected("bad_reply"));
+  await assert.rejects(h.api.read(x,{room:group,rev:3,through:3}),rejected("invalid_request"));
+  await h.api.send(x,packet(group,3));
+  const page=await h.api.sync(x,{room:group,after:0});
+  assert.deepEqual(page.events.map(v=>v.seq),[4]);
+  await h.transaction(db=>db.query("UPDATE orbit_devices SET revoked_at=now() WHERE id=$1",[c.deviceId]));
+  await assert.rejects(h.api.sync(c,{room:group}),rejected("sign_in"));
+  await assert.rejects(h.api.send(c,packet(group,3)),rejected("sign_in"));
+  await h.api.remove(d,{room:group,rev:3,member:d.accountId});
+  // Three active participants remain (a, e, x, plus revoked c is still a member).
+  assert.deepEqual(await h.api.remove(a,{room:group,rev:4,member:c.accountId}),{rev:5,closed:false});
+  assert.deepEqual(await h.api.remove(e,{room:group,rev:5,member:e.accountId}),{rev:6,closed:true});
+  await assert.rejects(h.api.sync(a,{room:group}),rejected("unavailable"));
+});
+
+test("send and member removal serialize without delivering a later event to a removed user", async t => {
+  const h=await harness(t),{a,b,group}=h;
+  const result=await Promise.allSettled([
+    h.api.send(b,packet(group)),
+    h.api.remove(a,{room:group,rev:1,member:b.accountId}),
+  ]);
+  assert.equal(result[1].status,"fulfilled");
+  if (result[0].status==="rejected") assert.equal(result[0].reason.code,"unavailable");
+  const after=await h.api.send(a,packet(group,2));
+  assert.equal(after.event.seq,result[0].status==="fulfilled"?2:1);
+  await assert.rejects(h.api.sync(b,{room:group}),rejected("unavailable"));
+  await h.restart();
+  const page=await h.api.sync(a,{room:group});
+  assert.equal(page.next,after.event.seq);
+  assert.equal(page.events.at(-1).rev,2);
+});
