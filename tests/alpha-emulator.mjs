@@ -187,9 +187,11 @@ try {
   await find("live preview",/OrbitInbox/);
   await capture("inbox");
   await tap("direct thread",/Nila/);
+  await find("thread composer",/class="android.widget.EditText"/);
   for (let i=0;i<3;i++) {
     const [x,y] = await find("first message",/OrbitInbox/);
-    await shell("input","swipe",x,y,String(Math.min(700,Number(x)+230)),y,"330");
+    console.log("Swipe from message centre",x,y);
+    await shell("input","swipe",x,y,String(Math.min(700,Number(x)+280)),y,"360");
     await sleep(1100);
     if ((await hierarchy()).some(n=>/Reply to Nila/.test(n))) break;
   }

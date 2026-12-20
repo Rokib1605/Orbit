@@ -290,13 +290,12 @@ class _MessageBubbleState extends State<MessageBubble> {
       ),
     );
 
-    final moved = reducedMotion(context) || _drag == 0
-        ? Transform.translate(offset: Offset(_drag, 0), child: interactive)
-        : AnimatedContainer(
-            duration: const Duration(milliseconds: 120),
-            transform: Matrix4.translationValues(_drag, 0, 0),
-            child: interactive,
-          );
+    // Keep the recognizer mounted from pointer down to pointer up. Changing
+    // wrapper types here cuts off a real drag after its first rendered frame.
+    final moved = Transform.translate(
+      offset: Offset(_drag, 0),
+      child: interactive,
+    );
 
     return Padding(
       padding: EdgeInsets.only(bottom: _bottomGap),
@@ -316,6 +315,7 @@ class _MessageBubbleState extends State<MessageBubble> {
               ),
             ),
           Row(
+            key: const ValueKey('message-row'),
             mainAxisAlignment: w.mine
                 ? MainAxisAlignment.end
                 : MainAxisAlignment.start,

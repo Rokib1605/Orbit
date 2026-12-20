@@ -97,6 +97,27 @@ void main() {
       expect(replies, 1);
     });
 
+    testWidgets('multi-frame swipe and cancel', (t) async {
+      var replies = 0;
+      await t.pumpWidget(bubbleHarness(onReply: () => replies++));
+      final target = find.textContaining('See you at five');
+      for (final cancel in [true, false]) {
+        final finger = await t.startGesture(t.getCenter(target));
+        for (var i = 0; i < 7; i++) {
+          await finger.moveBy(const Offset(18, 0));
+          await t.pump(const Duration(milliseconds: 32));
+        }
+        expect(replies, 0);
+        if (cancel) {
+          await finger.cancel();
+        } else {
+          await finger.up();
+        }
+        await t.pumpAndSettle();
+        expect(replies, cancel ? 0 : 1);
+      }
+    });
+
     testWidgets('short swipe does not reply', (t) async {
       var replies = 0;
       await t.pumpWidget(bubbleHarness(onReply: () => replies++));
