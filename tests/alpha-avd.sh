@@ -25,6 +25,10 @@ for i in {1..120}; do
   if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
     adb shell wm size 720x1500
     adb shell wm density 280
+    adb shell settings put system screen_off_timeout 1800000
+    adb shell svc power stayon true
+    adb shell input keyevent KEYCODE_WAKEUP
+    adb shell wm dismiss-keyguard
     adb shell input keyevent 82
     adb shell settings put global window_animation_scale 0
     adb shell settings put global transition_animation_scale 0

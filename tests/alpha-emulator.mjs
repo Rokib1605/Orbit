@@ -29,15 +29,44 @@ const dir = mkdtempSync(join(tmpdir(),"orbit-android-"));
 const path = join(dir,"test.sqlite");
 const db = store(path,Date.now,{alpha1:true});
 let lab;
-const hierarchy = async ()=>(await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>""))
-  .match(/<node [^>]*>/g)?.filter(x=>x.includes('package="'+app+'"')) ?? [];
+let foreground = "";
+async function hierarchy() {
+  const xml=await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
+  const nodes=xml.match(/<node [^>]*>/g) || [];
+  foreground=nodes[0]?.match(/package="([a-zA-Z0-9._]+)"/)?.[1] ?? "no hierarchy";
+  // Slow cold starts can produce an Android System "Wait" dialog above
+  // the app. Keep the app running. Never approve permissions here.
+  const wait=nodes.find(x=>x.includes('package="android"') &&
+    x.includes('resource-id="android:id/aerr_wait"'));
+  if (wait) {
+    const pos=wait.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+    if (pos) {
+      const [a,b,c,d]=pos.slice(1).map(Number);
+      await shell("input","tap",String((a+c)>>1),String((b+d)>>1));
+    }
+  }
+  return nodes.filter(x=>x.includes('package="'+app+'"'));
+}
+async function launch() {
+  await shell("input","keyevent","KEYCODE_WAKEUP");
+  await shell("wm","dismiss-keyguard");
+  const result=await shell("am","start","-W","-n",app+"/dev.orbit.friends.orbit.MainActivity");
+  if (/Error:|Error type/.test(result)) throw Error("Android could not start MainActivity");
+}
 
 async function find(label,match) {
-  const until = Date.now()+45000;
-  let nodes = [];
+  const startup=label==="pairing screen";
+  const until = Date.now()+(startup?110000:55000);
+  let nodes = [], retries=0;
   while (Date.now()<until) {
     await sleep(600);
     nodes = await hierarchy();
+    if (startup && !nodes.length && ++retries%4===0) {
+      const running=(await shell("pidof",app).catch(()=>"")).trim();
+      console.log("Waiting for first screen",foreground,running?"running":"stopped");
+      if (!running) throw Error("App exited before pairing");
+      await launch();
+    }
     // Some Android versions expose Flutter icon tooltips only to TalkBack.
     // Locate the adjacent action on the composer row in that case.
     const field = nodes.find(n=>n.includes('class="android.widget.EditText"'));
@@ -58,7 +87,7 @@ async function find(label,match) {
     if (nodes.some(n=>/Invalid or expired/.test(n))) throw Error("Code rejected");
   }
   const classes = [...new Set(nodes.map(n=>n.match(/class="([\w.]+)"/)?.[1]))];
-  throw Error("Could not find "+label+" in "+nodes.length+" app nodes, classes "+classes.join(","));
+  throw Error("Could not find "+label+" in "+foreground+" with "+nodes.length+" app nodes, classes "+classes.join(","));
 }
 const tap = async (label,pattern) => shell("input","tap",...await find(label,pattern));
 async function type(text) {
@@ -114,8 +143,15 @@ try {
   await adb("reverse","tcp:4184","tcp:4184");
   await adb("install","-r","ORBIT-Alpha-USB.apk");
   await shell("settings","put","secure","show_ime_with_hard_keyboard","0");
-  await shell("am","start","-W","-n",app+"/dev.orbit.friends.orbit.MainActivity");
-  await find("pairing screen",/Link your phone/);
+  await launch();
+  try {
+    await find("pairing screen",/Link your phone/);
+  } catch (error) {
+    // No link code has been generated at this point.
+    const recent=await adb("logcat","-d","-t","300","flutter:E","AndroidRuntime:E","*:S").catch(()=>"");
+    console.error(recent.split("\n").filter(x=>x.includes("Exception") || x.includes("Error")).slice(-5));
+    throw error;
+  }
   console.log("PASS installed APK boots to USB pairing");
   const {code} = db.phone.manage(a.access,{op:"issue",session:a.session});
   await type(code.toLowerCase());
