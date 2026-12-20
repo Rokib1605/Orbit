@@ -445,3 +445,65 @@ test("revoking the paired credential immediately ends phone access", (t) => {
   s.mutate(a.access,{op:"revoke",id});
   assert.throws(()=>s.phone.control(p.token,{op:"profile",session:p.session}),/sign_in/);
 });
+
+test("phone follows browser renewal and block, disconnect starts a fresh queue namespace", (t) => {
+  const {a,b,c,s,create,advance}=setup(t);
+  const direct=create(b),group=create(b,c);
+  const manage=(op)=>s.phone.manage(a.access,{op,session:a.session});
+  const pair=()=>s.phone.redeem({op:"pair",code:manage("issue").code});
+  const first=pair();
+  const auth={phone:first.token};
+  const phone=data=>s.deliver(auth,{...data,session:first.session});
+  const profile=()=>s.phone.control(first.token,{op:"profile",session:first.session});
+  advance(11*60000);
+  assert.throws(()=>manage("status"),/sign_in/);
+  assert.equal(phone({op:"list"}).rooms.length,2);
+  const renewed=s.rotate(a.refresh);
+  a.access=renewed.access;
+  assert.equal(manage("status").expires,first.expires);
+  assert.ok(profile().friends.some(p=>p.id===b.id));
+  s.mutate(a.access,{op:"block",id:b.id});
+  assert.ok(!profile().friends.some(p=>p.id===b.id));
+  assert.deepEqual(phone({op:"list"}).rooms.map(r=>r.room),[group]);
+  assert.throws(()=>phone(sync(direct)),/unavailable/);
+  assert.throws(()=>phone(send(direct)),/unavailable/);
+  manage("disconnect");
+  const second=pair();
+  assert.notEqual(second.session,first.session);
+  assert.throws(()=>profile(),/sign_in/);
+  assert.throws(()=>s.deliver({phone:second.token},{op:"list",session:first.session}),/session_changed/);
+  // Reusing an old browser refresh token ends its session and companion.
+  assert.throws(()=>s.rotate(a.refresh),/sign_in/);
+  assert.throws(()=>s.phone.linked(second.token),/sign_in/);
+});
+
+test("phone cannot outlive an almost-expired parent or redeem a cancelled code", (t) => {
+  const {a,s,advance}=setup(t);
+  advance(24*3600000-45000);
+  const {access}=s.rotate(a.refresh);
+  const manage=op=>s.phone.manage(access,{op,session:a.session});
+  const cancelled=manage("issue");
+  manage("disconnect");
+  assert.throws(()=>s.phone.redeem({op:"pair",code:cancelled.code}),/invalid_code/);
+  const link=s.phone.redeem({op:"pair",code:manage("issue").code});
+  advance(44999);
+  assert.equal(s.phone.linked(link.token).uid,a.id);
+  advance(1);
+  assert.throws(()=>s.phone.linked(link.token),/sign_in/);
+});
+
+test("phone and pairing paths are disabled outside the opt-in fixture lab", async (t) => {
+  await assert.rejects(listenLab({alpha1:true,fixture:false},{},{}),/fixture_required/);
+  for (const fixture of [true,false]) {
+    const {server,origin}=await listenLab({fixture},{},{});
+    t.after(()=>new Promise(resolve=>server.close(resolve)));
+    for (const route of ["phone","link"]) {
+      const response=await fetch(origin+"/v1/alpha/"+route,{
+        method:"POST",headers:{origin,"content-type":"application/json"},
+        body:JSON.stringify({op:"status"}),
+      });
+      assert.equal(response.status,404);
+      assert.equal(response.headers.get("cache-control"),"no-store");
+    }
+  }
+});

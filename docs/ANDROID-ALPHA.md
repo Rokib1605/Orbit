@@ -62,3 +62,35 @@ flutter analyze
 flutter test
 flutter build apk --debug --dart-define=ORBIT_USB=true
 ~~~
+
+## Link protocol for the mobile UI
+
+All calls use POST, JSON and the exact local origin. Link administration runs in the trusted browser. The phone does not receive the browser's credential or set cookies. The two session IDs are distinct. Use the client in packages/alpha_dart/lib/phone.dart to keep transport details out of widgets.
+
+| Caller | Path | Operation | Result |
+| --- | --- | --- | --- |
+| Browser | /v1/alpha/link | issue with browser session | Single-use code and deadline. Replaces the old phone credential. |
+| Browser | /v1/alpha/link | status with browser session | linked flag and expiry when active |
+| Browser | /v1/alpha/link | disconnect with browser session | Cancels unclaimed codes and revokes the link |
+| Phone | /v1/alpha/phone | pair with normalized code only | Temporary bearer, mobile session, uid, alias and expiry |
+| Phone | /v1/alpha/phone | profile with mobile session and bearer | Account and accepted friends |
+| Phone | /v1/alpha/phone | list, watch, create, sync, send, read or remove | Same membership and ordering rules as the web delivery API |
+| Phone | /v1/alpha/phone | unlink with mobile session and bearer | Ends the link and retires its queue identifier |
+
+Use the room ID returned by create, including when the same direct conversation already exists. Keep one watch open per client. A change calls for a fresh list and a contiguous sync. Only advance the history cursor for events applied to the local view. Show pending sends separately and match them by author and client ID.
+
+| Situation | Expected behavior |
+| --- | --- |
+| Offline after tapping Send | Persist the queued intent before clearing the field. Retry the same client ID. |
+| App killed after server commit | Pair again under the same browser login. Replaying the saved intent returns the original event. |
+| Membership revision changed | Hold the draft for review. Never change its revision and send automatically. |
+| Removed member or blocked direct chat | Drop that room from history, the visible list and pending sends on resync. |
+| Invalid or expired link | Return to pairing. Do not retry forever. A disconnected link cannot restore an older link's queue. |
+| Explicit browser disconnect while offline | Server access stops immediately. The handset must reconnect before it learns about the change. |
+
+## Automated checks
+
+- `npm run check` runs the repository checks. The USB helper test substitutes a fake adb and never installs anything.
+- `node tests/alpha-dart.mjs` uses the real loopback backend. Its restart check starts two Dart processes, drops a send acknowledgement and changes the group roster between processes. The direct message must appear once. The stale group draft must stay unsent.
+- `CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke` after building exercises the browser pairing panel, Android API, cross-client replies and browser disconnect.
+- The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. Check both jobs before reporting an emulator pass. A physical handset still needs a separate rehearsal.

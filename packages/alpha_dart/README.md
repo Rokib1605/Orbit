@@ -13,7 +13,7 @@ node tests/alpha-dart.mjs
 
 The Node harness creates a temporary SQLite lab and five synthetic sessions. A child Dart process receives short-lived fixture credentials over stdin and uses the loopback HTTP interface. The test drops a successful send response, restores a disk snapshot, retries in parallel, checks two intentional identical sends, reads pages, replies, marks read, removes a member and rejects stale sends. Both temporary directories are deleted on normal exit. These credentials and this test transport must stay out of the app.
 
-The second run pairs five phone clients using one-time codes, creates a group, queues an offline Bangla message, reconnects, exchanges a reply and a receipt, then checks removal and unlink.
+The second run pairs five phone clients using one-time codes, creates a group, queues an offline Bangla message, reconnects, exchanges a reply and a receipt, then checks removal and unlink. The restart rehearsal uses separate Dart processes, a fresh pairing code and a saved queue. Only the matching session can recover its drafts.
 
 ## Integration checklist
 
