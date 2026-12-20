@@ -27,14 +27,15 @@ const dir = mkdtempSync(join(tmpdir(),"orbit-android-"));
 const path = join(dir,"test.sqlite");
 const db = store(path,Date.now,{alpha1:true});
 let lab;
+const hierarchy = async ()=>(await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>""))
+  .match(/<node [^>]*>/g)?.filter(x=>x.includes('package="'+app+'"')) ?? [];
 
 async function find(label,match) {
   const until = Date.now()+45000;
   let nodes = [];
   while (Date.now()<until) {
     await sleep(600);
-    const xml = await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
-    nodes = (xml.match(/<node [^>]*>/g) || []).filter(x=>x.includes('package="'+app+'"'));
+    nodes = await hierarchy();
     // Some Android versions expose Flutter icon tooltips only to TalkBack.
     // Locate the adjacent action on the composer row in that case.
     const field = nodes.find(n=>n.includes('class="android.widget.EditText"'));
@@ -51,7 +52,8 @@ async function find(label,match) {
       const [l,t,r,b] = bounds.slice(1).map(Number);
       if (r>l && b>t) return [Math.floor((l+r)/2),Math.floor((t+b)/2)].map(String);
     }
-    if (nodes.some(n=>/Cannot link|Invalid or expired/.test(n))) throw Error("App rejected the test link");
+    if (nodes.some(n=>/Cannot link/.test(n))) throw Error("Phone connection or storage failure");
+    if (nodes.some(n=>/Invalid or expired/.test(n))) throw Error("Code rejected");
   }
   const classes = [...new Set(nodes.map(n=>n.match(/class="([\w.]+)"/)?.[1]))];
   throw Error("Could not find "+label+" in "+nodes.length+" app nodes, classes "+classes.join(","));
@@ -59,9 +61,20 @@ async function find(label,match) {
 const tap = async (label,pattern) => shell("input","tap",...await find(label,pattern));
 async function type(text) {
   await tap("input",/class="android.widget.EditText"/);
-  await sleep(700);
-  await shell("input","text",text);
-  await sleep(500);
+  await sleep(1500);
+  for (let attempt=0;attempt<3;attempt++) {
+    if (attempt) {
+      await shell("input","keyevent","KEYCODE_MOVE_END");
+      await shell("input","keyevent",...Array(24).fill("KEYCODE_DEL"));
+    }
+    if (attempt===0) await shell("input","text",text);
+    else for (const char of text) await shell("input","keyevent","KEYCODE_"+char.toUpperCase());
+    await sleep(800);
+    const field=(await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
+    if (field?.toLowerCase().includes(text.toLowerCase())) return;
+    console.log("Retrying incomplete emulator keyboard input");
+  }
+  throw Error("Emulator did not enter expected text");
 }
 function account(alias) {
   const id = db.account("fixture",alias,alias).id;
@@ -70,6 +83,12 @@ function account(alias) {
 }
 try {
   lab = await listenLab({fixture:true,alpha1:true,path,port:4184,watchTimeout:2500},{},{});
+  lab.server.on("request",(req,res)=>{
+    if (req.url==="/v1/alpha/phone") {
+      const kind=req.headers.authorization ? "linked" : "pair";
+      res.on("finish",()=>console.log("Phone HTTP",kind,res.statusCode));
+    }
+  });
   const a = account("Rokib"), b = account("Nila");
   const {token} = db.mutate(a.access,{op:"invite"});
   db.mutate(b.access,{op:"accept",code:token});
@@ -85,19 +104,22 @@ try {
   await find("pairing screen",/Link your phone/);
   console.log("PASS installed APK boots to USB pairing");
   const {code} = db.phone.manage(a.access,{op:"issue",session:a.session});
-  await type(code);
+  await type(code.toLowerCase());
+  console.log("PASS pairing field contains the issued code");
+  await adb("reverse","tcp:4184","tcp:4184");
+  assert.ok((await adb("reverse","--list")).includes("tcp:4184 tcp:4184"));
   await tap("link",/Link phone/);
   await tap("direct thread",/Nila/);
   await find("first message",/OrbitInbox/);
   console.log("PASS USB pairing and inbound history");
-  await type("OrbitAndroid");
+  await type("orbitandroid");
   await tap("send",/="Send"/);
   const until = Date.now()+25000;
   while (Date.now()<until && !peer({op:"sync",after:1,limit:10}).events.length) await sleep(500);
   const events = peer({op:"sync",after:1,limit:10}).events;
   assert.equal(events.length,1);
   assert.equal(events[0].sender,a.id);
-  assert.equal(Buffer.from(events[0].payload,"base64url").toString(),"OrbitAndroid");
+  assert.equal(Buffer.from(events[0].payload,"base64url").toString(),"orbitandroid");
   publish("OrbitAnswer");
   await find("live reply",/OrbitAnswer/);
   console.log("PASS Android send and live peer response");
