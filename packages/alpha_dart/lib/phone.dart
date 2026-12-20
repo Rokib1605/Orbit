@@ -273,9 +273,14 @@ final class PhoneInbox {
 
   Future<void> removeMember(String room, int rev, String member) async {
     final r = current;
-    if (closed || r == null || r['kind'] != 'group' || r['room'] != room ||
-        r['rev'] != rev || member == r['owner'] ||
-        (uid != r['owner'] && member != uid) || !r['members'].contains(member)) {
+    if (closed ||
+        r == null ||
+        r['kind'] != 'group' ||
+        r['room'] != room ||
+        r['rev'] != rev ||
+        member == r['owner'] ||
+        (uid != r['owner'] && member != uid) ||
+        !r['members'].contains(member)) {
       throw const DeliveryFailure('roster_changed');
     }
     await rpc({

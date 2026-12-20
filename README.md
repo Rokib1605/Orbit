@@ -9,7 +9,7 @@ Private messaging for close friends in Bangladesh. **Alpha 1 · Android and brow
 This branch adds a local five-account chat lab. Use Node 24, run `npm ci` and `npm run alpha1`, then open http://localhost:4184 in separate test profiles. Choose sample accounts, create passkeys, add friends and select **Open chats**. Only use fictional data. Messages and queued drafts lack end-to-end encryption.
 
 - [Rehearse live chat and a Friday meetup](docs/ALPHA1.md) with Bangla messages, replies, offline retry, group membership, read receipts and quiet reminder settings.
-- [Pair an Android phone over USB and send your first message](docs/ANDROID-ALPHA.md). The connected APK uses the M01 inbox, conversation UI and Spaces with the same server data as the browser. The local preview remains available separately.
+- [Pair an Android phone over USB and send your first message](docs/ANDROID-ALPHA.md). The connected APK adds M02 swipe replies, shared hearts, group controls and expandable meetups to the M01 inbox and Spaces. Android and the browser share one local server. The local preview remains available separately.
 - [Run the Dart client against the Node lab](packages/alpha_dart/README.md).
 - [Follow the Alpha 1 branch checks](https://github.com/Rokib1605/Orbit/actions/workflows/pilot.yml?query=branch%3Acodex%2Falpha1-android-integration).
 

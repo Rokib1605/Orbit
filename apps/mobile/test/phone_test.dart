@@ -163,18 +163,21 @@ void main() {
             return {
               'stamp': 'test',
               'rooms': [
-                if (removals.isEmpty) {
-                  'room': room,
-                  'kind': 'group',
-                  'owner': owner ? me : nila,
-                  'members': [me,nila,third],
-                  'rev': 4, 'seq': 0, 'unread': 0,
-                  'people': [
-                    {'uid': me, 'alias': 'Rokib', 'through': 0},
-                    {'uid': nila, 'alias': 'Nila', 'through': 0},
-                    {'uid': third, 'alias': 'Maya', 'through': 0},
-                  ],
-                },
+                if (removals.isEmpty)
+                  {
+                    'room': room,
+                    'kind': 'group',
+                    'owner': owner ? me : nila,
+                    'members': [me, nila, third],
+                    'rev': 4,
+                    'seq': 0,
+                    'unread': 0,
+                    'people': [
+                      {'uid': me, 'alias': 'Rokib', 'through': 0},
+                      {'uid': nila, 'alias': 'Nila', 'through': 0},
+                      {'uid': third, 'alias': 'Maya', 'through': 0},
+                    ],
+                  },
               ],
             };
           case 'remove':
@@ -184,33 +187,54 @@ void main() {
             throw StateError('Unexpected request');
         }
       }
-      await t.pumpWidget(MaterialApp(
-        home: PhoneScreen(connect: (_, changed) async => PhoneInbox(
-          {'alias':'Rokib', 'uid':me, 'session':session}, rpc, (_) async {}, changed,
-        )),
-      ));
+
+      await t.pumpWidget(
+        MaterialApp(
+          home: PhoneScreen(
+            connect: (_, changed) async => PhoneInbox(
+              {'alias': 'Rokib', 'uid': me, 'session': session},
+              rpc,
+              (_) async {},
+              changed,
+            ),
+          ),
+        ),
+      );
       Future<void> tap(Finder f) async {
         await t.tap(f);
         await t.pumpAndSettle();
       }
+
       await tap(find.text('Link phone'));
       await tap(find.text('Nila, Maya'));
-      for (final cancel in [true,false]) {
+      for (final cancel in [true, false]) {
         await tap(find.byTooltip('Chat settings'));
         await tap(find.text('Group members'));
         expect(find.text('Remove'), findsNWidgets(owner ? 2 : 0));
         expect(find.text('Leave'), findsNWidgets(owner ? 0 : 1));
         await tap(find.text(owner ? 'Remove' : 'Leave').first);
         expect(find.textContaining('closes the group'), findsOneWidget);
-        expect(removals,isEmpty);
-        await tap(find.text(cancel ? 'Cancel' : owner ? 'Remove' : 'Leave group'));
+        expect(removals, isEmpty);
+        await tap(
+          find.text(
+            cancel
+                ? 'Cancel'
+                : owner
+                ? 'Remove'
+                : 'Leave group',
+          ),
+        );
       }
       expect(removals.single, {
-        'op': 'remove', 'session':session, 'room':room, 'rev':4, 'member':owner ? nila : me,
+        'op': 'remove',
+        'session': session,
+        'room': room,
+        'rev': 4,
+        'member': owner ? nila : me,
       });
       expect(find.text('Nila, Maya'), findsNothing);
       expect(find.text('Chats'), findsWidgets);
-      expect(t.takeException(),isNull);
+      expect(t.takeException(), isNull);
     });
   }
 }

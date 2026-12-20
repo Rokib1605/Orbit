@@ -45,8 +45,9 @@ POST /v1/alpha/delivery with application/json, the same origin, and the HttpOnly
 | op | Additional request fields | Response |
 | --- | --- | --- |
 | create | room, members (1–31 distinct friend IDs excluding self) | room, kind, owner, members, rev, seq. Use the returned room ID since a direct thread may already exist. |
-| list | None | rooms with current membership, people (uid, alias, through), seen, unread, latest seq and a top-level stamp |
+| list | None | rooms with current membership, people (uid, alias, through), hearts (message, uid), seen, unread, latest seq and a top-level stamp |
 | watch | stamp from list or watch | changed with the current stamp and, only when changed, the new rooms list |
+| heart | room, rev, message (server event ID in the same room), active (boolean) | message, active |
 | read | room, rev, through (1 to latest displayed sequence) | room and monotonic through for this account |
 | send | room, rev, clientId, payload, optional reply | event with id, room, seq, sender, clientId, rev, payload, reply, at (UTC epoch milliseconds) |
 | sync | room, optional after (default 0), limit (1–100, default 50) | events in order, next, more, rev |
@@ -60,15 +61,19 @@ POST /v1/alpha/delivery with application/json, the same origin, and the HttpOnly
 
 ## Live delivery and receipts
 
-Start with list, then issue one watch at a time with the last stamp. A change during reconnect returns immediately. Otherwise the server holds the request up to 20 seconds. Each wake rechecks access, including on timeout. New messages, changed read positions, membership changes and closed rooms update the snapshot. Only visible rooms contribute to the stamp. Use sync for message bodies. Discard a removed room before processing new events. Four outstanding watches per session and 40 per process are allowed. Back off on slow_down. No database transaction is held while waiting. This is a single-server lab. Changes from a different process are noticed on timeout.
+Start with list, then issue one watch at a time with the last stamp. A change during reconnect returns immediately. Otherwise the server holds the request up to 20 seconds. Each wake rechecks access, including on timeout. New messages, reactions, changed read positions, membership changes and closed rooms update the snapshot. Only visible rooms contribute to the stamp. Use sync for message bodies. Discard a removed room before processing new events. Four outstanding watches per session and 40 per process are allowed. Back off on slow_down. No database transaction is held while waiting. This is a single-server lab. Changes from a different process are noticed on timeout.
 
 Read positions are account-wide. Send read only for a message sequence the user actually reached. Older positions are ignored, own messages do not increase unread counts and the sender is excluded when displaying readers. Removing a member deletes their receipt. No OS push or background delivery is implied.
 
+## Reactions
+
+The heart operation sets the signed-in member’s reaction to the requested state. Repeating the same request is safe. The server rejects extra fields, cross-room IDs and stale membership revisions. It stores reactions separately from the message stream. Rebuild the reaction map from the latest room snapshot on every list refresh, even if seq is unchanged. Ignore entries until the associated message is loaded. Removing a member also removes that person’s reactions. Snapshot size grows with the number of active hearts. This design targets small test groups.
+
 ## Parallel Android work
 
-The [combined M01 build](ANDROID-ALPHA.md) pairs the Flutter client with the browser lab. Its release checks use Flutter 3.38.9. Keep the original M01 report as the history of the standalone preview.
+The [combined M02 build](ANDROID-ALPHA.md) pairs the Flutter client with the browser lab. Its release checks use Flutter 3.38.9. The original reports describe the standalone previews.
 
-- Muse owns the [M02 conversation UI](M02-MUSE.md) on its own branch. The integration branch owns the phone transport, queue, meetup protocol and live state. Import reusable widgets selectively to preserve both paths.
+- Muse owns the [M02 conversation UI](M02-MUSE.md) on its own branch. The integration branch incorporates M02 widgets from c6ed9223, updates the Flutter accessibility test to use the node owner and connects the gestures to live state. It also owns the phone transport, queue, group controls and meetup protocol.
 - Antigravity owns apps/mobile/lib/features/media/ and test/features/media/ under apps/mobile. Deliver a reusable local photo preview with a picker interface, in-memory test images, caption, remove, cancel, retry and an injected callback. Only the integration owner will wire the composer. Keep files and bytes off the delivery API. No native picker permissions, uploads, package changes or shared UI edits in this first task.
 
 ## Limits and rollback

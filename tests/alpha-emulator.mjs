@@ -203,6 +203,11 @@ try {
   const history=peer({op:"sync",room:group.room,after:0,limit:10}).events;
   assert.equal(project(history,group,Date.now()).plan.votes.get(a.id),"yes");
   await capture("spaces");
+  await tap("group in Spaces", /Nila, Maya|Maya, Nila/);
+  peer({op:"send",room:group.room,rev:1,clientId:randomUUID(),payload:encode("শুক্রবার দেখা হবে 🌅")});
+  await find("Bangla group message",/শুক্রবার/);
+  await capture("group");
+  console.log("PASS linked group thread renders a live Bangla message");
   console.log("PASS M02 Spaces sends an RSVP recognized by the web client");
   db.phone.manage(a.access,{op:"disconnect",session:a.session});
   await find("return to pairing",/Phone disconnected/);

@@ -17,14 +17,19 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
       leaving ? 'Leave group?' : 'Remove $name?',
       warning,
       leaving ? 'Leave group' : 'Remove',
-    )) return;
+    ))
+      return;
     if (!context.mounted) return;
     try {
       await s.phone!.removeMember(r.id, rev, uid);
     } catch (_) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not confirm the change. Check the group again.')),
+          const SnackBar(
+            content: Text(
+              'Could not confirm the change. Check the group again.',
+            ),
+          ),
         );
         await s.phone!.refresh();
       }
@@ -43,9 +48,11 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
             ListTile(
               leading: portrait(s.avatar(uid)),
               title: Text(s.names[uid] ?? 'Member'),
-              subtitle: Text(uid == owner
-                  ? (uid == s.me ? 'Owner · You' : 'Owner')
-                  : (uid == s.me ? 'You' : 'Member')),
+              subtitle: Text(
+                uid == owner
+                    ? (uid == s.me ? 'Owner · You' : 'Owner')
+                    : (uid == s.me ? 'You' : 'Member'),
+              ),
               trailing: uid != owner && (uid == s.me || owner == s.me)
                   ? TextButton(
                       onPressed: () {

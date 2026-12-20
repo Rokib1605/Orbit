@@ -6,7 +6,7 @@ Use two fictional friends, a laptop and an Android phone. The laptop runs the lo
 
 ## Which APK is this?
 
-The **ORBIT Alpha** debug APK from this branch starts on Link your phone. After pairing, it uses Muse M01 navigation, search, filters, message actions and reply composer with live server data. The separate **ORBIT Preview** build shows local sample friends. The original [M01 report](../apps/mobile/M01_REPORT.md) describes the earlier preview before integration.
+The **ORBIT Alpha** debug APK from this branch starts on Link your phone. After pairing, it uses M01 navigation, search and filters with M02 conversations, reactions and meetup cards. Use the laptop service from this branch so it understands hearts. The separate **ORBIT Preview** build shows local sample friends. The [M01 report](../apps/mobile/M01_REPORT.md) and [M02 report](../apps/mobile/M02_REPORT.md) describe Muse’s standalone previews. This guide covers the connected build.
 
 ## 1. Start the laptop service
 
@@ -23,18 +23,19 @@ Leave it running. Open http://localhost:4184 in two different browser profiles. 
 
 ## 2. Install the matching debug APK
 
-From [Android Alpha USB runs](https://github.com/Rokib1605/Orbit/actions/workflows/alpha-android.yml), choose a successful build job for this branch. Emulator-only retries link back to the original build in their run summary. Download the **ORBIT-Alpha-USB** artifact while signed in. It contains the APK and SHA256SUMS for 14 days. If necessary, install adb and unzip on Kali with `sudo apt install adb unzip`.
+From [Android Alpha USB runs](https://github.com/Rokib1605/Orbit/actions/workflows/alpha-android.yml), choose a successful build job for this branch. Emulator-only retries link back to the original build in their run summary. Download the **ORBIT-Alpha-USB** artifact while signed in. It contains the APK and SHA256SUMS for 14 days. If necessary, install the tools on Kali with `sudo apt install adb python3 curl`.
 
 Enable USB debugging on a test phone. Connect via a data cable, unlock it and allow the laptop you recognize. In another terminal from the repository root run
 
 ~~~sh
 adb devices
-out=$(mktemp -d)
-unzip "$HOME/Downloads/ORBIT-Alpha-USB.zip" -d "$out" &&
-  bash scripts/alpha-usb.sh install "$out"
+bash scripts/alpha-usb.sh install "$HOME/Downloads/ORBIT-Alpha-USB.zip" &&
+  bash scripts/alpha-usb.sh check
 ~~~
 
 The helper verifies the APK against the included checksum, installs it with adb and forwards the phone's localhost port 4184 to the laptop. Verify the checksum against the build log as well if the archive was copied from elsewhere. If multiple devices are connected, set ANDROID_SERIAL to the intended adb serial. The helper never uninstalls an app. A new CI build can have a different debug signing key. If Android refuses an update, preserve any drafts first. Removing ORBIT Alpha will erase its app data.
+
+You can also pass the extracted directory to install. Run `bash scripts/alpha-usb.sh check` anytime to check the installed package, USB forwarding and local Alpha server without changing the phone link. This check does not test a signed-in conversation.
 
 For later connections with the app already installed, use `bash scripts/alpha-usb.sh connect`. Reconnect after each USB unplug or reboot as needed.
 
@@ -46,30 +47,42 @@ For later connections with the app already installed, use `bash scripts/alpha-us
 4. Try unplugging after opening a chat. Submit one fictional message. Reconnect and run the connect command again. Use Retry sync. The same queued message should arrive once. If the group changed, review and manually recompose the draft instead of silently sending it to new people.
 5. Choose **Disconnect phone** in the browser to revoke the link, or use the phone's disconnect button when online. Remove forwarding with `bash scripts/alpha-usb.sh disconnect`. Removing forwarding alone does not revoke access. Turn off USB debugging after the test.
 
-## 4. Test a shared meetup
+## 4. Try M02 in a conversation
+
+- Swipe an incoming bubble right or your own bubble left. A reply preview appears above the keyboard. Tap the cross to cancel or send to keep the quote. Long-press a bubble for the same reply option and Save. TalkBack exposes these as custom actions.
+- Double-tap a delivered message to send a heart. Check the count in the other browser, then double-tap again to remove yours. The browser has a Heart button. Reactions need a connection. Sync after an uncertain result. A reaction does not count as a message or mark anything read.
+- Long-press a queued message to retry or discard it. A message marked Review required was written under an earlier group membership or encountered an error. Check the current members before composing it again.
+
+## 5. Test a shared meetup
 
 1. Add a second friend such as Maya through another browser profile. On the phone, select New chat and choose Nila and Maya, then Start group. Open the same group in Nila’s browser.
 2. On either client, choose Plan a meetup. On Android close the keyboard to reveal this action. Choose a future date, a time in Dhaka and a fictional name. The proposer counts as Going.
-3. In the other client open the plan and select Going. Check that both show two attendees. Have the proposer reopen the card and confirm. Check the result under Spaces and in the group. Changing a response replaces the previous choice.
+3. In the other client open RSVP and select Going. On Android expand the arrow to see the attendee list. Check that both show two attendees. Have the proposer reopen the card and confirm. Check the result under Spaces and in the group. Changing a response replaces the previous choice.
 4. Mute reminders from the plan menu. This setting applies to that group for this app session. Active cards can show a reminder within 30 minutes and again within 10 minutes. They cannot wake a sleeping device. The proposer can cancel the plan. A group membership change retires it.
+
+## 6. Check group membership
+
+Open a group, choose Chat settings and then Group members. Members can leave. The owner can remove another member. Cancel once to check that the group stays intact. Confirm only in a disposable test group. If fewer than three people would remain, the dialog warns that the group will close for everyone.
+
+A membership change ends the active plan. After sync the departing account loses the room, its saved moments and its pending sends. Remaining accounts see the revised roster. The server removes the departing account’s hearts and read position. Earlier messages remain for the group.
 
 ## What syncs
 
 | Feature | Scope |
 | --- | --- |
-| Chats | The server shares room membership, history, text, replies and explicit read positions. Filters and search run against visible history on the phone. |
+| Chats | The server shares room membership, history, text, replies, hearts and explicit read positions. Filters and search run against visible history on the phone. |
 | Meetup plans | Proposals, attendance, confirmation and cancellation use the same ordered events as the browser. Group names in this lab come from participant aliases. |
-| Moments | Use Message actions → Save. The bookmark lasts for this connected app session. Removed rooms disappear from saved results. |
+| Moments | Long-press a delivered message and choose Save. The bookmark lasts for this connected app session. Removed rooms disappear from saved results. |
 | Profile | Shows the linked account, new chat and disconnect. Use the browser for friendship and device administration. |
 | Pins, mutes and unfinished typing | Local to the session. Submitted pending messages use a separate on-device queue. |
-| Live | Voice and video are unavailable. The connected app also omits reactions, message edits and deletion while these remain preview-only. |
+| Live | Voice and video are unavailable. Message edits and deletion remain in the sample preview. |
 
 ## Boundaries and recovery
 
 - The service binds to loopback. If linking fails, check the laptop server, adb authorization, the forward and the code's age. A friend invite is different from a phone code.
 - The companion credential stays in memory and expires after at most one hour or when its browser session ends. Signing out, disconnecting or revoking the parent device cuts off server access. An offline device learns about revocation on reconnect.
 - Android stores submitted drafts by pairing session in app preferences. After process death, request a fresh code in the same browser session to recover any saved queue. Explicit disconnect clears the active queue when possible. Inaccessible stale data can remain locally. Clear test app storage and browser data after testing. The server database is .local/alpha1.sqlite.
-- The live build covers direct and group chat, replies, reads, retry and member removal updates. Add friends and manage membership in the browser. Meetups work in both clients. Native passkey sign-in, encrypted storage, production key management, background push and a hosted transport are separate work.
+- The live build covers direct and group chat, replies, reads, retry and member removal updates. Add friends in the browser. Manage group membership on either client. Meetups work in both clients. Native passkey sign-in, encrypted storage, production key management, background push and a hosted transport are separate work.
 - The local sample preview is still the default Flutter mode. The live build uses a separate Android application ID, dev.orbit.friends.orbit.alpha. Use separate clean checkouts for the preview and USB build because their generated Android platform settings differ.
 
 ## Developer handoff
@@ -96,7 +109,7 @@ All calls use POST, JSON and the exact local origin. Link administration runs in
 | Browser | /v1/alpha/link | disconnect with browser session | Cancels unclaimed codes and revokes the link |
 | Phone | /v1/alpha/phone | pair with normalized code only | Temporary bearer, mobile session, uid, alias and expiry |
 | Phone | /v1/alpha/phone | profile with mobile session and bearer | Account and accepted friends |
-| Phone | /v1/alpha/phone | list, watch, create, sync, send, read or remove | Same membership and ordering rules as the web delivery API |
+| Phone | /v1/alpha/phone | list, watch, create, sync, send, heart, read or remove | Same membership and ordering rules as the web delivery API |
 | Phone | /v1/alpha/phone | unlink with mobile session and bearer | Ends the link and retires its queue identifier |
 
 Use the room ID returned by create, including when the same direct conversation already exists. Keep one watch open per client. A change calls for a fresh list and a contiguous sync. Only advance the history cursor for events applied to the local view. Show pending sends separately and match them by author and client ID.
@@ -115,4 +128,4 @@ Use the room ID returned by create, including when the same direct conversation 
 - `npm run check` runs the repository checks. The USB helper test substitutes a fake adb and never installs anything.
 - `node tests/alpha-dart.mjs` uses the real loopback backend. Its restart check starts two Dart processes, drops a send acknowledgement and changes the group roster between processes. The direct message must appear once. The stale group draft must stay unsent. The meetup test shares a real event stream between the browser reducer and the Dart client, including a replayed offline vote.
 - `CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke` after building exercises the browser pairing panel, Android API, cross-client replies and browser disconnect.
-- The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. Check both jobs before reporting an emulator pass. The ORBIT-M01-screens artifact contains only post-pairing synthetic screens. A physical handset still needs a separate rehearsal.
+- The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. The emulator checks the server ID of a swipe reply, a peer reaction, attendance and disconnect. Check both jobs before reporting an emulator pass. The ORBIT-M02-screens artifact contains only post-pairing synthetic screens. A physical handset still needs a separate rehearsal.
