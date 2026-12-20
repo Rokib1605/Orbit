@@ -74,12 +74,15 @@ async function find(label,match,position) {
     const field = nodes.find(n=>n.includes('class="android.widget.EditText"'));
     const button = label==="send" && field && nodes.find(n=>{
       const box = node=>(node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || []).slice(1).map(Number);
-      const [,,right,bottom] = box(field);
+      const [,top,right,bottom] = box(field);
       const [x,y,,end] = box(n);
-      return n.includes('clickable="true"') && x>=right && y<bottom && end>bottom-140;
+      // The reply banner has its own action on the right. Only the Send
+      // button is centred alongside this single-line draft.
+      const centre = (y+end)/2;
+      return n.includes('clickable="true"') && x>=right && centre>=top && centre<=bottom;
     });
     for (const node of nodes) {
-      if (node!==button && !match.test(node)) continue;
+      if (button ? node!==button : !match.test(node)) continue;
       const bounds = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
       if (!bounds) continue;
       const [l,t,r,b] = bounds.slice(1).map(Number);
@@ -223,10 +226,22 @@ try {
   console.log("PASS USB pairing and inbound history");
   await focusEditor();
   await type("orbitandroid");
-  await tap("send",/="Send"/);
+  await find("reply still attached",/Reply to Nila/);
+  const sendPoint = await find("send",/="Send"/);
+  console.log("Sending from the composer",...sendPoint);
+  await shell("input","tap",...sendPoint);
   const until = Date.now()+25000;
   while (Date.now()<until && !peer({op:"sync",after:1,limit:10}).events.length) await sleep(500);
   const events = peer({op:"sync",after:1,limit:10}).events;
+  if (!events.length) {
+    const nodes=await hierarchy();
+    console.log("Send state",{
+      preview:nodes.some(n=>n.includes("Reply to Nila")),
+      draft:nodes.some(n=>n.includes("android.widget.EditText") && n.includes("orbitandroid")),
+      queued:nodes.some(n=>n.includes("Queued")),
+      failed:nodes.some(n=>/Could not queue|Retry|Review required/.test(n)),
+    });
+  }
   assert.equal(events.length,1);
   assert.equal(events[0].sender,a.id);
   assert.equal(Buffer.from(events[0].payload,"base64url").toString(),"orbitandroid");
