@@ -56,7 +56,7 @@ async function launch() {
   if (/Error:|Error type/.test(result)) throw Error("Android could not start MainActivity");
 }
 
-async function find(label,match) {
+async function find(label,match,position) {
   const startup=label==="pairing screen";
   const until = Date.now()+(startup?110000:55000);
   let nodes = [], retries=0;
@@ -83,7 +83,10 @@ async function find(label,match) {
       const bounds = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
       if (!bounds) continue;
       const [l,t,r,b] = bounds.slice(1).map(Number);
-      if (r>l && b>t) return [Math.floor((l+r)/2),Math.floor((t+b)/2)].map(String);
+      if (r>l && b>t) {
+        const point=position ? position(l,t,r,b) : [(l+r)/2,(t+b)/2];
+        return point.map(n=>String(Math.floor(n)));
+      }
     }
     if (nodes.some(n=>/Cannot link/.test(n))) throw Error("Phone connection or storage failure");
     if (nodes.some(n=>/Invalid or expired/.test(n))) throw Error("Code rejected");
@@ -189,8 +192,13 @@ try {
   await tap("direct thread",/Nila/);
   await find("thread composer",/class="android.widget.EditText"/);
   for (let i=0;i<3;i++) {
-    const [x,y] = await find("first message",/OrbitInbox/);
-    console.log("Swipe from message centre",x,y);
+    // Flutter can expose a full-width semantics row that includes the day
+    // divider. The incoming DM itself sits along its lower left edge.
+    const [x,y] = await find("first message",/OrbitInbox/,(l,t,r,b)=>[
+      l+Math.min((r-l)/2,[92,68,118][i]),
+      b-Math.min((b-t)/2,[70,46,88][i]),
+    ]);
+    console.log("Swiping the incoming bubble",x,y);
     await shell("input","swipe",x,y,String(Math.min(700,Number(x)+280)),y,"360");
     await sleep(1100);
     if ((await hierarchy()).some(n=>/Reply to Nila/.test(n))) break;
