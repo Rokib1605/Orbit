@@ -545,3 +545,85 @@ test("hearts reject forged actors, cross-room targets and invalid state", (t) =>
   assert.throws(()=>call(b,{...heart,active:1}),/invalid_request/);
   assert.throws(()=>call(b,{...heart,session:a.session}),/session_changed/);
 });
+
+test("phone and browser share one heart per account through retries, removal and unlink",async (t)=>{
+  const {a,b,c,d,path,create,call,s}=setup(t,true);
+  const room=create(b,c,d);
+  const message=call(c,send(room)).event.id;
+  const other=create(b);
+  const wrong=call(b,send(other)).event.id;
+  const {server,origin}=await listenLab({fixture:true,path,alpha1:true,watchTimeout:2000},{},{});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const post=async (route,headers,body)=>{
+    const response=await fetch(origin+"/v1/alpha/"+route,{
+      method:"POST",headers:{origin,"content-type":"application/json",...headers},body:JSON.stringify(body),
+    });
+    return {status:response.status,body:await response.json()};
+  };
+  const cookie=p=>({cookie:"__Host-orbit-alpha1-access="+p.access});
+  const web=(p,data)=>post("delivery",cookie(p),{session:p.session,...data});
+  const link=async p=>{
+    const code=s.phone.manage(p.access,{op:"issue",session:p.session}).code;
+    const {body:{session,token}}=await post("phone",{},{op:"pair",code});
+    return data=>post("phone",{authorization:"Bearer "+token},{session,...data});
+  };
+  const pa=await link(a),pb=await link(b);
+  const heart={op:"heart",message,room,active:true,rev:1};
+  const snap=async p=>(await p({op:"list"})).body;
+  const group=snapshot=>snapshot.rooms.find(r=>r.room===room);
+  const initial=await snap(pb);
+  const watching=pb({op:"watch",stamp:initial.stamp});
+  const retries=await Promise.all(Array.from({length:12},(_,i)=>i%2?web(a,heart):pa(heart)));
+  assert.ok(retries.every(r=>r.status===200));
+  const update=(await watching).body;
+  assert.equal(update.changed,true);
+  assert.deepEqual(group(update).hearts,[{uid:a.id,message}]);
+  assert.equal(group(update).unread,1);
+  assert.equal((await pa({...heart,message:wrong})).status,400);
+  assert.equal((await pa({...heart,uid:d.id})).status,400);
+  assert.equal((await pb(heart)).status,200);
+  const both=await snap(pa);
+  assert.equal(group(both).hearts.length,2);
+  const removal=pa({op:"watch",stamp:both.stamp});
+  assert.equal((await web(a,{op:"remove",room,member:b.id,rev:1})).status,200);
+  const after=group((await removal).body);
+  assert.deepEqual(after.hearts,[{uid:a.id,message}]);
+  assert.equal(after.rev,2);
+  assert.equal(after.seq,1);
+  assert.equal(group(await snap(pb)),undefined);
+  assert.equal((await pb({...heart,rev:2})).status,403);
+  assert.equal((await pa({...heart,active:false})).status,409);
+  assert.equal((await web(a,{...heart,rev:2,active:false})).status,200);
+  assert.deepEqual(group(await snap(pa)).hearts,[]);
+  assert.equal((await pa({op:"unlink"})).status,200);
+  assert.equal((await pa({...heart,rev:2})).status,401);
+});
+
+test("five simultaneous reaction bursts converge without affecting reads or paging",async t=>{
+  const {a,b,c,d,e,path,create,call,restart}=setup(t,true);
+  const room=create(b,c,d,e), users=[a,b,c,d,e];
+  const ids=users.map(p=>call(p,send(room)).event.id);
+  const http=await httpLab(t,path,true);
+  const batch=async (people,active)=>{
+    const replies=await Promise.all(people.flatMap(p=>ids.flatMap(message=>
+      [1,2].map(()=>http(p,{op:"heart",room,rev:1,message,active})))));
+    assert.ok(replies.every(r=>r.status===200));
+  };
+  await batch(users,true);
+  await batch([b,d],false);
+  restart();
+  const first=call(a,{op:"list"}).rooms[0];
+  assert.equal(first.hearts.length,15);
+  for (const p of users) {
+    const snapshot=call(p,{op:"list"}).rooms[0];
+    assert.equal(snapshot.unread,4);
+    assert.equal(snapshot.seen,0);
+    assert.equal(snapshot.seq,5);
+    assert.deepEqual(snapshot.hearts,first.hearts);
+    assert.deepEqual(call(p,sync(room,2,2)).events.map(m=>m.id),ids.slice(2,4));
+    for (const message of ids) {
+      const hearts=snapshot.hearts.filter(h=>h.message===message);
+      assert.deepEqual(hearts.map(h=>h.uid),[a.id,c.id,e.id].sort());
+    }
+  }
+});

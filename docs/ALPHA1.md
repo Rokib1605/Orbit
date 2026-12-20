@@ -87,3 +87,20 @@ The [combined M02 build](ANDROID-ALPHA.md) pairs the Flutter client with the bro
 This SQLite prototype uses foreground long polling. Native identity, consent for group invitations, end-to-end encryption, coordinated device removal and rekeying, encrypted on-device storage, encrypted native offline queues, delivery acknowledgements from other devices, retention controls and production deployment remain open. Room revision is a concurrency check. It offers no cryptographic protection.
 
 Starting the opt-in lab adds five alpha tables, an index and a friendship deletion trigger in the separate lab database. To disable it, stop the process and use the normal device lab. Keep the test database separate from provider and production data.
+
+## Checks for the M02 integration
+
+| Scenario | Automated coverage |
+| --- | --- |
+| A phone and its browser retry the same heart | Twelve HTTP attempts share a single reaction. A second user sees the change through watch. |
+| Two users lose access differently | Removing one user drops their hearts and denies another write. Unlinking the other phone denies further phone actions. |
+| Five users react at once | Seventy HTTP operations over five messages converge on 15 active hearts after two users clear theirs. The restart check verifies paging, unread counts and receipts. |
+| Browser tab searches a group on removal | Search state and the hidden timeline are cleared. The remaining direct chat still works. |
+| Android owner or member changes a group | A 360 × 720 widget test cancels the dialog before confirming. The five-client test checks the updated server roster. |
+| USB installer | A simulated device checks archive integrity, extra entries, conflicting device choices and incorrect forwarding. |
+
+To run the reaction and equipment checks alone, use the repository root and Node 24.
+
+~~~sh
+node --test --test-name-pattern='heart|reaction|USB|ZIP' tests/alpha1.test.mjs tests/alpha-usb.test.mjs
+~~~
