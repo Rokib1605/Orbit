@@ -1,7 +1,7 @@
 name: Browser pilot
 on:
   push:
-    branches: [codex/alpha1-backend]
+    branches: [codex/alpha1-backend, codex/alpha1-android-integration]
   pull_request:
     paths:
       - 'apps/web/**'

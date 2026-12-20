@@ -1,0 +1,79 @@
+// A temporary, delivery-only companion to one trusted fixture session.
+// Keep browser credentials out of the mobile client and out of the link code.
+import { randomBytes, randomUUID } from "node:crypto";
+
+export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret}) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS alpha_phones (
+      parent TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      sid TEXT NOT NULL UNIQUE, code TEXT UNIQUE, until INTEGER NOT NULL,
+      bearer TEXT UNIQUE, expires INTEGER NOT NULL
+    );
+  `);
+  const valid = (ok) => check(ok,400,"invalid_request");
+  function manage(access,data) {
+    return tx(() => {
+      const a = actor(access);
+      check(data.session === a.sid,409,"session_changed");
+      valid(["issue","disconnect","status"].includes(data.op) &&
+        Object.keys(data).length === 2);
+      if (data.op === "disconnect") {
+        run("DELETE FROM alpha_phones WHERE parent=?",a.sid);
+        return {linked:false};
+      }
+      if (data.op === "status") {
+        const p = get("SELECT expires FROM alpha_phones WHERE parent=? AND bearer IS NOT NULL AND expires>?",a.sid,now());
+        return {linked:!!p,expires:p?.expires};
+      }
+      const code = randomBytes(8).toString("hex").toUpperCase();
+      const until = now()+120000;
+      // Preserve the queue namespace for a re-link to the same parent only.
+      // Issuing a fresh code immediately invalidates its predecessor and token.
+      run(`INSERT INTO alpha_phones(parent,sid,code,until,expires)
+           VALUES(?,?,?,?,0) ON CONFLICT(parent) DO UPDATE SET
+           code=excluded.code,until=excluded.until,bearer=NULL,expires=0`,
+           a.sid,randomUUID(),digest(code),until);
+      return {code,until};
+    });
+  }
+  function redeem(data) {
+    return tx(() => {
+      valid(data.op === "pair" && typeof data.code === "string" &&
+        /^[0-9A-F]{16}$/.test(data.code) && Object.keys(data).length === 2);
+      const p = get(`SELECT p.sid, s.expires, d.uid, u.alias
+        FROM alpha_phones p JOIN sessions s ON s.id=p.parent
+        JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid
+        WHERE p.code=? AND p.until>? AND s.expires>? AND d.status='trusted'`,
+        digest(data.code),now(),now());
+      check(p,401,"invalid_code");
+      const token = secret(), expires = Math.min(p.expires,now()+3600000);
+      run("UPDATE alpha_phones SET bearer=?,expires=?,code=NULL,until=0 WHERE sid=?",
+        digest(token),expires,p.sid);
+      return {token,session:p.sid,uid:p.uid,alias:p.alias,expires};
+    });
+  }
+  function linked(token) {
+    const p = get(`SELECT p.sid,d.uid,u.alias FROM alpha_phones p
+      JOIN sessions s ON s.id=p.parent JOIN devices d ON d.id=s.device
+      JOIN users u ON u.id=d.uid WHERE p.bearer=? AND p.expires>?
+      AND s.expires>? AND d.status='trusted'`,digest(token),now(),now());
+    check(p,401,"sign_in");
+    return p;
+  }
+  function control(token,data) {
+    return tx(() => {
+      const p = linked(token);
+      check(data.session === p.sid,409,"session_changed");
+      valid(Object.keys(data).length === 2);
+      if (data.op === "unlink") {
+        run("DELETE FROM alpha_phones WHERE sid=?",p.sid);
+        return {linked:false};
+      }
+      valid(data.op === "profile");
+      return {uid:p.uid,alias:p.alias,friends:all(
+        `SELECT u.id,u.alias FROM users u JOIN friends f
+         ON (u.id=f.a AND f.b=?) OR (u.id=f.b AND f.a=?) ORDER BY u.alias`,p.uid,p.uid)};
+    });
+  }
+  return {manage,redeem,linked,control};
+}

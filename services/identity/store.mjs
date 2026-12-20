@@ -1,3 +1,4 @@
+import { installPhone } from "../alpha/phone.mjs";
 import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
@@ -325,8 +326,17 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       return {};
     });
   }
+  const lab = {};
+  if (alpha1) {
+    const context = { db, get, all, run, check, actor, now, tx };
+    const phone = installPhone({ ...context, digest, secret });
+    lab.phone = phone;
+    lab.deliver = installDelivery({ ...context,
+      actor: (auth) => auth?.phone ? phone.linked(auth.phone) : actor(auth),
+    });
+  }
   return {
-    ...(alpha1 ? { deliver: installDelivery({ db, get, all, run, check, actor, now, tx }) } : {}),
+    ...lab,
     account,
     devices,
     register,

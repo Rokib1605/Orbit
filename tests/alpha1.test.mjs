@@ -368,3 +368,80 @@ test("simultaneous two-sided direct opens and out-of-order read updates converge
   assert.equal(view.rooms[0].seen,5);
   assert.equal(view.rooms[0].unread,0);
 });
+
+test("single-use phone code, rotation, trusted session, expiry and logout", (t) => {
+  const f=setup(t,true);
+  const { a,b,create,advance,enroll }=f;
+  const room=create(b);
+  const manage=(op,user=a) => f.s.phone.manage(user.access,{op,session:user.session});
+  const redeem=(code) => f.s.phone.redeem({op:"pair",code});
+  const list=(p) => f.s.deliver({phone:p.token},{op:"list",session:p.session});
+  assert.throws(()=>manage("issue",enroll(a.id)),/awaiting_approval/);
+  const old=manage("issue");
+  advance(120001);
+  assert.throws(()=>redeem(old.code),/invalid_code/);
+  const fresh=manage("issue");
+  const first=redeem(fresh.code);
+  assert.throws(()=>redeem(fresh.code),/invalid_code/);
+  assert.equal(list(first).rooms[0].room,room);
+  assert.equal(manage("status").linked,true);
+  assert.throws(()=>f.s.state(first.token),/sign_in/);
+  assert.throws(()=>list({...first,session:a.session}),/session_changed/);
+  const again=redeem(manage("issue").code);
+  assert.throws(()=>list(first),/sign_in/);
+  assert.equal(again.session,first.session);
+  f.restart();
+  assert.equal(list(again).rooms.length,1);
+  const other=redeem(manage("issue",b).code);
+  f.s.mutate(a.access,{op:"logout"});
+  assert.throws(()=>list(again),/sign_in/);
+  advance(3600001);
+  assert.throws(()=>list(other),/sign_in/);
+});
+
+test("phone exchanges messages with web, watches honor unlink and never use browser cookies", async (t) => {
+  const {a,b,path,create,call}=setup(t,true);
+  const room=create(b);
+  const {server,origin}=await listenLab({fixture:true,path,alpha1:true,watchTimeout:400},{},{});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const post=async (route,data,headers={})=>{
+    const res=await fetch(origin+"/v1/alpha/"+route,{method:"POST",
+      headers:{origin,"content-type":"application/json",...headers},body:JSON.stringify(data)});
+    assert.equal(res.headers.get("set-cookie"),null);
+    return {status:res.status,body:await res.json()};
+  };
+  const cookie={cookie:"__Host-orbit-alpha1-access="+a.access};
+  const link=async(op)=>post("link",{op,session:a.session},cookie);
+  const {code}=(await link("issue")).body;
+  assert.equal((await post("phone",{op:"pair",code},cookie)).status,403);
+  const tries=await Promise.all([1,2].map(()=>post("phone",{op:"pair",code})));
+  assert.deepEqual(tries.map((r)=>r.status).sort(),[200,401]);
+  const {session,token}=tries.find((r)=>r.status===200).body;
+  const auth={authorization:"Bearer "+token};
+  const phone=(data)=>post("phone",{session,...data},auth);
+  assert.equal((await phone({op:"profile"})).body.uid,a.id);
+  assert.equal((await post("delivery",{op:"list",session},auth)).status,401);
+  assert.equal((await post("phone",{op:"list",session:a.session},cookie)).status,403);
+  const sent=(await phone(send(room,"হ্যালো"))).body.event;
+  assert.equal(call(b,sync(room)).events[0].id,sent.id);
+  call(b,{...send(room),reply:sent.id});
+  assert.equal((await phone(sync(room,1))).body.events[0].reply,sent.id);
+  const stamp=(await phone({op:"list"})).body.stamp;
+  const pending=phone({op:"watch",stamp});
+  await new Promise(resolve=>setTimeout(resolve,30));
+  await link("disconnect");
+  assert.equal((await pending).status,401);
+  assert.equal((await phone(send(room))).status,401);
+  assert.equal((await post("phone",{op:"invite",session},auth)).status,401);
+});
+
+test("revoking the paired credential immediately ends phone access", (t) => {
+  const {s,a,enroll}=setup(t);
+  const extra=enroll(a.id);
+  const id=s.state(a.access).devices.find(d=>!d.current).id;
+  s.mutate(a.access,{op:"approve",id,code:extra.code});
+  const {code}=s.phone.manage(extra.access,{op:"issue",session:extra.session});
+  const p=s.phone.redeem({op:"pair",code});
+  s.mutate(a.access,{op:"revoke",id});
+  assert.throws(()=>s.phone.control(p.token,{op:"profile",session:p.session}),/sign_in/);
+});

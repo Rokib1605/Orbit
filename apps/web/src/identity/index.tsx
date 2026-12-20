@@ -59,7 +59,7 @@ async function request(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  if (res.status === 401 && retry && ["state", "action"].includes(path)) {
+  if (res.status === 401 && retry && ["state", "action", "v1/alpha/link"].includes(path)) {
     const renew = async () => {
       // A different tab may already have renewed the shared HttpOnly cookies.
       try {
@@ -75,6 +75,59 @@ async function request(
   const result = await res.json();
   if (!res.ok) throw new Error(result.code);
   return result;
+}
+function PhoneLink({ session }: { session: string }) {
+  const [code, setCode] = useState("");
+  const [until, setUntil] = useState(0);
+  const [linked, setLinked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const last = useRef(0);
+  async function manage(op: "issue" | "disconnect" | "status") {
+    const index = ++last.current;
+    if (op !== "status") {
+      setBusy(true);
+      setError("");
+      setCode("");
+    }
+    try {
+      const response = await request("v1/alpha/link", { session, op });
+      if (index !== last.current) return;
+      setLinked(Boolean(response.linked));
+      if (op === "issue") {
+        setCode(response.code);
+        setUntil(response.until);
+      } else if (response.linked || op === "disconnect") setCode("");
+    } catch {
+      if (index === last.current && op !== "status")
+        setError("Link unavailable. Check your session and try again.");
+    } finally {
+      if (op !== "status") setBusy(false);
+    }
+  }
+  useEffect(() => { void manage("status"); }, []);
+  useEffect(() => {
+    if (!code || busy) return;
+    const timer = setInterval(() => {
+      if (Date.now() >= until) setCode("");
+      else void manage("status");
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [code, until, busy]);
+  return <details>
+    <summary style={{cursor:"pointer", padding:"14px 0"}}>Android · USB pairing</summary>
+    <p>Fictional data only. Connect with USB forwarding first. Each code replaces this browser’s previous phone link.</p>
+    {linked && <p role="status">Android linked</p>}
+    {code && <>
+      <p>Enter this code on your own phone within two minutes. Keep it private.</p>
+      <output aria-label="Phone pairing code" style={{fontSize:18,letterSpacing:1,overflowWrap:"anywhere"}}>
+        {code.match(/.{4}/g)?.join(" ")}
+      </output>
+    </>}
+    <button className="outline" disabled={busy} onClick={() => manage("issue")}>Generate phone code</button>
+    <button className="quiet" disabled={busy} onClick={() => manage("disconnect")}>Disconnect phone</button>
+    {error && <p role="alert">{error}</p>}
+  </details>;
 }
 function App() {
   const [s, show] = useState<State>({ status: "initial" }),
@@ -375,6 +428,8 @@ function App() {
             </div>
             {tab === 0 ? (
               <>
+                {document.body.dataset.alpha === "1" && s.session &&
+                  <PhoneLink key={s.session} session={s.session} />}
                 <h3>Passkeys · {s.devices?.length}</h3>
                 {s.devices?.map((d) => (
                   <div className={"tile " + d.status} key={d.id}>

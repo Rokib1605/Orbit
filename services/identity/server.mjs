@@ -263,9 +263,33 @@ export async function listenLab(
         set(...sessionCookies(tokens), cookie("flow", "", 0, "Lax"));
         return json({ code });
       }
-      if (alpha1 && route === "/v1/alpha/delivery") {
+      if (alpha1 && route === "/v1/alpha/link") {
+        rate("link:" + req.socket.remoteAddress,60);
+        const result = db.phone.manage(access,data);
+        if (data.op !== "status") live.notify();
+        return json(result);
+      }
+      const mobile = alpha1 && route === "/v1/alpha/phone";
+      if (alpha1 && (mobile || route === "/v1/alpha/delivery")) {
+        let credentials = access;
+        if (mobile) {
+          check(!req.headers.cookie && !url.search);
+          if (data.op === "pair") {
+            rate("pair:" + req.socket.remoteAddress,12);
+            check(!req.headers.authorization);
+            return json(db.phone.redeem(data));
+          }
+          const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || "");
+          check(match,401,"sign_in");
+          credentials = { phone:match[1] };
+          if (data.op === "unlink" || data.op === "profile") {
+            const result = db.phone.control(match[1],data);
+            if (data.op === "unlink") live.notify();
+            return json(result);
+          }
+        }
         rate("delivery:" + req.socket.remoteAddress, 300);
-        const snapshot = () => db.deliver(access, data);
+        const snapshot = () => db.deliver(credentials, data);
         if (data.op === "watch") {
           // Registration and the first check are synchronous.
           const result = await live.wait(data.session, snapshot, res);
