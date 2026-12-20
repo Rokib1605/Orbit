@@ -1,4 +1,5 @@
 // Isolated synthetic credentials go to a local child on stdin only.
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -22,19 +23,38 @@ try {
     db.mutate(p.access,{op:"accept",code:token});
   }
   lab = await listenLab({fixture:true,path,alpha1:true}, {}, {});
-  const codes = people.map(p => db.phone.manage(p.access,{op:"issue",session:p.session}).code);
-  for (const [name,input] of [
-    ["contract",{people,room:randomUUID(),origin:lab.origin}],
-    ["phone_contract",{codes,port:lab.server.address().port}],
-  ]) {
-  const proc = spawn("dart", ["packages/alpha_dart/test/"+name+".dart"], {
-    stdio:["pipe","inherit","inherit"], timeout:60000,
-  });
-  const exit = once(proc,"exit");
-  proc.stdin.end(JSON.stringify(input));
-  const [code] = await exit;
-  if (code !== 0) throw Error("Dart contract check failed");
+  const issue = p => db.phone.manage(p.access,{op:"issue",session:p.session}).code;
+  const port = lab.server.address().port;
+  async function run(name,input) {
+    const proc = spawn("dart", ["packages/alpha_dart/test/"+name+".dart"], {
+      stdio:["pipe","inherit","inherit"], timeout:60000,
+    });
+    const exit = once(proc,"exit");
+    proc.stdin.end(JSON.stringify(input));
+    const [code] = await exit;
+    if (code !== 0) throw Error("Dart contract check failed");
   }
+  await run("contract",{people,room:randomUUID(),origin:lab.origin});
+  await run("phone_contract",{codes:people.map(issue),port});
+
+  // Restart with a fresh link code after a committed send loses its response.
+  // The other queued draft was written before a membership change.
+  const [owner,peer] = people;
+  const act = data=>db.deliver(owner.access,{session:owner.session,...data});
+  const direct = act({op:"create",room:randomUUID(),members:[peer.id]}).room;
+  const group = act({op:"create",room:randomUUID(),members:people.slice(1).map(p=>p.id)}).room;
+  const events = room=>act({op:"sync",room,after:0}).events;
+  assert.equal(events(direct).length,0);
+  const restart = restore=>run("restart_contract",{
+    port,code:issue(owner),path:join(dir,"queue.json"),direct,group,restore,
+  });
+  await restart(false);
+  const [sent] = events(direct);
+  assert.ok(sent);
+  act({op:"remove",room:group,rev:1,member:peer.id});
+  await restart(true);
+  assert.deepEqual(events(direct).map(m=>m.id),[sent.id]);
+  assert.equal(events(group).length,0);
 } finally {
   if (lab) await new Promise((resolve) => lab.server.close(resolve));
   db.close();
