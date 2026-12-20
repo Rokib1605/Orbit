@@ -34,6 +34,25 @@ try {
   browser = await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});
   const a = await enroll("Rokib",1000);
   const b = await enroll("Nila",360);
+  await tap(a,"Devices");
+  await a.locator("summary").filter({hasText:"USB pairing"}).click();
+  await tap(a,"Generate phone code");
+  const code = (await a.getByLabel("Phone pairing code").innerText()).replaceAll(" ","");
+  const phone = (body,bearer) => fetch(origin+"/v1/alpha/phone",{
+    method:"POST",headers:{origin,"content-type":"application/json",
+      ...(bearer ? {authorization:"Bearer "+bearer} : {})},body:JSON.stringify(body)
+  });
+  const link = await phone({op:"pair",code});
+  assert.equal(link.status,200);
+  const account = await link.json();
+  assert.equal(account.alias,"Rokib");
+  await a.getByText("Android linked",{exact:true}).waitFor();
+  assert.equal(await a.getByLabel("Phone pairing code").count(),0);
+  await tap(a,"Disconnect phone");
+  await a.getByText("Android linked",{exact:true}).waitFor({state:"hidden"});
+  assert.equal((await phone({op:"list",session:account.session},account.token)).status,401);
+  console.log("PASS browser code, phone identity and immediate disconnect");
+  await tap(a,"Friends");
   await tap(a,"Create invite");
   const token = await a.getByLabel("Your invite").inputValue();
   await b.getByPlaceholder("Paste invite").fill(token);
