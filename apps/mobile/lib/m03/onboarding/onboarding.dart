@@ -42,6 +42,14 @@ class AppearancePrefs extends ChangeNotifier {
   }
 
   Future<void> _save() async {
+    try {
+      await _saveInner();
+    } catch (_) {
+      // Persistence unavailable (tests/preview): keep in-memory prefs.
+    }
+  }
+
+  Future<void> _saveInner() async {
     final p = SharedPreferencesAsync();
     await p.setString(OrbitPrefs.themeKey, themeMode.name);
     await p.setDouble(OrbitPrefs.textScaleKey, textScale);

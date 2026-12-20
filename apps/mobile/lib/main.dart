@@ -60,6 +60,12 @@ Widget preview(OrbitStore store) => ProviderScope(
   child: const OrbitApp(),
 );
 
+Widget previewWithPrefs(OrbitStore store, AppearancePrefs? prefs) =>
+    ProviderScope(
+      overrides: [storeProvider.overrideWith((_) => store)],
+      child: OrbitApp(prefs: prefs),
+    );
+
 class OrbitApp extends StatefulWidget {
   final AppearancePrefs? prefs;
   final bool showIntro;
@@ -729,7 +735,13 @@ Widget plan(OrbitStore s) {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Chikli Lake', style: bold),
+              const Text(
+                'Chikli Lake',
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
               Text('5 PM  ·  ${s.going.length} going', style: small),
             ],
           ),
