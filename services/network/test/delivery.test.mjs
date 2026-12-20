@@ -301,3 +301,66 @@ test("upgrade an existing session and direct thread from migration 002", async t
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
   assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3]);
 });
+
+test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {
+  const {sessions}=await import("../sessions.mjs");
+  const {rpc}=await import("../rpc.mjs");
+  const h=await harness(t,false),{a,b}=h;
+  const s=sessions({transaction:h.transaction}), dispatch=rpc(s);
+  const issue=async p=>(await s.issue({issuer:"test",subject:p.accountId,deviceId:p.deviceId})).access;
+  const A=await issue(a), B=await issue(b);
+  const req=(op,data={})=>({version:1,op,data});
+  assert.equal((await dispatch(A,{...req("rooms"),version:2})).body.error.code,"unsupported_version");
+  assert.equal((await dispatch(A,req("issue"))).body.error.code,"unsupported_operation");
+  assert.equal((await dispatch(A,req("friends",{uid:b.accountId}))).status,400);
+  assert.equal((await dispatch("invalid",req("rooms"))).status,401);
+  const i=(await dispatch(A,req("invite"))).body.result.code;
+  assert.equal((await dispatch(B,req("accept",{code:i}))).status,200);
+  const room=uuid();
+  assert.equal((await dispatch(A,req("create",{room,members:[b.accountId]}))).status,200);
+  assert.equal((await dispatch(B,req("send",{...packet(room),sender:a.accountId}))).status,400);
+  assert.equal((await dispatch(B,req("send",packet(room)))).body.result.event.sender,b.accountId);
+  await dispatch(B,req("logout"));
+  assert.equal((await dispatch(B,req("sync",{room}))).status,401);
+});
+
+test("two Dart clients exercise versioned network transport over an isolated loopback", {
+  skip: process.env.ORBIT_DART_CONTRACT !== "1",
+}, async t => {
+  const {sessions}=await import("../sessions.mjs");
+  const {rpc}=await import("../rpc.mjs");
+  const {createServer}=await import("node:http");
+  const {spawn}=await import("node:child_process");
+  const {once}=await import("node:events");
+  const {fileURLToPath}=await import("node:url");
+  const h=await harness(t,false),{a,b}=h;
+  const s=sessions({transaction:h.transaction}), dispatch=rpc(s);
+  const issue=async p=>(await s.issue({issuer:"test",subject:p.accountId,deviceId:p.deviceId})).access;
+  const A=await issue(a), B=await issue(b);
+  const server=createServer(async(req,res)=>{
+    // No enrolment, only synthetic tokens on a temporary local server.
+    try {
+      if(req.url!=="/test-only" || req.method!=="POST" ||
+        req.headers.host!=="127.0.0.1:"+server.address().port) {
+        res.writeHead(404).end();return;
+      }
+      let raw="";
+      req.setEncoding("utf8");
+      for await(const chunk of req) {raw+=chunk;if(raw.length>24000){res.writeHead(413).end();return;}}
+      const access=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization||"")?.[1];
+      const result=await dispatch(access,JSON.parse(raw));
+      res.writeHead(result.status,{"content-type":"application/json","cache-control":"no-store"});
+      res.end(JSON.stringify(result.body));
+    } catch {res.writeHead(400).end();}
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  try {
+    const script=fileURLToPath(new URL("../../../packages/network_dart/test/contract.dart",import.meta.url));
+    const child=spawn("dart",[script],{stdio:["pipe","inherit","inherit"],timeout:45000});
+    const exit=once(child,"exit");
+    child.stdin.end(JSON.stringify({port:server.address().port,a:A,b:B,aid:a.accountId,bid:b.accountId,
+      room:uuid(),otherRoom:uuid(),clientId:uuid(),replyId:uuid()}));
+    const [code]=await exit;
+    assert.equal(code,0);
+  } finally {await new Promise(resolve=>server.close(resolve));}
+});

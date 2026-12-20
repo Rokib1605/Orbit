@@ -1,0 +1,6 @@
+name: orbit_network_contract
+description: Isolated ORBIT network v1 contract client for tests
+publish_to: none
+version: 0.1.0
+environment:
+  sdk: '>=3.10.0 <4.0.0'

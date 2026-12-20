@@ -42,6 +42,19 @@ Migration 003 adds single-use hashed invitations, friendship pairs, directional 
 
 A direct chat opens under a unique sorted friendship pair. Concurrent requests from either side converge on one room. Group creation needs an existing friendship with each invitee, and no blocked pair in the selected membership. This stage has no group-add or owner-transfer flow. All methods are internal until the verified provider and device boundary is available.
 
+## Dart / service v1 contract
+
+The transport-independent dispatcher in `rpc.mjs` accepts exactly `{version, op, data}` and an opaque access token from the future transport. It returns a status and a versioned result or stable error. Unknown operations and versions are rejected. Internal SQL errors are replaced with a generic error. Token issuance is absent from the dispatcher.
+
+`packages/network_dart/lib/client.dart` is a separate transport-neutral Dart adapter. It validates version, session continuity, sync cursor and contiguous room events. It is not mounted into either Android build. The integration test binds a disposable HTTP listener to loopback, issues two synthetic sessions internally and runs two Dart clients through actual session and PostgreSQL operations. No public server or real content is included. With Dart 3.10.7 on PATH:
+
+```sh
+ORBIT_DART_CONTRACT=1 npm test --prefix services/network
+dart analyze packages/network_dart
+```
+
+Without the environment flag the Dart scenario is explicitly skipped. Both network CI jobs enable it.
+
 ## Remaining network work
 
 - NestJS transport, managed provider and device verification, refresh and logout endpoints, expiry pruning, expose the internal friend and room operations through the authenticated transport, add group members and transfer ownership.
