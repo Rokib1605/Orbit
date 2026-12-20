@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# GitHub-hosted Linux runner only. Use a fresh disposable virtual phone.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" = true && "${RUNNER_OS:-}" = Linux ]]
+export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+image="system-images;android-34;google_apis;x86_64"
+sudo chown "$(id -un)" /dev/kvm
+sdkmanager --install "$image" >/dev/null
+echo no | avdmanager create avd --force --name orbit --package "$image" --device pixel_6
+adb start-server
+emulator -avd orbit -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for i in {1..120}; do
+  if ! kill -0 "$pid" 2>/dev/null; then tail -30 "$RUNNER_TEMP/avd.log"; exit 1; fi
+  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+    adb shell input keyevent 82
+    adb shell settings put global window_animation_scale 0
+    adb shell settings put global transition_animation_scale 0
+    adb shell settings put global animator_duration_scale 0
+    node tests/alpha-emulator.mjs
+    exit 0
+  fi
+  sleep 2
+done
+echo "Timed out waiting for virtual phone"
+exit 1

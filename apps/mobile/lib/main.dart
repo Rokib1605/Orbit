@@ -8,8 +8,14 @@ import 'store.dart';
 
 part 'thread.dart';
 
+const usbLab = bool.fromEnvironment('ORBIT_USB');
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (usbLab) {
+    runApp(const OrbitApp());
+    return;
+  }
   final seed = await rootBundle.loadString('assets/pilot.json');
   const key = 'orbit.local.v1';
   final prefs = SharedPreferencesAsync();
@@ -33,7 +39,7 @@ class OrbitApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
-    title: 'ORBIT Preview',
+    title: usbLab ? 'ORBIT Alpha' : 'ORBIT Preview',
     theme: ThemeData(
       fontFamilyFallback: const ['Noto Sans Bengali', 'Noto Color Emoji'],
       useMaterial3: true,
@@ -70,9 +76,7 @@ class OrbitApp extends StatelessWidget {
         showDragHandle: true,
       ),
     ),
-    home: const bool.fromEnvironment('ORBIT_USB')
-        ? const PhoneScreen()
-        : const Home(),
+    home: usbLab ? const PhoneScreen() : const Home(),
   );
 }
 
