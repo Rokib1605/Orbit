@@ -9,7 +9,7 @@ String newRoomId() {
   chars[12] = '4';
   chars[16] = '89ab'[Random.secure().nextInt(4)];
   final s = chars.join();
-  return '${s.substring(0,8)}-${s.substring(8,12)}-${s.substring(12,16)}-${s.substring(16,20)}-${s.substring(20)}';
+  return '${s.substring(0, 8)}-${s.substring(8, 12)}-${s.substring(12, 16)}-${s.substring(16, 20)}-${s.substring(20)}';
 }
 
 /// Only the fixture port is configurable for ephemeral test servers. Android
@@ -17,8 +17,8 @@ String newRoomId() {
 final class PhoneConnection {
   final int port;
   final HttpClient _http = HttpClient()
-    ..findProxy = (_) => 'DIRECT'
-    ..connectionTimeout = const Duration(seconds:5);
+    ..connectionTimeout = const Duration(seconds: 5)
+    ..findProxy = (_) => 'DIRECT';
   String? _token;
   PhoneConnection({this.port = 4184});
 
@@ -26,34 +26,35 @@ final class PhoneConnection {
     final origin = 'http://localhost:$port';
     final request = await _http.postUrl(Uri.parse('$origin/v1/alpha/phone'));
     request.followRedirects = false;
-    request.headers.set('origin',origin);
-    request.headers.set('content-type','application/json');
-    if (_token != null) request.headers.set('authorization','Bearer $_token');
+    request.headers.set('origin', origin);
+    request.headers.set('content-type', 'application/json');
+    if (_token != null) request.headers.set('authorization', 'Bearer $_token');
     request.add(utf8.encode(jsonEncode(body)));
     final response = await request.close();
-    final data = jsonDecode(await response.transform(utf8.decoder).join()) as Json;
+    final data =
+        jsonDecode(await response.transform(utf8.decoder).join()) as Json;
     if (response.statusCode != 200) {
       throw DeliveryFailure(data['code'] ?? 'request_failed');
     }
     return data;
   }
 
-  Future<Json> call(Json body) => _post(body).timeout(
-      Duration(seconds:body['op'] == 'watch' ? 32 : 12));
+  Future<Json> call(Json body) =>
+      _post(body).timeout(Duration(seconds: body['op'] == 'watch' ? 32 : 12));
 
   Future<Json> pair(String input) async {
     final code = input.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
     if (_token != null || !RegExp(r'^[0-9A-F]{16}$').hasMatch(code)) {
       throw const DeliveryFailure('invalid_code');
     }
-    final data = await call({'op':'pair','code':code});
+    final data = await call({'op': 'pair', 'code': code});
     _token = data.remove('token') as String;
     return data;
   }
 
   void close() {
     _token = null;
-    _http.close(force:true);
+    _http.close(force: true);
   }
 }
 
@@ -64,8 +65,8 @@ final class PhoneInbox {
   final Rpc rpc;
   final DeliveryClient client;
   final void Function() changed;
-  final Map<String,List<Json>> _logs = {};
-  final Map<String,String> issues = {};
+  final Map<String, List<Json>> _logs = {};
+  final Map<String, String> issues = {};
   List<Json> rooms = [];
   String? active;
   bool closed = false;
@@ -76,16 +77,28 @@ final class PhoneInbox {
   bool _again = false, _watching = false, _paused = false;
   int _delay = 1;
 
-  PhoneInbox(this.identity,this.rpc,Save save,this.changed,{String? snapshot})
-      : client = DeliveryClient(identity['session'],rpc,save,snapshot:snapshot);
+  PhoneInbox(
+    this.identity,
+    this.rpc,
+    Save save,
+    this.changed, {
+    String? snapshot,
+  }) : client = DeliveryClient(
+         identity['session'],
+         rpc,
+         save,
+         snapshot: snapshot,
+       );
 
   String get uid => identity['uid'];
-  Json? get current => rooms.where((r) => r['room']==active).firstOrNull;
+  Json? get current => rooms.where((r) => r['room'] == active).firstOrNull;
   List<Json> get events => List.unmodifiable(_logs[active] ?? const <Json>[]);
   String title(Json room) => (room['people'] as List)
-      .where((p) => p['uid'] != uid).map((p) => p['alias']).join(', ');
+      .where((p) => p['uid'] != uid)
+      .map((p) => p['alias'])
+      .join(', ');
 
-  Future<Json> control(String op) => rpc({'op':op,'session':client.session});
+  Future<Json> control(String op) => rpc({'op': op, 'session': client.session});
   Future<void> select(String? id) {
     active = id;
     changed();
@@ -120,8 +133,8 @@ final class PhoneInbox {
         rooms = (snapshot['rooms'] as List).cast<Json>();
         _stamp = snapshot['stamp'];
         final ids = rooms.map((r) => r['room'] as String).toSet();
-        _logs.removeWhere((k,_) => !ids.contains(k));
-        issues.removeWhere((k,_) => !ids.contains(k));
+        _logs.removeWhere((k, _) => !ids.contains(k));
+        issues.removeWhere((k, _) => !ids.contains(k));
         if (!ids.contains(active)) active = null;
         changed();
         for (final room in batch.map((m) => m.room).toSet()) {
@@ -129,13 +142,20 @@ final class PhoneInbox {
             await client.forgetRoom(room);
             continue;
           }
-          final rev = rooms.firstWhere((r) => r['room']==room)['rev'];
+          final rev = rooms.firstWhere((r) => r['room'] == room)['rev'];
           try {
-            await client.flush(room,rev);
+            await client.flush(room, rev);
             issues.remove(room);
             _again = true;
           } on DeliveryFailure catch (e) {
-            if (!const {'roster_changed','id_conflict','bad_reply','bad_ack','invalid_request'}.contains(e.code)) rethrow;
+            if (!const {
+              'roster_changed',
+              'id_conflict',
+              'bad_reply',
+              'bad_ack',
+              'invalid_request',
+            }.contains(e.code))
+              rethrow;
             issues[room] = e.code;
           }
         }
@@ -144,7 +164,7 @@ final class PhoneInbox {
         final key = r['room'] as String;
         final log = _logs.putIfAbsent(key, () => <Json>[]);
         if (log.length < r['seq']) {
-          await client.catchUp(key,r['rev'],log.length,(page,next) async {
+          await client.catchUp(key, r['rev'], log.length, (page, next) async {
             if (!closed) log.addAll(page);
           });
         }
@@ -192,16 +212,19 @@ final class PhoneInbox {
     changed();
     _retry?.cancel();
     if (!_paused) {
-      _retry = Timer(Duration(seconds:code == 'slow_down' ? 60 : _delay),refresh);
-      _delay = min(_delay*2,30);
+      _retry = Timer(
+        Duration(seconds: code == 'slow_down' ? 60 : _delay),
+        refresh,
+      );
+      _delay = min(_delay * 2, 30);
     }
   }
 
-  Future<void> send(String room,int rev,String text,{String? reply}) async {
+  Future<void> send(String room, int rev, String text, {String? reply}) async {
     if (current?['room'] != room || current?['rev'] != rev) {
       throw const DeliveryFailure('roster_changed');
     }
-    await client.enqueue(room,rev,text,reply:reply);
+    await client.enqueue(room, rev, text, reply: reply);
     if (closed) return;
     changed();
     unawaited(refresh());
@@ -211,7 +234,7 @@ final class PhoneInbox {
     final r = current;
     final log = _logs[active];
     if (r == null || log == null || log.isEmpty) return;
-    await client.read(r['room'],r['rev'],log.last['seq']);
+    await client.read(r['room'], r['rev'], log.last['seq']);
     await refresh();
   }
 
@@ -222,7 +245,11 @@ final class PhoneInbox {
     _logs.clear();
     rooms = [];
     active = null;
-    try { await client.close(); } finally { changed(); }
+    try {
+      await client.close();
+    } finally {
+      changed();
+    }
   }
 
   void suspend() {

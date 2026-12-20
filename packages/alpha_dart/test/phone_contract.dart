@@ -7,13 +7,15 @@ import '../lib/phone.dart';
 void check(bool ok) {
   if (!ok) throw StateError('Unexpected phone state');
 }
+
 Future<void> until(bool Function() ready) async {
-  for (var i=0;i<180;i++) {
+  for (var i = 0; i < 180; i++) {
     if (ready()) return;
-    await Future<void>.delayed(const Duration(milliseconds:50));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
   }
   throw StateError('Phone event failed to arrive');
 }
+
 Future<void> main() async {
   final data = jsonDecode(await stdin.transform(utf8.decoder).join()) as Json;
   final phones = <PhoneConnection>[];
@@ -22,46 +24,77 @@ Future<void> main() async {
   var online = true;
   try {
     for (final code in data['codes']) {
-      final phone = PhoneConnection(port:data['port']);
+      final phone = PhoneConnection(port: data['port']);
       phones.add(phone);
       final identity = await phone.pair(code);
       check(!identity.containsKey('token'));
       final owner = inboxes.isEmpty;
-      final inbox = PhoneInbox(identity,(req) async {
-        if (owner && !online) throw const SocketException('disconnected');
-        return phone.call(req);
-      },(value) async {if(owner) disk=value;},(){});
+      final inbox = PhoneInbox(
+        identity,
+        (req) async {
+          if (owner && !online) throw const SocketException('disconnected');
+          return phone.call(req);
+        },
+        (value) async {
+          if (owner) disk = value;
+        },
+        () {},
+      );
       inboxes.add(inbox);
       await inbox.refresh();
     }
     final a = inboxes.first, b = inboxes[1];
     final friends = (await a.control('profile'))['friends'] as List;
-    check(friends.length==4);
+    check(friends.length == 4);
     final room = newRoomId();
-    await a.client.create(room,friends.map((f)=>f['id'] as String).toList());
-    await until(()=>inboxes.every((p)=>p.rooms.any((r)=>r["room"]==room)));
-    for (final p in inboxes) { await p.select(room); }
+    await a.client.create(room, friends.map((f) => f['id'] as String).toList());
+    await until(
+      () => inboxes.every((p) => p.rooms.any((r) => r["room"] == room)),
+    );
+    for (final p in inboxes) {
+      await p.select(room);
+    }
     online = false;
-    await a.send(room,1,'বাংলা 🌙');
-    await until(()=>a.status=='Reconnecting');
-    check((jsonDecode(disk!)['queue'] as List).length==1);
+    await a.send(room, 1, 'বাংলা 🌙');
+    await until(() => a.status == 'Reconnecting');
+    check((jsonDecode(disk!)['queue'] as List).length == 1);
     online = true;
     await a.refresh();
-    await until(()=>inboxes.every((p)=>p.events.length==1));
-    check(a.client.pending.isEmpty && decodeMessage(b.events.first['payload'])=='বাংলা 🌙');
-    await b.send(room,1,'Reply',reply:b.events.first['id']);
-    await until(()=>a.events.length==2);
-    check(a.events.last['reply']==a.events.first['id']);
+    await until(() => inboxes.every((p) => p.events.length == 1));
+    check(
+      a.client.pending.isEmpty &&
+          decodeMessage(b.events.first['payload']) == 'বাংলা 🌙',
+    );
+    await b.send(room, 1, 'Reply', reply: b.events.first['id']);
+    await until(() => a.events.length == 2);
+    check(a.events.last['reply'] == a.events.first['id']);
     await a.markRead();
-    await until(()=>b.current!['people'].any((p)=>p['uid']==a.uid && p['through']==2));
-    await phones.first.call({'op':'remove','member':b.uid,'rev':1,'room':room,
-      'session':a.client.session});
-    await until(()=>!b.rooms.any((r)=>r["room"]==room) && b.events.isEmpty);
+    await until(
+      () => b.current!['people'].any(
+        (p) => p['uid'] == a.uid && p['through'] == 2,
+      ),
+    );
+    await phones.first.call({
+      'op': 'remove',
+      'member': b.uid,
+      'rev': 1,
+      'room': room,
+      'session': a.client.session,
+    });
+    await until(
+      () => !b.rooms.any((r) => r["room"] == room) && b.events.isEmpty,
+    );
     await a.control('unlink');
-    await until(()=>a.closed);
-    stdout.writeln('PASS Android transport: five linked clients, offline queue, live sync, reply, read, remove and unlink');
+    await until(() => a.closed);
+    stdout.writeln(
+      'PASS Android transport: five linked clients, offline queue, live sync, reply, read, remove and unlink',
+    );
   } finally {
-    for (final p in inboxes) {p.suspend();}
-    for (final p in phones) {p.close();}
+    for (final p in inboxes) {
+      p.suspend();
+    }
+    for (final p in phones) {
+      p.close();
+    }
   }
 }

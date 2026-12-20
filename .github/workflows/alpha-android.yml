@@ -1,0 +1,49 @@
+name: Android Alpha USB
+on:
+  push:
+    branches: [codex/alpha1-android-integration]
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/**', '.github/workflows/alpha-android.yml']
+permissions:
+  contents: read
+concurrency:
+  group: android-usb-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - run: bash tool/prepare_alpha.sh
+      - run: |
+          dart format lib test
+          git diff -- lib test
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build apk --debug --dart-define=ORBIT_USB=true
+      - name: Check APK and record digest
+        run: |
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Alpha-USB.apk
+          unzip -tq ORBIT-Alpha-USB.apk
+          sha256sum ORBIT-Alpha-USB.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-Alpha-USB
+          path: |
+            apps/mobile/ORBIT-Alpha-USB.apk
+            apps/mobile/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

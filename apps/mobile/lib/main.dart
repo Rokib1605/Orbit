@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'art.dart';
+import 'alpha/phone_screen.dart';
 import 'store.dart';
 
 part 'thread.dart';
@@ -69,7 +70,9 @@ class OrbitApp extends StatelessWidget {
         showDragHandle: true,
       ),
     ),
-    home: const Home(),
+    home: const bool.fromEnvironment('ORBIT_USB')
+        ? const PhoneScreen()
+        : const Home(),
   );
 }
 
