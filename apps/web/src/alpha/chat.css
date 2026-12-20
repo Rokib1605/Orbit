@@ -69,3 +69,16 @@ dialog p{margin:12px 0}
 #choices>button[aria-pressed=true]{background:#a1f7d2;color:#082d23}
 #choices>p{color:var(--ink);white-space:pre-wrap}
 article button[aria-pressed=true]{color:#ffa6aa}
+.filters{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:12px}
+.filters button,#lookup button{padding:6px 10px;font-size:14px}
+.filters button[aria-pressed=true],#saved[aria-pressed=true]{background:var(--mint);color:#082e26}
+#lookup{padding:6px 10px;background:#15212c;border-bottom:1px solid var(--line)}
+#lookup input,#matches{flex:1}
+#lookup .line+.line{margin-top:4px}
+#lookup button{min-width:48px}
+#timeline article.found{outline:2px solid #f9da82;outline-offset:2px}
+#timeline .bookmark[aria-pressed=true]{color:#f9da82}
+@media(max-height:540px){
+  body:has(#lookup:not([hidden])) header,body:has(#lookup:not([hidden])) #plan{display:none}
+  #thread:has(#lookup:not([hidden])) form,#thread:has(#lookup:not([hidden])) #read{display:none}
+}

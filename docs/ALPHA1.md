@@ -38,6 +38,12 @@ CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke
 
 The browser check uses five isolated contexts, virtual passkeys, friend invitations, direct and group conversations, a 360px viewport, offline replay, RSVP changes, cancellation, member removal and blocking. The test server has its own temporary store. The normal device lab and external provider mode do not expose the chat UI or delivery endpoint.
 
+## Finding a message in the browser
+
+Use All, Groups, Direct or Unread to narrow the inbox. Choose **Find** in an open chat and enter a word in Bangla or English. The most recent match is highlighted in context. The arrows move between results. Enter moves to the previous result and Shift+Enter to the next. Escape closes search.
+
+Choose **Save** on a delivered message and open **Find → Saved** to revisit it. You can search within those results. Only event IDs are kept in the tab’s memory. Reloading clears bookmarks. They do not transfer between tabs, people or the Android app. Removing access clears that chat’s search, bookmarks and history on sync.
+
 ## Contract for the next adapter
 
 POST /v1/alpha/delivery with application/json, the same origin, and the HttpOnly access cookie. Include the session field returned by /state with every request. Stale tabs and pending devices cannot read or send. Identity comes from the trusted session. Never send a caller-selected sender ID. Use lowercase UUID v4 room IDs generated once per creation attempt.

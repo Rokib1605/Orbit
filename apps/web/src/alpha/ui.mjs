@@ -83,7 +83,80 @@ function wake() {
   watch?.abort();
   resume?.();
 }
+// Keep saved IDs in this tab only. Never store or index message copies on disk.
+const bookmarks = new Map();
+let kind = "all", selected = null, hits = [];
+const fold = s => s.normalize("NFC").toLowerCase();
+for (const chip of document.querySelectorAll(".filters button")) {
+  chip.onclick = () => {
+    kind = chip.dataset.kind;
+    for (const other of chip.parentNode.children)
+      other.setAttribute("aria-pressed",String(other === chip));
+    showList();
+  };
+}
+function closeSearch() {
+  $("lookup").hidden = true;
+  $("query").value = "";
+  $("saved").setAttribute("aria-pressed","false");
+  $("find").setAttribute("aria-expanded","false");
+  $("matches").textContent = "";
+  $("timeline").querySelector(".found")?.classList.remove("found");
+  selected = null;
+  hits = [];
+}
+function locate(reset=false,delta=0) {
+  if ($("lookup").hidden) return;
+  const needle = fold($("query").value.trim());
+  const saved = $("saved").getAttribute("aria-pressed") === "true";
+  const nodes = $("timeline").querySelectorAll("article[data-id]");
+  hits = [];
+  for (const node of nodes) {
+    node.classList.remove("found");
+    if (!needle && !saved) continue;
+    if (saved && !bookmarks.get(active)?.has(node.dataset.id)) continue;
+    if (fold(node.querySelector("p").textContent).includes(needle)) hits.push(node);
+  }
+  let i = reset ? -1 : hits.findIndex(node => node.dataset.id === selected);
+  if (i < 0) i = hits.length-1;
+  if (hits.length) i = (i+delta+hits.length)%hits.length;
+  const target = hits[i];
+  const moved = selected !== target?.dataset.id;
+  selected = target?.dataset.id;
+  $("matches").textContent = target ? (i+1)+" of "+hits.length :
+    needle ? "No matches" : saved ? "No saved messages" : "Type to search";
+  $("earlier").disabled = $("later").disabled = hits.length < 2;
+  if (target) {
+    target.classList.add("found");
+    if (moved || reset || delta) target.scrollIntoView({block:"center",inline:"nearest"});
+  }
+}
+$("find").onclick = () => {
+  if (!$("lookup").hidden) return closeSearch();
+  $("lookup").hidden = false;
+  $("find").setAttribute("aria-expanded","true");
+  $("query").focus();
+  locate(true);
+};
+$("closeFind").onclick = () => { closeSearch(); $("find").focus(); };
+$("lookup").onkeydown = e => {
+  if (e.isComposing) return;
+  if (e.key === "Escape") { e.preventDefault(); $("closeFind").click(); }
+  if (e.key === "Enter" && e.target === $("query")) locate(false,e.shiftKey ? 1 : -1);
+};
+$("query").oninput = () => locate(true);
+$("earlier").onclick = () => locate(false,-1);
+$("later").onclick = () => locate(false,1);
+$("saved").onclick = () => {
+  $("saved").setAttribute("aria-pressed",String($("saved").getAttribute("aria-pressed") !== "true"));
+  locate(true);
+};
 function choose(room) {
+  closeSearch();
+  $("timeline").replaceChildren();
+  $("reply").replaceChildren();
+  $("name").textContent = "";
+  $("subtitle").textContent = "";
   active = room;
   activity = null;
   if (!room) planStrip();
@@ -98,8 +171,10 @@ function choose(room) {
 function showList() {
   const nav = $("rooms");
   nav.replaceChildren();
-  const filter = $("filter").value.trim().toLowerCase();
-  for (const r of rooms.filter((r) => title(r).toLowerCase().includes(filter))) {
+  const filter = fold($("filter").value.trim());
+  for (const r of rooms) {
+    if (!fold(title(r)).includes(filter)) continue;
+    if (kind === "unread" ? !r.unread : kind !== "all" && kind !== r.kind) continue;
     const item = button("",() => choose(r.room));
     item.setAttribute("aria-current",String(active === r.room));
     item.append(el("b",title(r)));
@@ -108,7 +183,7 @@ function showList() {
       " · " + r.seq + (r.seq === 1 ? " message" : " messages")));
     nav.append(item);
   }
-  if (!nav.childNodes.length) nav.append(el("p",filter ? "No matching chats" : "No chats yet"));
+  if (!nav.childNodes.length) nav.append(el("p",filter || kind !== "all" ? "No matching chats" : "No chats yet"));
 }
 function showReply() {
   const row = $("reply"), target = replies.get(active);
@@ -140,6 +215,7 @@ function render(scroll = false) {
   for (const m of messages) {
     const own = mine(m.sender);
     const entry = el("article","",own ? "mine" : "");
+    entry.dataset.id = m.id;
     entry.append(el("b",own ? "You" : names.get(m.sender) || "Former member"));
     const parent = byId.get(m.reply);
     if (parent) entry.append(el("blockquote",summarize(parent.payload).slice(0,120)));
@@ -159,7 +235,23 @@ function render(scroll = false) {
     });
     heart.setAttribute("aria-pressed",String(pressed));
     heart.setAttribute("aria-label",(pressed ? "Remove heart" : "Heart") + (voters ? ", "+voters.size : ""));
-    entry.append(heart);
+    const save = button("",() => {
+      if (r.room !== active) return;
+      const ids = bookmarks.get(active) || new Set();
+      if (ids.has(m.id)) ids.delete(m.id); else ids.add(m.id);
+      bookmarks.set(active,ids);
+      updateSave();
+      locate();
+    });
+    function updateSave() {
+      const saved = !!bookmarks.get(r.room)?.has(m.id);
+      save.textContent = saved ? "Unsave" : "Save";
+      save.setAttribute("aria-pressed",String(saved));
+    }
+    save.className = "bookmark";
+    save.title = "Only in this tab until reload";
+    updateSave();
+    entry.append(heart,save);
     content.append(entry);
   }
   for (const m of pending) {
@@ -172,15 +264,16 @@ function render(scroll = false) {
   }
   if (!content.childNodes.length) content.append(el("small",r.seq ? "Catching up…" : "Say hello · কেমন আছো?"));
   list.replaceChildren(content);
-  list.scrollTop = scroll || nearEnd ? list.scrollHeight : before;
+  list.scrollTop = scroll || (nearEnd && !selected) ? list.scrollHeight : before;
+  locate();
   $("read").hidden = !(r.unread && last() > r.seen);
   showReply();
 }
 function accept(snapshot) {
   rooms = snapshot.rooms;
-  for (const old of new Set([...history.keys(),...drafts.keys(),...replies.keys(),active])) {
+  for (const old of new Set([...bookmarks.keys(),...history.keys(),...drafts.keys(),...replies.keys(),active])) {
     if (!rooms.some((r) => r.room === old)) {
-      history.delete(old); drafts.delete(old); replies.delete(old); draftsRevision.delete(old);
+      bookmarks.delete(old); history.delete(old); drafts.delete(old); replies.delete(old); draftsRevision.delete(old);
     }
   }
   if (active && !current()) {
@@ -245,6 +338,10 @@ async function loop() {
       if (version !== revision || error.name === "AbortError") continue;
       if (error.message === "unavailable") {
         if (active) {
+          bookmarks.delete(active);
+          drafts.delete(active); draftsRevision.delete(active); replies.delete(active);
+          $("picker").close();
+          $("choices").replaceChildren();
           history.delete(active);
           $("timeline").replaceChildren();
           choose(undefined);

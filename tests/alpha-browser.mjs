@@ -106,6 +106,31 @@ try {
     await visible(page,"ফোন থেকে উত্তর");
     assert.equal(await page.locator("article p").filter({hasText:"ফোন থেকে উত্তর"}).count(),1);
   }
+  // Find both Bangla messages, keep just the inbound reply and jump back to it.
+  await tap(a,"Find messages");
+  await a.getByLabel("Search this chat").fill("থেকে");
+  await a.locator("article.found p").filter({hasText:"ফোন থেকে উত্তর"}).waitFor();
+  await a.locator("article.found").getByRole("button",{name:"Save",exact:true}).click();
+  await a.getByLabel("Search this chat").fill("e");
+  await a.getByText("2 of 2",{exact:true}).waitFor();
+  await tap(a,"Earlier match");
+  await a.locator("article.found p").filter({hasText:"Yes, Friday!"}).waitFor();
+  await tap(a,"Later match");
+  await a.locator("article.found p").filter({hasText:"Queued on the phone"}).waitFor();
+  await a.getByLabel("Search this chat").fill("");
+  await tap(a,"Saved");
+  await a.locator("article.found p").filter({hasText:"ফোন থেকে উত্তর"}).waitFor();
+  await tap(a,"Close search");
+  await tap(b,"Find messages");
+  await tap(b,"Saved");
+  await b.getByText("No saved messages",{exact:true}).waitFor();
+  await tap(b,"Close search");
+  await tap(a,"Groups");
+  await a.getByText("No matching chats",{exact:true}).waitFor();
+  await tap(a,"Direct");
+  await a.locator("nav button").filter({hasText:"Nila"}).waitFor();
+  await tap(a,"All");
+  console.log("PASS find, navigate, filter and keep personal bookmarks per tab");
   console.log("PASS phone history and a retried Bangla reply in both browsers");
   let previousToken = token;
   const peers = [b];
@@ -161,10 +186,15 @@ try {
   a.once("dialog",(d) => d.accept());
   await tap(a,"Cancel plan");
   await Promise.all(peers.map((p) => wait(p,"+ Plan a meetup")));
+  await tap(b,"Find messages");
+  await b.getByLabel("Search this chat").fill("আড্ডা");
   await tap(a,"People");
   a.once("dialog",(d) => d.accept());
   await a.locator(".contact").filter({hasText:"Nila"}).getByRole("button",{name:"Remove"}).click();
   await b.getByText("This conversation is no longer available.").waitFor();
+  assert.equal(await b.locator("#query").inputValue(),"");
+  assert.equal(await b.locator("#lookup").isVisible(),false);
+  assert.equal(await b.locator("#timeline article").count(),0);
   await b.locator("nav button").filter({hasText:"Direct"}).click();
   await visible(b,"Yes, Friday!");
   console.log("PASS five accounts, Dhaka plan, RSVP, confirm, mute, cancel and removal");

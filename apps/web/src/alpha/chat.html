@@ -18,6 +18,12 @@
     <aside>
       <div class="line"><h1>Chats</h1><button id="new" class="accent" disabled>+ New chat</button></div>
       <input type="search" id="filter" aria-label="Search chats" placeholder="Find a conversation">
+      <div class="filters" role="group" aria-label="Chat filters">
+        <button data-kind="all" aria-pressed="true">All</button>
+        <button data-kind="group" aria-pressed="false">Groups</button>
+        <button data-kind="direct" aria-pressed="false">Direct</button>
+        <button data-kind="unread" aria-pressed="false">Unread</button>
+      </div>
       <nav aria-label="Conversations" id="rooms"></nav>
       <a href="/">Manage friends and devices ↗</a>
     </aside>
@@ -28,7 +34,20 @@
         <div class="line">
           <button id="back" aria-label="Back to chats">←</button>
           <div class="grow"><h2 id="name"></h2><small id="subtitle"></small></div>
+          <button id="find" aria-label="Find messages" aria-expanded="false" aria-controls="lookup">Find</button>
           <button id="members">People</button>
+        </div>
+        <div id="lookup" hidden>
+          <div class="line">
+            <input id="query" type="search" aria-label="Search this chat" placeholder="Search this chat" autocomplete="off">
+            <button id="saved" aria-pressed="false">Saved</button>
+          </div>
+          <div class="line">
+            <small id="matches" role="status"></small>
+            <button id="earlier" aria-label="Earlier match">↑</button>
+            <button id="later" aria-label="Later match">↓</button>
+            <button id="closeFind" aria-label="Close search">Done</button>
+          </div>
         </div>
         <button hidden id="plan"></button>
         <div id="timeline" role="log" aria-live="polite" aria-label="Messages"></div>
