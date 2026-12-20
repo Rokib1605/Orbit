@@ -1,6 +1,6 @@
 # Alpha 1 network delivery foundation
 
-This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It has no HTTP server, authentication provider or network Android client. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
+This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It has no HTTP server, authentication provider or network Android client. Internal access and refresh sessions are implemented. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
 
 ## Run tests
 
@@ -28,11 +28,19 @@ Rooms serialize mutations on a row lock. The event and cursor update commit toge
 
 The envelope is bounded, opaque base64url. No cryptographic authenticity or confidentiality follows from this representation. Tests use synthetic packets. The schema has a device-revocation field and membership revision, but neither models physical-device proof, a complete trust service or committed MLS group epochs. Do not enable real chat using this core until a reviewed MLS design binds the sender, room and revision to authenticated packets, gates sends during rekey, and verifies recovery.
 
+## Session boundary
+
+Migration 002 adds hashed access and refresh tokens. An internal provider adapter may issue a session only after verification of issuer, subject and physical device. The module looks up the registered device under that account. It does not perform provider verification or device proof itself.
+
+The authenticated delivery entry resolves the opaque access token inside the same transaction as room authorization. Access is valid for ten minutes at most. Refresh rotates both tokens within an absolute 24-hour family lifetime. Reused refresh tokens terminate the family, and revoked devices fail both access and rotation. Logout terminates the family. Tokens are generated on the server and stored as hashes. API rate limits, expiry pruning, managed identity and the secure client storage policy remain to be built.
+
+The direct `delivery(database)` entry is an internal storage interface for testing and must never be routed directly from an HTTP request. Use the session-bound entry only after completing the provider and device proof gates.
+
 ## Remaining network work
 
-- NestJS transport, verified account sessions, durable refresh and revocation, friend invitations, block enforcement, room creation and adding members.
+- NestJS transport, managed provider and device verification, refresh and logout endpoints, expiry pruning, friend invitations, block enforcement, room creation and adding members.
 - Real device registration, encrypted stores and interoperable MLS with independently reviewed libraries. Membership changes must retire the correct encryption keys before further sends.
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
 - Edit/delete, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migration 001 is additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 and 002 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.

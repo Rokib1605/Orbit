@@ -169,3 +169,53 @@ test("send and member removal serialize without delivering a later event to a re
   assert.equal(page.next,after.event.seq);
   assert.equal(page.events.at(-1).rev,2);
 });
+
+test("session-bound delivery, token rotation, reuse detection and device revocation", async t => {
+  const {sessions}=await import("../sessions.mjs");
+  const h=await harness(t),{a,b,group}=h;
+  let now=Date.now();
+  const clock=()=>now;
+  // Test fixture stands in for a verified external identity and device proof.
+  const verify=p=>({issuer:"test",subject:p.accountId,deviceId:p.deviceId});
+  let s=sessions({transaction:h.transaction},clock);
+  const first=await s.issue(verify(a)), second=await s.issue(verify(b));
+  await assert.rejects(s.issue({...verify(a),deviceId:b.deviceId}),rejected("sign_in"));
+  await assert.rejects(s.delivery.sync(a,{room:group}),rejected("sign_in"));
+  const p=packet(group);
+  await s.delivery.send(first.access,p);
+  assert.equal((await s.delivery.sync(second.access,{room:group})).events[0].sender,a.accountId);
+  await assert.rejects(s.delivery.send(first.access,{...packet(group),sender:b.accountId}),rejected("invalid_request"));
+  // Only hashes are stored; neither bearer token should appear in SQL output.
+  const rows=await h.transaction(async db=>[
+    ...(await db.query("SELECT * FROM orbit_sessions")).rows,
+    ...(await db.query("SELECT * FROM orbit_refresh")).rows,
+  ]);
+  for (const value of [first.access,first.refresh,second.access,second.refresh])
+    assert.ok(!JSON.stringify(rows).includes(value));
+  now+=10*60_000;
+  await assert.rejects(s.delivery.sync(first.access,{room:group}),rejected("sign_in"));
+  const renewed=await s.rotate(first.refresh);
+  assert.equal(+renewed.expiresAt,+first.expiresAt);
+  await h.restart();
+  s=sessions({transaction:h.transaction},clock);
+  assert.equal((await s.delivery.sync(renewed.access,{room:group})).next,1);
+  await assert.rejects(s.rotate(first.refresh),rejected("sign_in"));
+  await assert.rejects(s.delivery.send(renewed.access,packet(group)),rejected("sign_in"));
+  await assert.rejects(s.rotate(renewed.refresh),rejected("sign_in"));
+  const third=await s.issue(verify(a));
+  await s.logout(third.access);
+  await assert.rejects(s.delivery.sync(third.access,{room:group}),rejected("sign_in"));
+  const fourth=await s.issue(verify(b));
+  await h.transaction(db=>db.query("UPDATE orbit_devices SET revoked_at=now() WHERE id=$1",[b.deviceId]));
+  await assert.rejects(s.delivery.sync(fourth.access,{room:group}),rejected("sign_in"));
+  await assert.rejects(s.rotate(fourth.refresh),rejected("sign_in"));
+  const fifth=await s.issue(verify(a));
+  const concurrent=await Promise.allSettled([s.rotate(fifth.refresh),s.rotate(fifth.refresh)]);
+  assert.equal(concurrent.filter(r=>r.status==="fulfilled").length,1);
+  const winner=concurrent.find(r=>r.status==="fulfilled").value;
+  await assert.rejects(s.delivery.sync(winner.access,{room:group}),rejected("sign_in"));
+  const sixth=await s.issue(verify(a));
+  now+=24*60*60_000;
+  await assert.rejects(s.rotate(sixth.refresh),rejected("sign_in"));
+  await assert.rejects(s.delivery.sync(sixth.access,{room:group}),rejected("sign_in"));
+});

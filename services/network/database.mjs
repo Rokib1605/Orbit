@@ -32,20 +32,23 @@ export function postgres(connectionString, { schema = "public" } = {}) {
 }
 
 export async function migrate(database) {
-  const sql = await readFile(new URL("./migrations/001-delivery.sql", import.meta.url), "utf8");
+  const files = ["001-delivery.sql", "002-sessions.sql"];
+  const migrations = await Promise.all(files.map(file =>
+    readFile(new URL("./migrations/" + file, import.meta.url), "utf8")));
   await database.transaction(async (db) => {
-    // Two migration invocations serialize on this version-specific advisory lock.
+    // Serialize migration invocations.
     await db.query("SELECT pg_advisory_xact_lock(246187101)");
     await db.query(`CREATE TABLE IF NOT EXISTS orbit_migrations (
       version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
-    const prior = await db.query("SELECT version FROM orbit_migrations WHERE version=1");
-    if (prior.rows.length === 0) {
-      // The migration is source-controlled, with no user interpolation.
-      // Each statement executes in the same transaction.
+    for (const [i, sql] of migrations.entries()) {
+      const version = i + 1;
+      const prior = await db.query("SELECT version FROM orbit_migrations WHERE version=$1", [version]);
+      if (prior.rows.length) continue;
+      // Source-controlled SQL, no user interpolation. Apply migration atomically.
       for (const statement of sql.split(";").filter(v => v.trim()))
         await db.query(statement);
-      await db.query("INSERT INTO orbit_migrations(version) VALUES (1)");
+      await db.query("INSERT INTO orbit_migrations(version) VALUES ($1)", [version]);
     }
   });
 }

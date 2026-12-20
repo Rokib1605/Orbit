@@ -1,0 +1,97 @@
+// Internal session lifecycle. A caller may issue only after external provider
+// verification AND device proof. This module performs neither ceremony.
+// Authentication is resolved again inside each delivery transaction.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { delivery, NetworkFailure } from "./delivery.mjs";
+
+const token = () => randomBytes(32).toString("base64url");
+const hash = value => createHash("sha256").update(value).digest("base64url");
+const valid = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
+const uuid = value => typeof value === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const denied = () => {throw new NetworkFailure("sign_in");};
+const one = async (db,sql,params) => (await db.query(sql,params)).rows[0];
+const accessMs = 10*60_000, familyMs = 24*60*60_000;
+
+export function sessions(database, clock = Date.now) {
+  function pair(at, deadline) {
+    const access = token(), refresh = token();
+    return { access, refresh, accessUntil: new Date(Math.min(at+accessMs,deadline)), expiresAt: new Date(deadline) };
+  }
+  async function activeDevice(db, account, device) {
+    return one(db,`SELECT id FROM orbit_devices
+      WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,[device,account]);
+  }
+  async function end(db,id,at) {
+    await db.query(`UPDATE orbit_sessions SET ended_at=$2,access_hash=NULL
+      WHERE id=$1 AND ended_at IS NULL`,[id,at]);
+  }
+  async function issue(verified) {
+    // Only an internal verified provider/device adapter may call this.
+    // Never map untrusted request fields directly to this argument.
+    if (typeof verified?.issuer !== "string" || typeof verified?.subject !== "string" ||
+        !uuid(verified?.deviceId)) denied();
+    return database.transaction(async db => {
+      const account = await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
+        [verified.issuer,verified.subject]);
+      if (!account || !await activeDevice(db,account.id,verified.deviceId)) denied();
+      const at=clock(), p=pair(at,at+familyMs), id=randomUUID();
+      await db.query(`INSERT INTO orbit_sessions(id,account_id,device_id,access_hash,access_until,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6)`,[id,account.id,verified.deviceId,hash(p.access),p.accessUntil,p.expiresAt]);
+      await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),id]);
+      return p;
+    });
+  }
+
+  async function resolve(db, access) {
+    if (!valid(access)) denied();
+    const a = await one(db,`SELECT id,account_id,device_id,access_until,expires_at
+      FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR SHARE`,[hash(access)]);
+    const at=clock();
+    if (!a || +a.access_until<=at || +a.expires_at<=at ||
+        !await activeDevice(db,a.account_id,a.device_id)) denied();
+    return {accountId:a.account_id,deviceId:a.device_id};
+  }
+
+  async function rotate(refresh) {
+    if (!valid(refresh)) denied();
+    const result = await database.transaction(async db => {
+      const key=hash(refresh);
+      const found=await one(db,"SELECT session_id FROM orbit_refresh WHERE hash=$1",[key]);
+      if (!found) return;
+      const s=await one(db,"SELECT * FROM orbit_sessions WHERE id=$1 FOR UPDATE",[found.session_id]);
+      if (!s || s.ended_at) return;
+      const current=await one(db,"SELECT used_at FROM orbit_refresh WHERE hash=$1",[key]);
+      const at=clock(), now=new Date(at);
+      if (!current || current.used_at || +s.expires_at<=at ||
+          !await activeDevice(db,s.account_id,s.device_id)) {
+        // Commit family invalidation before reporting the error.
+        await end(db,s.id,now);
+        return;
+      }
+      const p=pair(at,+s.expires_at);
+      await db.query("UPDATE orbit_refresh SET used_at=$2 WHERE hash=$1",[key,now]);
+      await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),s.id]);
+      await db.query("UPDATE orbit_sessions SET access_hash=$2,access_until=$3 WHERE id=$1",
+        [s.id,hash(p.access),p.accessUntil]);
+      return p;
+    });
+    if (!result) denied();
+    return result;
+  }
+
+  async function logout(access) {
+    if (!valid(access)) denied();
+    await database.transaction(async db=>{
+      const s=await one(db,"SELECT * FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR UPDATE",[hash(access)]);
+      const at=clock();
+      if (!s || +s.access_until<=at || +s.expires_at<=at ||
+          !await activeDevice(db,s.account_id,s.device_id)) denied();
+      await end(db,s.id,new Date(at));
+    });
+  }
+
+  // The authenticated entry resolves the token while the same SQL transaction
+  // owns the membership and room locks. It accepts no acting account field.
+  return {issue,rotate,logout,delivery:delivery(database,resolve)};
+}

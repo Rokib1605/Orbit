@@ -29,7 +29,7 @@ const fields = (data, required, optional = []) => {
     Object.keys(data).every(k => required.includes(k) || optional.includes(k)));
 };
 
-export function delivery(database) {
+export function delivery(database, resolve = async (_db, principal) => principal) {
   async function authorize(db, principal, room, write = false) {
     check(uuid(principal?.accountId) && uuid(principal?.deviceId), "sign_in");
     check(uuid(room));
@@ -48,12 +48,13 @@ export function delivery(database) {
     return { r, member };
   }
 
-  async function send(principal, data) {
+  async function send(credentials, data) {
     fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
     const { room, rev, clientId, envelope: packet, reply = null } = data;
     check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
       (reply === null || uuid(reply)));
     return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
       const key = [principal.accountId, clientId];
@@ -90,11 +91,12 @@ export function delivery(database) {
     });
   }
 
-  async function sync(principal, data) {
+  async function sync(credentials, data) {
     fields(data, ["room"], ["after", "limit"]);
     const { room, after = 0, limit = 50 } = data;
     check(number(after) && number(limit, 1, 100));
     return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room);
       check(after <= r.last_seq, "cursor_ahead");
       const floor = member.joined_after, start = Math.max(after, floor);
@@ -106,11 +108,12 @@ export function delivery(database) {
     });
   }
 
-  async function read(principal, data) {
+  async function read(credentials, data) {
     fields(data, ["room", "rev", "through"]);
     const { room, rev, through } = data;
     check(number(rev,1) && number(through,1));
     return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
       check(through > member.joined_after && through <= r.last_seq);
@@ -121,11 +124,12 @@ export function delivery(database) {
     });
   }
 
-  async function remove(principal, data) {
+  async function remove(credentials, data) {
     fields(data, ["room", "rev", "member"]);
     const { room, rev, member } = data;
     check(number(rev,1) && uuid(member));
     return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
       const { r } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
       check(r.kind === "group" && member !== r.owner &&
