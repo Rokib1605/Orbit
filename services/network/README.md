@@ -11,7 +11,7 @@ npm ci --prefix services/network --ignore-scripts
 npm test --prefix services/network
 ```
 
-The default tests exercise migration and persistence with embedded PostgreSQL (PGlite) in temporary directories. CI also runs the same tests against PostgreSQL 17 with a connection pool. To use an existing loopback-only disposable PostgreSQL test database, supply its URL in the `ORBIT_TEST_DATABASE_URL` environment variable. The tests create and drop one uniquely named schema apiece, never existing schemas. Never use a production connection.
+The default tests exercise migration, upgrade from version 002 with preserved sessions and direct conversations, and persistence with embedded PostgreSQL (PGlite) in temporary directories. CI also runs the same tests against PostgreSQL 17 with a connection pool. To use an existing loopback-only disposable PostgreSQL test database, supply its URL in the `ORBIT_TEST_DATABASE_URL` environment variable. The tests create and drop one uniquely named schema apiece, never existing schemas. Never use a production connection.
 
 ## Internal contract
 

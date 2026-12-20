@@ -1,5 +1,5 @@
 import { randomUUID as uuid } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -17,7 +17,7 @@ if (real) {
 }
 // A disposable schema is created and dropped by this test only. Never
 // point the runner at production. The local default is embedded PostgreSQL.
-async function harness(t, seedRooms = true) {
+async function harness(t, seedRooms = true, legacy = false) {
   let open, cleanup;
   if (real) {
     const schema = "orbit_test_" + uuid().replaceAll("-", "");
@@ -42,8 +42,21 @@ async function harness(t, seedRooms = true) {
   t.after(async () => {
     try { await db.close(); } finally { await cleanup(); }
   });
-  await migrate(db);
-  await migrate(db);
+  if (legacy) {
+    // Reconstruct the exact schema at the preceding checkpoint, before
+    // relationship and direct-pair mappings existed.
+    await db.transaction(async c=>{
+      await c.query("CREATE TABLE orbit_migrations (version integer PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now())");
+      for (const [i,file] of ["001-delivery.sql","002-sessions.sql"].entries()) {
+        const sql=await readFile(new URL("../migrations/"+file,import.meta.url),"utf8");
+        for(const statement of sql.split(";").filter(v=>v.trim())) await c.query(statement);
+        await c.query("INSERT INTO orbit_migrations(version) VALUES($1)",[i+1]);
+      }
+    });
+  } else {
+    await migrate(db);
+    await migrate(db);
+  }
   const people = Array.from({length:6},()=>({accountId:uuid(),deviceId:uuid()}));
   const [a,b,c,d,e,x] = people;
   const group = uuid(), direct = uuid();
@@ -62,6 +75,7 @@ async function harness(t, seedRooms = true) {
     a,b,c,d,e,x,group,direct,
     get api() {return delivery(db);},
     transaction: work => db.transaction(work),
+    upgrade: () => migrate(db),
     async restart() {await db.close(); db=open(); await migrate(db);},
   };
 }
@@ -266,4 +280,24 @@ test("session-bound invitations, direct-room convergence, blocking and group iso
   await assert.rejects(f.accept(B,expiring.code),rejected("sign_in"));
   const newB=await issue(b);
   await assert.rejects(f.accept(newB,expiring.code),rejected("invite_unavailable"));
+});
+
+test("upgrade an existing session and direct thread from migration 002", async t => {
+  const {sessions}=await import("../sessions.mjs");
+  const h=await harness(t,true,true),{a,b,direct}=h;
+  const s=sessions({transaction:h.transaction});
+  const A=(await s.issue({issuer:"test",subject:a.accountId,deviceId:a.deviceId})).access;
+  const B=(await s.issue({issuer:"test",subject:b.accountId,deviceId:b.deviceId})).access;
+  const p=packet(direct), first=await s.delivery.send(A,p);
+  await h.upgrade();
+  await h.restart();
+  assert.equal((await s.delivery.send(A,p)).event.id,first.event.id);
+  assert.equal((await s.delivery.sync(B,{room:direct})).events[0].id,first.event.id);
+  await s.relationships.accept(B,(await s.relationships.invite(A)).code);
+  const existing=await s.relationships.create(B,{room:uuid(),members:[a.accountId]});
+  assert.equal(existing.room,direct);
+  await s.relationships.block(B,a.accountId);
+  await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
+  const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
+  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3]);
 });
