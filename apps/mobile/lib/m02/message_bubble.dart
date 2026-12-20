@@ -151,7 +151,13 @@ class _MessageBubbleState extends State<MessageBubble> {
   }
 
   void _onDragEnd(DragEndDetails _) {
-    if (_armed) widget.onReply?.call();
+    final reply = _armed;
+    _resetDrag();
+    if (reply) widget.onReply?.call();
+  }
+
+  void _resetDrag() {
+    if (!mounted || _drag == 0) return;
     setState(() {
       _drag = 0;
       _armed = false;
@@ -280,10 +286,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                   w.onHeart?.call();
                 },
           onHorizontalDragUpdate: w.onReply == null ? null : _onDragUpdate,
-          onHorizontalDragCancel: () => setState(() {
-            _drag = 0;
-            _armed = false;
-          }),
+          onHorizontalDragCancel: _resetDrag,
           onHorizontalDragEnd: _onDragEnd,
           child: bubble,
         ),
@@ -294,7 +297,14 @@ class _MessageBubbleState extends State<MessageBubble> {
     // wrapper types here cuts off a real drag after its first rendered frame.
     final moved = Transform.translate(
       offset: Offset(_drag, 0),
-      child: interactive,
+      // After the recognizer wins, a pointer cancellation can also trigger
+      // onHorizontalDragEnd. Disarm first so an interruption never replies.
+      child: Listener(
+        onPointerCancel: (_) {
+          _resetDrag();
+        },
+        child: interactive,
+      ),
     );
 
     return Padding(
