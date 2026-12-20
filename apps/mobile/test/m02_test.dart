@@ -150,11 +150,7 @@ void main() {
       final replyId = CustomSemanticsAction.getIdentifier(
         const CustomSemanticsAction(label: 'Reply'),
       );
-      node.owner!.performAction(
-        node.id,
-        SemanticsAction.customAction,
-        replyId,
-      );
+      node.owner!.performAction(node.id, SemanticsAction.customAction, replyId);
       await t.pumpAndSettle();
       expect(replies, 1);
       handle.dispose();

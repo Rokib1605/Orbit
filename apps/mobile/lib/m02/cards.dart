@@ -113,23 +113,24 @@ class _MeetupCardState extends State<MeetupCard> {
                 ),
               ),
               // Keep the title and action readable on smaller screens.
-              if (MediaQuery.sizeOf(context).width >= 410 && MediaQuery.textScalerOf(context).scale(14) <= 17)
-              SizedBox(
-                width: 22.0 * (w.attendees.length.clamp(0, 4)) + 6,
-                height: 28,
-                child: Stack(
-                  children: [
-                    for (var i = 0; i < w.attendees.length && i < 4; i++)
-                      Positioned(
-                        left: 22.0 * i,
-                        child: SizedBox.square(
-                          dimension: 28,
-                          child: w.attendees[i].avatar,
+              if (MediaQuery.sizeOf(context).width >= 410 &&
+                  MediaQuery.textScalerOf(context).scale(14) <= 17)
+                SizedBox(
+                  width: 22.0 * (w.attendees.length.clamp(0, 4)) + 6,
+                  height: 28,
+                  child: Stack(
+                    children: [
+                      for (var i = 0; i < w.attendees.length && i < 4; i++)
+                        Positioned(
+                          left: 22.0 * i,
+                          child: SizedBox.square(
+                            dimension: 28,
+                            child: w.attendees[i].avatar,
+                          ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
               TextButton(
                 onPressed: w.onToggleRsvp,
                 child: Text(w.actionLabel ?? (w.joined ? 'Going ✓' : 'Join')),
@@ -154,33 +155,44 @@ class _MeetupCardState extends State<MeetupCard> {
               padding: const EdgeInsets.only(top: 8, left: 34),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 112),
-                child: SingleChildScrollView(child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final a in w.attendees)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Row(
-                        children: [
-                          SizedBox.square(dimension: 24, child: a.avatar),
-                          const SizedBox(width: 8),
-                          Flexible(child: Text(a.isMe ? '${a.name} (you)' : a.name, overflow: TextOverflow.ellipsis)),
-                          const SizedBox(width: 8),
-                          const Icon(
-                            Icons.check_circle,
-                            size: 16,
-                            color: M02Colors.mint,
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final a in w.attendees)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(
+                            children: [
+                              SizedBox.square(dimension: 24, child: a.avatar),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  a.isMe ? '${a.name} (you)' : a.name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              const Icon(
+                                Icons.check_circle,
+                                size: 16,
+                                color: M02Colors.mint,
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
-                  if (w.attendees.isEmpty)
-                    const Text(
-                      'No one has joined yet.',
-                      style: TextStyle(color: M02Colors.muted, fontSize: 13),
-                    ),
-                ],
-              ))),
+                        ),
+                      if (w.attendees.isEmpty)
+                        const Text(
+                          'No one has joined yet.',
+                          style: TextStyle(
+                            color: M02Colors.muted,
+                            fontSize: 13,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
         ],

@@ -1,5 +1,67 @@
 part of '../main.dart';
 
+void groupMembers(BuildContext context, OrbitStore s, Room r) {
+  final room = s.serverRooms[r.id];
+  if (room == null || !r.group) return;
+  final owner = room['owner'];
+  final rev = room['rev'] as int;
+  Future<void> remove(String uid) async {
+    final leaving = uid == s.me;
+    final name = s.names[uid] ?? 'this person';
+    final closes = r.members.length == 3;
+    final warning = closes
+        ? 'This closes the group for everyone because fewer than three people will remain.'
+        : 'This ends the current meetup and pauses pending messages for review.';
+    if (!await confirm(
+      context,
+      leaving ? 'Leave group?' : 'Remove $name?',
+      warning,
+      leaving ? 'Leave group' : 'Remove',
+    )) return;
+    if (!context.mounted) return;
+    try {
+      await s.phone!.removeMember(r.id, rev, uid);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not confirm the change. Check the group again.')),
+        );
+        await s.phone!.refresh();
+      }
+    }
+  }
+
+  showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (panel) => SafeArea(
+      child: ListView(
+        shrinkWrap: true,
+        children: [
+          const ListTile(title: Text('Group members', style: bold)),
+          for (final uid in r.members)
+            ListTile(
+              leading: portrait(s.avatar(uid)),
+              title: Text(s.names[uid] ?? 'Member'),
+              subtitle: Text(uid == owner
+                  ? (uid == s.me ? 'Owner · You' : 'Owner')
+                  : (uid == s.me ? 'You' : 'Member')),
+              trailing: uid != owner && (uid == s.me || owner == s.me)
+                  ? TextButton(
+                      onPressed: () {
+                        Navigator.pop(panel);
+                        remove(uid);
+                      },
+                      child: Text(uid == s.me ? 'Leave' : 'Remove'),
+                    )
+                  : null,
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
 List<Widget> linkedProfile(
   OrbitStore s,
   VoidCallback? disconnect,
@@ -180,7 +242,11 @@ Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
       () => s.mute(p.room),
     ),
   ]);
-  final state = due.isNotEmpty ? due : p.confirmed ? 'Confirmed' : 'Proposed';
+  final state = due.isNotEmpty
+      ? due
+      : p.confirmed
+      ? 'Confirmed'
+      : 'Proposed';
   return Padding(
     padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
     child: MeetupCard(
@@ -189,11 +255,12 @@ Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
       timeLabel: '${dhakaTime(p.when)} · $state',
       attendees: [
         for (final e in p.votes.entries)
-          if (e.value == 'yes') Attendee(
-            avatar: portrait(s.avatar(e.key), 28),
-            name: s.names[e.key] ?? 'Former member',
-            isMe: e.key == s.me,
-          ),
+          if (e.value == 'yes')
+            Attendee(
+              avatar: portrait(s.avatar(e.key), 28),
+              name: s.names[e.key] ?? 'Former member',
+              isMe: e.key == s.me,
+            ),
       ],
       joined: vote == 'yes',
       actionLabel: vote == 'yes' ? 'Going ✓' : 'RSVP',

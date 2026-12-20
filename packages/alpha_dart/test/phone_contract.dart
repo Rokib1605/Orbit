@@ -78,21 +78,20 @@ Future<void> main() async {
         (p) => p['uid'] == a.uid && p['through'] == 2,
       ),
     );
-    await phones.first.call({
-      'op': 'remove',
-      'member': b.uid,
-      'rev': 1,
-      'room': room,
-      'session': a.client.session,
-    });
+    await a.removeMember(room, 1, b.uid);
     await until(
       () => !b.rooms.any((r) => r["room"] == room) && b.events.isEmpty,
     );
     await until(() => a.current!['hearts'].isEmpty);
+    final c = inboxes[2];
+    await until(() => c.current?['rev'] == 2);
+    await c.removeMember(room, 2, c.uid);
+    await until(() => c.current == null && a.current?['rev'] == 3);
+    check(a.current!['members'].length == 3);
     await a.control('unlink');
     await until(() => a.closed);
     stdout.writeln(
-      'PASS Android transport: five linked clients, offline queue, live sync, reply, read, remove and unlink',
+      'PASS Android transport: five linked clients, offline queue, sync, reply, hearts, read, remove, leave and unlink',
     );
   } finally {
     for (final p in inboxes) {

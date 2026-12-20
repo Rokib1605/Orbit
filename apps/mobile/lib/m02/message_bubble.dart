@@ -273,10 +273,12 @@ class _MessageBubbleState extends State<MessageBubble> {
             HapticFeedback.selectionClick();
             w.onActions?.call();
           },
-          onDoubleTap: w.onHeart == null ? null : () {
-            HapticFeedback.selectionClick();
-            w.onHeart?.call();
-          },
+          onDoubleTap: w.onHeart == null
+              ? null
+              : () {
+                  HapticFeedback.selectionClick();
+                  w.onHeart?.call();
+                },
           onHorizontalDragUpdate: w.onReply == null ? null : _onDragUpdate,
           onHorizontalDragCancel: () => setState(() {
             _drag = 0;

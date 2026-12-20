@@ -101,6 +101,8 @@ void sheet(BuildContext c, String title, List<Option> items) {
 void roomMenu(BuildContext c, OrbitStore s, Room r) {
   final id = r.id;
   sheet(c, s.title(r), [
+    if (s.connected && r.group && s.phone!.active == id)
+      (Icons.group_outlined, 'Group members', () => groupMembers(c, s, r)),
     (
       Icons.push_pin_outlined,
       s.pinned(id) ? 'Unpin' : 'Pin to top',
@@ -274,10 +276,10 @@ class _ThreadState extends ConsumerState<Thread> {
         },
       ),
       (
-          Icons.favorite_border,
-          s.hearts(m.id).contains(s.me) ? 'Remove heart' : 'Heart',
-          () => react(s, m),
-        ),
+        Icons.favorite_border,
+        s.hearts(m.id).contains(s.me) ? 'Remove heart' : 'Heart',
+        () => react(s, m),
+      ),
       (
         Icons.bookmark_border,
         s.saved(m.id) ? 'Unsave' : 'Save',
@@ -324,13 +326,21 @@ class _ThreadState extends ConsumerState<Thread> {
       return;
     }
     final room = s.serverRooms[id];
-    if (room == null || s.queued.containsKey(m.id) || !_reacting.add(m.id)) return;
+    if (room == null || s.queued.containsKey(m.id) || !_reacting.add(m.id))
+      return;
     try {
-      await s.phone!.setHeart(id,room['rev'],m.id,!s.hearts(m.id).contains(s.me));
+      await s.phone!.setHeart(
+        id,
+        room['rev'],
+        m.id,
+        !s.hearts(m.id).contains(s.me),
+      );
     } catch (_) {
       if (mounted && s.phone!.active == id) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not confirm reaction. Sync to check.')),
+          const SnackBar(
+            content: Text('Could not confirm reaction. Sync to check.'),
+          ),
         );
         await s.phone!.refresh();
       }
@@ -391,7 +401,9 @@ class _ThreadState extends ConsumerState<Thread> {
             mine: mine,
             senderName: group && !mine ? s.names[m.from] : null,
             senderColor: tones[s.avatar(m.from)] ?? mint,
-            timeLabel: status == null ? timeOf(context, m) : '${timeOf(context, m)} · $status',
+            timeLabel: status == null
+                ? timeOf(context, m)
+                : '${timeOf(context, m)} · $status',
             edited: m.edited,
             quote: m.reply == null
                 ? null
@@ -527,8 +539,9 @@ class _ThreadState extends ConsumerState<Thread> {
                               return FriendIntroCard(
                                 avatar: portrait(s.avatar(peer), 64),
                                 name: s.names[peer] ?? peer,
-                                subtitle: s.connected ? 'Direct chat · USB lab' :
-                                    'Local preview · Sample friend on this phone',
+                                subtitle: s.connected
+                                    ? 'Direct chat · USB lab'
+                                    : 'Local preview · Sample friend on this phone',
                               );
                             }
                             final m = items[i];

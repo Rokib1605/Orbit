@@ -251,7 +251,12 @@ final class PhoneInbox {
     unawaited(refresh());
   }
 
-  Future<void> setHeart(String room, int rev, String message, bool active) async {
+  Future<void> setHeart(
+    String room,
+    int rev,
+    String message,
+    bool active,
+  ) async {
     if (closed || current?['room'] != room || current?['rev'] != rev) {
       throw const DeliveryFailure('roster_changed');
     }
@@ -262,6 +267,23 @@ final class PhoneInbox {
       'rev': rev,
       'message': message,
       'active': active,
+    });
+    await refresh();
+  }
+
+  Future<void> removeMember(String room, int rev, String member) async {
+    final r = current;
+    if (closed || r == null || r['kind'] != 'group' || r['room'] != room ||
+        r['rev'] != rev || member == r['owner'] ||
+        (uid != r['owner'] && member != uid) || !r['members'].contains(member)) {
+      throw const DeliveryFailure('roster_changed');
+    }
+    await rpc({
+      'op': 'remove',
+      'session': client.session,
+      'room': room,
+      'rev': rev,
+      'member': member,
     });
     await refresh();
   }
