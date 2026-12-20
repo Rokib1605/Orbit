@@ -1,0 +1,47 @@
+name: Android Alpha M03 Preview
+on:
+  push:
+    branches: [codex/alpha1-android-integration]
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/lib/**', 'packages/alpha_dart/pubspec.yaml', '.github/workflows/alpha-preview.yml']
+permissions:
+  contents: read
+concurrency:
+  group: android-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - run: bash tool/prepare.sh
+      - run: dart format --output=none --set-exit-if-changed lib test ../../packages/alpha_dart/lib
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build apk --debug
+      - name: Check preview APK and record digest
+        run: |
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Alpha-M03-Preview.apk
+          unzip -tq ORBIT-Alpha-M03-Preview.apk
+          sha256sum ORBIT-Alpha-M03-Preview.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-Alpha-M03-Preview
+          path: |
+            apps/mobile/ORBIT-Alpha-M03-Preview.apk
+            apps/mobile/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

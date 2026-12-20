@@ -2,7 +2,7 @@
 
 ## 20 December 2026
 
-Current integration branch: `codex/alpha1-android-integration`. Muse is working separately on M03 at `muse/alpha1-m03`.
+Current integration branch: `codex/alpha1-android-integration`. Muse submitted M03 at `muse/alpha1-m03`.
 
 | Work | State | Evidence |
 | --- | --- | --- |
@@ -31,3 +31,38 @@ The [latest browser pilot](https://github.com/Rokib1605/Orbit/actions/runs/50658
 3. Implement managed provider/device proof, authenticated HTTP transport for the internal session and friend/room APIs, and a separate Android network adapter after privacy gating. Keep the local rehearsal compatible with M03.
 
 No public deployment or real user data. The network core accepts deliberately synthetic packets and must remain internal. No claim of end-to-end encryption.
+
+## 21 December 2026 — M03 integration
+
+Muse's [M03 CI run #8](https://github.com/Rokib1605/Orbit/actions/runs/50656607531)
+passed for `f1a131a34ccc8d870319f533dd0e6171dd928857`.
+The [Muse artifact](https://github.com/Rokib1605/Orbit/actions/runs/50656607531/artifacts/17379215438)
+is a separate preview; its reported APK SHA-256 is
+`f0d9d4859d9ddea3aba1b34f5fe6fdc23bbfd738798b95d8688cca9ab79b6fb9`
+(not independently verified against downloaded APK bytes here).
+
+The integration takes the M03 mobile content changes relative to
+`58a4089d`, preserving the newer connected friend screen and backend,
+rather than merging Muse's main-parent snapshot. The USB build continues
+to require a browser-issued link code and does not enter mock auth.
+Preview-only onboarding, appearance, friend-code and account flows are
+not backend authentication. Connected Live shows an unavailable state
+without demo room names. Conversation swipe rows use stable room IDs.
+Appearance storage failures do not prevent preview startup.
+
+The integration branch now has two separately built Android packages:
+`ORBIT-Alpha-M03-Preview` (local demo and mock login) and
+`ORBIT-Alpha-USB` (paired development rehearsal). Both workflows run
+format, analysis and tests; the USB workflow also exercises its APK on
+Android 14. GitHub Actions results for the combined source are pending.
+No device test or independent internet messaging is claimed by this
+checkpoint. No real credentials or private messages should be used yet.
+
+Next: verify combined CI, test preview onboarding/theme and USB friend
+management on hardware, then continue the real network account/device
+transport and guarded Android network adapter. Golden images absent
+from the text-only commit must still be reviewed against actual renders.
+
+Local combined-source checks: Dart formatting passed; root type check,
+55 Node tests and web build passed. Flutter SDK is unavailable locally,
+so Flutter analysis, tests and APK build depend on integration CI.

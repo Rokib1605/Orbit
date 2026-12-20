@@ -11,6 +11,12 @@ import 'art.dart';
 import 'm02/cards.dart';
 import 'm02/composer.dart';
 import 'm02/message_bubble.dart';
+import 'm03/auth/auth.dart';
+import 'm03/components/design.dart';
+import 'm03/components/sections.dart';
+import 'm03/inbox/inbox.dart';
+import 'm03/onboarding/onboarding.dart';
+import 'm03/profile/profile.dart';
 import 'store.dart';
 
 part 'thread.dart';
@@ -39,7 +45,21 @@ Future<void> main() async {
   } catch (_) {
     store = OrbitStore(seed)..failed = true;
   }
-  runApp(preview(store));
+  final appearance = AppearancePrefs();
+  var onboarded = false;
+  try {
+    await appearance.load();
+    onboarded = await OrbitPrefs.onboarded();
+  } catch (_) {
+    // Keep the local preview usable if preference storage is unavailable.
+    store.failed = true;
+  }
+  runApp(
+    ProviderScope(
+      overrides: [storeProvider.overrideWith((_) => store)],
+      child: OrbitApp(prefs: appearance, showIntro: true, onboarded: onboarded),
+    ),
+  );
 }
 
 Widget preview(OrbitStore store) => ProviderScope(
@@ -47,49 +67,87 @@ Widget preview(OrbitStore store) => ProviderScope(
   child: const OrbitApp(),
 );
 
-class OrbitApp extends StatelessWidget {
-  const OrbitApp({super.key});
+Widget previewWithPrefs(OrbitStore store, AppearancePrefs? prefs) =>
+    ProviderScope(
+      overrides: [storeProvider.overrideWith((_) => store)],
+      child: OrbitApp(prefs: prefs),
+    );
+
+class OrbitApp extends StatefulWidget {
+  final AppearancePrefs? prefs;
+  final bool showIntro;
+  final bool onboarded;
+  const OrbitApp({
+    super.key,
+    this.prefs,
+    this.showIntro = false,
+    this.onboarded = true,
+  });
+
+  @override
+  State<OrbitApp> createState() => _OrbitAppState();
+}
+
+class _OrbitAppState extends State<OrbitApp> {
+  late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
+  // 0 splash, 1 onboarding, 2 auth, 3 home
+  late int stage = widget.showIntro && !usbLab ? 0 : 3;
+
+  @override
+  void initState() {
+    super.initState();
+    prefs.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    prefs.removeListener(_refresh);
+    if (widget.prefs == null) prefs.dispose();
+    super.dispose();
+  }
+
+  void _refresh() => setState(() {});
+
+  Widget _home() => switch (stage) {
+    0 => SplashScreen(
+      reducedMotion: prefs.reducedMotion,
+      onDone: () => setState(() => stage = widget.onboarded ? 2 : 1),
+    ),
+    1 => OnboardingScreen(
+      reducedMotion: prefs.reducedMotion,
+      onFinish: () {
+        OrbitPrefs.setOnboarded().catchError((Object _) {});
+        setState(() => stage = 2);
+      },
+    ),
+    2 => AuthFlow(
+      gateway: const MockAuthAdapter(),
+      onAuthenticated: () => setState(() => stage = 3),
+      onSkipPreview: () => setState(() => stage = 3),
+    ),
+    _ => usbLab ? const PhoneScreen() : Home(prefs: prefs),
+  };
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: usbLab ? 'ORBIT Alpha' : 'ORBIT Preview',
-    theme: ThemeData(
-      fontFamilyFallback: const ['Noto Sans Bengali', 'Noto Color Emoji'],
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: mint,
-        brightness: Brightness.dark,
-        primary: mint,
-        onPrimary: night,
-        surface: night,
-        secondary: lilac,
-      ),
-      scaffoldBackgroundColor: night,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: night,
-        surfaceTintColor: Colors.transparent,
-      ),
-      navigationBarTheme: const NavigationBarThemeData(
-        backgroundColor: night,
-        indicatorColor: mint,
-        height: 72,
-        labelTextStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: panel,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(18),
-          borderSide: BorderSide.none,
+    theme: orbitTheme(Brightness.light),
+    darkTheme: orbitTheme(Brightness.dark),
+    themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
+    builder: (context, child) {
+      final mq = MediaQuery.of(context);
+      return MediaQuery(
+        data: mq.copyWith(
+          textScaler: TextScaler.linear(
+            mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+          ),
+          disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
         ),
-      ),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: panel,
-        showDragHandle: true,
-      ),
-    ),
-    home: usbLab ? const PhoneScreen() : const Home(),
+        child: child!,
+      );
+    },
+    home: _home(),
   );
 }
 
@@ -144,7 +202,8 @@ const icons = [
 
 class Home extends ConsumerStatefulWidget {
   final VoidCallback? startChat, disconnect;
-  const Home({super.key, this.startChat, this.disconnect});
+  final AppearancePrefs? prefs;
+  const Home({super.key, this.startChat, this.disconnect, this.prefs});
   @override
   ConsumerState<Home> createState() => _HomeState();
 }
@@ -152,6 +211,9 @@ class Home extends ConsumerStatefulWidget {
 class _HomeState extends ConsumerState<Home> {
   int tab = 0;
   final query = TextEditingController();
+  final momentQuery = TextEditingController();
+  String? momentFilter;
+  late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
   void go(int i) {
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() => tab = i);
@@ -165,182 +227,308 @@ class _HomeState extends ConsumerState<Home> {
   @override
   void dispose() {
     query.dispose();
+    momentQuery.dispose();
+    if (widget.prefs == null) prefs.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final s = ref.watch(storeProvider);
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 12,
-        title: Row(
-          children: [
-            portrait('brand', 37),
-            const SizedBox(width: 6),
-            const Expanded(
-              child: Text(
-                'ORBIT',
-                style: TextStyle(
-                  letterSpacing: 3,
-                  fontSize: 19,
-                  fontWeight: FontWeight.w900,
+    return PopScope(
+      canPop: tab == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) go(0);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          titleSpacing: 12,
+          title: Row(
+            children: [
+              portrait('brand', 37),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'ORBIT',
+                  style: TextStyle(
+                    letterSpacing: 3,
+                    fontSize: 19,
+                    fontWeight: FontWeight.w900,
+                  ),
                 ),
               ),
-            ),
-          ],
-        ),
-        actions: [
-          if (s.connected)
-            IconButton(
-              tooltip: 'Sync now',
-              onPressed: s.phone!.refresh,
-              icon: const Icon(Icons.sync),
-            ),
-          TextButton.icon(
-            onPressed: () => go(4),
-            icon: portrait(s.avatar(s.me), 30),
-            label: Text(s.names[s.me]!),
+            ],
           ),
-          const SizedBox(width: 6),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            Container(
-              width: double.infinity,
-              color: s.failed ? coral : const Color(0xff192630),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
-              child: Text(
-                s.failed
-                    ? 'Storage error · Changes may be lost'
-                    : s.connected
-                    ? 'USB · ${s.phone!.status} · Fictional data only'
-                    : 'Local preview  ·  Sample friends on this phone',
-                style: TextStyle(fontSize: 12, color: s.failed ? night : muted),
+          actions: [
+            if (s.connected)
+              IconButton(
+                tooltip: 'Sync now',
+                onPressed: s.phone!.refresh,
+                icon: const Icon(Icons.sync),
               ),
+            TextButton.icon(
+              onPressed: () => go(4),
+              icon: portrait(s.avatar(s.me), 30),
+              label: Text(s.names[s.me]!),
             ),
-            Expanded(
-              child: ListView(
-                key: ValueKey(tab),
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          sections[tab],
-                          style: const TextStyle(
-                            fontSize: 29,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -.9,
-                          ),
-                        ),
-                      ),
-                      if (tab == 0)
-                        IconButton.filled(
-                          tooltip: s.connected ? 'New chat' : 'New group',
-                          onPressed: s.connected
-                              ? widget.startChat
-                              : () => newGroup(context, s),
-                          icon: const Icon(Icons.group_add_outlined),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  ...switch (tab) {
-                    0 => inbox(s),
-                    1 => [
-                      const _Empty(
-                        Icons.headphones_rounded,
-                        'No live rooms',
-                        'Voice and video are unavailable in this preview.',
-                      ),
-                    ],
-                    2 => [
-                      if (s.bookmarks.isEmpty)
-                        const _Empty(
-                          Icons.bookmark_border,
-                          'Save a moment',
-                          'Hold any message and choose Save.',
-                        ),
-                      for (final m in s.bookmarks)
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: portrait(s.avatar(m.from), 38),
-                          title: Text(
-                            m.text,
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: line(s.title(s.room(m.room)!)),
-                          onTap: () => openChat(context, s, m.room),
-                          trailing: IconButton(
-                            tooltip: 'Unsave',
-                            icon: const Icon(Icons.bookmark, color: gold),
-                            onPressed: () => s.bookmark(m.id),
-                          ),
-                        ),
-                    ],
-                    3 =>
-                      s.connected
-                          ? linkedSpaces(context, s)
-                          : [
-                              lake(),
-                              const SizedBox(height: 10),
-                              plan(s),
-                              ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                title: const Text('Friday Adda'),
-                                subtitle: Text(
-                                  s.going.isEmpty
-                                      ? 'No one going yet'
-                                      : s.going
-                                            .map((u) => s.names[u])
-                                            .join('  ·  '),
-                                ),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: () => openChat(context, s, 'friday'),
-                              ),
-                              const Text(
-                                'Sample plan only. No alarms or notifications.',
-                                style: small,
-                              ),
-                            ],
-                    _ =>
-                      s.connected
-                          ? linkedProfile(
-                              context,
-                              s,
-                              widget.disconnect,
-                              widget.startChat,
-                            )
-                          : profile(s),
-                  },
-                ],
-              ),
-            ),
+            const SizedBox(width: 6),
           ],
         ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: go,
-        destinations: [
-          for (int i = 0; i < sections.length; i++)
-            NavigationDestination(
-              icon: Icon(icons[i]),
-              selectedIcon: Icon(icons[i], color: night),
-              label: sections[i],
-            ),
-        ],
+        body: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              Container(
+                width: double.infinity,
+                color: s.failed ? coral : const Color(0xff192630),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 6,
+                ),
+                child: Text(
+                  s.failed
+                      ? 'Storage error · Changes may be lost'
+                      : s.connected
+                      ? 'USB · ${s.phone!.status} · Fictional data only'
+                      : 'Local preview  ·  Sample friends on this phone',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: s.failed ? night : muted,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: IndexedStack(
+                  index: tab,
+                  children: [
+                    for (var i = 0; i < sections.length; i++)
+                      ListView(
+                        key: PageStorageKey('tab-$i'),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  sections[i],
+                                  style: const TextStyle(
+                                    fontSize: 29,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -.9,
+                                  ),
+                                ),
+                              ),
+                              if (i == 0)
+                                IconButton.filled(
+                                  tooltip: s.connected
+                                      ? 'New chat'
+                                      : 'New group',
+                                  onPressed: s.connected
+                                      ? widget.startChat
+                                      : () => newGroup(context, s),
+                                  icon: const Icon(Icons.group_add_outlined),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          ...tabContent(s, i),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: tab,
+          onDestinationSelected: go,
+          destinations: [
+            for (int i = 0; i < sections.length; i++)
+              NavigationDestination(
+                icon: Icon(icons[i]),
+                selectedIcon: Icon(icons[i], color: night),
+                label: sections[i],
+              ),
+          ],
+        ),
       ),
     );
   }
+
+  List<Widget> tabContent(OrbitStore s, int i) => switch (i) {
+    0 => inbox(s),
+    1 =>
+      s.connected
+          ? [
+              const OrbitEmptyState(
+                scene: OrbitScene.live,
+                title: 'No live rooms',
+                hint: 'Voice and video are unavailable in the USB rehearsal.',
+              ),
+            ]
+          : [const LivePreview()],
+    2 => moments(s),
+    3 =>
+      s.connected
+          ? linkedSpaces(context, s)
+          : [
+              const InboxSectionHeader('Upcoming plans'),
+              MeetupCard(
+                title: 'Chikli Lake',
+                timeLabel: 'Today · 5:00 PM (Dhaka)',
+                attendees: [
+                  for (final u in s.going)
+                    Attendee(
+                      avatar: portrait(u, 28),
+                      name: s.names[u] ?? u,
+                      isMe: u == s.me,
+                    ),
+                ],
+                joined: s.going.contains(s.me),
+                onToggleRsvp: s.rsvp,
+              ),
+              const SizedBox(height: 12),
+              lake(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Friday Adda'),
+                subtitle: Text(
+                  s.going.isEmpty
+                      ? 'No one going yet'
+                      : s.going.map((u) => s.names[u]).join('  ·  '),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => openChat(context, s, 'friday'),
+              ),
+              const Text(
+                'Sample plan only. No alarms or notifications.',
+                style: small,
+              ),
+            ],
+    _ =>
+      s.connected
+          ? linkedProfile(context, s, widget.disconnect, widget.startChat)
+          : profileTab(s),
+  };
+
+  List<Widget> moments(OrbitStore s) {
+    final q = momentQuery.text.toLowerCase();
+    final all = s.bookmarks
+        .where(
+          (m) =>
+              (momentFilter == null || m.room == momentFilter) &&
+              (q.isEmpty || m.text.toLowerCase().contains(q)),
+        )
+        .toList();
+    final rooms = {for (final m in s.bookmarks) m.room};
+    return [
+      TextField(
+        controller: momentQuery,
+        onChanged: (_) => setState(() {}),
+        decoration: const InputDecoration(
+          hintText: 'Search saved messages',
+          prefixIcon: Icon(Icons.search),
+        ),
+      ),
+      const SizedBox(height: 10),
+      SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            ChoiceChip(
+              label: const Text('All chats'),
+              selected: momentFilter == null,
+              onSelected: (_) => setState(() => momentFilter = null),
+            ),
+            for (final id in rooms)
+              Padding(
+                padding: const EdgeInsets.only(left: 7),
+                child: ChoiceChip(
+                  label: Text(s.title(s.room(id)!)),
+                  selected: momentFilter == id,
+                  onSelected: (_) => setState(() => momentFilter = id),
+                ),
+              ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      if (all.isEmpty)
+        const OrbitEmptyState(
+          scene: OrbitScene.moments,
+          title: 'Save a moment',
+          hint:
+              'Hold any message and choose Save. '
+              'Saved messages will live here.',
+        ),
+      for (final m in all)
+        MomentCard(
+          text: m.text,
+          conversation: s.title(s.room(m.room)!),
+          sender: s.names[m.from] ?? m.from,
+          avatar: portrait(s.avatar(m.from), 42),
+          onOpen: () => openChat(context, s, m.room),
+          onRemove: () => s.bookmark(m.id),
+        ),
+    ];
+  }
+
+  List<Widget> profileTab(OrbitStore s) => [
+    ProfileHeader(
+      avatar: portrait(s.avatar(s.me), 72),
+      displayName: s.names[s.me]!,
+      username: s.me,
+      bio: 'Local preview profile',
+      onEdit: () => ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Edit profile is a preview in this build.'),
+        ),
+      ),
+    ),
+    const SizedBox(height: 14),
+    SettingsTile(
+      icon: Icons.qr_code_2,
+      title: 'Friend code',
+      subtitle: '@${s.me}',
+      onTap: () => showModalBottomSheet<void>(
+        context: context,
+        builder: (_) => Padding(
+          padding: const EdgeInsets.all(20),
+          child: FriendCodeCard(username: s.me),
+        ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.settings_outlined,
+      title: 'Settings',
+      subtitle: 'Appearance, language, notifications',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Settings')),
+            body: SettingsScreen(
+              prefs: prefs,
+              onLogout: () {
+                Navigator.pop(context);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Logged out of preview. Sample data kept.'),
+                  ),
+                );
+                go(0);
+              },
+            ),
+          ),
+        ),
+      ),
+    ),
+    const Divider(height: 30),
+    ...profile(s),
+  ];
 
   List<Widget> inbox(OrbitStore s) {
     final list = s.inbox;
@@ -400,94 +588,49 @@ class _HomeState extends ConsumerState<Home> {
           ),
         ),
       if (list.isEmpty)
-        const _Empty(
-          Icons.search_off,
-          'No chats here',
-          'Start a chat or try another filter.',
+        OrbitEmptyState(
+          scene: OrbitScene.empty,
+          title: s.search.isNotEmpty ? 'No results' : 'No chats here',
+          hint: s.search.isNotEmpty
+              ? 'Nothing matches “${s.search}”. Try another search.'
+              : 'Start a chat or try another filter.',
         ),
-      for (final r in list) roomRow(s, r),
+      if (list.any((r) => s.pinned(r.id))) ...[
+        const InboxSectionHeader('Pinned'),
+        for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
+        const InboxSectionHeader('All chats'),
+      ],
+      for (final r in list.where((r) => !s.pinned(r.id))) roomRow(s, r),
     ];
   }
 
   Widget roomRow(OrbitStore s, Room r) {
-    final id = r.id,
-        m = s.messages(r.id).lastOrNull,
-        count = s.unread(id),
-        draft = s.draft(id);
-    return InkWell(
+    final id = r.id, m = s.messages(r.id).lastOrNull, draft = s.draft(id);
+    return InboxRow(
+      avatar: portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 52),
+      data: InboxRowData(
+        roomId: id,
+        title: s.title(r),
+        preview: draft.isNotEmpty
+            ? draft
+            : m == null
+            ? 'Start a conversation'
+            : '${m.from == s.me
+                  ? "You: "
+                  : r.group
+                  ? "${s.names[m.from]}: "
+                  : ""}${m.text}',
+        timeLabel: m == null ? '' : timeOf(context, m),
+        unread: s.unread(id),
+        pinned: s.pinned(id),
+        muted: s.muted(id),
+        isDraft: draft.isNotEmpty,
+        deliveryLabel: m == null ? null : s.delivery[m.id],
+      ),
       onTap: () => openChat(context, s, id),
       onLongPress: () => roomMenu(context, s, r),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        child: Row(
-          children: [
-            portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id)),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 2,
-                        child: line(
-                          s.title(r),
-                          const TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 17,
-                          ),
-                        ),
-                      ),
-                      if (s.pinned(id))
-                        const Icon(Icons.push_pin, size: 16, color: gold),
-                      if (s.muted(id))
-                        const Icon(Icons.volume_off, size: 16, color: muted),
-                      if (m != null)
-                        Flexible(
-                          flex: 1,
-                          fit: FlexFit.loose,
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: line(timeOf(context, m), small),
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 5),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: line(
-                          draft.isNotEmpty
-                              ? 'Draft · $draft'
-                              : m == null
-                              ? 'Start a conversation'
-                              : '${m.from == s.me
-                                    ? "You: "
-                                    : r.group
-                                    ? "${s.names[m.from]}: "
-                                    : ""}${m.text}',
-                          TextStyle(
-                            fontSize: 14,
-                            color: draft.isNotEmpty ? gold : muted,
-                          ),
-                        ),
-                      ),
-                      if (count > 0)
-                        Badge(
-                          backgroundColor: s.muted(id) ? muted : mint,
-                          textColor: night,
-                          label: Text('$count'),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
+      onTogglePin: () => s.pin(id),
+      onToggleMute: () => s.mute(id),
     );
   }
 
@@ -611,30 +754,18 @@ Widget plan(OrbitStore s) {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Chikli Lake', style: bold),
+              const Text(
+                'Chikli Lake',
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
               Text('5 PM  ·  ${s.going.length} going', style: small),
             ],
           ),
         ),
         TextButton(onPressed: s.rsvp, child: Text(joined ? 'Going ✓' : 'Join')),
-      ],
-    ),
-  );
-}
-
-class _Empty extends StatelessWidget {
-  final IconData icon;
-  final String title, hint;
-  const _Empty(this.icon, this.title, this.hint);
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 16),
-    child: Column(
-      children: [
-        Icon(icon, size: 40, color: lilac),
-        const SizedBox(height: 12),
-        Text(title, style: bold),
-        Text(hint, textAlign: TextAlign.center, style: small),
       ],
     ),
   );
