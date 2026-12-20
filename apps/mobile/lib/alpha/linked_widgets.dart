@@ -180,29 +180,24 @@ Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
       () => s.mute(p.room),
     ),
   ]);
-  return Container(
-    margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(18),
-      gradient: const LinearGradient(
-        colors: [Color(0xff2a273e), Color(0xff1c3337)],
-      ),
-    ),
-    child: ListTile(
-      onTap: details,
-      title: line(p.title, bold),
-      subtitle: Text(
-        '${dhakaTime(p.when)}\n${due.isNotEmpty
-            ? due
-            : p.confirmed
-            ? "Confirmed"
-            : "Proposed"} · ${p.attending} going',
-        style: small,
-      ),
-      trailing: TextButton(
-        onPressed: details,
-        child: Text(vote == 'yes' ? 'Going ✓' : 'RSVP'),
-      ),
+  final state = due.isNotEmpty ? due : p.confirmed ? 'Confirmed' : 'Proposed';
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+    child: MeetupCard(
+      key: ValueKey(p.id),
+      title: p.title,
+      timeLabel: '${dhakaTime(p.when)} · $state',
+      attendees: [
+        for (final e in p.votes.entries)
+          if (e.value == 'yes') Attendee(
+            avatar: portrait(s.avatar(e.key), 28),
+            name: s.names[e.key] ?? 'Former member',
+            isMe: e.key == s.me,
+          ),
+      ],
+      joined: vote == 'yes',
+      actionLabel: vote == 'yes' ? 'Going ✓' : 'RSVP',
+      onToggleRsvp: details,
     ),
   );
 }

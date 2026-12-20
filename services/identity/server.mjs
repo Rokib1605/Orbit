@@ -297,7 +297,7 @@ export async function listenLab(
           return;
         }
         const result = snapshot();
-        if (["create", "send", "remove", "read"].includes(data.op)) live.notify();
+        if (["create", "send", "remove", "read", "heart"].includes(data.op)) live.notify();
         return json(result);
       }
       check(route === "/action", 404);

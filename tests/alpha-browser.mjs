@@ -69,6 +69,11 @@ try {
   await b.locator("nav button").filter({hasText:"Rokib"}).click();
   await compose(a,"চলো শুক্রবার 🥭");
   await visible(b,"চলো শুক্রবার 🥭");
+  await tap(b,"Heart");
+  await wait(a,"Heart, 1");
+  await tap(b,"Remove heart, 1");
+  await wait(a,"Heart");
+  console.log("PASS shared heart, removal and unread state");
   await tap(b,"Mark as read");
   await a.getByText(/Read by 1/).waitFor();
   await tap(b,"Reply");

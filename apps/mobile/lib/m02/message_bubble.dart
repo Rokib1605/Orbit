@@ -1,0 +1,386 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
+
+import 'theme.dart';
+
+/// Position of a message inside a same-sender run, for corner radii
+/// and spacing. [single] is a run of one.
+enum GroupPosition { single, first, middle, last }
+
+/// Pure grouping rule: consecutive messages from one sender within
+/// [window] form a run. [older]/[newer] are the neighbouring
+/// messages' sender + time, or null at the ends.
+GroupPosition groupPosition({
+  required String sender,
+  required DateTime time,
+  String? olderSender,
+  DateTime? olderTime,
+  String? newerSender,
+  DateTime? newerTime,
+  Duration window = const Duration(minutes: 5),
+}) {
+  bool joins(String? s, DateTime? t) =>
+      s == sender && t != null && time.difference(t).abs() <= window;
+  final withOlder = joins(olderSender, olderTime);
+  final withNewer = joins(newerSender, newerTime);
+  if (withOlder && withNewer) return GroupPosition.middle;
+  if (withOlder) return GroupPosition.last;
+  if (withNewer) return GroupPosition.first;
+  return GroupPosition.single;
+}
+
+/// A quoted message shown inside a bubble.
+class QuoteData {
+  final String senderName;
+  final String text;
+  final Color accent;
+  const QuoteData({
+    required this.senderName,
+    required this.text,
+    this.accent = M02Colors.lilac,
+  });
+}
+
+/// Redesigned conversation bubble (direct + group).
+///
+/// Gestures: long-press opens actions, swipe sideways replies,
+/// double-tap hearts. TalkBack/keyboard users get the same actions
+/// through semantics custom actions and focus + Enter/Space.
+/// No presence, receipts or other invented state is shown.
+class MessageBubble extends StatefulWidget {
+  final String text;
+  final bool mine;
+
+  /// Group chats: sender label (shown on first/single of a run).
+  final String? senderName;
+  final Color senderColor;
+
+  /// Pre-formatted local time label, e.g. "3:58 PM".
+  final String timeLabel;
+  final bool edited;
+  final QuoteData? quote;
+  final int heartCount;
+  final bool heartedByMe;
+  final bool saved;
+
+  /// Optional media (e.g. an illustration) above the text.
+  final Widget? media;
+  final String? mediaLabel;
+
+  final GroupPosition position;
+
+  /// Avatar for other senders in groups; shown on last/single.
+  final Widget? avatar;
+
+  final VoidCallback? onReply;
+  final VoidCallback? onActions;
+  final VoidCallback? onHeart;
+
+  const MessageBubble({
+    super.key,
+    required this.text,
+    required this.mine,
+    required this.timeLabel,
+    this.senderName,
+    this.senderColor = M02Colors.mint,
+    this.edited = false,
+    this.quote,
+    this.heartCount = 0,
+    this.heartedByMe = false,
+    this.saved = false,
+    this.media,
+    this.mediaLabel,
+    this.position = GroupPosition.single,
+    this.avatar,
+    this.onReply,
+    this.onActions,
+    this.onHeart,
+  });
+
+  @override
+  State<MessageBubble> createState() => _MessageBubbleState();
+}
+
+class _MessageBubbleState extends State<MessageBubble> {
+  double _drag = 0;
+  bool _armed = false;
+  static const _threshold = 56.0;
+
+  bool get _showName =>
+      widget.senderName != null &&
+      (widget.position == GroupPosition.single ||
+          widget.position == GroupPosition.first);
+  bool get _showAvatar =>
+      widget.avatar != null &&
+      (widget.position == GroupPosition.single ||
+          widget.position == GroupPosition.last);
+  double get _bottomGap =>
+      widget.position == GroupPosition.last ||
+          widget.position == GroupPosition.single
+      ? 12
+      : 3;
+
+  BorderRadius get _radius {
+    const big = Radius.circular(20), small = Radius.circular(6);
+    final tightBottom =
+        widget.position == GroupPosition.first ||
+        widget.position == GroupPosition.middle;
+    final tightTop =
+        widget.position == GroupPosition.middle ||
+        widget.position == GroupPosition.last;
+    // The sender-side corners tighten inside a run.
+    return BorderRadius.only(
+      topLeft: !widget.mine && tightTop ? small : big,
+      topRight: widget.mine && tightTop ? small : big,
+      bottomLeft: !widget.mine && tightBottom ? small : big,
+      bottomRight: widget.mine && tightBottom ? small : big,
+    );
+  }
+
+  void _onDragUpdate(DragUpdateDetails d) {
+    if (widget.onReply == null) return;
+    setState(() {
+      // Swipe toward the centre: right for others, left for mine.
+      final next = _drag + d.delta.dx;
+      _drag = widget.mine ? next.clamp(-72, 0) : next.clamp(0, 72);
+      final armed = _drag.abs() >= _threshold;
+      if (armed && !_armed) HapticFeedback.selectionClick();
+      _armed = armed;
+    });
+  }
+
+  void _onDragEnd(DragEndDetails _) {
+    if (_armed) widget.onReply?.call();
+    setState(() {
+      _drag = 0;
+      _armed = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget;
+    final maxWidth = MediaQuery.sizeOf(context).width * .76;
+    final bubble = Container(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      decoration: BoxDecoration(
+        color: w.mine ? M02Colors.mine : M02Colors.panel,
+        borderRadius: _radius,
+      ),
+      padding: const EdgeInsets.fromLTRB(13, 9, 13, 7),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_showName)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: Text(
+                w.senderName!,
+                style: TextStyle(
+                  color: w.senderColor,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          if (w.quote != null)
+            Container(
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: w.quote!.accent, width: 2),
+                ),
+              ),
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              padding: const EdgeInsets.only(left: 8),
+              child: Text(
+                '${w.quote!.senderName} · ${w.quote!.text}',
+                style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          if (w.media != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Semantics(
+                label: w.mediaLabel,
+                image: w.mediaLabel != null,
+                child: w.media,
+              ),
+            ),
+          Text(w.text, style: const TextStyle(fontSize: 16, height: 1.35)),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (w.heartCount > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: M02Colors.pill,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '♥ ${w.heartCount}',
+                    style: TextStyle(
+                      color: w.heartedByMe ? M02Colors.coral : M02Colors.muted,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              if (w.saved)
+                const Icon(Icons.bookmark, size: 14, color: M02Colors.gold),
+              Text(
+                '${w.edited ? "Edited · " : ""}${w.timeLabel}',
+                style: const TextStyle(fontSize: 11, color: M02Colors.muted),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    final label = '${w.senderName != null ? "${w.senderName}: " : ""}${w.text}';
+    final interactive = Semantics(
+      label: label,
+      customSemanticsActions: {
+        if (w.onReply != null)
+          const CustomSemanticsAction(label: 'Reply'): w.onReply!,
+        if (w.onActions != null)
+          const CustomSemanticsAction(label: 'Message actions'): w.onActions!,
+        if (w.onHeart != null)
+          CustomSemanticsAction(
+            label: w.heartedByMe ? 'Remove heart' : 'Heart',
+          ): w.onHeart!,
+      },
+      child: FocusableActionDetector(
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              w.onActions?.call();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          onLongPress: () {
+            HapticFeedback.selectionClick();
+            w.onActions?.call();
+          },
+          onDoubleTap: w.onHeart == null ? null : () {
+            HapticFeedback.selectionClick();
+            w.onHeart?.call();
+          },
+          onHorizontalDragUpdate: w.onReply == null ? null : _onDragUpdate,
+          onHorizontalDragCancel: () => setState(() {
+            _drag = 0;
+            _armed = false;
+          }),
+          onHorizontalDragEnd: _onDragEnd,
+          child: bubble,
+        ),
+      ),
+    );
+
+    final moved = reducedMotion(context) || _drag == 0
+        ? Transform.translate(offset: Offset(_drag, 0), child: interactive)
+        : AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            transform: Matrix4.translationValues(_drag, 0, 0),
+            child: interactive,
+          );
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: _bottomGap),
+      child: Stack(
+        children: [
+          if (_drag != 0)
+            Positioned.fill(
+              child: Align(
+                alignment: w.mine
+                    ? Alignment.centerRight
+                    : Alignment.centerLeft,
+                child: Icon(
+                  Icons.reply,
+                  size: 20,
+                  color: _armed ? M02Colors.mint : M02Colors.muted,
+                ),
+              ),
+            ),
+          Row(
+            mainAxisAlignment: w.mine
+                ? MainAxisAlignment.end
+                : MainAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (w.avatar != null) ...[
+                SizedBox(
+                  width: 30,
+                  child: _showAvatar ? w.avatar : const SizedBox.shrink(),
+                ),
+                const SizedBox(width: 7),
+              ],
+              Flexible(fit: FlexFit.loose, child: moved),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Centred day separator, e.g. "Today" / "Fri 18 Dec".
+class DayDivider extends StatelessWidget {
+  final String label;
+  const DayDivider(this.label, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 10),
+    child: Center(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        decoration: BoxDecoration(
+          color: M02Colors.panel,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(color: M02Colors.muted, fontSize: 12),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Gentle fade/slide entrance for the newest message; instant under
+/// reduced motion.
+class MessageEntrance extends StatelessWidget {
+  final Widget child;
+  final bool animate;
+  const MessageEntrance({super.key, required this.child, this.animate = true});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!animate || reducedMotion(context)) return child;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+      builder: (_, v, child) => Opacity(
+        opacity: v,
+        child: Transform.translate(
+          offset: Offset(0, 8 * (1 - v)),
+          child: child,
+        ),
+      ),
+      child: child,
+    );
+  }
+}

@@ -131,6 +131,11 @@ function render(scroll = false) {
   planStrip();
   const names = new Map(r.people.map((p) => [p.uid,p.alias]));
   const pending = queue.pending().filter((p) => p.room === active);
+  const reactions = new Map();
+  for (const {message,uid} of r.hearts || []) {
+    if (!reactions.has(message)) reactions.set(message,new Set());
+    reactions.get(message).add(uid);
+  }
   const confirmed = new Set(messages.filter((m) => mine(m.sender)).map((m) => m.clientId));
   for (const m of messages) {
     const own = mine(m.sender);
@@ -142,6 +147,19 @@ function render(scroll = false) {
     const readers = r.people.filter((p) => !mine(p.uid) && p.through >= m.seq).length;
     entry.append(el("small",clock.format(m.at) + (own ? readers ? " · Read by "+readers : " · Sent" : "")),
       button("Reply",() => { replies.set(active,m); showReply(); input.focus(); }));
+    const voters = reactions.get(m.id);
+    const pressed = !!voters?.has(account.uid);
+    const heart = button(voters ? "♥ "+voters.size : "♡ Heart",async () => {
+      heart.disabled = true;
+      try {
+        await call({op:"heart",room:r.room,rev:r.rev,message:m.id,active:!pressed});
+      } catch (error) {
+        if (active === r.room) notice(labels[error.message] || "Could not confirm reaction. Syncing…");
+      } finally { wake(); }
+    });
+    heart.setAttribute("aria-pressed",String(pressed));
+    heart.setAttribute("aria-label",(pressed ? "Remove heart" : "Heart") + (voters ? ", "+voters.size : ""));
+    entry.append(heart);
     content.append(entry);
   }
   for (const m of pending) {

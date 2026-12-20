@@ -61,9 +61,12 @@ jobs:
           flutter-version: 3.38.9
           cache: true
       - run: bash tool/prepare_alpha.sh
-      - run: dart format --output=none --set-exit-if-changed lib test ../../packages/alpha_dart/lib
+      - run: |
+          dart format lib test ../../packages/alpha_dart/lib ../../packages/alpha_dart/test/phone_contract.dart
+          git diff -- lib test ../../packages/alpha_dart/lib ../../packages/alpha_dart/test/phone_contract.dart
       - run: flutter analyze
       - run: flutter test
+      - run: git diff --exit-code --quiet -- lib test ../../packages/alpha_dart/lib ../../packages/alpha_dart/test/phone_contract.dart
       - run: flutter build apk --debug --dart-define=ORBIT_USB=true
       - name: Check APK and record digest
         run: |
@@ -104,10 +107,10 @@ jobs:
       - run: sha256sum -c SHA256SUMS
       - name: Exercise the uploaded APK on Android 14
         run: bash tests/alpha-avd.sh
-      - name: Upload paired M01 screens with synthetic data
+      - name: Upload paired M02 screens with synthetic data
         uses: actions/upload-artifact@v4
         with:
-          name: ORBIT-M01-screens
-          path: M01-*.png
+          name: ORBIT-M02-screens
+          path: M02-*.png
           if-no-files-found: error
           retention-days: 14

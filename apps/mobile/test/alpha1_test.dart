@@ -259,7 +259,16 @@ void main() {
       await pump(t);
       await t.tap(find.text('Friday Adda'));
       await t.pumpAndSettle();
-      expect(find.byTooltip('Message actions'), findsWidgets);
+      // M02: no chevron buttons; long-press opens message actions.
+      expect(find.byTooltip('Message actions'), findsNothing);
+      await t.longPress(find.textContaining('See you at five'));
+      await t.pumpAndSettle();
+      expect(find.text('Reply'), findsOneWidget);
+      await t.tap(find.text('Reply'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Reply to Nila'), findsOneWidget);
+      await t.tap(find.byTooltip('Cancel reply'));
+      await t.pumpAndSettle();
       const text = 'চলো! শুক্রবারে দেখা হবে ✨👨‍👩‍👧';
       await t.enterText(find.byType(TextField).last, text);
       await t.tap(find.byTooltip('Send'));

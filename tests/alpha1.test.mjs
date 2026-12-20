@@ -507,3 +507,41 @@ test("phone and pairing paths are disabled outside the opt-in fixture lab", asyn
     }
   }
 });
+
+test("hearts sync to members only, survive restart and never count as messages", (t) => {
+  const {a,b,c,d,x,call,create,restart} = setup(t,true);
+  const room = create(b,c,d);
+  const message = call(a,send(room)).event.id;
+  const heart = {op:"heart",room,rev:1,message,active:true};
+  const list = (p) => call(p,{op:"list"});
+  const old = list(c), outside = list(x);
+  call(b,heart);
+  call(b,heart);
+  assert.equal(list(x).stamp,outside.stamp);
+  assert.notEqual(list(c).stamp,old.stamp);
+  restart();
+  const r = list(c).rooms[0];
+  assert.deepEqual(r.hearts.map(h=>({...h})),[{message,uid:b.id}]);
+  assert.equal(r.unread,1);
+  assert.equal(r.seq,1);
+  assert.equal(call(c,sync(room,1)).events.length,0);
+  call(d,heart);
+  call(b,{...heart,active:false});
+  call(b,{...heart,active:false});
+  assert.deepEqual(list(a).rooms[0].hearts.map(h=>h.uid),[d.id]);
+  call(a,{op:"remove",room,rev:1,member:d.id});
+  assert.deepEqual(list(c).rooms[0].hearts,[]);
+  assert.throws(()=>call(d,{...heart,rev:2}),/unavailable/);
+  assert.throws(()=>call(b,heart),/roster_changed/);
+});
+
+test("hearts reject forged actors, cross-room targets and invalid state", (t) => {
+  const {a,b,c,x,call,create} = setup(t);
+  const room = create(b,c), message = call(a,send(room)).event.id;
+  const heart = {op:"heart",room,rev:1,message,active:true};
+  assert.throws(()=>call(x,heart),/unavailable/);
+  assert.throws(()=>call(a,{...heart,room:create(b)}),/bad_message/);
+  assert.throws(()=>call(b,{...heart,uid:a.id}),/invalid_request/);
+  assert.throws(()=>call(b,{...heart,active:1}),/invalid_request/);
+  assert.throws(()=>call(b,{...heart,session:a.session}),/session_changed/);
+});

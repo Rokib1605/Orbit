@@ -251,6 +251,21 @@ final class PhoneInbox {
     unawaited(refresh());
   }
 
+  Future<void> setHeart(String room, int rev, String message, bool active) async {
+    if (closed || current?['room'] != room || current?['rev'] != rev) {
+      throw const DeliveryFailure('roster_changed');
+    }
+    await rpc({
+      'op': 'heart',
+      'session': client.session,
+      'room': room,
+      'rev': rev,
+      'message': message,
+      'active': active,
+    });
+    await refresh();
+  }
+
   Future<void> markRead() async {
     final r = current;
     final log = _logs[active];

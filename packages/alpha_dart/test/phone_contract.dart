@@ -68,6 +68,10 @@ Future<void> main() async {
     await b.send(room, 1, 'Reply', reply: b.events.first['id']);
     await until(() => a.events.length == 2);
     check(a.events.last['reply'] == a.events.first['id']);
+    await b.setHeart(room, 1, b.events.first['id'], true);
+    await until(() => a.current!['hearts'].length == 1);
+    check(a.current!['hearts'].first['uid'] == b.uid);
+    check(a.events.length == 2);
     await a.markRead();
     await until(
       () => b.current!['people'].any(
@@ -84,6 +88,7 @@ Future<void> main() async {
     await until(
       () => !b.rooms.any((r) => r["room"] == room) && b.events.isEmpty,
     );
+    await until(() => a.current!['hearts'].isEmpty);
     await a.control('unlink');
     await until(() => a.closed);
     stdout.writeln(

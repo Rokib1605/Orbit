@@ -41,13 +41,17 @@ void main() {
           'payload': encodeMessage('Friday?'),
         },
       ];
-      bool removed = false;
+      bool removed = false, reacted = false;
       String? saved;
       late PhoneInbox inbox;
       Future<Json> rpc(Json req) async {
         switch (req['op']) {
           case 'watch':
             return stamp.future;
+          case 'heart':
+            expect(req['message'], log.first['id']);
+            reacted = req['active'];
+            return {'active': reacted};
           case 'list':
             return {
               'stamp': 'ok',
@@ -60,6 +64,9 @@ void main() {
                         'seq': log.length,
                         'kind': 'direct',
                         'unread': 0,
+                        'hearts': [
+                          if (reacted) {'message': log.first['id'], 'uid': me},
+                        ],
                         'members': [me, other],
                         'people': [
                           {'uid': me, 'alias': 'Rokib', 'through': 0},
@@ -114,9 +121,12 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('Switch sample profile'), findsNothing);
       expect(find.text('Friday Adda'), findsNothing);
-      await t.tap(find.byTooltip('Message actions'));
+      await t.longPress(find.text('Friday?'));
       await t.pumpAndSettle();
-      await t.tap(find.text('Reply'));
+      await t.tap(find.text('Heart'));
+      await t.pumpAndSettle();
+      expect(find.text('♥ 1'), findsOneWidget);
+      await t.drag(find.text('Friday?'), const Offset(150, 0));
       await t.pumpAndSettle();
       t.view.viewInsets = const FakeViewPadding(bottom: 280);
       await t.enterText(find.byType(TextField), 'শুক্রবার');

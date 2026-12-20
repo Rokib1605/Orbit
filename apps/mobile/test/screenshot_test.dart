@@ -14,7 +14,8 @@ void main() {
   // (e.g. text-only branch pushes); skip instead of failing CI.
   final goldensPresent =
       File('test/goldens/inbox.png').existsSync() &&
-      File('test/goldens/thread.png').existsSync();
+      File('test/goldens/thread.png').existsSync() &&
+      File('test/goldens/direct.png').existsSync();
 
   setUpAll(() async {
     // Load real fonts so goldens are readable (test harness only).
@@ -59,6 +60,16 @@ void main() {
     await expectLater(
       find.byType(MaterialApp),
       matchesGoldenFile('goldens/inbox.png'),
+    );
+  });
+
+  testWidgets('screenshot: direct thread', skip: !goldensPresent, (t) async {
+    await pump(t);
+    await t.tap(find.text('Nila').first);
+    await t.pumpAndSettle();
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('goldens/direct.png'),
     );
   });
 

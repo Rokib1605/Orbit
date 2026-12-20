@@ -135,6 +135,7 @@ class OrbitStore extends ChangeNotifier {
     plans.clear();
     queued.clear();
     delivery.clear();
+    _hearts.clear();
     names = {me: link.identity['alias']};
     _rooms = [];
     _messages = [];
@@ -144,6 +145,9 @@ class OrbitStore extends ChangeNotifier {
     for (final room in link.rooms) {
       final String id = room['room'];
       serverRooms[id] = room;
+      for (final heart in (room['hearts'] as List? ?? const []).cast<Json>()) {
+        _hearts.putIfAbsent(heart['message'], () => []).add(heart['uid']);
+      }
       final members = (room['members'] as List).cast<String>();
       final people = (room['people'] as List).cast<Json>();
       for (final person in people) {

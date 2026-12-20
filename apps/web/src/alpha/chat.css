@@ -68,3 +68,4 @@ dialog p{margin:12px 0}
 #choices>button{margin:3px 4px 3px 0;font-size:15px}
 #choices>button[aria-pressed=true]{background:#a1f7d2;color:#082d23}
 #choices>p{color:var(--ink);white-space:pre-wrap}
+article button[aria-pressed=true]{color:#ffa6aa}

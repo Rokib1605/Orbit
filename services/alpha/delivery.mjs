@@ -27,6 +27,11 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
       reply TEXT REFERENCES alpha_events(id), at INTEGER NOT NULL,
       PRIMARY KEY(room,seq), UNIQUE(sender,client_id)
     );
+    CREATE TABLE IF NOT EXISTS alpha_hearts (
+      room TEXT NOT NULL, message TEXT NOT NULL REFERENCES alpha_events(id),
+      uid TEXT NOT NULL, PRIMARY KEY(room,message,uid),
+      FOREIGN KEY(room,uid) REFERENCES alpha_members(room,uid) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS alpha_reads (
       room TEXT NOT NULL, uid TEXT NOT NULL, through INTEGER NOT NULL CHECK(through>0),
       PRIMARY KEY(room,uid),
@@ -83,7 +88,10 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
            LEFT JOIN alpha_reads a ON a.room=m.room AND a.uid=m.uid
            WHERE m.room=? ORDER BY m.uid`, r.id,
         );
-        return { room: r.id, kind: r.kind, owner: r.owner, rev: r.rev, seq: r.seq,
+        const hearts = all(
+          "SELECT message,uid FROM alpha_hearts WHERE room=? ORDER BY message,uid", r.id,
+        );
+        return { hearts, room: r.id, kind: r.kind, owner: r.owner, rev: r.rev, seq: r.seq,
           members: people.map((p) => p.uid), people, seen: r.seen, unread: r.unread };
       });
       // Only a member's own snapshot affects the stamp. Traffic in an
@@ -142,6 +150,20 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
 
     valid(Number.isSafeInteger(rev) && rev > 0);
     check(rev === r.rev, 409, "roster_changed");
+    if (op === "heart") {
+      fields("room", "rev", "message", "active");
+      const { message, active } = data;
+      valid(uuid(message) && typeof active === "boolean");
+      check(get("SELECT 1 FROM alpha_events WHERE room=? AND id=?", room, message),
+        400, "bad_message");
+      // A retry sets the same state. Reactions never move the unread cursor.
+      if (active) run(
+        "INSERT INTO alpha_hearts(room,message,uid) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+        room, message, uid,
+      );
+      else run("DELETE FROM alpha_hearts WHERE room=? AND message=? AND uid=?", room, message, uid);
+      return { message, active };
+    }
     if (op === "read") {
       fields("room", "rev", "through");
       const { through } = data;
