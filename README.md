@@ -1,6 +1,6 @@
 # Orbit
 
-Private messaging for close friends in Bangladesh. **CP01 browser pilot** • fictional accounts and local data only.
+Private messaging for close friends in Bangladesh. **Alpha 1 · Android and browser lab** • fictional accounts and local data only.
 
 [Roadmap and release gates](ROADMAP.md) · [Android task for Muse](MUSE.md) · [Shared example](packages/contracts/pilot.json)
 
@@ -9,8 +9,9 @@ Private messaging for close friends in Bangladesh. **CP01 browser pilot** • fi
 This branch adds a local five-account chat lab. Use Node 24, run `npm ci` and `npm run alpha1`, then open http://localhost:4184 in separate test profiles. Choose sample accounts, create passkeys, add friends and select **Open chats**. Only use fictional data. Messages and queued drafts lack end-to-end encryption.
 
 - [Rehearse live chat and a Friday meetup](docs/ALPHA1.md) with Bangla messages, replies, offline retry, group membership, read receipts and quiet reminder settings.
-- [Run the Dart client against the Node lab](packages/alpha_dart/README.md). The Android preview remains separate.
-- [Follow the Alpha 1 branch checks](https://github.com/Rokib1605/Orbit/actions/workflows/pilot.yml?query=branch%3Acodex%2Falpha1-backend).
+- [Pair an Android phone over USB and send your first message](docs/ANDROID-ALPHA.md). The debug APK shares the browser backend. The offline preview stays separate.
+- [Run the Dart client against the Node lab](packages/alpha_dart/README.md).
+- [Follow the Alpha 1 branch checks](https://github.com/Rokib1605/Orbit/actions/workflows/pilot.yml?query=branch%3Acodex%2Falpha1-android-integration).
 
 The earlier browser pilot, identity lab and MLS experiment are still available separately.
 

@@ -1,6 +1,6 @@
 # ORBIT Alpha 1 Dart client
 
-This standalone client has no Flutter, HTTP or package dependencies. The Android UI can supply a trusted transport and a local queue store through callbacks. The reference integration runs on the desktop Dart VM. The phone app still uses its sample store. Integrate after native sign-in, secure storage and key management have been reviewed.
+The delivery client uses the Dart SDK. The optional phone transport adds dart:io for local HTTP, pairing and reconnect. The [Android USB build](../../docs/ANDROID-ALPHA.md) uses this transport. The offline preview uses its sample store.
 
 ## Run the cross-language check
 
@@ -12,6 +12,8 @@ node tests/alpha-dart.mjs
 ~~~
 
 The Node harness creates a temporary SQLite lab and five synthetic sessions. A child Dart process receives short-lived fixture credentials over stdin and uses the loopback HTTP interface. The test drops a successful send response, restores a disk snapshot, retries in parallel, checks two intentional identical sends, reads pages, replies, marks read, removes a member and rejects stale sends. Both temporary directories are deleted on normal exit. These credentials and this test transport must stay out of the app.
+
+The second run pairs five phone clients using one-time codes, creates a group, queues an offline Bangla message, reconnects, exchanges a reply and a receipt, then checks removal and unlink.
 
 ## Integration checklist
 

@@ -1,6 +1,6 @@
 # ORBIT Alpha 1 · Five-account rehearsal
 
-Alpha 1 is a loopback-only browser chat with fictional test identities and a persistent local SQLite database. Use fictional messages only. The separate Android and CP01 previews use their own sample stores. A [Dart client](../packages/alpha_dart/README.md) exercises this API independently of the Android UI.
+Alpha 1 is a loopback-only browser chat with fictional test identities and a persistent local SQLite database. Use fictional messages only. The [Android USB companion](ANDROID-ALPHA.md) shares these accounts and conversations through the [Dart client](../packages/alpha_dart/README.md). The offline previews keep separate stores.
 
 ## Try the five-person flow
 
