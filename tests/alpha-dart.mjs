@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { listenLab } from "../services/identity/server.mjs";
 import { store } from "../services/identity/store.mjs";
+import { planText, project, proposal } from "../apps/web/src/alpha/plan.mjs";
+import { encode } from "../apps/web/src/alpha/client.mjs";
 const dir = mkdtempSync(join(tmpdir(),"orbit-dart-"));
 const path = join(dir,"lab.sqlite");
 const db = store(path,Date.now,{alpha1:true});
@@ -55,6 +57,28 @@ try {
   await restart(true);
   assert.deepEqual(events(direct).map(m=>m.id),[sent.id]);
   assert.equal(events(group).length,0);
+
+  // One browser-originated proposal, a replayed Android vote, a web
+  // confirmation and a response change from a fresh app process.
+  const meetup=act({op:"create",room:randomUUID(),members:people.slice(1).map(p=>p.id)});
+  const sendActivity=item=>act({op:"send",room:meetup.room,rev:1,clientId:randomUUID(),
+    payload:encode(planText(item))}).event;
+  const event=sendActivity(proposal("শুক্রবারের আড্ডা",Date.now()+1500000,Date.now()));
+  const onPhone=verify=>run("meetup_contract",{
+    port,code:issue(peer),group:meetup.room,owner:owner.id,verify,
+  });
+  const web=()=>project(events(meetup.room),meetup,Date.now()).plan;
+  await onPhone(false);
+  assert.equal(events(meetup.room).length,2);
+  assert.equal(web().votes.get(peer.id),"yes");
+  sendActivity({type:"confirm",id:event.id});
+  assert.equal(web().confirmed,true);
+  await onPhone(true);
+  assert.equal(web().votes.get(peer.id),"maybe");
+  assert.equal(web().votes.size,2);
+  sendActivity({type:"cancel",id:event.id});
+  assert.equal(web(),null);
+  console.log("PASS web proposal, Android offline vote retry, web confirmation, Dhaka reminder and RSVP change");
 } finally {
   if (lab) await new Promise((resolve) => lab.server.close(resolve));
   db.close();
