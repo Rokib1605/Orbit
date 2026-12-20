@@ -60,5 +60,8 @@ jobs:
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: '3.10.7'
+      - run: |
+          dart format packages/alpha_dart/lib/phone.dart packages/alpha_dart/test/phone_contract.dart
+          git diff -- packages/alpha_dart
       - run: dart analyze packages/alpha_dart
       - run: node tests/alpha-dart.mjs

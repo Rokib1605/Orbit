@@ -22,13 +22,19 @@ try {
     db.mutate(p.access,{op:"accept",code:token});
   }
   lab = await listenLab({fixture:true,path,alpha1:true}, {}, {});
-  const proc = spawn("dart", ["packages/alpha_dart/test/contract.dart"], {
+  const codes = people.map(p => db.phone.manage(p.access,{op:"issue",session:p.session}).code);
+  for (const [name,input] of [
+    ["contract",{people,room:randomUUID(),origin:lab.origin}],
+    ["phone_contract",{codes,port:lab.server.address().port}],
+  ]) {
+  const proc = spawn("dart", ["packages/alpha_dart/test/"+name+".dart"], {
     stdio:["pipe","inherit","inherit"], timeout:60000,
   });
   const exit = once(proc,"exit");
-  proc.stdin.end(JSON.stringify({people,room:randomUUID(),origin:lab.origin}));
+  proc.stdin.end(JSON.stringify(input));
   const [code] = await exit;
   if (code !== 0) throw Error("Dart contract check failed");
+  }
 } finally {
   if (lab) await new Promise((resolve) => lab.server.close(resolve));
   db.close();
