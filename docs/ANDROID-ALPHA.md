@@ -19,7 +19,7 @@ Leave it running. Open http://localhost:4184 in two different browser profiles. 
 
 ## 2. Install the matching debug APK
 
-From [Android Alpha USB runs](https://github.com/Rokib1605/Orbit/actions/workflows/alpha-android.yml), choose a successful run for this branch. Download the **ORBIT-Alpha-USB** artifact while signed in. It contains the APK and SHA256SUMS for 14 days. If necessary, install adb and unzip on Kali with `sudo apt install adb unzip`.
+From [Android Alpha USB runs](https://github.com/Rokib1605/Orbit/actions/workflows/alpha-android.yml), choose a successful build job for this branch. Emulator-only retries link back to the original build in their run summary. Download the **ORBIT-Alpha-USB** artifact while signed in. It contains the APK and SHA256SUMS for 14 days. If necessary, install adb and unzip on Kali with `sudo apt install adb unzip`.
 
 Enable USB debugging on a test phone. Connect via a data cable, unlock it and allow the laptop you recognize. In another terminal from the repository root run
 

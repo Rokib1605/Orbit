@@ -35,8 +35,17 @@ async function find(label,match) {
     await sleep(600);
     const xml = await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
     nodes = (xml.match(/<node [^>]*>/g) || []).filter(x=>x.includes('package="'+app+'"'));
+    // Some Android versions expose Flutter icon tooltips only to TalkBack.
+    // Locate the adjacent action on the composer row in that case.
+    const field = nodes.find(n=>n.includes('class="android.widget.EditText"'));
+    const button = label==="send" && field && nodes.find(n=>{
+      const box = node=>(node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || []).slice(1).map(Number);
+      const [,,right,bottom] = box(field);
+      const [x,y,,end] = box(n);
+      return n.includes('clickable="true"') && x>=right && y<bottom && end>bottom-140;
+    });
     for (const node of nodes) {
-      if (!match.test(node)) continue;
+      if (node!==button && !match.test(node)) continue;
       const bounds = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
       if (!bounds) continue;
       const [l,t,r,b] = bounds.slice(1).map(Number);

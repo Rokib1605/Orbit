@@ -3,10 +3,19 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" = true && "${RUNNER_OS:-}" = Linux ]]
 export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+export ANDROID_USER_HOME="$RUNNER_TEMP/orbit-android"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+mkdir -p "$ANDROID_AVD_HOME"
 image="system-images;android-34;google_apis;x86_64"
 sudo chown "$(id -un)" /dev/kvm
 sdkmanager --install "$image" >/dev/null
-echo no | avdmanager create avd --force --name orbit --package "$image" --device pixel_6
+echo no | avdmanager create avd --force --name orbit --package "$image" --device pixel_6 --path "$ANDROID_AVD_HOME/orbit.avd"
+if [[ ! -f "$ANDROID_AVD_HOME/orbit.ini" ]]; then
+  test -s "$ANDROID_AVD_HOME/orbit.avd/config.ini"
+  printf 'avd.ini.encoding=UTF-8\npath=%s/orbit.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/orbit.ini"
+fi
+emulator -list-avds | grep -Fx orbit
 adb start-server
 emulator -avd orbit -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
 pid=$!

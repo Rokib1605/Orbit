@@ -5,11 +5,44 @@ on:
     paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/lib/**', 'packages/alpha_dart/pubspec.yaml', 'services/alpha/**', 'services/identity/**', 'tests/alpha-avd.sh', 'tests/alpha-emulator.mjs', '.github/workflows/alpha-android.yml']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: android-usb-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      run: ${{ steps.match.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find a recent APK from the same branch with identical Android sources
+        id: match
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An emulator retry can use the original archive. Never reuse PR artifacts.
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/artifacts?name=ORBIT-Alpha-USB&per_page=10" --jq '.artifacts[] | select(.expired==false) | .workflow_run.id' > "$RUNNER_TEMP/candidates"
+          while read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]] || continue
+            ref=$(gh api "$api/runs/$id" --jq 'select(.event=="push" and .head_branch=="codex/alpha1-android-integration" and .path==".github/workflows/alpha-android.yml") | .head_sha')
+            [[ "$ref" =~ ^[a-f0-9]{40}$ ]] || continue
+            git merge-base --is-ancestor "$ref" HEAD || continue
+            git diff --quiet "$ref" HEAD -- apps/mobile packages/alpha_dart/lib packages/alpha_dart/pubspec.yaml packages/contracts/pilot.json || continue
+            git show "$ref:.github/workflows/alpha-android.yml" | sed -n '/^  build:$/,/^  emulator:$/p' | sed '/^    needs: source$/d; /^    if: needs.source/d' > "$RUNNER_TEMP/old-build"
+            sed -n '/^  build:$/,/^  emulator:$/p' .github/workflows/alpha-android.yml | sed '/^    needs: source$/d; /^    if: needs.source/d' | cmp -s - "$RUNNER_TEMP/old-build" || continue
+            echo "Reusing the checked APK from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "run=$id" >> "$GITHUB_OUTPUT"
+            break
+          done < "$RUNNER_TEMP/candidates"
   build:
+    needs: source
+    if: needs.source.outputs.run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 24
     defaults:
@@ -46,7 +79,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   emulator:
-    needs: build
+    needs: [source, build]
+    if: >-
+      !cancelled() && needs.source.result == 'success' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.source.outputs.run != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 14
     steps:
@@ -63,6 +99,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ORBIT-Alpha-USB
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run || github.run_id }}
       - run: sha256sum -c SHA256SUMS
       - name: Exercise the uploaded APK on Android 14
         run: bash tests/alpha-avd.sh
