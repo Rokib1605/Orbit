@@ -32,7 +32,9 @@ let lab;
 let foreground = "";
 async function hierarchy() {
   const xml=await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
-  const nodes=xml.match(/<node [^>]*>/g) || [];
+  const nodes=(xml.match(/<node [^>]*>/g) || []).map(node=>
+    node.replace(/&#(x[0-9a-f]+|[0-9]+);/gi,(_,n)=>String.fromCodePoint(
+      n[0].toLowerCase()==="x" ? parseInt(n.slice(1),16) : Number(n))));
   foreground=nodes[0]?.match(/package="([a-zA-Z0-9._]+)"/)?.[1] ?? "no hierarchy";
   // Slow cold starts can produce an Android System "Wait" dialog above
   // the app. Keep the app running. Never approve permissions here.
@@ -90,26 +92,47 @@ async function find(label,match) {
   throw Error("Could not find "+label+" in "+foreground+" with "+nodes.length+" app nodes, classes "+classes.join(","));
 }
 const tap = async (label,pattern) => shell("input","tap",...await find(label,pattern));
+const editor = async () => (await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
+async function focusEditor() {
+  for (let attempt=0;attempt<4;attempt++) {
+    await tap("input",/class="android.widget.EditText"/);
+    await sleep(1000);
+    const field=await editor();
+    if (field?.includes('focused="true"')) return;
+    // Some Android bridges report accessibility focus separately from input focus.
+    const ime=await shell("dumpsys","input_method").catch(()=>"");
+    if (ime.split("\n").some(line=>line.includes("mCurFocusedWindow=") && line.includes(app))) return;
+  }
+  throw Error("No input focus on the emulator");
+}
 async function type(text) {
-  await tap("input",/class="android.widget.EditText"/);
-  await sleep(1500);
-  for (let attempt=0;attempt<3;attempt++) {
+  const target=text.toLowerCase();
+  for (let attempt=0;attempt<4;attempt++) {
     if (attempt) {
+      await focusEditor();
       await shell("input","keyevent","KEYCODE_MOVE_END");
       await shell("input","keyevent",...Array(24).fill("KEYCODE_DEL"));
+      await sleep(600);
     }
-    if (attempt===0) await shell("input","text",text);
-    else for (const char of text) await shell("input","keyevent","KEYCODE_"+char.toUpperCase());
-    await sleep(800);
-    const field=(await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
-    if (field?.toLowerCase().includes(text.toLowerCase())) return;
-    console.log("Retrying incomplete emulator keyboard input");
+    if (attempt===0) await shell("input","text",target);
+    else for (const char of target) {
+      await shell("input","keyevent","KEYCODE_"+char.toUpperCase());
+      await sleep(100);
+    }
+    // An empty hierarchy can mean a busy emulator. Never type twice on a single stale dump.
+    for (let sample=0;sample<3;sample++) {
+      await sleep(800);
+      const field=await editor();
+      if (field?.toLowerCase().includes(target)) return;
+      if (sample===2) console.log("Retrying emulator input",field?"editor visible":"no editor",foreground);
+    }
   }
   throw Error("Emulator did not enter expected text");
 }
 // Capture only synthetic chats after successful pairing. Never capture the code field.
 async function capture(view) {
-  const nodes=await hierarchy();
+  let nodes=await hierarchy();
+  for (let i=0;i<3 && !nodes.length;i++) nodes=await hierarchy();
   if (!nodes.length || nodes.some(n=>/Link your phone|Phone pairing code/.test(n))) {
     throw Error("Unexpected screen during post-link check");
   }
@@ -153,6 +176,7 @@ try {
     throw error;
   }
   console.log("PASS installed APK boots to USB pairing");
+  await focusEditor();
   const {code} = db.phone.manage(a.access,{op:"issue",session:a.session});
   await type(code.toLowerCase());
   console.log("PASS pairing field contains the issued code");
@@ -163,10 +187,15 @@ try {
   await find("live preview",/OrbitInbox/);
   await capture("inbox");
   await tap("direct thread",/Nila/);
-  const [x,y] = await find("first message",/OrbitInbox/);
-  await shell("input","swipe",x,y,String(Math.min(700,Number(x)+230)),y,"330");
+  for (let i=0;i<3;i++) {
+    const [x,y] = await find("first message",/OrbitInbox/);
+    await shell("input","swipe",x,y,String(Math.min(700,Number(x)+230)),y,"330");
+    await sleep(1100);
+    if ((await hierarchy()).some(n=>/Reply to Nila/.test(n))) break;
+  }
   await find("swipe reply preview",/Reply to Nila/);
   console.log("PASS USB pairing and inbound history");
+  await focusEditor();
   await type("orbitandroid");
   await tap("send",/="Send"/);
   const until = Date.now()+25000;
