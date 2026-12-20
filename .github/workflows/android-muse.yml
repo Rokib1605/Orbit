@@ -1,0 +1,90 @@
+name: Android (Muse branches)
+
+# This workflow runs on matching branches that contain this file.
+# Manual dispatch becomes available once the default branch has the workflow.
+on:
+  push:
+    branches: ['muse/**']
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', '.github/workflows/android-muse.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-muse-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Check Android source
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      ready: ${{ steps.mobile.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: mobile
+        name: Verify branch contains the Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d apps/mobile ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Waiting for apps/mobile on this branch. No APK was built.'
+            echo 'No Android source on this branch yet. Push apps/mobile to start the APK build.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          missing=0
+          for path in packages/contracts/pilot.json apps/mobile/{pubspec.yaml,pubspec.lock,lib/main.dart,assets/pilot.json,tool/prepare.sh,tool/orbit_icon.xml}; do
+            if [[ ! -s "$path" ]]; then
+              echo "::error file=$path::Missing or empty Android build input"
+              missing=1
+            fi
+          done
+          if [[ ! -d apps/mobile/test ]]; then
+            echo '::error::Missing apps/mobile/test'
+            missing=1
+          fi
+          if [[ "$missing" != 0 ]]; then exit 1; fi
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+  build:
+    needs: source
+    if: needs.source.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - run: bash tool/prepare.sh
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build apk --debug
+      - name: Check APK and record digest
+        run: |
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Android-muse.apk
+          unzip -tq ORBIT-Android-muse.apk
+          sha256sum ORBIT-Android-muse.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-Android-muse
+          path: |
+            apps/mobile/ORBIT-Android-muse.apk
+            apps/mobile/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
