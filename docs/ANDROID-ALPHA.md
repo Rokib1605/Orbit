@@ -4,6 +4,10 @@ Use two fictional friends, a laptop and an Android phone. The laptop runs the lo
 
 **Use fictional data only.** This debug build has no end-to-end encryption. Messages in SQLite and the phone's pending queue are plaintext or reversibly encoded. Use a trusted test laptop and phone. Do not expose port 4184 on Wi-Fi or the public internet.
 
+## Which APK is this?
+
+The **ORBIT Alpha** debug APK from this branch starts on Link your phone. After pairing, it uses Muse M01 navigation, search, filters, message actions and reply composer with live server data. The separate **ORBIT Preview** build shows local sample friends. The original [M01 report](../apps/mobile/M01_REPORT.md) describes the earlier preview before integration.
+
 ## 1. Start the laptop service
 
 Use a new checkout so the test does not disturb another branch. Install Node 24.24 and npm, then run on Kali or another Linux machine with GitHub repository access
@@ -42,17 +46,35 @@ For later connections with the app already installed, use `bash scripts/alpha-us
 4. Try unplugging after opening a chat. Submit one fictional message. Reconnect and run the connect command again. Use Retry sync. The same queued message should arrive once. If the group changed, review and manually recompose the draft instead of silently sending it to new people.
 5. Choose **Disconnect phone** in the browser to revoke the link, or use the phone's disconnect button when online. Remove forwarding with `bash scripts/alpha-usb.sh disconnect`. Removing forwarding alone does not revoke access. Turn off USB debugging after the test.
 
+## 4. Test a shared meetup
+
+1. Add a second friend such as Maya through another browser profile. On the phone, select New chat and choose Nila and Maya, then Start group. Open the same group in Nila’s browser.
+2. On either client, choose Plan a meetup. On Android close the keyboard to reveal this action. Choose a future date, a time in Dhaka and a fictional name. The proposer counts as Going.
+3. In the other client open the plan and select Going. Check that both show two attendees. Have the proposer reopen the card and confirm. Check the result under Spaces and in the group. Changing a response replaces the previous choice.
+4. Mute reminders from the plan menu. This setting applies to that group for this app session. Active cards can show a reminder within 30 minutes and again within 10 minutes. They cannot wake a sleeping device. The proposer can cancel the plan. A group membership change retires it.
+
+## What syncs
+
+| Feature | Scope |
+| --- | --- |
+| Chats | The server shares room membership, history, text, replies and explicit read positions. Filters and search run against visible history on the phone. |
+| Meetup plans | Proposals, attendance, confirmation and cancellation use the same ordered events as the browser. Group names in this lab come from participant aliases. |
+| Moments | Use Message actions → Save. The bookmark lasts for this connected app session. Removed rooms disappear from saved results. |
+| Profile | Shows the linked account, new chat and disconnect. Use the browser for friendship and device administration. |
+| Pins, mutes and unfinished typing | Local to the session. Submitted pending messages use a separate on-device queue. |
+| Live | Voice and video are unavailable. The connected app also omits reactions, message edits and deletion while these remain preview-only. |
+
 ## Boundaries and recovery
 
 - The service binds to loopback. If linking fails, check the laptop server, adb authorization, the forward and the code's age. A friend invite is different from a phone code.
 - The companion credential stays in memory and expires after at most one hour or when its browser session ends. Signing out, disconnecting or revoking the parent device cuts off server access. An offline device learns about revocation on reconnect.
 - Android stores submitted drafts by pairing session in app preferences. After process death, request a fresh code in the same browser session to recover any saved queue. Explicit disconnect clears the active queue when possible. Inaccessible stale data can remain locally. Clear test app storage and browser data after testing. The server database is .local/alpha1.sqlite.
-- The live build covers direct and group chat, replies, reads, retry and member removal updates. Add friends, manage membership and manage meetups in the browser. Native passkey sign-in, encrypted storage, production key management, background push and a hosted transport are separate work.
+- The live build covers direct and group chat, replies, reads, retry and member removal updates. Add friends and manage membership in the browser. Meetups work in both clients. Native passkey sign-in, encrypted storage, production key management, background push and a hosted transport are separate work.
 - The local sample preview is still the default Flutter mode. The live build uses a separate Android application ID, dev.orbit.friends.orbit.alpha. Use separate clean checkouts for the preview and USB build because their generated Android platform settings differ.
 
 ## Developer handoff
 
-The browser manages links at /v1/alpha/link. The phone uses /v1/alpha/phone for pairing, profile, unlink and the [delivery operations](ALPHA1.md). The [shared Dart package](../packages/alpha_dart/README.md) owns retries and sync. The Flutter entry point selects apps/mobile/lib/alpha/phone_screen.dart with ORBIT_USB=true. Keep the same dependency and call PhoneInbox from the redesigned screens. Do not copy sample friends into live rooms or overwrite the mobile directory during integration.
+The browser manages links at /v1/alpha/link. The phone uses /v1/alpha/phone for pairing, profile, unlink and the [delivery operations](ALPHA1.md). The [shared Dart package](../packages/alpha_dart/README.md) owns retries and sync. The Flutter entry point selects apps/mobile/lib/alpha/phone_screen.dart with ORBIT_USB=true. After pairing, OrbitStore.linked projects PhoneInbox data for the shared Home and Thread widgets. It never loads pilot.json or the preview preferences. This small lab fetches each visible room’s history into memory for search and meetup reconstruction. Larger deployments will need bounded paging and indexing. See the [M02 handoff](M02-MUSE.md) before bringing in further UI changes.
 
 To rebuild from apps/mobile with Flutter 3.38.9, Java 17 and the Android SDK, use a clean checkout and run
 
@@ -91,6 +113,6 @@ Use the room ID returned by create, including when the same direct conversation 
 ## Automated checks
 
 - `npm run check` runs the repository checks. The USB helper test substitutes a fake adb and never installs anything.
-- `node tests/alpha-dart.mjs` uses the real loopback backend. Its restart check starts two Dart processes, drops a send acknowledgement and changes the group roster between processes. The direct message must appear once. The stale group draft must stay unsent.
+- `node tests/alpha-dart.mjs` uses the real loopback backend. Its restart check starts two Dart processes, drops a send acknowledgement and changes the group roster between processes. The direct message must appear once. The stale group draft must stay unsent. The meetup test shares a real event stream between the browser reducer and the Dart client, including a replayed offline vote.
 - `CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke` after building exercises the browser pairing panel, Android API, cross-client replies and browser disconnect.
-- The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. Check both jobs before reporting an emulator pass. A physical handset still needs a separate rehearsal.
+- The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. Check both jobs before reporting an emulator pass. The ORBIT-M01-screens artifact contains only post-pairing synthetic screens. A physical handset still needs a separate rehearsal.

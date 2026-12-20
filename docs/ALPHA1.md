@@ -66,13 +66,13 @@ Read positions are account-wide. Send read only for a message sequence the user 
 
 ## Parallel Android work
 
-Both tasks branch from codex/android-preview at 5b4c9ab8f0710bdda537b7444454f65133555ddf. Neither branch depends on this delivery service yet. Flutter 3.38.9 is the preview workflow target.
+The [combined M01 build](ANDROID-ALPHA.md) pairs the Flutter client with the browser lab. Its release checks use Flutter 3.38.9. Keep the original M01 report as the history of the standalone preview.
 
-- Muse owns reliability in apps/mobile/lib/store.dart, the send path in lib/thread.dart and related tests. Use the clientId rule above. Keep a stable ID for retries across restarts. Handle corrupt rooms and read positions without discarding valid history. QA evidence lives on muse/android-qa at 5c668d241fcf721c7e144e9b694d1b19abd79c4a under qa/android. Update the duplicate test to model a retry with one key and two deliberate sends with distinct keys.
+- Muse owns the [M02 conversation UI](M02-MUSE.md) on its own branch. The integration branch owns the phone transport, queue, meetup protocol and live state. Import reusable widgets selectively to preserve both paths.
 - Antigravity owns apps/mobile/lib/features/media/ and test/features/media/ under apps/mobile. Deliver a reusable local photo preview with a picker interface, in-memory test images, caption, remove, cancel, retry and an injected callback. Only the integration owner will wire the composer. Keep files and bytes off the delivery API. No native picker permissions, uploads, package changes or shared UI edits in this first task.
 
 ## Limits and rollback
 
 This SQLite prototype uses foreground long polling. Native identity, consent for group invitations, end-to-end encryption, coordinated device removal and rekeying, encrypted on-device storage, encrypted native offline queues, delivery acknowledgements from other devices, retention controls and production deployment remain open. Room revision is a concurrency check. It offers no cryptographic protection.
 
-Starting the opt-in lab adds four alpha tables, an index and a friendship deletion trigger in the separate lab database. To disable it, stop the process and use the normal device lab. Keep the test database separate from provider and production data.
+Starting the opt-in lab adds five alpha tables, an index and a friendship deletion trigger in the separate lab database. To disable it, stop the process and use the normal device lab. Keep the test database separate from provider and production data.
