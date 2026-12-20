@@ -1,0 +1,151 @@
+import 'package:flutter/material.dart';
+
+import 'theme.dart';
+
+/// Reply/edit banner above the composer, with cancel.
+class ReplyBar extends StatelessWidget {
+  final String label;
+  final VoidCallback onCancel;
+  const ReplyBar({super.key, required this.label, required this.onCancel});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(left: 12),
+    child: Row(
+      children: [
+        const Icon(Icons.reply, size: 18, color: M02Colors.lilac),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Cancel reply',
+          onPressed: onCancel,
+          icon: const Icon(Icons.close),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Failed-send row: text stays in the composer, Retry reuses the
+/// same pending client id in the store, so it cannot duplicate.
+class SendErrorBar extends StatelessWidget {
+  final String message;
+  final VoidCallback onRetry;
+  const SendErrorBar({super.key, required this.message, required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 4, 8, 0),
+    child: Row(
+      children: [
+        const Icon(Icons.error_outline, color: M02Colors.coral, size: 19),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            message,
+            style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+          ),
+        ),
+        TextButton(onPressed: onRetry, child: const Text('Retry')),
+      ],
+    ),
+  );
+}
+
+/// Message composer: multiline field, character counter near the
+/// limit (counted in runes so Bangla/emoji are not double-counted),
+/// send/apply button, and a slot for a leading action that works.
+/// Draft persistence stays with the caller via [onChanged].
+class OrbitComposer extends StatelessWidget {
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onSubmit;
+  final bool editing;
+  final bool compact;
+  final int maxRunes;
+
+  /// Optional leading control (must be a working control).
+  final Widget? leading;
+
+  const OrbitComposer({
+    super.key,
+    required this.controller,
+    required this.focusNode,
+    required this.onChanged,
+    required this.onSubmit,
+    this.editing = false,
+    this.compact = false,
+    this.maxRunes = 4000,
+    this.leading,
+  });
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(2, 4, 8, 8),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        ?leading,
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              TextField(
+                focusNode: focusNode,
+                controller: controller,
+                minLines: 1,
+                maxLines: compact ? 2 : 4,
+                keyboardType: TextInputType.multiline,
+                textInputAction: TextInputAction.newline,
+                onChanged: onChanged,
+                decoration: const InputDecoration(
+                  hintText: 'Message',
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                ),
+              ),
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: controller,
+                builder: (_, value, _) {
+                  final runes = value.text.trim().runes.length;
+                  if (runes <= maxRunes - 500) {
+                    return const SizedBox.shrink();
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '$runes / $maxRunes',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: runes > maxRunes
+                            ? M02Colors.coral
+                            : M02Colors.muted,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 6),
+        IconButton.filled(
+          tooltip: editing ? 'Apply edit' : 'Send',
+          onPressed: onSubmit,
+          icon: Icon(editing ? Icons.check : Icons.arrow_upward),
+        ),
+      ],
+    ),
+  );
+}

@@ -1,0 +1,183 @@
+import 'package:flutter/material.dart';
+
+import 'theme.dart';
+
+/// Compact introduction at the top of a short direct chat.
+/// Shows only what is known: avatar, name, and an honest subtitle
+/// (e.g. "Local preview · Sample friend"). No invented presence.
+class FriendIntroCard extends StatelessWidget {
+  final Widget avatar;
+  final String name;
+  final String subtitle;
+  const FriendIntroCard({
+    super.key,
+    required this.avatar,
+    required this.name,
+    required this.subtitle,
+  });
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 18, 12, 14),
+    child: Column(
+      children: [
+        avatar,
+        const SizedBox(height: 10),
+        Text(
+          name,
+          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          subtitle,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+        ),
+      ],
+    ),
+  );
+}
+
+/// One meetup attendee: avatar widget + display name.
+class Attendee {
+  final Widget avatar;
+  final String name;
+  final bool isMe;
+  const Attendee({required this.avatar, required this.name, this.isMe = false});
+}
+
+/// Expandable meetup card with attendee avatars and RSVP.
+/// Collapsed: title, time, going count, Join/Going button.
+/// Expanded: attendee list with names. Expansion respects
+/// reduced-motion settings.
+class MeetupCard extends StatefulWidget {
+  final String title;
+  final String timeLabel;
+  final List<Attendee> attendees;
+  final bool joined;
+  final VoidCallback onToggleRsvp;
+  const MeetupCard({
+    super.key,
+    required this.title,
+    required this.timeLabel,
+    required this.attendees,
+    required this.joined,
+    required this.onToggleRsvp,
+  });
+
+  @override
+  State<MeetupCard> createState() => _MeetupCardState();
+}
+
+class _MeetupCardState extends State<MeetupCard> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        gradient: const LinearGradient(
+          colors: [Color(0xff2c2844), Color(0xff1e3137)],
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.wb_twilight, color: M02Colors.gold),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      w.title,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    Text(
+                      '${w.timeLabel}  ·  ${w.attendees.length} going',
+                      style: const TextStyle(
+                        color: M02Colors.muted,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // Overlapping attendee avatars (first four).
+              SizedBox(
+                width: 22.0 * (w.attendees.length.clamp(0, 4)) + 6,
+                height: 28,
+                child: Stack(
+                  children: [
+                    for (var i = 0; i < w.attendees.length && i < 4; i++)
+                      Positioned(
+                        left: 22.0 * i,
+                        child: SizedBox.square(
+                          dimension: 28,
+                          child: w.attendees[i].avatar,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              TextButton(
+                onPressed: w.onToggleRsvp,
+                child: Text(w.joined ? 'Going ✓' : 'Join'),
+              ),
+              IconButton(
+                tooltip: _open ? 'Hide attendees' : 'Show attendees',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() => _open = !_open),
+                icon: Icon(_open ? Icons.expand_less : Icons.expand_more),
+              ),
+            ],
+          ),
+          AnimatedCrossFade(
+            duration: reducedMotion(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 200),
+            crossFadeState: _open
+                ? CrossFadeState.showSecond
+                : CrossFadeState.showFirst,
+            firstChild: const SizedBox.shrink(),
+            secondChild: Padding(
+              padding: const EdgeInsets.only(top: 8, left: 34),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final a in w.attendees)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(
+                        children: [
+                          SizedBox.square(dimension: 24, child: a.avatar),
+                          const SizedBox(width: 8),
+                          Text(a.isMe ? '${a.name} (you)' : a.name),
+                          const SizedBox(width: 8),
+                          const Icon(
+                            Icons.check_circle,
+                            size: 16,
+                            color: M02Colors.mint,
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (w.attendees.isEmpty)
+                    const Text(
+                      'No one has joined yet.',
+                      style: TextStyle(color: M02Colors.muted, fontSize: 13),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
