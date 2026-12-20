@@ -37,6 +37,7 @@ try {
   await tap(a,"Devices");
   await a.locator("summary").filter({hasText:"USB pairing"}).click();
   await tap(a,"Generate phone code");
+  await a.getByRole("timer").waitFor();
   const code = (await a.getByLabel("Phone pairing code").innerText()).replaceAll(" ","");
   const phone = (body,bearer) => fetch(origin+"/v1/alpha/phone",{
     method:"POST",headers:{origin,"content-type":"application/json",
@@ -48,10 +49,13 @@ try {
   assert.equal(account.alias,"Rokib");
   await a.getByText("Android linked",{exact:true}).waitFor();
   assert.equal(await a.getByLabel("Phone pairing code").count(),0);
-  await tap(a,"Disconnect phone");
-  await a.getByText("Android linked",{exact:true}).waitFor({state:"hidden"});
-  assert.equal((await phone({op:"list",session:account.session},account.token)).status,401);
-  console.log("PASS browser code, phone identity and immediate disconnect");
+  a.once("dialog",d=>d.dismiss());
+  await tap(a,"Replace phone link");
+  const mobile = async data=>{
+    const response = await phone({...data,session:account.session},account.token);
+    assert.equal(response.status,200);
+    return response.json();
+  };
   await tap(a,"Friends");
   await tap(a,"Create invite");
   const token = await a.getByLabel("Your invite").inputValue();
@@ -83,9 +87,31 @@ try {
     assert.equal(await page.locator("article p").filter({hasText:"Queued on the phone"}).count(),1);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+  const {rooms} = await mobile({op:"list"});
+  assert.equal(rooms.length,1);
+  const {room,rev} = rooms[0];
+  const {events} = await mobile({op:"sync",room,after:0});
+  assert.equal(events.length,3);
+  assert.equal(events[1].reply,events[0].id);
+  const msg = {op:"send",room,rev,clientId:crypto.randomUUID(),reply:events[2].id,
+    payload:Buffer.from("ফোন থেকে উত্তর").toString("base64url")};
+  const receipt = await mobile(msg);
+  assert.equal((await mobile(msg)).event.id,receipt.event.id);
+  for (const page of [a,b]) {
+    await visible(page,"ফোন থেকে উত্তর");
+    assert.equal(await page.locator("article p").filter({hasText:"ফোন থেকে উত্তর"}).count(),1);
+  }
+  console.log("PASS phone history and a retried Bangla reply in both browsers");
   let previousToken = token;
   const peers = [b];
   await a.goto(origin);
+  await tap(a,"Devices");
+  await a.locator("summary").filter({hasText:"USB pairing"}).click();
+  await a.getByText("Android linked",{exact:true}).waitFor();
+  await tap(a,"Disconnect phone");
+  await a.getByText("Android linked",{exact:true}).waitFor({state:"hidden"});
+  assert.equal((await phone({op:"list",session:account.session},account.token)).status,401);
+  console.log("PASS browser code, phone identity and immediate disconnect");
   await tap(a,"Friends");
   for (const name of ["Farhan","Maya","Ayan"]) {
     const friend = await enroll(name,390);

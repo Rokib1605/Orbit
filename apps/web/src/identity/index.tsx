@@ -79,7 +79,10 @@ async function request(
 function PhoneLink({ session }: { session: string }) {
   const [code, setCode] = useState("");
   const [until, setUntil] = useState(0);
-  const [linked, setLinked] = useState(false);
+  const [linkedUntil, setLinkedUntil] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const linked = linkedUntil > now;
+  const seconds = Math.max(0, Math.ceil((until - now) / 1000));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const last = useRef(0);
@@ -93,7 +96,8 @@ function PhoneLink({ session }: { session: string }) {
     try {
       const response = await request("v1/alpha/link", { session, op });
       if (index !== last.current) return;
-      setLinked(Boolean(response.linked));
+      setNow(Date.now());
+      setLinkedUntil(response.linked ? response.expires : 0);
       if (op === "issue") {
         setCode(response.code);
         setUntil(response.until);
@@ -107,24 +111,42 @@ function PhoneLink({ session }: { session: string }) {
   }
   useEffect(() => { void manage("status"); }, []);
   useEffect(() => {
-    if (!code || busy) return;
-    const timer = setInterval(() => {
-      if (Date.now() >= until) setCode("");
-      else void manage("status");
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [code, until, busy]);
-  return <details>
+    if ((!code && !linked) || busy) return;
+    const tick = setInterval(() => {
+      const stamp = Date.now();
+      setNow(stamp);
+      if (code && stamp >= until) setCode("");
+    }, code ? 1000 : 10000);
+    const refresh = () => {
+      if (document.visibilityState === "visible") void manage("status");
+    };
+    const timer = setInterval(refresh, code ? 3000 : 15000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(tick);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [code, until, busy, linked]);
+  return <details onToggle={e => {
+    if (e.currentTarget.open && !busy) void manage("status");
+  }}>
     <summary style={{cursor:"pointer", padding:"14px 0"}}>Android · USB pairing</summary>
-    <p>Fictional data only. Connect with USB forwarding first. Each code replaces this browser’s previous phone link.</p>
-    {linked && <p role="status">Android linked</p>}
-    {code && <>
-      <p>Enter this code on your own phone within two minutes. Keep it private.</p>
+    <p>Use fictional data. Connect your phone via USB forwarding first.</p>
+    {linked && <>
+      <p role="status">Android linked</p>
+      <p>Link ends by {new Date(linkedUntil).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})} on this laptop’s clock. Replacing it disconnects the current phone.</p>
+    </>}
+    {code && seconds > 0 && <>
+      <p>Enter this private code in ORBIT Alpha on your phone.</p>
       <output aria-label="Phone pairing code" style={{fontSize:18,letterSpacing:1,overflowWrap:"anywhere"}}>
         {code.match(/.{4}/g)?.join(" ")}
       </output>
+      <p role="timer">Code expires in {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2,"0")}</p>
     </>}
-    <button className="outline" disabled={busy} onClick={() => manage("issue")}>Generate phone code</button>
+    <button className="outline" disabled={busy} onClick={() => {
+      if (!linked || window.confirm("Disconnect the linked phone and issue a replacement code?")) void manage("issue");
+    }}>{linked ? "Replace phone link" : "Generate phone code"}</button>
     <button className="quiet" disabled={busy} onClick={() => manage("disconnect")}>Disconnect phone</button>
     {error && <p role="alert">{error}</p>}
   </details>;
