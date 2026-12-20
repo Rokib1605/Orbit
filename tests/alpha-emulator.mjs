@@ -30,7 +30,7 @@ const path = join(dir,"test.sqlite");
 const db = store(path,Date.now,{alpha1:true});
 let lab;
 let foreground = "";
-async function hierarchy() {
+async function hierarchy(retry=0) {
   const xml=await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
   const nodes=(xml.match(/<node [^>]*>/g) || []).map(node=>
     node.replace(/&#(x[0-9a-f]+|[0-9]+);/gi,(_,n)=>String.fromCodePoint(
@@ -46,6 +46,14 @@ async function hierarchy() {
       const [a,b,c,d]=pos.slice(1).map(Number);
       await shell("input","tap",String((a+c)>>1),String((b+d)>>1));
     }
+  }
+  if (foreground==="android" && retry<3) {
+    const resources=nodes.map(n=>n.match(/resource-id="android:id\/([a-zA-Z_]+)"/)?.[1]).filter(Boolean);
+    console.log("Waiting for Android window",resources.slice(-6).join(","));
+    // Back dismisses a system hint without selecting or granting anything.
+    if (!wait && retry===1) await shell("input","keyevent","KEYCODE_BACK");
+    await sleep(900);
+    return hierarchy(retry+1);
   }
   return nodes.filter(x=>x.includes('package="'+app+'"'));
 }
@@ -98,7 +106,13 @@ async function find(label,match,position) {
   throw Error("Could not find "+label+" in "+foreground+" with "+nodes.length+" app nodes, classes "+classes.join(","));
 }
 const tap = async (label,pattern) => shell("input","tap",...await find(label,pattern));
-const editor = async () => (await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
+async function editor() {
+  for (let i=0;i<3;i++) {
+    const field=(await hierarchy()).find(n=>n.includes('class="android.widget.EditText"'));
+    if (field) return field;
+    await sleep(800);
+  }
+}
 async function focusEditor(pairing=false) {
   // Android 14 can report a stale focus bit. Verify a real keystroke
   // before starting the short lifetime of the one-use fixture code.
@@ -111,17 +125,22 @@ async function focusEditor(pairing=false) {
     const [x,y]=await find("input",/class="android.widget.EditText"/);
     await shell("input","tap",x,y);
     await sleep(1000);
+    const ready = await editor();
+    if (!ready) continue;
     if (!pairing) return;
     await shell("input","keyevent","KEYCODE_7");
     await sleep(700);
     const field=await editor();
     const marker=/(?:text|content-desc)="[^"]*7/;
     const entered=field && marker.test(field);
-    await shell("input","keyevent","KEYCODE_MOVE_END","KEYCODE_DEL");
+    if (field) await shell("input","keyevent","KEYCODE_MOVE_END",...Array(6).fill("KEYCODE_DEL"));
     if (entered) {
       await sleep(500);
       const cleared=await editor();
-      if (cleared && !marker.test(cleared)) return;
+      if (cleared && !marker.test(cleared)) {
+        console.log("PASS pairing field accepts and clears input");
+        return;
+      }
     }
     console.log("Waiting for editable pairing field",x,y,foreground,!!field,field?.includes('focused="true"'));
   }
