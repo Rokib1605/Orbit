@@ -102,7 +102,26 @@ final class PhoneInbox {
       .map((p) => p['alias'])
       .join(', ');
 
-  Future<Json> control(String op) => rpc({'op': op, 'session': client.session});
+  Future<Json> control(String op, {String? code, String? id}) async {
+    if (closed) throw const DeliveryFailure('session_ended');
+    try {
+      final result = await rpc({
+        'op': op,
+        'session': client.session,
+        if (code != null) 'code': code,
+        if (id != null) 'id': id,
+      });
+      if (closed) throw const DeliveryFailure('session_ended');
+      if (const {'accept', 'block', 'unblock'}.contains(op)) {
+        await refresh();
+      }
+      return result;
+    } on DeliveryFailure catch (e) {
+      if (e.code == 'sign_in' || e.code == 'session_changed') await end();
+      rethrow;
+    }
+  }
+
   Future<void> select(String? id) {
     active = id;
     changed();

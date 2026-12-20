@@ -70,6 +70,7 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
 }
 
 List<Widget> linkedProfile(
+  BuildContext context,
   OrbitStore s,
   VoidCallback? disconnect,
   VoidCallback? start,
@@ -81,7 +82,7 @@ List<Widget> linkedProfile(
     subtitle: Text('USB · ${s.phone!.status}'),
   ),
   const Text(
-    'Your browser controls this phone link. Manage friends and devices there.',
+    'Manage friends here. Your browser still controls the phone link and trusted devices.',
     style: small,
   ),
   const SizedBox(height: 12),
@@ -89,6 +90,14 @@ List<Widget> linkedProfile(
     onPressed: start,
     icon: const Icon(Icons.person_outline),
     label: const Text('Chat with friends'),
+  ),
+  const SizedBox(height: 10),
+  OutlinedButton.icon(
+    onPressed: () => Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => FriendsScreen(inbox: s.phone!))),
+    icon: const Icon(Icons.group_outlined),
+    label: const Text('Manage friends'),
   ),
   const SizedBox(height: 20),
   const Text(

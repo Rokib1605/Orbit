@@ -282,9 +282,14 @@ export async function listenLab(
           const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || "");
           check(match,401,"sign_in");
           credentials = { phone:match[1] };
-          if (data.op === "unlink" || data.op === "profile") {
+          if (["unlink", "profile", "invite", "accept", "block", "unblock"].includes(data.op)) {
+            const a = db.phone.linked(match[1]);
+            rate("phone-control:" + a.sid, 60);
+            if (["invite", "accept", "block", "unblock"].includes(data.op)) {
+              rate("phone-friends:" + a.uid, 24);
+            }
             const result = db.phone.control(match[1],data);
-            if (data.op === "unlink") live.notify();
+            if (data.op !== "profile") live.notify();
             return json(result);
           }
         }

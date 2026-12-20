@@ -184,7 +184,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
                 const SizedBox(height: 10),
                 Text(
                   people.isEmpty
-                      ? 'Add friends in your browser first.'
+                      ? 'Add friends in Profile → Manage friends first.'
                       : 'Select one friend for a direct chat or several for a group.',
                 ),
                 for (final p in people)

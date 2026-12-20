@@ -627,3 +627,59 @@ test("five simultaneous reaction bursts converge without affecting reads or pagi
     }
   }
 });
+
+test("paired friends use the browser relationship policy and close old direct rooms", async (t) => {
+  const {a,b,c,x,s,path,call,create}=setup(t,true);
+  const direct=create(b), group=create(b,c);
+  const {server,origin}=await listenLab({fixture:true,path,alpha1:true,watchTimeout:300},{},{});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  async function pair(p) {
+    const code=s.phone.manage(p.access,{op:"issue",session:p.session}).code;
+    return s.phone.redeem({op:"pair",code});
+  }
+  const pa=await pair(a), pb=await pair(b), px=await pair(x);
+  async function phone(p,data) {
+    const res=await fetch(origin+"/v1/alpha/phone",{method:"POST",
+      headers:{origin,"content-type":"application/json",authorization:"Bearer "+p.token},
+      body:JSON.stringify({session:p.session,...data})});
+    return {status:res.status,body:await res.json()};
+  }
+  const token=(await phone(pa,{op:"invite"})).body.token;
+  assert.equal((await phone(pa,{op:"accept",code:token})).status,409);
+  assert.equal((await phone(px,{op:"accept",code:token,uid:b.id})).status,400);
+  assert.equal((await phone(px,{op:"accept",code:token,session:pa.session})).status,409);
+  assert.equal((await phone(px,{op:"accept",code:token})).status,200);
+  assert.equal((await phone(pb,{op:"accept",code:token})).status,409);
+  assert.ok(s.state(a.access).friends.some(f=>f.id===x.id));
+  assert.equal((await phone(pa,{op:"approve",id:c.id})).status,400);
+  const prior=s.mutate(b.access,{op:"invite"}).token;
+  const waiting=phone(pb,{op:"watch",stamp:call(b,{op:"list"}).stamp});
+  const blocked=await phone(pa,{op:"block",id:b.id});
+  assert.equal(blocked.status,200);
+  assert.deepEqual(blocked.body.blocked,[{id:b.id,alias:"Nila"}]);
+  assert.deepEqual((await waiting).body.rooms.map(r=>r.room),[group]);
+  assert.equal((await phone(pb,sync(direct))).status,403);
+  assert.equal((await phone(pb,send(direct))).status,403);
+  assert.equal((await phone(pa,{op:"accept",code:prior})).status,409);
+  assert.equal((await phone(pa,{op:"unblock",id:b.id})).status,200);
+  assert.equal((await phone(pa,{op:"accept",code:prior})).status,409);
+  assert.equal(s.state(a.access).friends.some(f=>f.id===b.id),false);
+  const fresh=(await phone(pb,{op:"invite"})).body.token;
+  assert.equal((await phone(pa,{op:"accept",code:fresh})).status,200);
+  const reopened=create(b);
+  assert.notEqual(reopened,direct);
+  assert.equal((await phone(pa,sync(direct))).status,403);
+  s.phone.manage(a.access,{op:"disconnect",session:a.session});
+  for (const op of ["profile","invite","accept","block","unblock"]) {
+    assert.equal((await phone(pa,{op})).status,401);
+  }
+});
+
+test("outstanding invitations are bounded and expiry releases capacity", (t) => {
+  const {a,s,advance}=setup(t);
+  for (let i=0;i<12;i++) s.mutate(a.access,{op:"invite"});
+  assert.throws(()=>s.mutate(a.access,{op:"invite"}),/invite_limit/);
+  advance(10*60000);
+  const {access}=s.rotate(a.refresh);
+  assert.ok(s.mutate(access,{op:"invite"}).token);
+});

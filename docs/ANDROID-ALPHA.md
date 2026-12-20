@@ -129,3 +129,11 @@ Use the room ID returned by create, including when the same direct conversation 
 - `node tests/alpha-dart.mjs` uses the real loopback backend. Its restart check starts two Dart processes, drops a send acknowledgement and changes the group roster between processes. The direct message must appear once. The stale group draft must stay unsent. The meetup test shares a real event stream between the browser reducer and the Dart client, including a replayed offline vote.
 - `CHROME_PATH=/usr/bin/google-chrome npm run alpha1:smoke` after building exercises the browser pairing panel, Android API, cross-client replies and browser disconnect.
 - The Android workflow checks formatting, analyzes Flutter, runs widget tests and builds the APK. A separate emulator job installs that uploaded artifact on a disposable virtual phone. The emulator checks the server ID of a swipe reply, a peer reaction, attendance and disconnect. Check both jobs before reporting an emulator pass. The ORBIT-M02-screens artifact contains only post-pairing synthetic screens. A physical handset still needs a separate rehearsal.
+
+## Manage friends on the paired phone
+
+Open Profile → Manage friends. Create and copy an invitation, or accept one from another fictional account. The same single-use ten-minute invitation policy applies to the browser and phone. Each account can hold up to 12 outstanding invitations. Refresh to retrieve the current friend and blocked lists.
+
+Block a friend to permanently retire your direct conversation on both accounts. Shared groups remain visible. Unblock allows a new invitation, but cannot reopen the old direct conversation. If an action loses its response, refresh before trying again. The phone can manage its own friends, but only the browser controls trusted passkeys and the pairing link.
+
+This remains a localhost-only fictional rehearsal. An independent login, real remote network service and encrypted storage are outstanding.

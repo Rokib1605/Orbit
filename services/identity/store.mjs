@@ -192,6 +192,91 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     check(result, 401, "sign_in");
     return result;
   }
+  const relationships = (uid) => ({
+    friends: all(
+      "SELECT u.id,u.alias FROM users u JOIN friends f ON (u.id=f.a AND f.b=?) OR (u.id=f.b AND f.a=?) ORDER BY u.alias,u.id",
+      uid, uid,
+    ),
+    blocked: all(
+      "SELECT u.id,u.alias FROM users u JOIN blocks b ON b.target=u.id WHERE b.actor=? ORDER BY u.alias,u.id",
+      uid,
+    ),
+  });
+  // Called inside the authenticated browser or companion transaction.
+  // Never accept a caller-supplied acting user.
+  function relationship(uid, { op, id, code }) {
+    if (op === "invite") {
+      run("DELETE FROM invites WHERE expires<=?", now());
+      check(get("SELECT COUNT(*) n FROM invites WHERE uid=?", uid).n < 12,
+        429, "invite_limit");
+      const token = secret();
+      run(
+        "INSERT INTO invites VALUES(?,?,?)",
+        digest(token),
+        uid,
+        now() + ttl,
+      );
+      return { token };
+    } else if (op === "accept") {
+      check(typeof code === "string", 400);
+      const inv = get(
+        "SELECT * FROM invites WHERE hash=? AND expires>?",
+        digest(code),
+        now(),
+      );
+      check(
+        inv &&
+          uid !== inv.uid &&
+          !get(
+            "SELECT 1 FROM cancelled WHERE hash=? AND recipient=?",
+            inv.hash,
+            uid,
+          ),
+        409,
+        "invite_unavailable",
+      );
+      const pair = [uid, inv.uid].sort();
+      check(
+        !get(
+          "SELECT 1 FROM blocks WHERE (actor=? AND target=?) OR (actor=? AND target=?)",
+          ...pair,
+          ...pair.toReversed(),
+        ),
+        409,
+        "invite_unavailable",
+      );
+      run("DELETE FROM invites WHERE hash=?", digest(code));
+      run("INSERT OR IGNORE INTO friends VALUES(?,?)", ...pair);
+    } else if (op === "block") {
+      check(typeof id === "string" && id !== uid);
+      const pair = [uid, id].sort();
+      check(run("DELETE FROM friends WHERE a=? AND b=?", ...pair).changes);
+      run("INSERT OR IGNORE INTO blocks VALUES(?,?)", uid, id);
+      for (const [owner, recipient] of [
+        [uid, id],
+        [id, uid],
+      ])
+        run(
+          "INSERT OR IGNORE INTO cancelled(hash,recipient) SELECT hash,? FROM invites WHERE uid=?",
+          recipient,
+          owner,
+        );
+    } else if (op === "unblock") {
+      for (const [owner, recipient] of [
+        [uid, id],
+        [id, uid],
+      ])
+        run(
+          "INSERT OR IGNORE INTO cancelled(hash,recipient) SELECT hash,? FROM invites WHERE uid=?",
+          recipient,
+          owner,
+        );
+      check(
+        run("DELETE FROM blocks WHERE actor=? AND target=?", uid, id).changes,
+      );
+    } else throw new Rejected(400, "unsupported");
+    return {};
+  }
   function state(access) {
     const a = actor(access, true);
     if (a.status === "pending")
@@ -209,15 +294,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         current: a.device === id,
         deadline,
       })),
-      friends: all(
-        "SELECT u.id,u.alias FROM users u JOIN friends f ON (u.id=f.a AND f.b=?) OR (u.id=f.b AND f.a=?)",
-        a.uid,
-        a.uid,
-      ),
-      blocked: all(
-        "SELECT u.id,u.alias FROM users u JOIN blocks b ON b.target=u.id WHERE b.actor=?",
-        a.uid,
-      ),
+      ...relationships(a.uid),
     };
   }
   function mutate(access, { op, id, code }) {
@@ -256,80 +333,16 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         );
         run("UPDATE devices SET status='revoked',code=NULL WHERE id=?", id);
         run("DELETE FROM sessions WHERE device=?", id);
-      } else if (op === "invite") {
-        const token = secret();
-        run(
-          "INSERT INTO invites VALUES(?,?,?)",
-          digest(token),
-          uid,
-          now() + ttl,
-        );
-        return { token };
-      } else if (op === "accept") {
-        check(typeof code === "string", 400);
-        const inv = get(
-          "SELECT * FROM invites WHERE hash=? AND expires>?",
-          digest(code),
-          now(),
-        );
-        check(
-          inv &&
-            uid !== inv.uid &&
-            !get(
-              "SELECT 1 FROM cancelled WHERE hash=? AND recipient=?",
-              inv.hash,
-              uid,
-            ),
-          409,
-          "invite_unavailable",
-        );
-        const pair = [uid, inv.uid].sort();
-        check(
-          !get(
-            "SELECT 1 FROM blocks WHERE (actor=? AND target=?) OR (actor=? AND target=?)",
-            ...pair,
-            ...pair.toReversed(),
-          ),
-          409,
-          "invite_unavailable",
-        );
-        run("DELETE FROM invites WHERE hash=?", digest(code));
-        run("INSERT OR IGNORE INTO friends VALUES(?,?)", ...pair);
-      } else if (op === "block") {
-        check(typeof id === "string" && id !== uid);
-        const pair = [uid, id].sort();
-        check(run("DELETE FROM friends WHERE a=? AND b=?", ...pair).changes);
-        run("INSERT OR IGNORE INTO blocks VALUES(?,?)", uid, id);
-        for (const [owner, recipient] of [
-          [uid, id],
-          [id, uid],
-        ])
-          run(
-            "INSERT OR IGNORE INTO cancelled(hash,recipient) SELECT hash,? FROM invites WHERE uid=?",
-            recipient,
-            owner,
-          );
-      } else if (op === "unblock") {
-        for (const [owner, recipient] of [
-          [uid, id],
-          [id, uid],
-        ])
-          run(
-            "INSERT OR IGNORE INTO cancelled(hash,recipient) SELECT hash,? FROM invites WHERE uid=?",
-            recipient,
-            owner,
-          );
-        check(
-          run("DELETE FROM blocks WHERE actor=? AND target=?", uid, id).changes,
-        );
-      } else throw new Rejected(400, "unsupported");
+      } else {
+        return relationship(uid, { op, id, code });
+      }
       return {};
     });
   }
   const lab = {};
   if (alpha1) {
     const context = { db, get, all, run, check, actor, now, tx };
-    const phone = installPhone({ ...context, digest, secret });
+    const phone = installPhone({ ...context, digest, secret, relationships, relationship });
     lab.phone = phone;
     lab.deliver = installDelivery({ ...context,
       actor: (auth) => auth?.phone ? phone.linked(auth.phone) : actor(auth),

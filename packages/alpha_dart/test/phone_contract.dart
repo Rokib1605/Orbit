@@ -88,10 +88,20 @@ Future<void> main() async {
     await c.removeMember(room, 2, c.uid);
     await until(() => c.current == null && a.current?['rev'] == 3);
     check(a.current!['members'].length == 3);
+    final invite = (await b.control('invite'))['token'] as String;
+    await c.control('accept', code: invite);
+    final profile = await b.control('profile');
+    check(profile['friends'].any((p) => p['id'] == c.uid));
+    await b.control('block', id: c.uid);
+    final blocked = await b.control('profile');
+    check(blocked['blocked'].any((p) => p['id'] == c.uid));
+    check(!blocked['friends'].any((p) => p['id'] == c.uid));
+    await b.control('unblock', id: c.uid);
+    check((await b.control('profile'))['blocked'].isEmpty);
     await a.control('unlink');
     await until(() => a.closed);
     stdout.writeln(
-      'PASS Android transport: five linked clients, offline queue, sync, reply, hearts, read, remove, leave and unlink',
+      'PASS Android transport: five linked clients, offline queue, sync, reply, hearts, read, remove, leave, friends and unlink',
     );
   } finally {
     for (final p in inboxes) {

@@ -1,8 +1,8 @@
-// A temporary, delivery-only companion to one trusted fixture session.
+// A temporary, conversation and friends companion to one trusted fixture session.
 // Keep browser credentials out of the mobile client and out of the link code.
 import { randomBytes, randomUUID } from "node:crypto";
 
-export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret}) {
+export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,relationships,relationship}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS alpha_phones (
       parent TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -64,15 +64,32 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret}) 
     return tx(() => {
       const p = linked(token);
       check(data.session === p.sid,409,"session_changed");
-      valid(Object.keys(data).length === 2);
+      const fields = (...allowed) => valid(data && typeof data === "object" &&
+        !Array.isArray(data) && Object.keys(data).length === 2 + allowed.length &&
+        Object.keys(data).every(k => ["session", "op", ...allowed].includes(k)));
       if (data.op === "unlink") {
+        fields();
         run("DELETE FROM alpha_phones WHERE sid=?",p.sid);
         return {linked:false};
       }
-      valid(data.op === "profile");
-      return {uid:p.uid,alias:p.alias,friends:all(
-        `SELECT u.id,u.alias FROM users u JOIN friends f
-         ON (u.id=f.a AND f.b=?) OR (u.id=f.b AND f.a=?) ORDER BY u.alias`,p.uid,p.uid)};
+      if (data.op === "profile") {
+        fields();
+        return {uid:p.uid,alias:p.alias,...relationships(p.uid)};
+      }
+      // The companion can manage friendships, but cannot approve or revoke
+      // browser credentials, create sessions, enumerate users or act as a peer.
+      if (data.op === "invite") fields();
+      else if (data.op === "accept") {
+        fields("code");
+        valid(typeof data.code === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.code));
+      } else if (["block","unblock"].includes(data.op)) {
+        fields("id");
+        valid(typeof data.id === "string" &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(data.id));
+      } else valid(false);
+      const result = relationship(p.uid,data);
+      return {...result,...relationships(p.uid)};
+
     });
   }
   return {manage,redeem,linked,control};

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:orbit_delivery/meetup.dart';
 import 'package:orbit_delivery/delivery.dart' show DeliveryFailure;
 import 'alpha/phone_screen.dart';
+import 'alpha/friends_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -313,6 +314,7 @@ class _HomeState extends ConsumerState<Home> {
                     _ =>
                       s.connected
                           ? linkedProfile(
+                              context,
                               s,
                               widget.disconnect,
                               widget.startChat,
