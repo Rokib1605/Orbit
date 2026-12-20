@@ -150,10 +150,13 @@ void main() {
       final replyId = CustomSemanticsAction.getIdentifier(
         const CustomSemanticsAction(label: 'Reply'),
       );
-      t.binding.pipelineOwner.semanticsOwner!.performAction(
-        node.id,
-        SemanticsAction.customAction,
-        replyId,
+      t.binding.performSemanticsAction(
+        SemanticsActionEvent(
+          type: SemanticsAction.customAction,
+          nodeId: node.id,
+          viewId: t.view.viewId,
+          arguments: replyId,
+        ),
       );
       await t.pumpAndSettle();
       expect(replies, 1);
