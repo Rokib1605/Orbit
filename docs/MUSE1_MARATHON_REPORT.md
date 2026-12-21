@@ -134,3 +134,18 @@ Full network suite re-run per file at marathon end; results appended
 below. Backup/restore and real-PostgreSQL concurrency remain skipped
 locally (need real PostgreSQL/CI). Authorization/privacy boundaries
 covered by existing + new tests; no regressions accepted silently.
+
+Final suite (2026-12-22, embedded PGlite, per-file): **76 pass, 0 fail,
+2 skipped of 78** (backup/restore needs real PostgreSQL; one gated
+delivery test). One initial failure was the migration-version assertion
+in delivery.test.mjs, updated from 17 to 19 for migrations 018/019 and
+re-run green (8 pass, 1 skipped). Commits: checkpoint0 bb6a9cac,
+MB01 8fe5006f, MB06 f403fb03, MB02 621f8861, MB04 f18c57b5,
+MB03/MB05 dd531b06, MB07/MB08 bebfeae6, MB09/MB10 f2012190.
+CI links: none claimed; ChatGPT to verify in CI. API changes for
+Muse 2: additive RPCs mls_* (a05 default off), poll_convert; worker
+runOnce gains `swept`; health() internal. Migrations 018/019 additive;
+rollback by reverting commits (drop orbit_mls_*/orbit_meetups on
+disposable DBs). Remaining: MLS library selection/integration, real
+IdP, staging host + real-PostgreSQL verification, push/object-store/
+TURN providers, physical-device and two-phone acceptance.

@@ -56,3 +56,18 @@ None of this is evidence of production encryption.
   packages are registered via `mls_key_package_register`.
 - Biometric/PIN app lock (Double Lock) is a UI gate only and must not
   be represented as encryption.
+
+## Library evaluation (MB01, 2026-12-22)
+
+Recommendation: **OpenMLS primary candidate, mls-rs fallback, MLS++
+interop reference only.** OpenMLS (Rust, MIT) is the only candidate
+with a published independent audit (SRLabs, announced May 2026; scope
+excluded crypto/storage providers, so provider choice needs separate
+review) and a plausible single-core Android (Rust FFI) + web (WASM)
+path. mls-rs (Apache-2.0/MIT) has fuller RFC 9420 coverage but states
+it is not yet fully third-party audited. MLS++ (BSD-2) is the interop
+reference but protocol-only with the highest Flutter integration cost.
+No candidate has official Dart/JS bindings; Adda's FFI/WASM glue and
+web key storage need their own review. Pin MTI ciphersuite 0x0001;
+PQ suites experimental. This supports selection only — real messaging
+stays disabled until CP02 gates pass.
