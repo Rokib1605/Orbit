@@ -1,0 +1,71 @@
+name: Android Network Lab
+on:
+  push:
+    branches: [codex/alpha1-android-integration]
+    paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/lib/**', 'packages/alpha_dart/pubspec.yaml', '.github/workflows/android-network-lab.yml', 'packages/network_dart/**', 'services/network/**', 'tests/network-emulator.mjs', 'tests/alpha-avd.sh']
+permissions:
+  contents: read
+concurrency:
+  group: android-network-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - run: bash tool/prepare_network.sh
+      - run: dart format --output=none --set-exit-if-changed lib test ../../packages/network_dart/lib
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build apk --debug --target lib/network_lab.dart
+      - name: Check lab APK and record digest
+        run: |
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Network-Lab.apk
+          unzip -tq ORBIT-Network-Lab.apk
+          sha256sum ORBIT-Network-Lab.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-Network-Lab
+          path: |
+            apps/mobile/ORBIT-Network-Lab.apk
+            apps/mobile/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  emulator:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ORBIT-Network-Lab
+      - run: sha256sum -c SHA256SUMS
+      - run: npm ci --ignore-scripts --prefix services/network
+      - name: Exercise the debug APK against an isolated database
+        run: bash tests/alpha-avd.sh
+        env:
+          ORBIT_AVD_NETWORK: '1'

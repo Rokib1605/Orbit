@@ -1,0 +1,204 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:orbit_network_contract/client.dart';
+import 'package:orbit_network_contract/http_transport.dart';
+import 'package:orbit_network_contract/lab_chat.dart';
+
+import 'm03/components/design.dart';
+
+/// CI writes one short-lived, synthetic access token to the app cache via
+/// run-as before launch. Never compile a credential or refresh token into APKs.
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (!kDebugMode || !Platform.isAndroid) return;
+  LabChat? chat;
+  final file = File('${Directory.systemTemp.path}/orbit-lab-session');
+  try {
+    if (await file.length() == 43) {
+      final token = await file.readAsString();
+      await file.delete();
+      if (RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(token)) {
+        final transport = httpTransport(Uri.parse('http://127.0.0.1:4197'));
+        chat = LabChat(NetworkClient(token, transport));
+      }
+    }
+  } on FileSystemException {
+    chat = null;
+  } finally {
+    if (await file.exists()) await file.delete();
+  }
+  runApp(
+    MaterialApp(
+      theme: orbitTheme(Brightness.light),
+      darkTheme: orbitTheme(Brightness.dark),
+      debugShowCheckedModeBanner: false,
+      home: NetworkRoom(chat: chat),
+    ),
+  );
+}
+
+class NetworkRoom extends StatefulWidget {
+  final LabChat? chat;
+  const NetworkRoom({super.key, required this.chat});
+
+  @override
+  State<NetworkRoom> createState() => _NetworkRoomState();
+}
+
+class _NetworkRoomState extends State<NetworkRoom> {
+  bool busy = false;
+  bool offline = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.chat != null) _run();
+  }
+
+  @override
+  void dispose() {
+    widget.chat?.close();
+    super.dispose();
+  }
+
+  Future<void> _run([String op = 'sync', LabMessage? target]) async {
+    final chat = widget.chat;
+    if (busy || chat == null || chat.closed) return;
+    setState(() => busy = true);
+    try {
+      await chat.run(op, target);
+      offline = false;
+    } on NetworkFailure {
+      offline = true;
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chat = widget.chat;
+    final locked = chat == null || chat.closed;
+    final messages = chat?.messages ?? [];
+    final active = !busy && !offline && (chat?.ready ?? false);
+    return Scaffold(
+      appBar: AppBar(
+        leading: const Center(child: OrbitLogo(size: 40)),
+        title: const Text('ORBIT · Network lab'),
+        actions: [
+          if (!locked)
+            IconButton(
+              tooltip: offline ? 'Retry' : 'Refresh',
+              onPressed: busy ? null : () => _run(),
+              icon: const Icon(Icons.refresh),
+            ),
+        ],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            const Text('USB test · Fictional messages only'),
+            if (busy) const LinearProgressIndicator(),
+            if (chat == null || chat.closed)
+              Expanded(
+                child: Center(
+                  child: Text(
+                    chat == null ? 'Test session required' : 'Session ended',
+                  ),
+                ),
+              )
+            else ...[
+              if (offline)
+                Text(
+                  chat.pending
+                      ? 'Send unconfirmed. Tap Retry to check.'
+                      : 'Connection lost. Tap Retry.',
+                ),
+              Expanded(
+                child: ListView.builder(
+                  reverse: true,
+                  padding: const EdgeInsets.all(16),
+                  itemCount: messages.length,
+                  itemBuilder: (_, i) => _bubble(chat, messages[i], active),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton(
+                      onPressed: active ? () => _run('read') : null,
+                      child: const Text('Mark read'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: active ? () => _run('send') : null,
+                      icon: const Icon(Icons.send_rounded),
+                      label: const Text('Send sample'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _bubble(LabChat chat, LabMessage m, bool active) {
+    final mine = chat.mine(m);
+    final colors = Theme.of(context).colorScheme;
+    return Align(
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 5),
+        padding: const EdgeInsets.fromLTRB(14, 10, 12, 6),
+        decoration: BoxDecoration(
+          color: mine ? colors.primaryContainer : colors.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              mine ? 'You' : 'Nila',
+              style: TextStyle(color: colors.primary),
+            ),
+            Text(m.text, style: Theme.of(context).textTheme.bodyLarge),
+            if (m.edited) const Text('Edited'),
+            if (chat.seen(m)) const Text('Seen'),
+            if (!m.deleted)
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  IconButton(
+                    tooltip: chat.liked(m) ? 'Remove heart' : 'Add heart',
+                    onPressed: active ? () => _run('heart', m) : null,
+                    icon: Icon(
+                      chat.liked(m) ? Icons.favorite : Icons.favorite_border,
+                    ),
+                  ),
+                  if (m.hearts.isNotEmpty) Text('${m.hearts.length}'),
+                  if (mine) ...[
+                    IconButton(
+                      tooltip: 'Edit sample',
+                      onPressed: active ? () => _run('edit', m) : null,
+                      icon: const Icon(Icons.edit_outlined),
+                    ),
+                    IconButton(
+                      tooltip: 'Delete sample',
+                      onPressed: active ? () => _run('delete', m) : null,
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                  ],
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}

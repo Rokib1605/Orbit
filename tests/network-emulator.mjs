@@ -1,0 +1,101 @@
+// Disposable debug application on an isolated Android emulator. No secrets
+// in arguments, APKs, logs, UI or artifacts. The fixture dies after the test.
+import assert from "node:assert/strict";
+import test from "node:test";
+import {randomUUID as uuid} from "node:crypto";
+import {execFile,spawnSync} from "node:child_process";
+import {promisify} from "node:util";
+import {setTimeout as sleep} from "node:timers/promises";
+import {testDatabase} from "../services/network/test/database-fixture.mjs";
+import {sessions} from "../services/network/sessions.mjs";
+import {createNetworkServer} from "../services/network/http.mjs";
+
+const app="dev.orbit.friends.orbit.networklab";
+const exec=promisify(execFile);
+async function adb(...args) {
+  try {return (await exec("adb",args,{timeout:30000})).stdout;}
+  catch {throw new Error("Emulator command failed: "+args[0]);}
+}
+const shell=(...args)=>adb("shell",...args);
+
+async function find(label,tap=false) {
+  const limit=Date.now()+85000;
+  do {
+    await sleep(800);
+    const xml=await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
+    const nodes=(xml.match(/<node [^>]*>/g)??[]).filter(n=>n.includes('package="'+app+'"'));
+    const node=nodes.find(n=>n.includes(label));
+    if (!node) continue;
+    if (!tap) return;
+    const bounds=node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+    if (!bounds) continue;
+    const [x,y,r,b]=bounds.slice(1).map(Number);
+    await shell("input","tap",String((x+r)>>1),String((y+b)>>1));
+    return;
+  } while(Date.now()<limit);
+  throw new Error("Missing lab control: "+label);
+}
+
+test("Android 14 direct conversation over adb reverse",async t=>{
+  assert.match((await adb("get-serialno")).trim(),/^emulator-\d+$/);
+  assert.match(await adb("install","-r","ORBIT-Network-Lab.apk"),/Success/);
+  const db=await testDatabase(t);
+  const s=sessions(db);
+  async function account() {
+    const id=uuid(), deviceId=uuid();
+    await db.transaction(async c=>{
+      await c.query("INSERT INTO orbit_accounts VALUES($1,'lab',$2)",[id,id]);
+      await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,id]);
+    });
+    const {access}=await s.issue({issuer:"lab",subject:id,deviceId});
+    return {id,deviceId,access};
+  }
+  const phone=await account(), peer=await account(), room=uuid();
+  await s.relationships.accept(peer.access,(await s.relationships.invite(phone.access)).code);
+  await s.relationships.create(phone.access,{room,members:[peer.id]});
+  await s.delivery.send(peer.access,{room,rev:1,clientId:uuid(),
+    envelope:Buffer.from("Ready for the lake?").toString("base64url")});
+  const service=createNetworkServer(s);
+  const {port}=await service.listen();
+  try {
+    await adb("reverse","tcp:4197","tcp:"+port);
+    const provision=spawnSync("adb",["shell","-T",
+      "run-as "+app+" sh -c 'mkdir -p cache && cat > cache/orbit-lab-session'"],
+      {input:phone.access,timeout:15000});
+    assert.equal(provision.status,0,"Could not provision disposable session");
+    const launch=await shell("am","start","-W","-n",app+"/dev.orbit.friends.orbit.MainActivity");
+    assert.ok(!launch.includes("Error"));
+    await find("Ready for the lake?");
+    console.log("PASS received synthetic message");
+    await find("Mark read",true);
+    await find("Send sample",true);
+    await find("See you at five");
+    const page=await s.delivery.sync(peer.access,{room});
+    assert.equal(page.events.length,2);
+    assert.ok(page.receipts.some(r=>r.accountId===phone.id && r.through===1));
+    const sent=page.events[1];
+    assert.equal(sent.sender,phone.id);
+    assert.equal(Buffer.from(sent.envelope,"base64url").toString(),"চলো! See you at five");
+    await s.delivery.read(peer.access,{room,rev:1,through:2});
+    await s.delivery.heart(peer.access,{room,rev:1,clientId:uuid(),target:sent.id,active:true});
+    await find("Refresh",true);
+    await find("Seen");
+    console.log("PASS Bangla send and bidirectional receipts");
+    await find("Edit sample",true);
+    await find("See you at six!");
+    await find("Delete sample",true);
+    await find("Message deleted");
+    const changes=await s.delivery.sync(peer.access,{room,after:2});
+    assert.deepEqual(changes.events.map(e=>e.kind),["heart","edit","delete"]);
+    assert.ok(changes.events.every(e=>e.target===sent.id));
+    console.log("PASS reaction, edit and delete");
+    await s.revokeDevice(phone.access,phone.deviceId);
+    await find("Refresh",true);
+    await find("Session ended");
+    console.log("PASS device revocation clears Android session");
+  } finally {
+    await shell("pm","clear",app).catch(()=>{});
+    await adb("reverse","--remove","tcp:4197").catch(()=>{});
+    await service.close();
+  }
+});

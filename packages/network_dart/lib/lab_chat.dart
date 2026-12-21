@@ -63,7 +63,11 @@ final class LabChat {
     final kind = e['kind'];
     if (kind == 'hidden') return;
     final sender = e['sender'] as String;
-    String body() => utf8.decode(base64Url.decode(e['envelope'] as String));
+    String body() {
+      final encoded = base64Url.normalize(e['envelope'] as String);
+      return utf8.decode(base64Url.decode(encoded));
+    }
+
     if (kind == 'message') {
       final id = e['id'] as String;
       _messages[id] = LabMessage(id, sender, e['seq'] as int, body());
@@ -166,9 +170,9 @@ final class LabChat {
         close();
       }
       rethrow;
-    } catch (_) {
+    } catch (_, stack) {
       close();
-      throw const NetworkFailure('bad_response');
+      Error.throwWithStackTrace(const NetworkFailure('bad_response'), stack);
     } finally {
       _busy = false;
     }

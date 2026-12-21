@@ -159,6 +159,13 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
+  orbit_network_contract:
+    dependency: "direct main"
+    description:
+      path: "../../packages/network_dart"
+      relative: true
+    source: path
+    version: "0.1.0"
   path:
     dependency: transitive
     description:

@@ -5,6 +5,8 @@ version: 0.1.0+1
 environment:
   sdk: '>=3.10.0 <4.0.0'
 dependencies:
+  orbit_network_contract:
+    path: ../../packages/network_dart
   orbit_delivery:
     path: ../../packages/alpha_dart
   flutter:

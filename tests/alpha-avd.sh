@@ -47,6 +47,10 @@ for i in {1..120}; do
     adb shell settings put secure show_ime_with_hard_keyboard 0
     timeout 25 adb shell am wait-for-broadcast-idle >/dev/null || sleep 3
     sleep 12
+    if [[ "${ORBIT_AVD_NETWORK:-}" == 1 ]]; then
+      node --test tests/network-emulator.mjs
+      exit 0
+    fi
     if ! node tests/alpha-emulator.mjs; then
       # List stalled process names only. No UI dumps or pairing codes.
       adb logcat -b events -d -s am_anr | awk -F, '/am_anr/ {print "Android stalled process", $3}' | tail -10
