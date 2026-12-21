@@ -902,43 +902,54 @@ class _ThreadState extends ConsumerState<Thread> {
                     },
                     onSubmit: sending ? null : () => submit(s),
                     onLongPressSubmit: sending ? null : () => scheduleSubmit(s),
-                    leading: IconButton(
-                      tooltip: 'Magic',
-                      onPressed: () => sheet(context, 'Magic', [
-                        if (id == 'friday')
-                          (
-                            Icons.wb_twilight,
-                            s.going.contains(s.me)
-                                ? 'Leave lake plan'
-                                : 'Join lake plan',
-                            s.rsvp,
-                          ),
-                        (
-                          Icons.waving_hand_outlined,
-                          'Insert a wave',
-                          () {
-                            field.text += '👋';
-                            if (edit == null) s.type(id, field.text);
-                            focus.requestFocus();
-                          },
+                    leading: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Attach (synthetic)',
+                          onPressed: () =>
+                              showAttachmentFlow(context, room: id),
+                          icon: const Icon(Icons.attach_file),
                         ),
-                        (
-                          Icons.schedule_send_outlined,
-                          'Scheduled messages (Experimental)',
-                          () => openScheduled(context, s),
+                        IconButton(
+                          tooltip: 'Magic',
+                          onPressed: () => sheet(context, 'Magic', [
+                            if (id == 'friday')
+                              (
+                                Icons.wb_twilight,
+                                s.going.contains(s.me)
+                                    ? 'Leave lake plan'
+                                    : 'Join lake plan',
+                                s.rsvp,
+                              ),
+                            (
+                              Icons.waving_hand_outlined,
+                              'Insert a wave',
+                              () {
+                                field.text += '👋';
+                                if (edit == null) s.type(id, field.text);
+                                focus.requestFocus();
+                              },
+                            ),
+                            (
+                              Icons.schedule_send_outlined,
+                              'Scheduled messages (Experimental)',
+                              () => openScheduled(context, s),
+                            ),
+                            (
+                              Icons.push_pin_outlined,
+                              s.pinned(id) ? 'Unpin' : 'Pin to top',
+                              () => s.pin(id),
+                            ),
+                            (
+                              Icons.volume_off,
+                              s.muted(id) ? 'Unmute' : 'Mute',
+                              () => s.mute(id),
+                            ),
+                          ]),
+                          icon: const Icon(Icons.auto_awesome, color: lilac),
                         ),
-                        (
-                          Icons.push_pin_outlined,
-                          s.pinned(id) ? 'Unpin' : 'Pin to top',
-                          () => s.pin(id),
-                        ),
-                        (
-                          Icons.volume_off,
-                          s.muted(id) ? 'Unmute' : 'Mute',
-                          () => s.mute(id),
-                        ),
-                      ]),
-                      icon: const Icon(Icons.auto_awesome, color: lilac),
+                      ],
                     ),
                   ),
                 ],

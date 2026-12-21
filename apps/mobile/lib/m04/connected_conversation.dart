@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../m02/message_bubble.dart' show GroupPosition, groupPosition;
+import 'attachments.dart';
 import 'connected.dart';
 import 'design_tokens.dart';
 
@@ -223,12 +224,14 @@ class _ConnectedConversationScreenState
                 ),
               PopupMenuButton<String>(
                 tooltip: 'More features (prototypes)',
-                onSelected: (v) => _entryPoint(
-                  v,
-                  'Prototype entry point. This capability is not '
-                  'simulated as real here; see the marathon report '
-                  'for its checkpoint.',
-                ),
+                onSelected: (v) => v.startsWith('Attachment')
+                    ? showAttachmentFlow(context, room: room)
+                    : _entryPoint(
+                        v,
+                        'Prototype entry point. This capability is not '
+                        'simulated as real here; see the marathon report '
+                        'for its checkpoint.',
+                      ),
                 itemBuilder: (_) => const [
                   PopupMenuItem(
                     value: 'Scheduled messages (Experimental)',
@@ -247,8 +250,8 @@ class _ConnectedConversationScreenState
                     child: Text('Voice note (prototype)'),
                   ),
                   PopupMenuItem(
-                    value: 'Attachment (prototype, no upload)',
-                    child: Text('Attachment (prototype, no upload)'),
+                    value: 'Attachment (synthetic, no upload)',
+                    child: Text('Attachment (synthetic, no upload)'),
                   ),
                   PopupMenuItem(
                     value: 'Call signalling (no media)',
@@ -600,6 +603,29 @@ class _ConnectedConversationScreenState
                       }),
                     ),
                   ),
+                AnimatedBuilder(
+                  animation: previewAttachmentQueue,
+                  builder: (context, _) {
+                    final transfers = previewAttachmentQueue.forRoom(room);
+                    if (transfers.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    return ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: ListView(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        children: [
+                          for (final tr in transfers)
+                            AttachmentCard(
+                              transfer: tr,
+                              queue: previewAttachmentQueue,
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
                 Container(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
                   decoration: BoxDecoration(
@@ -614,6 +640,12 @@ class _ConnectedConversationScreenState
                   ),
                   child: Row(
                     children: [
+                      IconButton(
+                        tooltip: 'Attach (synthetic)',
+                        onPressed: () =>
+                            showAttachmentFlow(context, room: room),
+                        icon: const Icon(Icons.attach_file),
+                      ),
                       Expanded(
                         child: TextField(
                           controller: _composer,

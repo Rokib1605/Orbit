@@ -321,8 +321,8 @@ distinguished modes.
 
 ## MA04 — A04/A05 offline and local storage
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Status: complete, pushed.
+- Commit: `5861d7af` on `muse/adda-android-marathon`.
 - Scope: versioned per-account local store (schema v2, v1→v2
   migration, corruption quarantine + labelled recovery) over
   injectable backends (in-memory tests/preview;
@@ -382,3 +382,68 @@ distinguished modes.
   honestly).
 - Next unfinished work: MA05 attachments/notifications, then
   MA06–MA11 as listed under MA01c.
+
+## MA05 — A07 attachments and notifications
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Scope: attachment manifest (photo/video/file, size limits
+  25/200/100 MB, mime allow-lists, plain-name + sha256 checksum
+  validation, encryption-state labelling); picker interface
+  with labelled fake + honest platform-channel provider
+  (grant/cancel/denied/permanent states, settings guidance);
+  preview sheet with caption/remove/replace; synthetic transfer
+  queue reusing MA04 outbox patterns (stable clientId dedupe,
+  per-room ordering, progress/pause/resume/retry/cancel,
+  restart persistence with active→queued restore, per-account
+  namespace); download cards + temp-file custody abstraction
+  with cleanup on cancel/logout/revocation; attach flow wired
+  into preview thread and connected conversation (queue cards
+  above composer); notifications: permission flow UI,
+  content-free default (preview opt-in off by default with
+  lock-screen warning), per-chat mute/archived gating, badge
+  count excluding muted/archived, per-room grouping summaries,
+  quiet-hours placeholder for MA06, push-token
+  register/rotate/unregister lifecycle with labelled synthetic
+  registry, tap-payload routing rejecting malformed/sensitive
+  payloads. Nothing is uploaded, downloaded or delivered; UI
+  labels synthetic transfer/download and inactive background
+  delivery everywhere.
+- Changed files: `lib/m04/attachments.dart` (new),
+  `lib/m04/connected_conversation.dart`, `lib/main.dart`
+  (Notifications tile), `lib/thread.dart` (attach button),
+  `test/m04_ma05_attachments_test.dart` (new),
+  `MA05_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies.
+- Screenshots: `m04_ma05_attachments.png`,
+  `m04_ma05_notifications.png` (360x720, goal files; visually
+  inspected — synthetic/not-encrypted labels and content-free
+  default readable, no overflow).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **216 passed / 23 skipped / 0 failed** (196 previous
+  + 20 new MA05; +2 screenshot tests skip without goldens). New tests cover
+  manifest validation, picker grant/cancel/denial + honest
+  platform failure, queue progress/dedupe/ordering/pause/
+  failure-retry/cancel, restart persistence + account
+  isolation, download temp cleanup + wipe, notification
+  permission states, content-free default, mute/badge/grouping,
+  token lifecycle, tap routing, and widget flows at 360dp
+  dark + light.
+- APK / CI: unchanged; no workflow files modified, marathon
+  pushes do not trigger the path-filtered APK workflows.
+- Backend/platform dependency requirements: native Photo
+  Picker/SAF + EXIF stripping + thumbnails; app-private temp
+  files + FileProvider; Muse 1 authorized resumable blob
+  storage with expiry/quotas, encrypted media via reviewed
+  library (CP02), attachment events in `sync_all`; native
+  notification permission/channels; FCM push with content-free
+  wakeups + token lifecycle server-side; physical-device
+  verification. Detail in `MA05_INTEGRATION.md`.
+- Known bugs / limitations: transfers/downloads/push are
+  synthetic simulations of state only; open/share gated;
+  preview queue is in-memory (persistence exercised via
+  injectable backend in tests); notification prefs are
+  session-local in preview; quiet hours completes in MA06.
+- Next unfinished work: MA06 Spaces/meetups, then MA07–MA11
+  as listed under MA01c.

@@ -19,6 +19,7 @@ import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
 import 'm04/account.dart';
+import 'm04/attachments.dart';
 import 'm04/inbox.dart';
 import 'm04/storage.dart' hide Json;
 import 'm04/thread_extras.dart';
@@ -583,6 +584,22 @@ class _HomeState extends ConsumerState<Home> {
               store: AccountLocalStore(SharedPreferencesStorageBackend()),
               accountId: 'preview-${s.me}',
             ),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.notifications_outlined,
+      title: 'Notifications',
+      subtitle:
+          'Content-free by default · synthetic push, '
+          'no delivery yet',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Notifications')),
+            body: NotificationSettingsScreen(prefs: NotificationPrefs()),
           ),
         ),
       ),
