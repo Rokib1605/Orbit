@@ -1,4 +1,6 @@
-# ORBIT • Roadmap
+# Adda • Master roadmap (formerly ORBIT)
+
+For the current five-phase execution plan, checkpoint status, team assignments and release criteria, see [Adda development plan](docs/ADDA_DEVELOPMENT_PLAN.md). This master roadmap retains the original CP, G, X and F identifiers and full feature scope.
 
 **Product** — A private messenger for friends in Bangladesh. A group should be able to plan a Friday out, joke around and catch up while a direct conversation stays one tap away. English and Bangla, Android first. All 56 features remain in scope. These are gates, not release dates or claims of readiness.
 
