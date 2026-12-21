@@ -45,12 +45,14 @@ export function inbox(database, resolve, deliveryApi = null, sleep = (ms) => new
         `WITH mine AS (
            SELECT r.id, r.kind, r.owner, r.revision, r.last_seq,
                   m.joined_after,
-                  COALESCE(rc.through, m.joined_after) AS read_through
+                  GREATEST(pr.through,rc.through,m.joined_after) AS read_through
            FROM orbit_rooms r
            JOIN orbit_members m ON m.room_id=r.id
              AND m.account_id=$1 AND m.active
            LEFT JOIN orbit_receipts rc ON rc.room_id=r.id
              AND rc.account_id=$1
+           LEFT JOIN orbit_private_reads pr ON pr.room_id=r.id
+             AND pr.account_id=$1
            WHERE NOT r.closed
              AND NOT (r.kind='direct' AND EXISTS (
                SELECT 1 FROM orbit_members other

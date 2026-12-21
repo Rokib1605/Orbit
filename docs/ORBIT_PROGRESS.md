@@ -319,3 +319,17 @@ required current reminder validation before dispatch, and bounded scheduled
 transient-failure retry accounting. See [updated API](ADDA_MULTIROOM_API.md).
 No continuous hosting, provider delivery, production E2EE or connected
 Android M04 acceptance is claimed.
+
+### Multi-device unread privacy follow-up
+
+Migration 017 separates private account read progress from public receipt
+progress. Clearing unread with read receipts disabled now works across
+sessions without publishing private cursor values; changing the preference
+back alone does not replay that private progress. Migration copies existing
+public read cursors into the private view. The existing synthetic encryption
+and public-release gates remain unchanged.
+
+Independent integration smoke before this follow-up: 16 loopback synthetic
+clients, 15 seconds, 220 calls per measured operation, zero errors or
+rate-limit responses (send p95 13.4 ms, sync p95 13.2 ms). Embedded database
+measurements are development evidence, not a production capacity claim.

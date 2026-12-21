@@ -308,6 +308,7 @@ test("upgrade an existing session and direct thread from migration 002", async t
     await db.query(`INSERT INTO orbit_events(room_id,seq,id,sender,device_id,client_id,revision,envelope)
       VALUES($1,1,$2,$3,$4,$5,1,$6)`,[direct,id,a.accountId,a.deviceId,p.clientId,p.envelope]);
     await db.query("UPDATE orbit_rooms SET last_seq=1 WHERE id=$1",[direct]);
+    await db.query("INSERT INTO orbit_receipts(room_id,account_id,through) VALUES($1,$2,1)",[direct,b.accountId]);
   });
   await h.upgrade();
   await h.restart();
@@ -316,13 +317,14 @@ test("upgrade an existing session and direct thread from migration 002", async t
   assert.equal(duplicate.event.kind,"message");
   assert.equal(duplicate.duplicate,true);
   assert.equal((await s.delivery.sync(B,{room:direct})).events[0].id,id);
+  assert.equal((await h.transaction(db=>db.query("SELECT through FROM orbit_private_reads WHERE room_id=$1 AND account_id=$2",[direct,b.accountId]))).rows[0].through,1);
   await s.relationships.accept(B,(await s.relationships.invite(A)).code);
   const existing=await s.relationships.create(B,{room:uuid(),members:[a.accountId]});
   assert.equal(existing.room,direct);
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]);
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {

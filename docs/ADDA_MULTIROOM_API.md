@@ -31,7 +31,7 @@ Response:
 ```
 Ordering: last visible original message time desc, room id desc; the cursor retains database microseconds. Pages are live, not a frozen snapshot; restart pagination on refresh. Rooms with
 no visible message last. Unread counts other members' non-deleted
-messages after max(join floor, read receipt). Blocked direct rooms
+messages after max(join floor, private account read cursor). Disabling public read receipts does not prevent clearing unread on other signed-in devices. Re-enabling receipts alone does not publish formerly private read progress. Blocked direct rooms
 are excluded; shared group content stays visible as in existing chat policy. The latest edit supplies the preview while the original message id/sequence stays stable. Deleted messages never appear as last message. Preview envelopes are synthetic: a production MLS client must derive previews from verified decrypted events, not trust server-projected ciphertext as an authenticated original.
 
 ## sync_all — incremental multi-room sync + long-poll

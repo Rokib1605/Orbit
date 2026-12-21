@@ -184,11 +184,18 @@ export function delivery(database, resolve = async (_db, principal) => principal
       check(through > member.joined_after && through <= r.last_seq);
       const pref = await one(db, `SELECT read_receipts FROM orbit_chat_prefs
         WHERE account_id=$1 AND room_id=$2`, [principal.accountId, room]);
-      if (pref && !pref.read_receipts) return { through: 0 };
-      return one(db, `INSERT INTO orbit_receipts(room_id,account_id,through)
+      const personal = await one(db, `INSERT INTO orbit_private_reads(room_id,account_id,through)
+        VALUES($1,$2,$3) ON CONFLICT(room_id,account_id)
+        DO UPDATE SET through=GREATEST(orbit_private_reads.through,EXCLUDED.through)
+        RETURNING through`, [room, principal.accountId, through]);
+      if (pref && !pref.read_receipts) return personal;
+      // Publish only the explicitly acknowledged progress, not a later
+      // private cursor recorded during a disabled-receipts interval.
+      await one(db, `INSERT INTO orbit_receipts(room_id,account_id,through)
         VALUES($1,$2,$3) ON CONFLICT(room_id,account_id)
         DO UPDATE SET through=GREATEST(orbit_receipts.through,EXCLUDED.through)
         RETURNING through`, [room, principal.accountId, through]);
+      return personal;
     });
   }
 

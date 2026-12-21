@@ -93,4 +93,16 @@ test("inbox across direct+groups: unread, last message, cursor pages", async (t)
   assert(!blocked.some(r=>r.room===direct));
   assert.equal(blocked.find(r=>r.room===group).lastMessage.envelope,env("shared group"));
   assert.equal(blocked.find(r=>r.room===group).unread,2);
+
+  // The private account cursor clears unread on all devices without
+  // publishing new receipt progress while the preference is disabled.
+  await s.delivery.read(ta,{room:group,rev:1,through:1});
+  await s.chatControls.set(ta,{room:group,readReceipts:false});
+  assert.equal((await s.delivery.read(ta,{room:group,rev:1,through:3})).through,3);
+  const secondSession=await issue(a);
+  assert.equal((await s.inbox.summary(secondSession,{})).rooms.find(r=>r.room===group).unread,0);
+  assert(!(await s.delivery.sync(tb,{room:group})).receipts.some(r=>r.accountId===a.accountId));
+  await s.chatControls.set(ta,{room:group,readReceipts:true});
+  assert.equal((await s.delivery.sync(tb,{room:group})).receipts.find(r=>r.accountId===a.accountId).through,1);
+  assert.equal((await s.inbox.summary(secondSession,{})).rooms.find(r=>r.room===group).unread,0);
 });
