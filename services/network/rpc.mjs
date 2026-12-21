@@ -93,22 +93,32 @@ export function rpc(session, flags = featureFlags()) {
       if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
     }
   };
-  return async (access,request)=>{
+  const metrics = new Map();
+  const count = (op, outcome) => {
+    const key = op + ":" + outcome;
+    metrics.set(key, (metrics.get(key) ?? 0) + 1);
+  };
+  const handler = async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
       if(request.version!==1) reject("unsupported_version");
       const method=methods.get(request.op);
       if(!method) reject("unsupported_operation");
-      const [schema,handler]=method;
+      const [schema,opHandler]=method;
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
       rateCheck(access, request.op);
       if(!flags.opEnabled(request.op)) reject("unavailable");
-      return {status:200,body:{version:1,result:await handler(access,request.data)}};
+      const result = await opHandler(access,request.data);
+      count(request.op, "ok");
+      return {status:200,body:{version:1,result}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
         ? error.code : "internal_error";
+      count(typeof request?.op === "string" ? request.op : "unknown", code);
       // Do not serialize stack traces, queries, credentials or packet content.
       return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
     }
   };
+  handler.metrics = () => Object.fromEntries(metrics);
+  return handler;
 }

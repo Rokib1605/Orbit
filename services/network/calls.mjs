@@ -181,8 +181,18 @@ export function callService(database, resolve, clock = Date.now) {
     }
   }
 
+  function sweep() {
+    let removed = 0;
+    for (const [id, call] of calls) {
+      const next = expireIfRinging(call, clock());
+      if (next.state === "ended" && clock() - (next.createdAt ?? 0) > 3600_000) {
+        calls.delete(id); removed++;
+      } else if (next !== call) calls.set(id, next);
+    }
+    return removed;
+  }
   return {
-    invite, incoming, accept, state, disconnect,
+    invite, incoming, accept, state, disconnect, sweep,
     decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
   };
 }

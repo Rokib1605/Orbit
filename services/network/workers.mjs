@@ -5,7 +5,7 @@
 // enforced here and in the underlying atomic dispatch.
 export const MAX_SCHEDULED_ATTEMPTS = 5;
 
-export function workers({ database, scheduled, reminders, clock = Date.now }) {
+export function workers({ database, scheduled, reminders, sweeps = [], clock = Date.now }) {
   async function sweepExhausted() {
     return database.transaction(async (db) => {
       const { rows } = await db.query(
@@ -23,6 +23,7 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
   // still valid). notify(job) -> sends the reminder notification.
   async function runOnce({ credentialsFor, validateReminder, notify } = {}) {
     const exhausted = await sweepExhausted();
+    const swept = sweeps.reduce((sum, fn) => sum + (fn?.() ?? 0), 0);
     const scheduledResults = credentialsFor
       ? await scheduled.dispatchDue(credentialsFor, clock())
       : [];
@@ -44,7 +45,7 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
         }
       }
     }
-    return { exhausted, scheduled: scheduledResults, remindersSent, remindersSkipped };
+    return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped };
   }
 
   return { runOnce, sweepExhausted };
