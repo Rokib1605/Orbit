@@ -10,17 +10,22 @@ const FEATURES = {
   b07: ["chat_pref_set", "chat_pref_list", "saved_set", "saved_list"],
   a07: ["attachment_reserve", "attachment_complete", "attachment_list",
     "attachment_remove", "push_register", "push_unregister"],
+  // A05 MLS coordination: default OFF until CP02 gates pass.
+  a05: ["mls_key_package_register", "mls_key_package_claim",
+    "mls_group_create", "mls_commit", "mls_state"],
 };
+const DEFAULT_OFF = new Set(["a05"]);
 const OP_FEATURE = new Map(
   Object.entries(FEATURES).flatMap(([feature, ops]) =>
     ops.map((op) => [op, feature])),
 );
 
 export function featureFlags(env = process.env.ADDA_FLAGS ?? "") {
-  const disabled = new Set();
+  const disabled = new Set(DEFAULT_OFF);
   for (const part of env.split(",")) {
     const [name, value] = part.trim().split(":");
     if (name && value === "off" && FEATURES[name]) disabled.add(name);
+    if (name && value === "on" && FEATURES[name]) disabled.delete(name);
   }
   return {
     enabled: (feature) => !disabled.has(feature),

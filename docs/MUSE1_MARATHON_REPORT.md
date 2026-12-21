@@ -54,3 +54,18 @@ Migration/rollback: no migration. Revert this commit to roll back.
 Remaining priorities: MB01 encryption foundations, MB02 authentication,
 MB06 staging readiness first (per owner priority), then MB03–MB05,
 MB07–MB10 as independent work allows.
+
+## MB01 — A05 encryption coordination (partial, gated)
+
+Implemented: migration `018-mls-coordination.sql`, `services/network/mls.mjs`
+(key-package register/claim-once/expiry, group epoch 0, commit epoch/roster/
+replay/concurrent-conflict validation, removal + revocation rekey queue with
+group suspension, fail-closed `assertSendAllowed`), RPC ops behind flag `a05`
+**default off**, device-revocation hook in `sessions.mjs`, contract doc
+`docs/ADDA_MLS_COORDINATION.md` including the secure local-storage contract
+for Muse 2. Tests `test/mls.test.mjs` + `test/flags.test.mjs`: 6 pass, 0 fail
+(embedded PGlite). No cryptography implemented or claimed; opaque synthetic
+blobs only. Blocked/open: reviewed MLS library selection/integration,
+welcome delivery, credential binding, test vectors, external review.
+Real messaging remains disabled. Rollback: revert commit; migration 018 is
+additive (drop `orbit_mls_*` tables to fully roll back a disposable DB).

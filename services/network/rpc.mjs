@@ -71,6 +71,11 @@ export function rpc(session, flags = featureFlags()) {
     ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
     ["push_register", [null,(access,p)=>session.pushTokens.register(access,p)]],
     ["push_unregister", [null,(access,p)=>session.pushTokens.unregister(access,p)]],
+    ["mls_key_package_register", [null,(access,p)=>session.mls.registerKeyPackage(access,p)]],
+    ["mls_key_package_claim", [null,(access,p)=>session.mls.claimKeyPackage(access,p)]],
+    ["mls_group_create", [null,(access,p)=>session.mls.createGroup(access,p)]],
+    ["mls_commit", [null,(access,p)=>session.mls.commit(access,p)]],
+    ["mls_state", [null,(access,p)=>session.mls.state(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).

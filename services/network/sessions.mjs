@@ -15,6 +15,7 @@ import { pushTokens } from "./push-tokens.mjs";
 import { inbox } from "./inbox.mjs";
 import { reminderWorker } from "./reminders.mjs";
 import { workers } from "./workers.mjs";
+import { mlsService } from "./mls.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -68,6 +69,7 @@ export function sessions(database, clock = Date.now) {
   const presenceApi = presenceService(database, resolve, clock);
   const callsApi = callService(database, resolve, clock);
   const availabilityApi = availabilityService(database, resolve, clock);
+  const mlsApi = mlsService(database, resolve, clock);
 
   async function rotate(refresh) {
     if (!valid(refresh)) denied();
@@ -165,6 +167,7 @@ export function sessions(database, clock = Date.now) {
     presenceApi.disconnect(result.accountId, id);
     callsApi.disconnect(result.accountId, id);
     availabilityApi.disconnect(result.accountId);
+    await mlsApi.queueRevocation(result.accountId, id);
     const {accountId, ...view} = result;
     return view;
   }
@@ -186,6 +189,7 @@ export function sessions(database, clock = Date.now) {
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,
     availability: availabilityApi,
+    mls: mlsApi,
     attachments: attachments(database, resolve, clock),
     pushTokens: pushTokens(database, resolve),
     inbox: inbox(database, resolve, deliveryApi),
