@@ -28,7 +28,7 @@ function decodeCursor(cursor) {
   }
 }
 
-export function inbox(database, resolve) {
+export function inbox(database, resolve, deliveryApi = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
   async function summary(access, data = {}) {
     check(data && typeof data === "object" && !Array.isArray(data));
     const limit = data.limit ?? 20;
@@ -128,5 +128,41 @@ export function inbox(database, resolve) {
       };
     });
   }
-  return { summary };
+  // CP2 incremental sync across rooms with bounded long-poll.
+  async function syncAll(access, data = {}) {
+    check(deliveryApi, "unavailable");
+    check(data && typeof data === "object" && !Array.isArray(data));
+    const cursors = data.cursors ?? {};
+    check(cursors && typeof cursors === "object" && !Array.isArray(cursors) &&
+      Object.keys(cursors).length <= 100);
+    const limit = data.limit ?? 50;
+    check(Number.isInteger(limit) && limit >= 1 && limit <= 100);
+    const waitMs = data.waitMs ?? 0;
+    check(Number.isInteger(waitMs) && waitMs >= 0 && waitMs <= 25000);
+    for (const [room, after] of Object.entries(cursors)) {
+      check(/^[a-f0-9-]{36}$/.test(room) &&
+        Number.isInteger(after) && after >= 0);
+    }
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const rooms = {};
+      let anyEvents = false;
+      for (const [room, after] of Object.entries(cursors)) {
+        try {
+          const page = await deliveryApi.sync(access, { room, after, limit });
+          rooms[room] = page;
+          if (page.events.length) anyEvents = true;
+        } catch (error) {
+          rooms[room] = {
+            error: error instanceof NetworkFailure ? error.code : "internal_error",
+          };
+        }
+      }
+      if (anyEvents || Date.now() >= deadline) {
+        return { rooms, waitedMs: waitMs - Math.max(0, deadline - Date.now()) };
+      }
+      await sleep(Math.min(500, deadline - Date.now()));
+    }
+  }
+  return { summary, syncAll };
 }

@@ -184,6 +184,6 @@ export function sessions(database, clock = Date.now) {
     availability: availabilityApi,
     attachments: attachments(database, resolve, clock),
     pushTokens: pushTokens(database, resolve),
-    inbox: inbox(database, resolve),
+    inbox: inbox(database, resolve, deliveryApi),
   };
 }
