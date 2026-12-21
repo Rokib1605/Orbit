@@ -1,18 +1,19 @@
 // Transport-neutral v1 dispatch. No listener, token issuance endpoint,
 // provider integration or production crypto in this module.
 import { NetworkFailure } from "./delivery.mjs";
+import { featureFlags } from "./flags.mjs";
 
 const statuses = new Map(Object.entries({
   invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
   invite_unavailable: 409, roster_changed: 409, cursor_ahead: 409,
-  id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429,
+  id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429, rate_limited: 429,
   unsupported_version: 400, unsupported_operation: 400,
 }));
 const reject=(code)=>{throw new NetworkFailure(code);};
 const exact=(data,keys)=>data && typeof data==="object" && !Array.isArray(data) &&
   Object.keys(data).length===keys.length && keys.every(k=>Object.hasOwn(data,k));
 
-export function rpc(session) {
+export function rpc(session, flags = featureFlags()) {
   const r=session.relationships, d=session.delivery;
   const methods=new Map([
     ["friends", [[], access=>r.profile(access)]],
@@ -39,8 +40,52 @@ export function rpc(session) {
     ["devices", [[],access=>session.devices(access)]],
     ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],
     ["device_revoke", [["id"],(access,p)=>session.revokeDevice(access,p.id)]],
+    ["presence_set", [null,(access,p)=>session.presence.setPresence(access,p)]],
+    ["typing_set", [null,(access,p)=>session.presence.setTyping(access,p)]],
+    ["typing_clear", [null,(access,p)=>session.presence.clearTyping(access,p)]],
+    ["room_state", [null,(access,p)=>session.presence.roomState(access,p)]],
+    ["schedule", [null,(access,p)=>session.scheduled.schedule(access,p)]],
+    ["schedule_reschedule", [null,(access,p)=>session.scheduled.reschedule(access,p)]],
+    ["schedule_cancel", [null,(access,p)=>session.scheduled.cancel(access,p)]],
+    ["schedule_list", [[],access=>session.scheduled.list(access)]],
+    ["chat_pref_set", [null,(access,p)=>session.chatControls.set(access,p)]],
+    ["chat_pref_list", [[],access=>session.chatControls.list(access)]],
+    ["saved_set", [null,(access,p)=>session.chatControls.save(access,p)]],
+    ["saved_list", [[],access=>session.chatControls.savedList(access)]],
+    ["call_invite", [null,(access,p)=>session.calls.invite(access,p)]],
+    ["call_accept", [null,(access,p)=>session.calls.accept(access,p)]],
+    ["call_decline", [null,(access,p)=>session.calls.decline(access,p)]],
+    ["call_cancel", [null,(access,p)=>session.calls.cancel(access,p)]],
+    ["call_hangup", [null,(access,p)=>session.calls.hangup(access,p)]],
+    ["call_state", [null,(access,p)=>session.calls.state(access,p)]],
+    ["availability_set", [null,(access,p)=>session.availability.set(access,p)]],
+    ["availability_clear", [[],access=>session.availability.clear(access)]],
+    ["availability_friends", [[],access=>session.availability.friends(access)]],
+    ["attachment_reserve", [null,(access,p)=>session.attachments.reserve(access,p)]],
+    ["attachment_complete", [null,(access,p)=>session.attachments.complete(access,p)]],
+    ["attachment_list", [null,(access,p)=>session.attachments.list(access,p)]],
+    ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
+    ["push_register", [null,(access,p)=>session.pushTokens.register(access,p)]],
+    ["push_unregister", [null,(access,p)=>session.pushTokens.unregister(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
+  // Per-session token buckets for abuse-prone ops (prototype limits).
+  const limits = new Map(Object.entries({
+    send: 60, typing_set: 30, room_state: 60, call_invite: 5,
+    schedule: 20, invite: 10,
+  }));
+  const buckets = new Map();
+  const rateCheck = (access, op) => {
+    const limit = limits.get(op);
+    if (!limit || typeof access !== "string") return;
+    const key = op + ":" + access;
+    const now = Date.now();
+    const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
+    if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+    if (++bucket.count > limit) reject("rate_limited");
+    buckets.set(key, bucket);
+    if (buckets.size > 10000) buckets.clear();
+  };
   return async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
@@ -49,6 +94,8 @@ export function rpc(session) {
       if(!method) reject("unsupported_operation");
       const [schema,handler]=method;
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
+      rateCheck(access, request.op);
+      if(!flags.opEnabled(request.op)) reject("unavailable");
       return {status:200,body:{version:1,result:await handler(access,request.data)}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)

@@ -17,6 +17,8 @@ import 'm03/components/sections.dart';
 import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
+import 'call_screen.dart';
+import 'network_ui.dart';
 import 'store.dart';
 
 part 'thread.dart';
@@ -369,7 +371,33 @@ class _HomeState extends ConsumerState<Home> {
                 hint: 'Voice and video are unavailable in the USB rehearsal.',
               ),
             ]
-          : [const LivePreview()],
+          : [
+              const LivePreview(),
+              const SizedBox(height: 16),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.call_outlined),
+                  title: const Text('Incoming call (synthetic demo)'),
+                  subtitle: const Text(
+                    'Signalling only — the client cannot list real '
+                    'incoming calls yet.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => IncomingCallScreen(
+                        controller: s.networkUi,
+                        callerName: 'Nila',
+                        video: true,
+                        synthetic: true,
+                        avatar: portrait('nila', 104),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
     2 => moments(s),
     3 =>
       s.connected
@@ -556,7 +584,13 @@ class _HomeState extends ConsumerState<Home> {
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            for (final name in ['All', 'Groups', 'Direct', 'Unread'])
+            for (final name in [
+              'All',
+              'Groups',
+              'Direct',
+              'Unread',
+              'Archived',
+            ])
               Padding(
                 padding: const EdgeInsets.only(right: 7),
                 child: ChoiceChip(
@@ -630,7 +664,8 @@ class _HomeState extends ConsumerState<Home> {
       onTap: () => openChat(context, s, id),
       onLongPress: () => roomMenu(context, s, r),
       onTogglePin: () => s.pin(id),
-      onToggleMute: () => s.mute(id),
+      onToggleMute: () =>
+          s.muted(id) ? s.unmute(id) : s.muteFor(id, const Duration(hours: 1)),
     );
   }
 

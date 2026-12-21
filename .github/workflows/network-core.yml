@@ -28,6 +28,8 @@ jobs:
           sdk: '3.10.7'
       - run: dart format --output=none --set-exit-if-changed ../../packages/network_dart
       - run: dart analyze ../../packages/network_dart
+      - run: dart ../../packages/network_dart/test/voice_note.dart
+      - run: dart ../../packages/network_dart/test/local_search.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test
@@ -67,6 +69,8 @@ jobs:
           sdk: '3.10.7'
       - run: dart format --output=none --set-exit-if-changed ../../packages/network_dart
       - run: dart analyze ../../packages/network_dart
+      - run: dart ../../packages/network_dart/test/voice_note.dart
+      - run: dart ../../packages/network_dart/test/local_search.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test

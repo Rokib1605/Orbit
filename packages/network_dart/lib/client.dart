@@ -119,5 +119,184 @@ final class NetworkClient {
     return page;
   }
 
+  // B01 presence/typing (experimental, synthetic until gates pass).
+  Future<void> setPresence({required bool visible}) async {
+    await call('presence_set', {'visible': visible});
+  }
+
+  Future<void> setTyping(String room) async {
+    await call('typing_set', {'room': room});
+  }
+
+  Future<void> clearTyping(String room) async {
+    await call('typing_clear', {'room': room});
+  }
+
+  Future<({List<String> typing, List<String> online})> roomState(
+    String room,
+  ) async {
+    final state = await call('room_state', {'room': room}) as Json;
+    List<String> ids(String key) {
+      final value = state[key];
+      if (value is! List || value.any((e) => e is! String)) {
+        throw const NetworkFailure('bad_response');
+      }
+      return value.cast<String>();
+    }
+
+    return (typing: ids('typing'), online: ids('online'));
+  }
+
+  // B06 scheduled queue (experimental server prototype; envelope is
+  // opaque, base64 is not encryption).
+  Future<Json> schedule(
+    String room,
+    String clientId,
+    String envelope,
+    DateTime sendAt, {
+    String? reply,
+  }) async =>
+      await call('schedule', {
+            'room': room,
+            'clientId': clientId,
+            'envelope': envelope,
+            'sendAt': sendAt.toUtc().toIso8601String(),
+            if (reply != null) 'reply': reply,
+          })
+          as Json;
+
+  Future<Json> reschedule(String id, DateTime sendAt) async =>
+      await call('schedule_reschedule', {
+            'id': id,
+            'sendAt': sendAt.toUtc().toIso8601String(),
+          })
+          as Json;
+
+  Future<Json> cancelScheduled(String id) async =>
+      await call('schedule_cancel', {'id': id}) as Json;
+
+  Future<List<Json>> scheduled() async {
+    final jobs = await call('schedule_list');
+    if (jobs is! List || jobs.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return jobs.cast<Json>();
+  }
+
+  // B07 chat controls (synced prefs; drafts stay local-only).
+  Future<Json> setChatPref(
+    String room, {
+    bool? pinned,
+    bool? archived,
+    bool? readReceipts,
+    DateTime? muteUntil,
+    bool clearMute = false,
+    int? expectedVersion,
+  }) async =>
+      await call('chat_pref_set', {
+            'room': room,
+            if (pinned != null) 'pinned': pinned,
+            if (archived != null) 'archived': archived,
+            if (readReceipts != null) 'readReceipts': readReceipts,
+            if (clearMute) 'muteUntil': null,
+            if (muteUntil != null)
+              'muteUntil': muteUntil.toUtc().toIso8601String(),
+            if (expectedVersion != null) 'expectedVersion': expectedVersion,
+          })
+          as Json;
+
+  Future<List<Json>> chatPrefs() async {
+    final prefs = await call('chat_pref_list');
+    if (prefs is! List || prefs.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return prefs.cast<Json>();
+  }
+
+  Future<Json> setSaved(String room, String eventId, bool saved) async =>
+      await call('saved_set', {
+            'room': room,
+            'eventId': eventId,
+            'saved': saved,
+          })
+          as Json;
+
+  Future<List<Json>> savedMessages() async {
+    final saved = await call('saved_list');
+    if (saved is! List || saved.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return saved.cast<Json>();
+  }
+
+  // B03/B04 call signalling (no media/SDP/credentials here).
+  Future<Json> callInvite(String callee, {bool video = false}) async =>
+      await call('call_invite', {'callee': callee, 'video': video}) as Json;
+
+  Future<Json> callAccept(String id, {bool cameraConsent = false}) async =>
+      await call('call_accept', {
+            'id': id,
+            if (cameraConsent) 'cameraConsent': true,
+          })
+          as Json;
+
+  Future<Json> callDecline(String id) async =>
+      await call('call_decline', {'id': id}) as Json;
+
+  Future<Json> callHangup(String id) async =>
+      await call('call_hangup', {'id': id}) as Json;
+
+  Future<Json> callState(String id) async =>
+      await call('call_state', {'id': id}) as Json;
+
+  // B05 availability / quiet hours.
+  Future<Json> setAvailability(
+    String status,
+    int ttlMinutes, {
+    int? quietStart,
+    int? quietEnd,
+  }) async =>
+      await call('availability_set', {
+            'status': status,
+            'ttlMinutes': ttlMinutes,
+            if (quietStart != null) 'quietStart': quietStart,
+            if (quietEnd != null) 'quietEnd': quietEnd,
+          })
+          as Json;
+
+  Future<List<Json>> friendsAvailability() async {
+    final list = await call('availability_friends');
+    if (list is! List || list.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return list.cast<Json>();
+  }
+
+  // A07 attachment manifest (metadata only, no content).
+  Future<Json> reserveAttachment(
+    String room,
+    String blobRef,
+    int sizeBytes,
+    String kind,
+  ) async =>
+      await call('attachment_reserve', {
+            'room': room,
+            'blobRef': blobRef,
+            'sizeBytes': sizeBytes,
+            'kind': kind,
+          })
+          as Json;
+
+  Future<Json> completeAttachment(String id) async =>
+      await call('attachment_complete', {'id': id}) as Json;
+
+  Future<List<Json>> attachments(String room) async {
+    final list = await call('attachment_list', {'room': room});
+    if (list is! List || list.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return list.cast<Json>();
+  }
+
   void close() => _access = null;
 }

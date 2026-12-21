@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'theme.dart';
@@ -63,11 +65,14 @@ class SendErrorBar extends StatelessWidget {
 /// limit (counted in runes so Bangla/emoji are not double-counted),
 /// send/apply button, and a slot for a leading action that works.
 /// Draft persistence stays with the caller via [onChanged].
-class OrbitComposer extends StatelessWidget {
+class OrbitComposer extends StatefulWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final ValueChanged<String> onChanged;
   final VoidCallback? onSubmit;
+
+  /// Long-press on the send button (scheduled send, Experimental).
+  final VoidCallback? onLongPressSubmit;
   final bool editing;
   final bool compact;
   final int maxRunes;
@@ -81,6 +86,7 @@ class OrbitComposer extends StatelessWidget {
     required this.focusNode,
     required this.onChanged,
     required this.onSubmit,
+    this.onLongPressSubmit,
     this.editing = false,
     this.compact = false,
     this.maxRunes = 4000,
@@ -88,64 +94,114 @@ class OrbitComposer extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(2, 4, 8, 8),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        ?leading,
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              TextField(
-                focusNode: focusNode,
-                controller: controller,
-                minLines: 1,
-                maxLines: compact ? 2 : 4,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.newline,
-                onChanged: onChanged,
-                decoration: const InputDecoration(
-                  hintText: 'Message',
-                  contentPadding: EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
+  State<OrbitComposer> createState() => _OrbitComposerState();
+}
+
+class _OrbitComposerState extends State<OrbitComposer> {
+  Timer? _longPressTimer;
+  bool _longFired = false;
+
+  @override
+  void dispose() {
+    _longPressTimer?.cancel();
+    super.dispose();
+  }
+
+  // Manual long-press timing: the send button's tooltip owns the
+  // long-press gesture recognizer, so a wrapping GestureDetector
+  // never wins the arena. A Listener timer fires the scheduled-send
+  // action and swallows the tap that follows on release.
+  void _pointerDown(PointerDownEvent _) {
+    _longFired = false;
+    if (widget.onLongPressSubmit == null) return;
+    _longPressTimer?.cancel();
+    _longPressTimer = Timer(const Duration(milliseconds: 550), () {
+      _longFired = true;
+      widget.onLongPressSubmit?.call();
+    });
+  }
+
+  void _pointerEnd(PointerEvent _) => _longPressTimer?.cancel();
+
+  void _pressed() {
+    if (_longFired) {
+      _longFired = false;
+      return;
+    }
+    widget.onSubmit?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final leading = widget.leading;
+    final editing = widget.editing;
+    final compact = widget.compact;
+    final maxRunes = widget.maxRunes;
+    final controller = widget.controller;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 4, 8, 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          ?leading,
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                TextField(
+                  focusNode: widget.focusNode,
+                  controller: controller,
+                  minLines: 1,
+                  maxLines: compact ? 2 : 4,
+                  keyboardType: TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
+                  onChanged: widget.onChanged,
+                  decoration: const InputDecoration(
+                    hintText: 'Message',
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
                   ),
                 ),
-              ),
-              ValueListenableBuilder<TextEditingValue>(
-                valueListenable: controller,
-                builder: (_, value, _) {
-                  final runes = value.text.trim().runes.length;
-                  if (runes <= maxRunes - 500) {
-                    return const SizedBox.shrink();
-                  }
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      '$runes / $maxRunes',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: runes > maxRunes
-                            ? M02Colors.coral
-                            : M02Colors.muted,
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: controller,
+                  builder: (_, value, _) {
+                    final runes = value.text.trim().runes.length;
+                    if (runes <= maxRunes - 500) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '$runes / $maxRunes',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: runes > maxRunes
+                              ? M02Colors.coral
+                              : M02Colors.muted,
+                        ),
                       ),
-                    ),
-                  );
-                },
-              ),
-            ],
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
-        ),
-        const SizedBox(width: 6),
-        IconButton.filled(
-          tooltip: editing ? 'Apply edit' : 'Send',
-          onPressed: onSubmit,
-          icon: Icon(editing ? Icons.check : Icons.arrow_upward),
-        ),
-      ],
-    ),
-  );
+          const SizedBox(width: 6),
+          Listener(
+            onPointerDown: _pointerDown,
+            onPointerUp: _pointerEnd,
+            onPointerCancel: _pointerEnd,
+            child: IconButton.filled(
+              tooltip: editing ? 'Apply edit' : 'Send',
+              onPressed: widget.onSubmit == null ? null : _pressed,
+              icon: Icon(editing ? Icons.check : Icons.arrow_upward),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

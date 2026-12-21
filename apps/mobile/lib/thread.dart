@@ -98,6 +98,28 @@ void sheet(BuildContext c, String title, List<Option> items) {
   );
 }
 
+void muteMenu(BuildContext c, OrbitStore s, Room r) {
+  sheet(c, 'Mute ${s.title(r)}', [
+    (
+      Icons.volume_off_outlined,
+      'Mute for 1 hour',
+      () => s.muteFor(r.id, const Duration(hours: 1)),
+    ),
+    (
+      Icons.volume_off_outlined,
+      'Mute for 8 hours',
+      () => s.muteFor(r.id, const Duration(hours: 8)),
+    ),
+    (
+      Icons.volume_off_outlined,
+      'Mute for 1 week',
+      () => s.muteFor(r.id, const Duration(days: 7)),
+    ),
+    if (s.muted(r.id))
+      (Icons.volume_up_outlined, 'Unmute', () => s.unmute(r.id)),
+  ]);
+}
+
 void roomMenu(BuildContext c, OrbitStore s, Room r) {
   final id = r.id;
   sheet(c, s.title(r), [
@@ -109,11 +131,66 @@ void roomMenu(BuildContext c, OrbitStore s, Room r) {
       () => s.pin(id),
     ),
     (
+      Icons.archive_outlined,
+      s.archived(id) ? 'Unarchive' : 'Archive',
+      () => s.setArchived(id, !s.archived(id)),
+    ),
+    (
       Icons.volume_off_outlined,
-      s.muted(id) ? 'Unmute' : 'Mute',
-      () => s.mute(id),
+      s.muted(id)
+          ? 'Unmute${s.muteUntil(id) != null ? ' (muted until ${formatWhen(s.muteUntil(id)!)})' : ''}'
+          : 'Mute…',
+      () => s.muted(id) ? s.unmute(id) : muteMenu(c, s, r),
     ),
   ]);
+}
+
+void threadMenu(BuildContext c, OrbitStore s, Room r) {
+  final ui = s.networkUi;
+  sheet(c, s.title(r), [
+    if (s.connected && r.group && s.phone!.active == r.id)
+      (Icons.group_outlined, 'Group members', () => groupMembers(c, s, r)),
+    (
+      Icons.visibility_outlined,
+      ui.presenceVisible
+          ? 'Hide my online status'
+          : 'Show my online status (off by default)',
+      () => ui.setPresenceVisible(!ui.presenceVisible),
+    ),
+    (
+      Icons.schedule_send_outlined,
+      'Scheduled messages (Experimental)',
+      () => openScheduled(c, s),
+    ),
+    (
+      Icons.push_pin_outlined,
+      s.pinned(r.id) ? 'Unpin' : 'Pin to top',
+      () => s.pin(r.id),
+    ),
+    (
+      Icons.archive_outlined,
+      s.archived(r.id) ? 'Unarchive' : 'Archive',
+      () => s.setArchived(r.id, !s.archived(r.id)),
+    ),
+    (
+      Icons.volume_off_outlined,
+      s.muted(r.id) ? 'Unmute' : 'Mute…',
+      () => s.muted(r.id) ? s.unmute(r.id) : muteMenu(c, s, r),
+    ),
+  ]);
+}
+
+void openScheduled(BuildContext c, OrbitStore s) {
+  if (!s.networkUi.isLocal) s.networkUi.refreshScheduled();
+  Navigator.push(
+    c,
+    MaterialPageRoute<void>(
+      builder: (_) => ScheduledListScreen(
+        controller: s.networkUi,
+        roomNames: {for (final r in s.inbox) r.id: s.title(r)},
+      ),
+    ),
+  );
 }
 
 class Thread extends ConsumerStatefulWidget {
@@ -130,12 +207,16 @@ class _ThreadState extends ConsumerState<Thread> {
   String? sendError;
   bool sending = false;
   late final AppLifecycleListener lifecycle;
+  NetworkUiController? _ui;
   String get id => widget.id;
   @override
   void initState() {
     super.initState();
     final s = ref.read(storeProvider);
     field.text = s.draft(id);
+    _ui = s.networkUi
+      ..configure(room: id, me: s.me, names: s.names)
+      ..addListener(_onNetworkUi);
     lifecycle = AppLifecycleListener(onInactive: s.flush);
     focus.addListener(() {
       if (focus.hasFocus && scroll.hasClients) {
@@ -157,8 +238,14 @@ class _ThreadState extends ConsumerState<Thread> {
     });
   }
 
+  void _onNetworkUi() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _ui?.removeListener(_onNetworkUi);
+    _ui?.clearTypingNow();
     lifecycle.dispose();
     scroll.dispose();
     focus.dispose();
@@ -197,6 +284,7 @@ class _ThreadState extends ConsumerState<Thread> {
         if (field.text.trim() == text) {
           field.clear();
           s.type(id, '');
+          _ui?.clearTypingNow();
         }
         if (target == reply) reply = null;
         sendError = null;
@@ -215,7 +303,10 @@ class _ThreadState extends ConsumerState<Thread> {
     if (editing
         ? s.revise(edit!, field.text)
         : s.send(id, field.text, reply: reply)) {
-      if (!editing) field.clear();
+      if (!editing) {
+        field.clear();
+        _ui?.clearTypingNow();
+      }
       sendError = null;
       endMode(s);
       if (!editing && scroll.hasClients) {
@@ -236,6 +327,46 @@ class _ThreadState extends ConsumerState<Thread> {
         () => sendError = field.text.trim().runes.length > OrbitStore.maxRunes
             ? 'Message is too long (max 4,000 characters).'
             : 'Not sent. Your text is kept here.',
+      );
+    }
+  }
+
+  Future<void> scheduleSubmit(OrbitStore s) async {
+    final text = field.text.trim();
+    if (edit != null || text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Type a message first, then long-press send to schedule it (Experimental).',
+          ),
+        ),
+      );
+      return;
+    }
+    final when = await showSchedulePicker(context);
+    if (when == null || !mounted) return;
+    final ok = await s.networkUi.scheduleMessage(
+      room: id,
+      text: text,
+      sendAt: when,
+      reply: reply,
+    );
+    if (!mounted) return;
+    if (ok) {
+      // Clear only on success; errors keep the text in the composer.
+      if (field.text.trim() == text) {
+        field.clear();
+        s.type(id, '');
+        _ui?.clearTypingNow();
+      }
+      setState(() => reply = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Scheduled (Experimental) for ${formatWhen(when)}'
+            '${s.networkUi.isLocal ? ' · local preview only' : ''}',
+          ),
+        ),
       );
     }
   }
@@ -438,6 +569,9 @@ class _ThreadState extends ConsumerState<Thread> {
         body: const Center(child: Text('Chat unavailable')),
       );
     final items = s.messages(id).reversed.toList();
+    final ui = s.networkUi;
+    final peer = r.group ? null : s.peer(r);
+    final typing = ui.typingLabel;
     return Scaffold(
       appBar: AppBar(
         leading: s.connected
@@ -450,7 +584,10 @@ class _ThreadState extends ConsumerState<Thread> {
         titleSpacing: 0,
         title: Row(
           children: [
-            portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 36),
+            AvatarWithOnline(
+              online: ui.isOnline(peer),
+              child: portrait(r.group ? r.id : s.avatar(peer ?? r.id), 36),
+            ),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -461,11 +598,14 @@ class _ThreadState extends ConsumerState<Thread> {
                     const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                   ),
                   line(
-                    s.connected
-                        ? '${s.phone!.status} · ${r.members.length} people'
-                        : r.group
-                        ? '${r.members.length} friends · Local only'
-                        : 'Local only',
+                    typing ??
+                        (ui.isOnline(peer)
+                            ? 'Online'
+                            : s.connected
+                            ? '${s.phone!.status} · ${r.members.length} people'
+                            : r.group
+                            ? '${r.members.length} friends · Local only'
+                            : 'Local only'),
                     small,
                   ),
                 ],
@@ -474,6 +614,32 @@ class _ThreadState extends ConsumerState<Thread> {
           ],
         ),
         actions: [
+          if (!r.group && peer != null) ...[
+            IconButton(
+              tooltip: 'Voice call (signalling only)',
+              onPressed: () => startOutgoingCall(
+                context,
+                controller: ui,
+                calleeId: peer,
+                calleeName: s.names[peer] ?? peer,
+                video: false,
+                avatar: portrait(s.avatar(peer), 104),
+              ),
+              icon: const Icon(Icons.call_outlined),
+            ),
+            IconButton(
+              tooltip: 'Video call (signalling only)',
+              onPressed: () => startOutgoingCall(
+                context,
+                controller: ui,
+                calleeId: peer,
+                calleeName: s.names[peer] ?? peer,
+                video: true,
+                avatar: portrait(s.avatar(peer), 104),
+              ),
+              icon: const Icon(Icons.videocam_outlined),
+            ),
+          ],
           if (s.connected)
             IconButton(
               tooltip: 'Retry sync',
@@ -482,7 +648,7 @@ class _ThreadState extends ConsumerState<Thread> {
             ),
           IconButton(
             tooltip: 'Chat settings',
-            onPressed: () => roomMenu(context, s, r),
+            onPressed: () => threadMenu(context, s, r),
             icon: const Icon(Icons.more_horiz),
           ),
         ],
@@ -594,6 +760,12 @@ class _ThreadState extends ConsumerState<Thread> {
                   ),
                 if (sendError != null)
                   SendErrorBar(message: sendError!, onRetry: () => submit(s)),
+                if (ui.error != null)
+                  NetworkErrorBanner(
+                    message: ui.error!,
+                    onDismiss: ui.clearError,
+                  ),
+                if (typing != null) TypingIndicator(label: typing),
                 OrbitComposer(
                   controller: field,
                   focusNode: focus,
@@ -602,8 +774,10 @@ class _ThreadState extends ConsumerState<Thread> {
                   maxRunes: OrbitStore.maxRunes,
                   onChanged: (v) {
                     if (edit == null) s.type(id, v);
+                    ui.onComposerChanged(v);
                   },
                   onSubmit: sending ? null : () => submit(s),
+                  onLongPressSubmit: sending ? null : () => scheduleSubmit(s),
                   leading: IconButton(
                     tooltip: 'Magic',
                     onPressed: () => sheet(context, 'Magic', [
@@ -623,6 +797,11 @@ class _ThreadState extends ConsumerState<Thread> {
                           if (edit == null) s.type(id, field.text);
                           focus.requestFocus();
                         },
+                      ),
+                      (
+                        Icons.schedule_send_outlined,
+                        'Scheduled messages (Experimental)',
+                        () => openScheduled(context, s),
                       ),
                       (
                         Icons.push_pin_outlined,

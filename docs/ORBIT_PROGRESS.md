@@ -211,3 +211,46 @@ PostgreSQL 17 passed all 32 tests, including backup/restore. Embedded passed
 analysis and the two-client HTTP contract. Local root checks passed 55
 tests, type checking and build. All 149 tracked GitHub files matched the
 working copy before this documentation-only update.
+
+### B01/B06 hardening (Muse, branch muse/b01-b06-hardening)
+
+Baseline integration 5ba270fd (Adda rename, after c08c1631).
+CP1 scheduled: atomic claim + gate linearization vs cancel/
+reschedule, competing-worker safety, original account/device/
+membership/revision verification at dispatch, conflicting clientId
+retry rejection (content/reply/device/time), migration 010 ledger
+assertion fixed. CP2 presence: per-device signals, logout/revoke/
+disconnect clears only that device, block hides both directions in
+shared groups, removed member purged. CP3 Dart: typed presence/
+typing/schedule/reschedule/cancel/list methods + two-client
+contract exercise. Server queue experimental; base64 is not
+encryption; synthetic data only.
+
+### B07 + B02 continuation (Muse, branch muse/b07-b02-continuation)
+B07 chat controls sync prototype (migration 011): pin/archive/
+mute/read-receipt prefs + saved messages, account isolation,
+optimistic versioning; drafts local-only. B02 voice-note recording/
+upload state machine (pure Dart): hold/lock/cancel/preview, max
+duration, resumable chunk offsets, discard-on-cancel. Both isolated
+prototypes; B02 media/encryption waits A05/A07.
+
+### B03/B04 + Dart continuation (Muse)
+Session-bound call signalling (invite/accept/decline/cancel/hangup/
+state): friend+block+busy checks, ring timeout, decline beats late
+accept, video needs explicit camera consent, logout/revoke ends
+device calls. Dart typed chat-controls + call methods, two-client
+contract extended. No media/SDP/relay credentials; WebRTC waits
+infrastructure + review.
+
+### B05/A07 + regression (Muse)
+Availability/quiet-hours (Dhaka, friends-only, expiry) and A07
+attachment manifest (metadata only, quota/expiry/auth, migration
+012) prototypes; Dart typed methods. Regression group presence+
+scheduled+chat-controls+calls+availability/attachments 13/13.
+
+### Flags + load (Muse)
+Feature flags ADDA_FLAGS per B01/B03/B05/B06/B07/A07, RPC-gated.
+Load/soak script scripts/load-soak.mjs (synthetic, loopback-only,
+refuses non-loopback) + docs/LOAD_PLAN.md; smoke p50 5.6-9.7ms,
+p95 10.9-18.4ms at 8 clients embedded PGlite (not capacity proof).
+Security audit fixes + B08 verification docs added.

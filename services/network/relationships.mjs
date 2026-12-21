@@ -136,7 +136,10 @@ export function relationships(database, resolve, clock=Date.now) {
       // A single statement provides a coherent membership snapshot. Message
       // sync still checks permissions and the current join floor.
       return all(db,`SELECT r.id AS room,r.kind,r.owner,r.revision AS rev,
-        r.last_seq AS seq,m.joined_after AS floor
+        r.last_seq AS seq,m.joined_after AS floor,
+        ARRAY(SELECT member.account_id FROM orbit_members member
+              WHERE member.room_id=r.id AND member.active
+              ORDER BY member.account_id) AS members
         FROM orbit_rooms r JOIN orbit_members m ON m.room_id=r.id
         WHERE NOT r.closed AND m.account_id=$1 AND m.active ORDER BY r.id`,[accountId]);
     });

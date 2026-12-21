@@ -165,7 +165,8 @@ export function delivery(database, resolve = async (_db, principal) => principal
       const {rows:receipts}=await db.query(`SELECT x.account_id AS "accountId",
           LEAST(x.through,$3::int) AS through
         FROM orbit_receipts x JOIN orbit_members m USING(room_id,account_id)
-        WHERE x.room_id=$1 AND m.active
+        LEFT JOIN orbit_chat_prefs p ON p.account_id=x.account_id AND p.room_id=x.room_id
+        WHERE x.room_id=$1 AND m.active AND COALESCE(p.read_receipts,true)
           AND LEAST(x.through,$3::int)>GREATEST($2::int,m.joined_after)
         ORDER BY x.account_id`, [room,floor,next]);
       return { rev: r.revision, floor, events, next, receipts, more: next < r.last_seq };
@@ -181,6 +182,9 @@ export function delivery(database, resolve = async (_db, principal) => principal
       const { r, member } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
       check(through > member.joined_after && through <= r.last_seq);
+      const pref = await one(db, `SELECT read_receipts FROM orbit_chat_prefs
+        WHERE account_id=$1 AND room_id=$2`, [principal.accountId, room]);
+      if (pref && !pref.read_receipts) return { through: 0 };
       return one(db, `INSERT INTO orbit_receipts(room_id,account_id,through)
         VALUES($1,$2,$3) ON CONFLICT(room_id,account_id)
         DO UPDATE SET through=GREATEST(orbit_receipts.through,EXCLUDED.through)

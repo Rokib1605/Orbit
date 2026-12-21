@@ -145,7 +145,8 @@ class MockAuthAdapter implements AuthGateway {
   @override
   Future<bool> usernameAvailable(String username) async {
     await Future<void>.delayed(delay);
-    return !{'adda', 'orbit', 'admin', 'rokib'}.contains(username.toLowerCase());
+    const reserved = {'adda', 'orbit', 'admin', 'rokib'};
+    return !reserved.contains(username.toLowerCase());
   }
 
   @override
