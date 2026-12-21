@@ -82,6 +82,22 @@ final class NetworkClient {
           })
           as Json;
 
+  Future<Json> heart(
+    String room,
+    int rev,
+    String clientId,
+    String target, {
+    required bool active,
+  }) async =>
+      await call('heart', {
+            'room': room,
+            'rev': rev,
+            'clientId': clientId,
+            'target': target,
+            'active': active,
+          })
+          as Json;
+
   Future<Json> sync(String room, int after, {int limit = 50}) async {
     final page =
         await call('sync', {'room': room, 'after': after, 'limit': limit})

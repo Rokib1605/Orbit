@@ -322,7 +322,7 @@ test("upgrade an existing session and direct thread from migration 002", async t
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7,8]);
+  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7,8,9]);
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {
@@ -366,7 +366,7 @@ test("two Dart clients exercise versioned network transport over an isolated loo
     const child=spawn("dart",[script],{stdio:["pipe","inherit","inherit"],timeout:45000});
     const exit=once(child,"exit");
     child.stdin.end(JSON.stringify({port:address.port,a:A.access,b:B.access,refresh:A.refresh,aid:a.accountId,bid:b.accountId,
-      room:uuid(),otherRoom:uuid(),recoveryId:uuid(),clientId:uuid(),replyId:uuid(),editId:uuid(),deleteId:uuid()}));
+      room:uuid(),otherRoom:uuid(),recoveryId:uuid(),heartId:uuid(),undoId:uuid(),clientId:uuid(),replyId:uuid(),editId:uuid(),deleteId:uuid()}));
     const [code]=await exit;
     assert.equal(code,0);
   } finally {await server.close();}

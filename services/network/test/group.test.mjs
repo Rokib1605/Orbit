@@ -78,6 +78,9 @@ test("add member with join floor, transfer owner", async (t) => {
   const restored=await s.relationships.addMember(b,{room:group.room,rev:transferred.rev+1,member:people[3].accountId});
   const rejoin=await s.delivery.sync(d,{room:group.room,after:0});
   assert.equal(rejoin.floor,4);
+  await assert.rejects(s.delivery.heart(d,{room:group.room,rev:restored.rev,clientId:uuid(),target:after.events[1].id,active:true}),e=>e.code==="unavailable");
+  await s.delivery.heart(a,{room:group.room,rev:restored.rev,clientId:uuid(),target:after.events[1].id,active:true});
+  assert.deepEqual((await s.delivery.sync(d,{room:group.room,after:4})).events,[{room:group.room,seq:5,rev:restored.rev,kind:"hidden"}]);
   assert.deepEqual(rejoin.events,[]);
   assert.equal(restored.members.length,4);
 });

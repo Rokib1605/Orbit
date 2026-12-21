@@ -25,6 +25,7 @@ export function rpc(session) {
     ["send", [null,(access,p)=>d.send(access,p)]],
     ["edit", [null,(access,p)=>d.edit(access,p)]],
     ["delete", [null,(access,p)=>d.delete(access,p)]],
+    ["heart", [null,(access,p)=>d.heart(access,p)]],
     ["sync", [null,(access,p)=>d.sync(access,p)]],
     ["read", [null,(access,p)=>d.read(access,p)]],
     ["remove", [null,(access,p)=>d.remove(access,p)]],

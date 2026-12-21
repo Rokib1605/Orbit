@@ -88,6 +88,17 @@ Future<void> main() async {
       final receipt = (state['receipts'] as List).single;
       check(receipt['accountId'] == fixture['bid'] && receipt['through'] == 4);
       await recovery(transport, b, pair['access'], room, fixture['recoveryId']);
+      final last = await b.sync(room, 4);
+      final target = last['events'][0]['id'] as String;
+      final heartId = fixture['heartId'] as String;
+      await b.heart(room, 1, heartId, target, active: true);
+      final retry = await b.heart(room, 1, heartId, target, active: true);
+      check(retry['duplicate'] == true);
+      await b.heart(room, 1, fixture['undoId'], target, active: false);
+      final changes = await observer.sync(room, 5);
+      check(changes['next'] == 7);
+      check(changes['events'][0]['kind'] == 'heart');
+      check(changes['events'][1]['kind'] == 'unheart');
     } finally {
       observer.close();
     }

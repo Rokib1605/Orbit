@@ -21,7 +21,7 @@ The future authenticated service must derive the principal from a verified sessi
 | Method | Inputs beyond the trusted principal | Result |
 | --- | --- | --- |
 | send | room, rev, clientId, envelope, optional reply | event and duplicate flag |
-| sync | room, optional after and limit | rev, floor, events, next, more |
+| sync | room, optional after and limit | rev, floor, events, next, receipts, more |
 | read | room, rev, through | monotonic receipt |
 | remove | room, rev, member | next revision and closed state |
 
@@ -63,7 +63,7 @@ Without the environment flag the Dart scenario is explicitly skipped. Both netwo
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
 - Connected edit/delete UI, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migrations 001 through 008 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 through 009 run in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
 
 ## Reviewed takeover extension (synthetic lab only)
 
@@ -165,3 +165,27 @@ legacy accounts and recovery fail closed pending separate approval.
 This proves signing-key possession only. Android Keystore integration,
 attestation, browser/app-link binding, passkeys, live provider validation,
 rate limits and reviewed MLS remain open. No HTTP sign-in endpoint is exposed.
+
+### A04 and A06 reconnect contract
+
+The authenticated scope operation takes no fields and returns accountId,
+deviceId and sessionId. This identifier is stable across refresh, changes
+on fresh login and grants no access. The Dart outbox stores up to 100
+pending packets per scope. Use one owner per scope, await writes, close
+old clients on session changes and purge on confirmed logout/revocation.
+Open the replacement after rotation. Each send keeps the same clientId,
+room, revision and body. An ambiguous send is safe to retry. A membership
+change stops replay for review. An ambiguous refresh is never auto-retried.
+Only tests implement PacketStore, using temporary synthetic files. Android
+encrypted persistence, automatic purge and background replay remain open.
+
+Sync includes current active-member receipts, capped at the returned next
+cursor and above both join floors, even on pages with no new events. Replace
+the displayed receipt snapshot on a current page. Migration 009 adds
+ordered heart and unheart events. Use the heart operation with room, rev,
+clientId, target (a visible, undeleted message ID) and boolean active.
+Apply events in sequence order. Last action per target and sender wins.
+Ignore hidden events while advancing the cursor. A delete removes the
+target and its reactions from the view. Do not reapply an older retry
+acknowledgement as a new action. Older clients cannot render these events.
+All content and metadata remain synthetic pending CP02.

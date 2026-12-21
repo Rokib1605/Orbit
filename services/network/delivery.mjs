@@ -60,6 +60,13 @@ export function delivery(database, resolve = async (_db, principal) => principal
     return append(credentials, data, "delete");
   }
 
+  async function heart(credentials, data) {
+    fields(data, ["room","rev","clientId","target","active"]);
+    const {active,...packet}=data;
+    check(typeof active==="boolean");
+    return append(credentials,packet,active ? "heart" : "unheart");
+  }
+
   async function append(credentials, data, kind) {
     if (kind === "message") {
       fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
@@ -69,8 +76,9 @@ export function delivery(database, resolve = async (_db, principal) => principal
       fields(data, ["room", "rev", "clientId", "target"]);
     }
     const { room, rev, clientId, reply = null, target = null } = data;
-    // Delete tombstones carry a fixed opaque marker, never content.
-    const packet = kind === "delete" ? "dGVsZXRlZA" : data.envelope;
+    // Markers are synthetic metadata. Never accept user content on these operations.
+    const marker = {delete:"dGVsZXRlZA",heart:"aGVhcnQ",unheart:"dW5oZWFydA"};
+    const packet = marker[kind] ?? data.envelope;
     check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
       (reply === null || uuid(reply)) &&
       (kind === "message" ? target === null : uuid(target)));
@@ -95,13 +103,14 @@ export function delivery(database, resolve = async (_db, principal) => principal
           [room, reply, member.joined_after]), "bad_reply");
       }
       if (kind !== "message") {
-        // Only the original author may edit/delete, and only a message
-        // event (not another edit/delete) they can still see.
+        // Any active member may react to a visible message. Only its
+        // original author may edit or delete it.
         const original = await one(db,
           "SELECT sender,kind FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3",
           [room, target, member.joined_after]);
         check(original && original.kind === "message", "unavailable");
-        check(original.sender === principal.accountId, "unavailable");
+        if (kind === "edit" || kind === "delete")
+          check(original.sender === principal.accountId, "unavailable");
         {
           const deleted = await one(db,
             "SELECT id FROM orbit_events WHERE room_id=$1 AND target=$2 AND kind='delete'",
@@ -201,5 +210,5 @@ export function delivery(database, resolve = async (_db, principal) => principal
     });
   }
 
-  return { send, edit, delete: deleteMessage, sync, read, remove };
+  return { send, edit, delete: deleteMessage, heart, sync, read, remove };
 }

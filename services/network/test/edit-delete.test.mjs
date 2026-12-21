@@ -61,3 +61,42 @@ test("edit then delete converge via sync; non-author rejected", async (t) => {
   assert.deepEqual(page.events.map((e) => e.kind), ["message", "edit", "delete"]);
   assert.deepEqual(page.events.map((e) => e.seq), [1, 2, 3]);
 });
+
+test("heart changes are ordered, retry-safe and limited to visible live messages", async t=>{
+  const db=await testDatabase(t);
+  const {sessions}=await import("../sessions.mjs");
+  const {rpc}=await import("../rpc.mjs");
+  const s=sessions(db), call=rpc(s);
+  const a=uuid(), b=uuid(), room=uuid();
+  async function device(id) {
+    const deviceId=uuid();
+    await db.transaction(async c=>{
+      await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",[id,id]);
+      await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,id]);
+    });
+    return (await s.issue({issuer:"test",subject:id,deviceId})).access;
+  }
+  const A=await device(a), B=await device(b);
+  await s.relationships.accept(B,(await s.relationships.invite(A)).code);
+  await s.relationships.create(A,{room,members:[b]});
+  const target=(await s.delivery.send(A,{room,clientId:uuid(),rev:1,envelope:"YWJj"})).event.id;
+  const p={room,clientId:uuid(),rev:1,target,active:true};
+  const react=data=>call(B,{version:1,op:"heart",data});
+  assert.equal((await react({...p,active:1})).status,400);
+  assert.equal((await react({...p,sender:a})).status,400);
+  const liked=(await react(p)).body.result.event;
+  assert.equal(liked.sender,b);
+  assert.equal(liked.kind,"heart");
+  assert.equal((await react({...p,active:false})).status,409);
+  assert.equal((await react({...p,target:liked.id,clientId:uuid()})).status,403);
+  assert.equal((await react({...p,active:false,clientId:uuid()})).status,200);
+  const replay=(await react(p)).body.result;
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.event.id,liked.id);
+  await s.delivery.delete(A,{room,rev:1,target,clientId:uuid()});
+  assert.equal((await react({...p,clientId:uuid()})).status,403);
+  const page=await s.delivery.sync(A,{room,after:1});
+  assert.deepEqual(page.events.map(e=>e.kind),["heart","unheart","delete"]);
+  await s.relationships.block(A,b);
+  assert.equal((await react(p)).status,403);
+});
