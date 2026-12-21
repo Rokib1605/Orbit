@@ -1,6 +1,7 @@
 // Transport-neutral v1 dispatch. No listener, token issuance endpoint,
 // provider integration or production crypto in this module.
 import { NetworkFailure } from "./delivery.mjs";
+import { featureFlags } from "./flags.mjs";
 
 const statuses = new Map(Object.entries({
   invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
@@ -12,7 +13,7 @@ const reject=(code)=>{throw new NetworkFailure(code);};
 const exact=(data,keys)=>data && typeof data==="object" && !Array.isArray(data) &&
   Object.keys(data).length===keys.length && keys.every(k=>Object.hasOwn(data,k));
 
-export function rpc(session) {
+export function rpc(session, flags = featureFlags()) {
   const r=session.relationships, d=session.delivery;
   const methods=new Map([
     ["friends", [[], access=>r.profile(access)]],
@@ -92,6 +93,7 @@ export function rpc(session) {
       const [schema,handler]=method;
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
       rateCheck(access, request.op);
+      if(!flags.opEnabled(request.op)) reject("unavailable");
       return {status:200,body:{version:1,result:await handler(access,request.data)}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
