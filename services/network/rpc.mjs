@@ -57,6 +57,13 @@ export function rpc(session) {
     ["call_cancel", [null,(access,p)=>session.calls.cancel(access,p)]],
     ["call_hangup", [null,(access,p)=>session.calls.hangup(access,p)]],
     ["call_state", [null,(access,p)=>session.calls.state(access,p)]],
+    ["availability_set", [null,(access,p)=>session.availability.set(access,p)]],
+    ["availability_clear", [[],access=>session.availability.clear(access)]],
+    ["availability_friends", [[],access=>session.availability.friends(access)]],
+    ["attachment_reserve", [null,(access,p)=>session.attachments.reserve(access,p)]],
+    ["attachment_complete", [null,(access,p)=>session.attachments.complete(access,p)]],
+    ["attachment_list", [null,(access,p)=>session.attachments.list(access,p)]],
+    ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{

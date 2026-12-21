@@ -9,6 +9,8 @@ import { scheduledQueue } from "./scheduled.mjs";
 import { presenceService } from "./presence.mjs";
 import { chatControls } from "./chat-controls.mjs";
 import { callService } from "./calls.mjs";
+import { availabilityService } from "./availability.mjs";
+import { attachments } from "./attachments.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -170,5 +172,7 @@ export function sessions(database, clock = Date.now) {
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,
+    availability: availabilityService(database, resolve, clock),
+    attachments: attachments(database, resolve, clock),
   };
 }
