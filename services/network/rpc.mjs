@@ -39,6 +39,7 @@ export function rpc(session, flags = featureFlags()) {
     ["poll_vote", [null,(access,p)=>session.polls.vote(access,p)]],
     ["poll_close", [null,(access,p)=>session.polls.close(access,p)]],
     ["poll_get", [null,(access,p)=>session.polls.get(access,p)]],
+    ["poll_convert", [null,(access,p)=>session.polls.convert(access,p)]],
     ["scope", [[],access=>session.scope(access)]],
     ["devices", [[],access=>session.devices(access)]],
     ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],

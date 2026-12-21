@@ -32,7 +32,7 @@ export function postgres(connectionString, { schema = "public" } = {}) {
 }
 
 export async function migrate(database) {
-  const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql"];
+  const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql"];
   const migrations = await Promise.all(files.map(file =>
     readFile(new URL("./migrations/" + file, import.meta.url), "utf8")));
   await database.transaction(async (db) => {
