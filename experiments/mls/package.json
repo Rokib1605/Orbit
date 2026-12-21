@@ -1,0 +1,11 @@
+{
+  "name": "orbit-mls-probe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "@wireapp/core-crypto": "12.0.0"
+  }
+}

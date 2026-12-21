@@ -1,0 +1,55 @@
+// Transport-neutral v1 dispatch. No listener, token issuance endpoint,
+// provider integration or production crypto in this module.
+import { NetworkFailure } from "./delivery.mjs";
+
+const statuses = new Map(Object.entries({
+  invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
+  invite_unavailable: 409, roster_changed: 409, cursor_ahead: 409,
+  id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429,
+  unsupported_version: 400, unsupported_operation: 400,
+}));
+const reject=(code)=>{throw new NetworkFailure(code);};
+const exact=(data,keys)=>data && typeof data==="object" && !Array.isArray(data) &&
+  Object.keys(data).length===keys.length && keys.every(k=>Object.hasOwn(data,k));
+
+export function rpc(session) {
+  const r=session.relationships, d=session.delivery;
+  const methods=new Map([
+    ["friends", [[], access=>r.profile(access)]],
+    ["invite", [[], access=>r.invite(access)]],
+    ["accept", [["code"],(access,p)=>r.accept(access,p.code)]],
+    ["block", [["id"],(access,p)=>r.block(access,p.id)]],
+    ["unblock", [["id"],(access,p)=>r.unblock(access,p.id)]],
+    ["rooms", [[],access=>r.rooms(access)]],
+    ["create", [null,(access,p)=>r.create(access,p)]],
+    ["send", [null,(access,p)=>d.send(access,p)]],
+    ["edit", [null,(access,p)=>d.edit(access,p)]],
+    ["delete", [null,(access,p)=>d.delete(access,p)]],
+    ["sync", [null,(access,p)=>d.sync(access,p)]],
+    ["read", [null,(access,p)=>d.read(access,p)]],
+    ["remove", [null,(access,p)=>d.remove(access,p)]],
+    ["add_member", [null,(access,p)=>r.addMember(access,p)]],
+    ["transfer_owner", [null,(access,p)=>r.transferOwner(access,p)]],
+    ["poll_create", [null,(access,p)=>session.polls.create(access,p)]],
+    ["poll_vote", [null,(access,p)=>session.polls.vote(access,p)]],
+    ["poll_close", [null,(access,p)=>session.polls.close(access,p)]],
+    ["poll_get", [null,(access,p)=>session.polls.get(access,p)]],
+    ["logout", [[],async access=>{await session.logout(access);return {}; }]],
+  ]);
+  return async (access,request)=>{
+    try {
+      if(!exact(request,["version","op","data"])) reject("invalid_request");
+      if(request.version!==1) reject("unsupported_version");
+      const method=methods.get(request.op);
+      if(!method) reject("unsupported_operation");
+      const [schema,handler]=method;
+      if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
+      return {status:200,body:{version:1,result:await handler(access,request.data)}};
+    } catch(error) {
+      const code=error instanceof NetworkFailure && statuses.has(error.code)
+        ? error.code : "internal_error";
+      // Do not serialize stack traces, queries, credentials or packet content.
+      return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
+    }
+  };
+}

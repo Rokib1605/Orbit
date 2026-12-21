@@ -1,0 +1,54 @@
+import { readFile } from "node:fs/promises";
+import pg from "pg";
+
+// Internal database boundary, never take configuration from a request.
+export function postgres(connectionString, { schema = "public" } = {}) {
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) throw new Error("Invalid schema");
+  const pool = new pg.Pool({
+    connectionString,
+    options: "-c search_path=" + schema,
+    max: 8,
+    connectionTimeoutMillis: 5000,
+  });
+  return {
+    async transaction(work) {
+      const client = await pool.connect();
+      let discard = false;
+      try {
+        await client.query("BEGIN");
+        await client.query("SET LOCAL statement_timeout = '10s'");
+        const result = await work(client);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        try { await client.query("ROLLBACK"); } catch { discard = true; }
+        throw error;
+      } finally {
+        client.release(discard);
+      }
+    },
+    close: () => pool.end(),
+  };
+}
+
+export async function migrate(database) {
+  const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql"];
+  const migrations = await Promise.all(files.map(file =>
+    readFile(new URL("./migrations/" + file, import.meta.url), "utf8")));
+  await database.transaction(async (db) => {
+    // Serialize migration invocations.
+    await db.query("SELECT pg_advisory_xact_lock(246187101)");
+    await db.query(`CREATE TABLE IF NOT EXISTS orbit_migrations (
+      version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    for (const [i, sql] of migrations.entries()) {
+      const version = i + 1;
+      const prior = await db.query("SELECT version FROM orbit_migrations WHERE version=$1", [version]);
+      if (prior.rows.length) continue;
+      // Source-controlled SQL, no user interpolation. Apply migration atomically.
+      for (const statement of sql.split(";").filter(v => v.trim()))
+        await db.query(statement);
+      await db.query("INSERT INTO orbit_migrations(version) VALUES ($1)", [version]);
+    }
+  });
+}
