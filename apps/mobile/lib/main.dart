@@ -131,7 +131,7 @@ class _OrbitAppState extends State<OrbitApp> {
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
-    title: usbLab ? 'ORBIT Alpha' : 'ORBIT Preview',
+    title: usbLab ? 'Adda Alpha' : 'Adda',
     theme: orbitTheme(Brightness.light),
     darkTheme: orbitTheme(Brightness.dark),
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
@@ -249,9 +249,9 @@ class _HomeState extends ConsumerState<Home> {
               const SizedBox(width: 6),
               const Expanded(
                 child: Text(
-                  'ORBIT',
+                  'Adda',
                   style: TextStyle(
-                    letterSpacing: 3,
+                    letterSpacing: -.4,
                     fontSize: 19,
                     fontWeight: FontWeight.w900,
                   ),

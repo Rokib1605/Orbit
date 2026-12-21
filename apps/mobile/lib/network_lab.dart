@@ -8,13 +8,16 @@ import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
 
-/// CI writes one short-lived, synthetic access token to the app cache via
+/// CI writes one synthetic access token to private app storage via
 /// run-as before launch. Never compile a credential or refresh token into APKs.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (!kDebugMode || !Platform.isAndroid) return;
   LabChat? chat;
-  final file = File('${Directory.systemTemp.path}/orbit-lab-session');
+
+  // Fixed debug package in the emulator's primary Android user.
+  const root = '/data/data/dev.orbit.friends.orbit.networklab/files';
+  final file = File('$root/orbit-lab-session');
   try {
     if (await file.length() == 43) {
       final token = await file.readAsString();
@@ -31,6 +34,7 @@ Future<void> main() async {
   }
   runApp(
     MaterialApp(
+      title: 'Adda Network Lab',
       theme: orbitTheme(Brightness.light),
       darkTheme: orbitTheme(Brightness.dark),
       debugShowCheckedModeBanner: false,
@@ -86,7 +90,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
     return Scaffold(
       appBar: AppBar(
         leading: const Center(child: OrbitLogo(size: 40)),
-        title: const Text('ORBIT · Network lab'),
+        title: const Text('Adda · Network lab'),
         actions: [
           if (!locked)
             IconButton(

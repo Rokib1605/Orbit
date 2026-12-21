@@ -47,6 +47,7 @@ void main() {
         AuthError.expiredOtp,
       );
       expect(await mock.usernameAvailable('orbit'), isFalse);
+      expect(await mock.usernameAvailable('adda'), isFalse);
       expect(await mock.usernameAvailable('new_friend'), isTrue);
       expect(
         (await mock.signIn(
@@ -62,7 +63,7 @@ void main() {
     testWidgets('three pages, next, get started', (t) async {
       var done = 0;
       await t.pumpWidget(wrap(OnboardingScreen(onFinish: () => done++)));
-      expect(find.text('Your people, your orbit'), findsOneWidget);
+      expect(find.text('Your people, your Adda'), findsOneWidget);
       await t.tap(find.text('Next'));
       await t.pumpAndSettle();
       expect(find.text('More than messaging'), findsOneWidget);
@@ -128,7 +129,7 @@ void main() {
       await t.enterText(find.byType(TextField).at(0), 'New Friend');
       await t.tap(find.text('Finish'));
       await t.pumpAndSettle();
-      await t.tap(find.text('Open ORBIT'));
+      await t.tap(find.text('Open Adda'));
       expect(authed, 1);
     });
 

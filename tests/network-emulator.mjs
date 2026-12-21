@@ -24,7 +24,11 @@ async function find(label,tap=false) {
     await sleep(800);
     const xml=await adb("exec-out","uiautomator","dump","/dev/tty").catch(()=>"");
     const nodes=(xml.match(/<node [^>]*>/g)??[]).filter(n=>n.includes('package="'+app+'"'));
-    const node=nodes.find(n=>n.includes(label));
+    for (const state of ["Test session required","Connection lost","Session ended"]) {
+      if(label!==state && nodes.some(n=>n.includes(state))) throw Error("Lab stopped at "+state);
+    }
+    const node=nodes.find(n=>n.replace(/&#(x[0-9a-f]+|[0-9]+);/gi,(_,v)=>
+      String.fromCodePoint(v.startsWith("x")?parseInt(v.slice(1),16):Number(v))).includes(label));
     if (!node) continue;
     if (!tap) return;
     const bounds=node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
@@ -59,8 +63,9 @@ test("Android 14 direct conversation over adb reverse",async t=>{
   const {port}=await service.listen();
   try {
     await adb("reverse","tcp:4197","tcp:"+port);
+    await shell("wm","dismiss-keyguard");
     const provision=spawnSync("adb",["shell","-T",
-      "run-as "+app+" sh -c 'mkdir -p cache && cat > cache/orbit-lab-session'"],
+      "run-as "+app+" sh -c 'mkdir -p files && cat > files/orbit-lab-session && test $(wc -c < files/orbit-lab-session) -eq 43'"],
       {input:phone.access,timeout:15000});
     assert.equal(provision.status,0,"Could not provision disposable session");
     const launch=await shell("am","start","-W","-n",app+"/dev.orbit.friends.orbit.MainActivity");

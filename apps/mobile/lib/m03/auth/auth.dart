@@ -69,7 +69,7 @@ class AuthResult {
 /// Clearly labelled MOCK adapter for preview + tests only.
 /// No real authentication, no SMS, no stored passwords, no endpoints.
 /// Preview rules: OTP `123456` works, `000000` is expired, other
-/// codes are wrong; usernames `orbit`/`admin`/`rokib` are taken;
+/// codes are wrong; usernames `adda`/`orbit`/`admin`/`rokib` are taken;
 /// identifier containing `offline` simulates network failure.
 class MockAuthAdapter implements AuthGateway {
   final Duration delay;
@@ -145,7 +145,7 @@ class MockAuthAdapter implements AuthGateway {
   @override
   Future<bool> usernameAvailable(String username) async {
     await Future<void>.delayed(delay);
-    return !{'orbit', 'admin', 'rokib'}.contains(username.toLowerCase());
+    return !{'adda', 'orbit', 'admin', 'rokib'}.contains(username.toLowerCase());
   }
 
   @override
@@ -309,10 +309,10 @@ class _AuthFlowState extends State<AuthFlow> {
                   const OrbitLogo(size: 44),
                   const SizedBox(width: 10),
                   const Text(
-                    'ORBIT',
+                    'Adda',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
-                      letterSpacing: 3,
+                      letterSpacing: -.4,
                     ),
                   ),
                 ],
@@ -360,8 +360,8 @@ class _AuthFlowState extends State<AuthFlow> {
   @override
   Widget build(BuildContext context) => switch (_step) {
     _Step.welcome => _shell(
-      'Welcome to ORBIT',
-      'Your people, your orbit. Create an account or sign in — '
+      'Welcome to Adda',
+      'Your people, your Adda. Create an account or sign in — '
           'this preview uses a mock adapter.',
       [
         const OrbitIllustration(OrbitScene.friends, height: 190),
@@ -437,7 +437,7 @@ class _AuthFlowState extends State<AuthFlow> {
         ),
       ],
     ),
-    _Step.signIn => _shell('Sign in', 'Welcome back to your orbit.', [
+    _Step.signIn => _shell('Sign in', 'Welcome back to Adda.', [
       _field(_email, 'Email or phone', keyboard: TextInputType.emailAddress),
       _field(_secret, 'Password', obscure: true),
       OrbitButton(
@@ -642,13 +642,13 @@ class _AuthFlowState extends State<AuthFlow> {
       ],
     ),
     _Step.done => _shell(
-      'You are in orbit',
+      'You’re ready for Adda',
       'Preview account ready. Real authentication arrives with the '
           'backend integration.',
       [
         const OrbitIllustration(OrbitScene.devices, height: 190),
         const SizedBox(height: 24),
-        OrbitButton(label: 'Open ORBIT', onPressed: widget.onAuthenticated),
+        OrbitButton(label: 'Open Adda', onPressed: widget.onAuthenticated),
       ],
     ),
   };

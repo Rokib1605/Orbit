@@ -9,7 +9,7 @@ if [[ ! -d android ]]; then
   cp -R "$work/orbit/android" .
 fi
 manifest=android/app/src/main/AndroidManifest.xml
-sed -i 's/android:label="orbit"/android:label="ORBIT Preview"/;s/@mipmap\/ic_launcher/@drawable\/orbit_icon/' "$manifest"
+sed -i 's/android:label="orbit"/android:label="Adda"/;s/@mipmap\/ic_launcher/@drawable\/orbit_icon/' "$manifest"
 if ! grep -q 'android:allowBackup' "$manifest"; then
   sed -i 's/<application$/<application android:allowBackup="false"/' "$manifest"
 fi

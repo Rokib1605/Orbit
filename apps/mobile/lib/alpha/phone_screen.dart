@@ -231,7 +231,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
   }
 
   Widget pairing() => Scaffold(
-    appBar: AppBar(title: const Text('ORBIT   /   Alpha 1', style: bold)),
+    appBar: AppBar(title: const Text('Adda   /   Alpha 1', style: bold)),
     body: SafeArea(
       child: ListView(
         padding: const EdgeInsets.all(24),
@@ -252,7 +252,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Connect to your laptop with USB forwarding. In ORBIT on the laptop, open Devices → Android → Generate phone code.',
+            'Connect to your laptop with USB forwarding. On the laptop, open Devices → Android → Generate phone code.',
           ),
           const SizedBox(height: 24),
           TextField(

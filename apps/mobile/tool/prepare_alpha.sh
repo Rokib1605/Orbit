@@ -19,6 +19,6 @@ cat > android/app/src/debug/AndroidManifest.xml <<'XML'
   <application android:networkSecurityConfig="@xml/alpha_network" />
 </manifest>
 XML
-sed -i 's/android:label="ORBIT Preview"/android:label="ORBIT Alpha"/' android/app/src/main/AndroidManifest.xml
+sed -i 's/android:label="Adda"/android:label="Adda Alpha"/' android/app/src/main/AndroidManifest.xml
 sed -i 's/applicationId = "dev.orbit.friends.orbit"/applicationId = "dev.orbit.friends.orbit.alpha"/' android/app/build.gradle.kts
 grep -q 'applicationId = "dev.orbit.friends.orbit.alpha"' android/app/build.gradle.kts

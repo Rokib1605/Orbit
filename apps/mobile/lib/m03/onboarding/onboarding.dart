@@ -116,16 +116,16 @@ class _SplashScreenState extends State<SplashScreen>
           ),
           const SizedBox(height: 20),
           const Text(
-            'ORBIT',
+            'Adda',
             style: TextStyle(
               fontSize: 30,
               fontWeight: FontWeight.w900,
-              letterSpacing: 6,
+              letterSpacing: -.6,
             ),
           ),
           const SizedBox(height: 6),
           Text(
-            'Your people, your orbit',
+            'Your people, your Adda',
             style: TextStyle(
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
@@ -145,7 +145,7 @@ class _Page {
 const _pages = [
   _Page(
     OrbitScene.friends,
-    'Your people, your orbit',
+    'Your people, your Adda',
     'Private conversations with the friends who matter most — '
         'চলো, keep your circle close.',
   ),
