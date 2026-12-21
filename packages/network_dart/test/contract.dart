@@ -136,6 +136,16 @@ Future<void> main() async {
       check(moved['status'] == 'pending');
       final cancelled = await observer.cancelScheduled(job['id']);
       check(cancelled['status'] == 'cancelled');
+      // B07 chat controls + B03 call signalling (synthetic).
+      final pref = await observer.setChatPref(room, pinned: true);
+      check(pref['pinned'] == true && pref['version'] == 1);
+      check((await observer.chatPrefs()).length == 1);
+      check((await b.chatPrefs()).isEmpty);
+      final incoming = await observer.callInvite(fixture['bid']);
+      check(incoming['state'] == 'ringing');
+      check((await b.callAccept(incoming['id']))['state'] == 'accepted');
+      check((await observer.callHangup(incoming['id']))['state'] == 'ended');
+      check((await b.callState(incoming['id']))['state'] == 'ended');
     } finally {
       observer.close();
     }

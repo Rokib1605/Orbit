@@ -233,3 +233,11 @@ optimistic versioning; drafts local-only. B02 voice-note recording/
 upload state machine (pure Dart): hold/lock/cancel/preview, max
 duration, resumable chunk offsets, discard-on-cancel. Both isolated
 prototypes; B02 media/encryption waits A05/A07.
+
+### B03/B04 + Dart continuation (Muse)
+Session-bound call signalling (invite/accept/decline/cancel/hangup/
+state): friend+block+busy checks, ring timeout, decline beats late
+accept, video needs explicit camera consent, logout/revoke ends
+device calls. Dart typed chat-controls + call methods, two-client
+contract extended. No media/SDP/relay credentials; WebRTC waits
+infrastructure + review.

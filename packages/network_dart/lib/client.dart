@@ -183,5 +183,71 @@ final class NetworkClient {
     return jobs.cast<Json>();
   }
 
+  // B07 chat controls (synced prefs; drafts stay local-only).
+  Future<Json> setChatPref(
+    String room, {
+    bool? pinned,
+    bool? archived,
+    bool? readReceipts,
+    DateTime? muteUntil,
+    bool clearMute = false,
+    int? expectedVersion,
+  }) async =>
+      await call('chat_pref_set', {
+            'room': room,
+            if (pinned != null) 'pinned': pinned,
+            if (archived != null) 'archived': archived,
+            if (readReceipts != null) 'readReceipts': readReceipts,
+            if (clearMute) 'muteUntil': null,
+            if (muteUntil != null)
+              'muteUntil': muteUntil.toUtc().toIso8601String(),
+            if (expectedVersion != null) 'expectedVersion': expectedVersion,
+          })
+          as Json;
+
+  Future<List<Json>> chatPrefs() async {
+    final prefs = await call('chat_pref_list');
+    if (prefs is! List || prefs.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return prefs.cast<Json>();
+  }
+
+  Future<Json> setSaved(String room, String eventId, bool saved) async =>
+      await call('saved_set', {
+            'room': room,
+            'eventId': eventId,
+            'saved': saved,
+          })
+          as Json;
+
+  Future<List<Json>> savedMessages() async {
+    final saved = await call('saved_list');
+    if (saved is! List || saved.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return saved.cast<Json>();
+  }
+
+  // B03/B04 call signalling (no media/SDP/credentials here).
+  Future<Json> callInvite(String callee, {bool video = false}) async =>
+      await call('call_invite', {'callee': callee, 'video': video}) as Json;
+
+  Future<Json> callAccept(String id, {bool cameraConsent = false}) async =>
+      await call('call_accept', {
+            'id': id,
+            if (cameraConsent) 'cameraConsent': true,
+          })
+          as Json;
+
+  Future<Json> callDecline(String id) async =>
+      await call('call_decline', {'id': id}) as Json;
+
+  Future<Json> callHangup(String id) async =>
+      await call('call_hangup', {'id': id}) as Json;
+
+  Future<Json> callState(String id) async =>
+      await call('call_state', {'id': id}) as Json;
+
   void close() => _access = null;
 }
