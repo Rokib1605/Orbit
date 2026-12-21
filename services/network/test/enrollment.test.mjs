@@ -79,3 +79,126 @@ test("two first devices racing for one identity cannot both enroll",async t=>{
   assert.equal(results.find(r=>r.status==="rejected").reason.code,"sign_in");
   assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,1);
 });
+
+async function startPairing(auth,p,name) {
+  const req=await auth.begin(p.spki,name);
+  return auth.requestDeviceApproval(req.handle,req.url,p.sign(req.challenge));
+}
+async function signIn(auth,p,name) {
+  const req=await auth.begin(p.spki,name);
+  return auth.finish(req.handle,req.url,p.sign(req.challenge));
+}
+
+test("new device requires verified account, signed approval and signed one-time claim",async t=>{
+  const db=await testDatabase(t);
+  const auth=await enrollment(db,{fixture:true}), s=sessions(db);
+  const A=phone(), B=phone(), outsider=phone(), unused=phone();
+  const a=await signIn(auth,A,"Rokib"), other=await signIn(auth,outsider,"Nila");
+  const principal=await s.scope(a.access);
+  await denied(startPairing(auth,unused,"Ayan")); // no existing account
+  await denied(startPairing(auth,A,"Rokib")); // known key cannot be rebound
+  const req=await startPairing(auth,B,"Rokib");
+  await denied(auth.claimDevice(req.id,B.sign(req.claimChallenge)));
+  await denied(auth.reviewDevice(other.access,req.id,outsider.spki));
+  await denied(auth.reviewDevice(a.access,req.id,outsider.spki));
+  assert.equal((await s.devices(a.access)).length,1);
+  const review=await auth.reviewDevice(a.access,req.id,A.spki);
+  assert.equal(review.fingerprint.length,43);
+  // A second session on the same key cannot reuse a review from the first.
+  const a2=await signIn(auth,A,"Rokib");
+  const signature=A.sign(review.approveChallenge);
+  await denied(auth.decideDevice(a2.access,req.id,review.handle,true,signature));
+  await denied(auth.decideDevice(a.access,req.id,review.handle,true,B.sign(review.approveChallenge)));
+  await denied(auth.decideDevice(a.access,req.id,review.handle,false,signature));
+  assert.deepEqual(await auth.decideDevice(a.access,req.id,review.handle,true,signature),{status:"approved"});
+  assert.equal((await s.devices(a.access)).length,1); // approve alone cannot issue
+  await denied(auth.decideDevice(a.access,req.id,review.handle,true,signature));
+  await denied(auth.claimDevice(req.id,A.sign(req.claimChallenge)));
+  const claims=await Promise.allSettled([1,2].map(()=>auth.claimDevice(req.id,B.sign(req.claimChallenge))));
+  assert.equal(claims.filter(x=>x.status==="fulfilled").length,1);
+  const b=claims.find(x=>x.status==="fulfilled").value;
+  const second=await s.scope(b.access);
+  assert.equal(second.accountId,principal.accountId);
+  assert.notEqual(second.deviceId,principal.deviceId);
+  assert.equal((await s.devices(b.access)).length,2);
+  const returning=await signIn(auth,B,"Rokib");
+  assert.equal((await s.scope(returning.access)).deviceId,second.deviceId);
+  await denied(signIn(auth,B,"Nila"));
+  await s.revokeDevice(a.access,second.deviceId);
+  await denied(s.rotate(b.refresh));
+  await denied(signIn(auth,B,"Rokib"));
+});
+
+test("device approval denial, expiry and restart fail closed",async t=>{
+  const db=await testDatabase(t);
+  let now=Date.now();
+  const auth=await enrollment(db,{fixture:true,clock:()=>now}), s=sessions(db,()=>now);
+  const A=phone(), B=phone();
+  const a=await signIn(auth,A,"Maya");
+  const req=await startPairing(auth,B,"Maya");
+  const review=await auth.reviewDevice(a.access,req.id,A.spki);
+  assert.deepEqual(await auth.decideDevice(a.access,req.id,review.handle,false,A.sign(review.denyChallenge)),{status:"denied"});
+  await denied(auth.claimDevice(req.id,B.sign(req.claimChallenge)));
+  await denied(auth.reviewDevice(a.access,req.id,A.spki));
+  const expiring=await startPairing(auth,B,"Maya");
+  const expReview=await auth.reviewDevice(a.access,expiring.id,A.spki);
+  now+=300_000;
+  await denied(auth.decideDevice(a.access,expiring.id,expReview.handle,true,A.sign(expReview.approveChallenge)));
+  const fresh=await startPairing(auth,B,"Maya");
+  const freshReview=await auth.reviewDevice(a.access,fresh.id,A.spki);
+  await auth.decideDevice(a.access,fresh.id,freshReview.handle,true,A.sign(freshReview.approveChallenge));
+  const restarted=await enrollment(db,{fixture:true,clock:()=>now});
+  await denied(restarted.claimDevice(fresh.id,B.sign(fresh.claimChallenge)));
+  assert.equal((await s.devices(a.access)).length,1);
+  now+=300_000;
+  await denied(auth.claimDevice(fresh.id,B.sign(fresh.claimChallenge)));
+  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,1);
+});
+
+test("approval cannot survive source logout or revocation; parallel QR requests bind once",async t=>{
+  const db=await testDatabase(t);
+  const auth=await enrollment(db,{fixture:true}), s=sessions(db);
+  const A=phone(), B=phone(), C=phone(), D=phone();
+  const a=await signIn(auth,A,"Farhan");
+  async function approve(access,p,approver=A) {
+    const req=await startPairing(auth,p,"Farhan");
+    const r=await auth.reviewDevice(access,req.id,approver.spki);
+    await auth.decideDevice(access,req.id,r.handle,true,approver.sign(r.approveChallenge));
+    return req;
+  }
+  const req=await approve(a.access,B);
+  await s.logout(a.access);
+  await denied(auth.claimDevice(req.id,B.sign(req.claimChallenge)));
+  const active=await signIn(auth,A,"Farhan");
+  const [first,second]=await Promise.all([approve(active.access,B),approve(active.access,B)]);
+  const result=await Promise.allSettled([first,second].map(r=>auth.claimDevice(r.id,B.sign(r.claimChallenge))));
+  assert.equal(result.filter(x=>x.status==="fulfilled").length,1);
+  const b=result.find(x=>x.status==="fulfilled").value;
+  const revoked=(await s.scope(b.access)).deviceId;
+  const c=await approve(b.access,C,B);
+  await s.revokeDevice(active.access,revoked);
+  await denied(auth.claimDevice(c.id,C.sign(c.claimChallenge)));
+  const d=await approve(active.access,D);
+  await s.revokeDevice(active.access,(await s.scope(active.access)).deviceId);
+  await denied(auth.claimDevice(d.id,D.sign(d.claimChallenge)));
+  await denied(startPairing(auth,C,"Farhan")); // all trusted devices revoked: no bypass
+  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,2);
+});
+
+test("enrollment rolls back account and device if session issuance fails",async t=>{
+  const db=await testDatabase(t);
+  const failed={
+    transaction:work=>db.transaction(c=>work({query:(sql,...args)=>{
+      if (sql.includes("INSERT INTO orbit_sessions")) throw new Error("simulated interrupted enrollment");
+      return c.query(sql,...args);
+    }})),
+  };
+  const auth=await enrollment(failed,{fixture:true});
+  const phoneA=phone();
+  await assert.rejects(signIn(auth,phoneA,"Ayan"),/interrupted enrollment/);
+  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_accounts"))).rows.length,0);
+  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,0);
+  const normal=await enrollment(db,{fixture:true});
+  const p=await signIn(normal,phoneA,"Ayan");
+  assert.equal((await sessions(db).devices(p.access)).length,1);
+});

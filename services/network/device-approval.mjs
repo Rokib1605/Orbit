@@ -1,0 +1,164 @@
+// Internal, short-lived device pairing. Public transport, hardware-backed keys,
+// app attestation and account recovery are separate release gates.
+// Pending requests deliberately fail closed on restart. No tokens are stored
+// in requests; only the final authorized account/device binding is persisted.
+import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
+import { calculateJwkThumbprint } from "jose";
+import { NetworkFailure } from "./delivery.mjs";
+import { sessions } from "./sessions.mjs";
+
+const random = () => randomBytes(32).toString("base64url");
+const check = ok => { if (!ok) throw new NetworkFailure("sign_in"); };
+const one = async (db, sql, args=[]) => (await db.query(sql,args)).rows[0];
+const token = value => typeof value==="string" && /^[A-Za-z0-9_-]{43}$/.test(value);
+const lockDevices = db => db.query("SELECT pg_advisory_xact_lock(246187103)");
+const within = (db,clock) => sessions({transaction:work=>work(db)},clock);
+const signed = (key,message,signature) => {
+  if (typeof signature!=="string" || signature.length>96) return false;
+  try {
+    const bytes=Buffer.from(signature,"base64url");
+    return bytes.toString("base64url")===signature &&
+      verify("sha256",Buffer.from(message),key,bytes);
+  } catch { return false; }
+};
+async function publicKey(spki) {
+  try {
+    check(typeof spki==="string" && spki.length===122);
+    const key=createPublicKey({key:Buffer.from(spki,"base64url"),format:"der",type:"spki"});
+    check(key.asymmetricKeyType==="ec" && key.asymmetricKeyDetails.namedCurve==="prime256v1" &&
+      key.export({format:"der",type:"spki"}).toString("base64url")===spki);
+    return {key,thumbprint:await calculateJwkThumbprint(key.export({format:"jwk"}))};
+  } catch { check(false); }
+}
+
+export function deviceApprovals(database,clock=Date.now) {
+  const pending=new Map();
+  let starting=0;
+  const sweep=()=>{
+    for (const [id,item] of pending) if (!item.busy && clock()>=item.deadline) pending.delete(id);
+  };
+  const live=item=>check(item && clock()<item.deadline);
+  const lookup=id=>{
+    sweep();
+    const item=token(id) && pending.get(id);
+    live(item);
+    return item;
+  };
+  async function exclusive(id,action) {
+    const item=lookup(id);
+    check(!item.busy);
+    item.busy=true;
+    try { return await action(item); }
+    finally { item.busy=false; }
+  }
+  async function request({issuer,subject},key,thumbprint,deadline) {
+    sweep();
+    check(clock()<deadline && pending.size+starting<256);
+    starting++;
+    try {
+      const account=await database.transaction(async db=>{
+        await lockDevices(db);
+        const account=await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",[issuer,subject]);
+        check(account && await one(db,`SELECT 1 FROM orbit_device_keys k
+          JOIN orbit_devices d ON d.id=k.device_id
+          WHERE d.account_id=$1 AND d.revoked_at IS NULL LIMIT 1`,[account.id]));
+        check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[thumbprint]));
+        return account.id;
+      });
+      check(clock()<deadline);
+      const id=random();
+      const claimChallenge="ADDA-device-claim-v1."+id+"."+random()+"."+thumbprint;
+      pending.set(id,{account,issuer,subject,key,thumbprint,deadline,claimChallenge,status:"pending"});
+      // The public QR may contain id only. Keep claimChallenge on the new device.
+      return {id,claimChallenge,expiresAt:new Date(deadline)};
+    } finally { starting--; }
+  }
+
+  async function actingDevice(db,access,item,thumbprint) {
+    live(item);
+    const principal=await within(db,clock).scope(access);
+    check(principal.accountId===item.account);
+    check(await one(db,"SELECT 1 FROM orbit_device_keys WHERE device_id=$1 AND thumbprint=$2",
+      [principal.deviceId,thumbprint]));
+    live(item);
+    return principal;
+  }
+
+  async function review(access,id,spki) {
+    return exclusive(id,async item=>{
+      check(item.status==="pending");
+      const {key,thumbprint}=await publicKey(spki);
+      const principal=await database.transaction(async db=>{
+        await lockDevices(db);
+        return actingDevice(db,access,item,thumbprint);
+      });
+      live(item);
+      const handle=random();
+      const binding=id+"."+handle+"."+item.thumbprint+"."+principal.deviceId;
+      const approveChallenge="ADDA-device-approve-v1."+binding;
+      const denyChallenge="ADDA-device-deny-v1."+binding;
+      item.review={handle,key,thumbprint,principal,approveChallenge,denyChallenge};
+      // A review discloses only the new key fingerprint to its own account.
+      return {handle,approveChallenge,denyChallenge,fingerprint:item.thumbprint,expiresAt:new Date(item.deadline)};
+    });
+  }
+
+  async function decide(access,id,handle,approve,signature) {
+    return exclusive(id,async item=>{
+      const review=item.review;
+      check(item.status==="pending" && review && token(handle) && handle===review.handle &&
+        typeof approve==="boolean" && signed(review.key,approve?review.approveChallenge:review.denyChallenge,signature));
+      const principal=await database.transaction(async db=>{
+        await lockDevices(db);
+        const principal=await actingDevice(db,access,item,review.thumbprint);
+        check(principal.deviceId===review.principal.deviceId && principal.sessionId===review.principal.sessionId);
+        return principal;
+      });
+      live(item);
+      delete item.review;
+      if (!approve) {
+        pending.delete(id);
+        return {status:"denied"};
+      }
+      item.status="approved";
+      item.approver={...principal,thumbprint:review.thumbprint};
+      return {status:"approved"};
+    });
+  }
+
+  async function claim(id,signature) {
+    return exclusive(id,async item=>{
+      check(item.status==="approved" && signed(item.key,item.claimChallenge,signature));
+      // A valid claim is single-use even if the transaction fails. An orphaned
+      // half-registered device is avoided by issuing in the same transaction.
+      pending.delete(id);
+      return database.transaction(async db=>{
+        await lockDevices(db);
+        live(item);
+        const approver=item.approver;
+        const source=await one(db,`SELECT s.access_until,s.expires_at,d.revoked_at
+          FROM orbit_sessions s
+          JOIN orbit_devices d ON d.id=s.device_id AND d.account_id=s.account_id
+          JOIN orbit_device_keys k ON k.device_id=d.id
+          WHERE s.id=$1 AND s.device_id=$2 AND s.account_id=$3
+            AND s.ended_at IS NULL AND k.thumbprint=$4 FOR SHARE OF s,d`,
+          [approver.sessionId,approver.deviceId,item.account,approver.thumbprint]);
+        const now=clock();
+        check(source && !source.revoked_at && +source.access_until>now && +source.expires_at>now);
+        check(await one(db,"SELECT 1 FROM orbit_accounts WHERE id=$1 AND issuer=$2 AND subject=$3",
+          [item.account,item.issuer,item.subject]));
+        check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[item.thumbprint]));
+        live(item);
+        const deviceId=randomUUID();
+        await db.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,item.account]);
+        await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[deviceId,item.thumbprint]);
+        live(item);
+        const result=await within(db,clock).issue({issuer:item.issuer,subject:item.subject,deviceId});
+        live(item);
+        check(+source.access_until>clock() && +source.expires_at>clock());
+        return result;
+      });
+    });
+  }
+  return {request,review,decide,claim};
+}

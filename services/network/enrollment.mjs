@@ -4,6 +4,7 @@ import { calculateJwkThumbprint } from "jose";
 import { provider } from "../identity/provider.mjs";
 import { NetworkFailure } from "./delivery.mjs";
 import { sessions } from "./sessions.mjs";
+import { deviceApprovals } from "./device-approval.mjs";
 
 const random = () => randomBytes(32).toString("base64url");
 const requireProof = ok => { if (!ok) throw new NetworkFailure("sign_in"); };
@@ -22,13 +23,17 @@ async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clo
     if (account || binding) {
       // New devices on existing accounts require a separate approval ceremony.
       requireProof(account && binding && account.id===binding.account_id && !binding.revoked_at);
-      return binding.id;
+      const result=await sessions({transaction: work=>work(db)},clock).issue({issuer,subject,deviceId:binding.id});
+      requireProof(clock()<deadline);
+      return result;
     }
     const id=randomUUID(), device=randomUUID();
     await db.query("INSERT INTO orbit_accounts(id,issuer,subject) VALUES($1,$2,$3)",[id,issuer,subject]);
     await db.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[device,id]);
     await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[device,thumbprint]);
-    return device;
+    const result=await sessions({transaction: work=>work(db)},clock).issue({issuer,subject,deviceId:device});
+    requireProof(clock()<deadline);
+    return result;
   });
 }
 
@@ -39,7 +44,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       trusted.href!==trusted.origin+trusted.pathname)
     throw new Error("Expected a fixed HTTPS redirect");
   const identity=await provider(fixture,env);
-  const session=sessions(database,clock);
+  const approval=deviceApprovals(database,clock);
   const pending=new Map();
   let starting=0;
 
@@ -66,7 +71,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     } finally { starting--; }
   }
 
-  async function finish(handle,callback,signature) {
+  async function verifyCeremony(handle,callback,signature) {
     const item=pending.get(handle);
     pending.delete(handle); // burn on every attempt before any await
     requireProof(item && clock()<item.deadline);
@@ -89,8 +94,23 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       // No provider responses, secrets or callback URLs in client errors.
       requireProof(false);
     }
-    const deviceId=await bindDevice(database,verified,item.thumbprint,item.deadline,clock);
-    return session.issue({issuer:verified.issuer,subject:verified.subject,deviceId});
+    return {verified,item};
   }
-  return {begin,finish};
+
+  async function finish(handle,callback,signature) {
+    const {verified,item}=await verifyCeremony(handle,callback,signature);
+    return bindDevice(database,verified,item.thumbprint,item.deadline,clock);
+  }
+
+  // A new device on an existing account must prove the same recent OIDC
+  // identity and key first. Neither this nor the approval code issues a session.
+  async function requestDeviceApproval(handle,callback,signature) {
+    const {verified,item}=await verifyCeremony(handle,callback,signature);
+    return approval.request(verified,item.key,item.thumbprint,item.deadline);
+  }
+
+  return {begin,finish,requestDeviceApproval,
+    reviewDevice:approval.review, decideDevice:approval.decide,
+    claimDevice:approval.claim};
+
 }

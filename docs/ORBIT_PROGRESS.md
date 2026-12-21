@@ -289,3 +289,13 @@ need to deduplicate on jobId. Push registrations are removed on sign-out
 and revocation. The voice-note prototype now requires finalized bytes,
 including when it reaches the recording limit, and rejects oversized chunk
 acknowledgements. No microphone or provider has been enabled.
+
+### A03 — signed second-device approval
+
+First registration and session issuance are atomic. Added bounded, single-use
+OIDC + P-256 new-device pairing, signed consent from an existing active
+session/key, and signed claim by the candidate key. Claim checks revocation,
+logout, expiry and key uniqueness in the binding transaction. Seven enrollment
+tests cover the original enrollment rules and new approval edge cases.
+See [the internal contract](ADDA_DEVICE_APPROVAL.md); no live provider,
+public transport, Android Keystore integration or lost-device recovery yet.
