@@ -97,3 +97,25 @@ proof + two physical phones.
   call signalling state machine (decline/timeout beats late accept,
   idempotent hang-up): pure modules + tests passing. Media/WebRTC,
   push and provider integration remain pending.
+
+## Section 8 handover (21 Dec 2026, Muse takeover pause point)
+
+```text
+ORBIT handoff
+Mode and current writer = Takeover (ChatGPT paused), Muse
+Branch and compare or PR link = muse/alpha1-continuation (compare vs codex/alpha1-android-integration cb021ff6; content diff, ancestry parent main)
+Starting SHA / tested code SHA / pushed HEAD = cb021ff6 / ed36f0b1 / ed36f0b1bdf42dd84f985ae0955ae2c32db89b10
+Last verified checkpoint and environment = B01/B06/B03-B04 logic, local embedded PostgreSQL + Node tests; no device/CI evidence on this branch yet
+Completed since previous report = A03/A04 HTTP transport, A06 edits/deletes, B05 polls, A08 reminder planner, group add/transfer, Dart HTTP transport, B01 presence, B06 scheduled, call state machine
+Current checkpoint and exact unfinished action = A01 CI triggers (workflow files blocked 403 for GitHub App), then A05/A07/A09/A10
+Files changed and purpose = services/network/{http,polls,presence,scheduled,calls,reminders}.mjs + migrations 004/005 + tests; delivery/relationships/rpc/sessions extensions; packages/network_dart http transport + edit/delete; docs
+API or database changes and rollback = migrations 004 (event kind/target), 005 (polls); additive only, rollback = stop using new ops, tables/columns harmless
+Commands run and pass / fail / skip counts = network suite 10 pass earlier + polls/group/presence/scheduled/calls/reminders tests pass; Dart analyze clean; Dart contract scenario skipped without ORBIT_DART_CONTRACT=1
+Actions links, APK mode, build SHA and SHA-256 = none on this branch yet (workflow trigger fix needed); last APKs are M03 preview f1a131a3 / integration USB
+Screenshots or two-device evidence = none new; physical phones untested
+Simulated features and missing real-device checks = all network work synthetic/loopback; provider, device proof, CP02, push, WebRTC media, staging pending
+Failures, risks and dependencies = workflow push 403; branch ancestry; real content must stay disabled until CP02 + provider/device gates
+Unpushed changes or patch location = workflow trigger edits local only (~/workspace/orbit-takeover/repo/.github/workflows)
+Next three actions in order = 1) owner/ChatGPT apply workflow triggers + run CI 2) A05 CP02 library review 3) Android network adapter UI + two-client device test
+Writer paused and ready for review = yes, at this checkpoint; resume on owner instruction
+```
