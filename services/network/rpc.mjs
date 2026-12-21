@@ -65,6 +65,8 @@ export function rpc(session, flags = featureFlags()) {
     ["attachment_complete", [null,(access,p)=>session.attachments.complete(access,p)]],
     ["attachment_list", [null,(access,p)=>session.attachments.list(access,p)]],
     ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
+    ["push_register", [null,(access,p)=>session.pushTokens.register(access,p)]],
+    ["push_unregister", [null,(access,p)=>session.pushTokens.unregister(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).

@@ -11,6 +11,7 @@ import { chatControls } from "./chat-controls.mjs";
 import { callService } from "./calls.mjs";
 import { availabilityService } from "./availability.mjs";
 import { attachments } from "./attachments.mjs";
+import { pushTokens } from "./push-tokens.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -177,5 +178,6 @@ export function sessions(database, clock = Date.now) {
     calls: callsApi,
     availability: availabilityApi,
     attachments: attachments(database, resolve, clock),
+    pushTokens: pushTokens(database, resolve),
   };
 }
