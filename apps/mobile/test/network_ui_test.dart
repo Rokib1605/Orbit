@@ -712,4 +712,121 @@ void main() {
     );
     expect(find.textContaining('Signalling only'), findsOneWidget);
   });
+  group('B05 availability', () {
+    test('availability_set payload + clear + friends', () async {
+      final fake = FakeTransport(
+        results: {
+          'availability_set': {
+            'status': 'quiet',
+            'expiresAt': '2026-12-21T20:00:00.000Z',
+          },
+          'availability_friends': [
+            {'accountId': 'nila', 'status': 'busy'},
+          ],
+        },
+      );
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      expect(await ui.setAvailabilityStatus('quiet', 240), isTrue);
+      expect(fake.dataOf('availability_set'), {
+        'status': 'quiet',
+        'ttlMinutes': 240,
+      });
+      expect(ui.availabilityStatus, 'quiet');
+      expect(ui.availabilityLabel, contains('Quiet until'));
+
+      expect(await ui.clearAvailability(), isTrue);
+      expect(fake.opNames, contains('availability_clear'));
+      expect(ui.availabilityStatus, isNull);
+
+      final friends = await ui.fetchFriendsAvailability();
+      expect(friends.single['status'], 'busy');
+    });
+
+    test('invalid status/ttl and unavailable flag handled', () async {
+      final fake = FakeTransport(failures: {'availability_set': 'unavailable'});
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      expect(await ui.setAvailabilityStatus('sleeping', 60), isFalse);
+      expect(await ui.setAvailabilityStatus('busy', 2), isFalse);
+      expect(fake.ops, isEmpty);
+      expect(await ui.setAvailabilityStatus('busy', 60), isFalse);
+      expect(ui.error, contains('not available'));
+      expect(ui.availabilityStatus, isNull);
+    });
+
+    test('local mode sets expiry from clock, labelled local', () async {
+      final ui = NetworkUiController(
+        me: 'rokib',
+        clock: () => DateTime(2026, 12, 18, 16),
+      );
+      addTearDown(ui.dispose);
+      expect(await ui.setAvailabilityStatus('busy', 60), isTrue);
+      expect(ui.availabilityExpiresAt, DateTime(2026, 12, 18, 17));
+    });
+  });
+
+  testWidgets('availability picker applies status + expiry (local)', (t) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final ui = NetworkUiController(me: 'rokib');
+    addTearDown(ui.dispose);
+    await t.pumpWidget(
+      MaterialApp(home: AvailabilityPickerScreen(controller: ui)),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('Local preview only'), findsOneWidget);
+    await t.tap(find.text('Busy'));
+    await t.pump();
+    await t.ensureVisible(find.text('4 hours'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('4 hours'));
+    await t.pump();
+    await t.tap(find.text('Set availability'));
+    await t.pumpAndSettle();
+    expect(ui.availabilityStatus, 'busy');
+  });
+
+  testWidgets('new screens survive 360x720 with large text', (t) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final ui = NetworkUiController(me: 'rokib');
+    addTearDown(ui.dispose);
+    ui.scheduledJobs = [
+      ScheduledJob(
+        id: 'local-1',
+        room: 'nila-rokib',
+        sendAt: DateTime(2026, 12, 19, 9),
+        status: 'pending (local preview)',
+        text: 'See you at the lake tomorrow morning',
+      ),
+    ];
+    for (final screen in <Widget>[
+      AvailabilityPickerScreen(controller: ui),
+      ScheduledListScreen(controller: ui),
+      IncomingCallScreen(
+        controller: ui,
+        callerName: 'Nila',
+        video: true,
+        synthetic: true,
+      ),
+      OutgoingCallScreen(controller: ui, calleeId: 'nila', calleeName: 'Nila'),
+    ]) {
+      await t.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(1.6)),
+            child: child!,
+          ),
+          home: screen,
+        ),
+      );
+      await t.pump();
+      expect(t.takeException(), isNull);
+    }
+  });
 }

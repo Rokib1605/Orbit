@@ -529,6 +529,7 @@ class _HomeState extends ConsumerState<Home> {
         ),
       ),
     ),
+    AvailabilityTile(controller: s.networkUi),
     SettingsTile(
       icon: Icons.settings_outlined,
       title: 'Settings',

@@ -604,6 +604,89 @@ class NetworkUiController extends ChangeNotifier {
     }
   }
 
+  // ---- B05 availability status ----
+
+  static const availabilityStatuses = ['available', 'busy', 'quiet', 'away'];
+  String? availabilityStatus;
+  DateTime? availabilityExpiresAt;
+
+  String get availabilityLabel {
+    final status = availabilityStatus;
+    if (status == null) return 'Not set';
+    final label = status[0].toUpperCase() + status.substring(1);
+    final expiry = availabilityExpiresAt;
+    return expiry == null ? label : '$label until ${formatWhen(expiry)}';
+  }
+
+  /// Set availability with a TTL (server accepts 5..1440 minutes).
+  /// No response-time or pressure claims are made anywhere in UI.
+  Future<bool> setAvailabilityStatus(String status, int ttlMinutes) async {
+    if (!availabilityStatuses.contains(status) ||
+        ttlMinutes < 5 ||
+        ttlMinutes > 1440) {
+      error = 'Choose a status and an expiry between 5 minutes and 24 hours.';
+      _notify();
+      return false;
+    }
+    final c = client;
+    if (c == null) {
+      availabilityStatus = status;
+      availabilityExpiresAt = clock().add(Duration(minutes: ttlMinutes));
+      error = null;
+      _notify();
+      return true;
+    }
+    try {
+      final result = await c.setAvailability(status, ttlMinutes);
+      availabilityStatus = result['status']?.toString() ?? status;
+      availabilityExpiresAt =
+          DateTime.tryParse(result['expiresAt']?.toString() ?? '') ??
+          clock().add(Duration(minutes: ttlMinutes));
+      error = null;
+      _notify();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
+  /// Clear availability. The typed client has no clear method, so
+  /// this uses the generic `availability_clear` op; if the server
+  /// does not support it, the honest error is shown and the status
+  /// is kept.
+  Future<bool> clearAvailability() async {
+    final c = client;
+    if (c == null) {
+      availabilityStatus = null;
+      availabilityExpiresAt = null;
+      _notify();
+      return true;
+    }
+    try {
+      await c.call('availability_clear');
+      availabilityStatus = null;
+      availabilityExpiresAt = null;
+      error = null;
+      _notify();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
+  Future<List<Json>> fetchFriendsAvailability() async {
+    final c = client;
+    if (c == null) return const [];
+    try {
+      return await c.friendsAvailability();
+    } catch (e) {
+      _setError(e);
+      return const [];
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
@@ -945,6 +1028,166 @@ class ScheduledListScreen extends StatelessWidget {
           ],
         );
       },
+    ),
+  );
+}
+
+const _availabilityMeta = <String, (IconData, String, String)>{
+  'available': (
+    Icons.check_circle_outline,
+    'Available',
+    'Friends can see you are around.',
+  ),
+  'busy': (
+    Icons.do_not_disturb_on_outlined,
+    'Busy',
+    'You are occupied right now.',
+  ),
+  'quiet': (
+    Icons.nightlight_outlined,
+    'Quiet',
+    'Quiet-hours status for friends who check.',
+  ),
+  'away': (Icons.schedule_outlined, 'Away', 'You are away for a while.'),
+};
+
+/// Availability status picker (available/busy/quiet/away + expiry).
+/// Local-preview mode is labelled; no pressure/response claims.
+class AvailabilityPickerScreen extends StatefulWidget {
+  final NetworkUiController controller;
+  const AvailabilityPickerScreen({super.key, required this.controller});
+
+  @override
+  State<AvailabilityPickerScreen> createState() =>
+      _AvailabilityPickerScreenState();
+}
+
+class _AvailabilityPickerScreenState extends State<AvailabilityPickerScreen> {
+  late String _status = widget.controller.availabilityStatus ?? 'available';
+  int _ttlMinutes = 60;
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Availability')),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          child: FilledButton(
+            onPressed: () async {
+              final ok = await controller.setAvailabilityStatus(
+                _status,
+                _ttlMinutes,
+              );
+              if (ok && context.mounted) Navigator.pop(context);
+            },
+            child: const Text('Set availability'),
+          ),
+        ),
+      ),
+      body: ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) => ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+          children: [
+            Text(
+              controller.isLocal
+                  ? 'Local preview only — this status stays on this '
+                        'phone and is not shared.'
+                  : 'Shared with friends until it expires.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.person_outline),
+              title: const Text('Current status'),
+              subtitle: Text(controller.availabilityLabel),
+              trailing: controller.availabilityStatus == null
+                  ? null
+                  : TextButton(
+                      onPressed: controller.clearAvailability,
+                      child: const Text('Clear'),
+                    ),
+            ),
+            if (controller.error != null) ...[
+              NetworkErrorBanner(
+                message: controller.error!,
+                onDismiss: controller.clearError,
+              ),
+              const SizedBox(height: 8),
+            ],
+            const Divider(),
+            RadioGroup<String>(
+              groupValue: _status,
+              onChanged: (v) => setState(() => _status = v!),
+              child: Column(
+                children: [
+                  for (final entry in _availabilityMeta.entries)
+                    RadioListTile<String>(
+                      dense: true,
+                      value: entry.key,
+                      secondary: Icon(entry.value.$1),
+                      title: Text(entry.value.$2),
+                      subtitle: Text(entry.value.$3),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Expires after',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final (label, minutes) in const [
+                  ('30 minutes', 30),
+                  ('1 hour', 60),
+                  ('4 hours', 240),
+                  ('24 hours', 1440),
+                ])
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: _ttlMinutes == minutes,
+                    onSelected: (_) => setState(() => _ttlMinutes = minutes),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Profile/lab entry tile showing the current availability.
+class AvailabilityTile extends StatelessWidget {
+  final NetworkUiController controller;
+  const AvailabilityTile({super.key, required this.controller});
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller,
+    builder: (context, _) => ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+      leading: const CircleAvatar(child: Icon(Icons.schedule_outlined)),
+      title: const Text('Availability'),
+      subtitle: Text(
+        controller.isLocal
+            ? '${controller.availabilityLabel} · local preview'
+            : controller.availabilityLabel,
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => AvailabilityPickerScreen(controller: controller),
+        ),
+      ),
     ),
   );
 }

@@ -171,6 +171,19 @@ class _NetworkRoomState extends State<NetworkRoom> {
                     ),
                     TextButton.icon(
                       onPressed: active
+                          ? () => Navigator.push(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    AvailabilityPickerScreen(controller: ui),
+                              ),
+                            )
+                          : null,
+                      icon: const Icon(Icons.schedule_outlined),
+                      label: const Text('Availability'),
+                    ),
+                    TextButton.icon(
+                      onPressed: active
                           ? () => startOutgoingCall(
                               context,
                               controller: ui,
@@ -181,6 +194,19 @@ class _NetworkRoomState extends State<NetworkRoom> {
                           : null,
                       icon: const Icon(Icons.call_outlined),
                       label: const Text('Voice call'),
+                    ),
+                    TextButton.icon(
+                      onPressed: active
+                          ? () => Navigator.push(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    AvailabilityPickerScreen(controller: ui),
+                              ),
+                            )
+                          : null,
+                      icon: const Icon(Icons.schedule_outlined),
+                      label: const Text('Availability'),
                     ),
                     TextButton.icon(
                       onPressed: active
