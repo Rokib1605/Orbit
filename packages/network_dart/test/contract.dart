@@ -3,6 +3,7 @@ import 'dart:io';
 import '../lib/client.dart';
 import '../lib/http_transport.dart';
 import 'recovery.dart';
+import 'room.dart';
 
 void check(bool ok) {
   if (!ok) throw StateError('Network v1 contract mismatch');
@@ -99,6 +100,7 @@ Future<void> main() async {
       check(changes['next'] == 7);
       check(changes['events'][0]['kind'] == 'heart');
       check(changes['events'][1]['kind'] == 'unheart');
+      await exerciseRoom(transport, pair['access'], fixture['b']);
     } finally {
       observer.close();
     }
