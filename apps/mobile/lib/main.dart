@@ -19,6 +19,7 @@ import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
 import 'm04/account.dart';
+import 'm04/advanced_chat.dart';
 import 'm04/attachments.dart';
 import 'm04/inbox.dart';
 import 'm04/spaces.dart';
@@ -505,6 +506,42 @@ class _HomeState extends ConsumerState<Home> {
         .toList();
     final rooms = {for (final m in s.bookmarks) m.room};
     return [
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.bookmarks_outlined),
+        title: const Text('Saved & Moments'),
+        subtitle: const Text(
+          'Search, filter by person, chat or date, jump to original',
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () {
+          final controller = SavedMomentsController();
+          for (final m in s.bookmarks) {
+            controller.save(
+              SavedItem(
+                id: m.id,
+                room: m.room,
+                roomTitle: s.title(s.room(m.room)!),
+                sender: m.from,
+                senderName: s.names[m.from] ?? m.from,
+                text: m.text,
+                time: m.time,
+                hearted: s.hearts(m.id).isNotEmpty,
+              ),
+            );
+          }
+          Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => SavedMomentsScreen(
+                controller: controller,
+                onJumpToOriginal: (item) => openChat(context, s, item.room),
+              ),
+            ),
+          );
+        },
+      ),
+      const SizedBox(height: 8),
       TextField(
         controller: momentQuery,
         onChanged: (_) => setState(() {}),
@@ -614,6 +651,17 @@ class _HomeState extends ConsumerState<Home> {
             ),
           ),
         ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.lock_outline,
+      title: 'Privacy & chat',
+      subtitle:
+          'Online status hidden by default · typing, last seen, '
+          'read receipts, gestures',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(builder: (_) => const AdvancedPrivacyScreen()),
       ),
     ),
     SettingsTile(

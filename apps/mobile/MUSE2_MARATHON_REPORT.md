@@ -450,8 +450,8 @@ distinguished modes.
 
 ## MA06 — A08/B05 Spaces and meetups
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Status: pushed. Commit: `3a1853ff` on
+  `muse/adda-android-marathon`.
 - Scope: Spaces list/detail/create with owner/member roles,
   leave/archive (owner leave archives locally; ownership
   transfer is a documented backend op, not faked), space-chat
@@ -515,3 +515,61 @@ distinguished modes.
   +1 day shortcut (full picker in create flow).
 - Next unfinished work: MA07 advanced chat, then MA08–MA11
   as listed under MA01c.
+
+## MA07 — B01/B07 Advanced chat features
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Scope: typing tracker with 6s expiry and 1/2/N-typist labels,
+  throttled typing sender with "don't send typing" privacy
+  toggle (disabling mid-typing clears immediately); presence
+  opt-in off by default, last-seen audiences
+  (everyone/contacts/nobody), hidden/expired/blocked presence
+  fails closed on every surface; pin limit (5) with ordering,
+  keep-archived-on-new-message option, per-chat notification
+  levels (all/mentions-only/none) with @mention detection
+  honouring mute/archive; read-receipt privacy with per-chat
+  override — private unread always clears, re-enabling receipts
+  never publishes past private progress (baseline jump, tested
+  incl. override removal); Saved collection + Moments
+  (hearted/starred) with search and person/room/date filters,
+  jump-to-original, remove, offline op queue, share/export
+  labelled prototype; multi-device chat-control sync (rev wins,
+  equal-rev last-write + device tiebreak, monotonic private
+  read, reconnect reconcile with push-back); swipe-left archive
+  with undo, long-press menu and semantics actions as
+  accessible alternatives, gestures toggle; scheduled messages
+  (Experimental) pending/cancel/reschedule preserved unchanged.
+  Wired from Profile ("Privacy & chat") and Moments tab
+  ("Saved & Moments").
+- Changed files: `lib/m04/advanced_chat.dart` (new),
+  `lib/main.dart` (wiring), `test/m04_ma07_advanced_test.dart`
+  (new), `MA07_INTEGRATION.md` (new),
+  `MUSE2_MARATHON_REPORT.md`. `apps/mobile/**` only, no new
+  dependencies, existing tests untouched.
+- Screenshots: `m04_ma07_privacy.png`, `m04_ma07_saved.png`,
+  `m04_ma07_swipe.png` (360x720, goal files; visually inspected
+  — privacy copy exact, saved cards/filters readable, swipe rows
+  clean, no overflow).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **258 passed / 29 skipped / 0 failed** (236 previous
+  + 22 new MA07; +3 screenshot tests skip without goldens). New tests cover
+  typing expiry/multi/privacy, presence hidden/audiences/block/
+  expiry, pin limit/ordering, archive behaviour, mentions,
+  notification levels, receipt transitions incl. per-chat,
+  saved CRUD/search/filters/offline queue, prefs-sync conflict/
+  reconcile, swipe + long-press alternative + undo, widget
+  flows 360dp dark + light.
+- APK / CI: unchanged; marathon pushes do not trigger the
+  path-filtered APK workflows.
+- Backend dependency requirements: server-side last-seen
+  audience + typing-privacy enforcement, chat-control rev/
+  updatedAt/deviceId contract, saved/star ops, Moments export,
+  server-mirrored notification levels for push. Detail in
+  `MA07_INTEGRATION.md`.
+- Known bugs / limitations: preview privacy settings are
+  session-local; pin limit is local policy; inbox rows keep
+  M03 swipe pin/mute (swipe-archive is the MA07 pattern row);
+  saved sync transport is a labelled fake until typed ops land.
+- Next unfinished work: MA08 voice messages, then MA09–MA11.
