@@ -160,3 +160,6 @@ TURN providers, physical-device and two-phone acceptance.
   p95 731 ms, p99 1178 ms; RSS 475→569 MB. Embedded single-process DB
   dominates latency; this is NOT capacity evidence for 500 users.
   Real-PostgreSQL staging measurement still required.
+- Security-audit leftovers: refresh-endpoint throttle (30/min/address,
+  loopback lab) and muteUntil bounded to ≤366 days. http+chat-controls
+  tests 3 pass.

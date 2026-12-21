@@ -43,6 +43,16 @@ function bearer(req) {
 export function createNetworkServer(session, {host = "127.0.0.1", port = 0} = {}) {
   if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
   const dispatch = rpc(session);
+  // Refresh-endpoint throttle: 30/min per remote address (loopback lab;
+  // a deployed edge must enforce distributed limits too).
+  const refreshBuckets = new Map();
+  const refreshAllowed = (addr) => {
+    const now = Date.now();
+    const b = refreshBuckets.get(addr) ?? { count: 0, resetAt: now + 60000 };
+    if (now >= b.resetAt) { b.count = 0; b.resetAt = now + 60000; }
+    refreshBuckets.set(addr, b);
+    return ++b.count <= 30;
+  };
   const server = createServer(async (req, res) => {
     try {
       const address = server.address();
@@ -60,6 +70,8 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0} = {}
       const {value, error, status} = await readJson(req);
       if (error) return fail(res, status, error);
       if (req.url === "/v1/session/refresh") {
+        if (!refreshAllowed(req.socket.remoteAddress ?? "unknown"))
+          return fail(res, 429, "rate_limited");
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 1 || typeof value.refresh !== "string")
           return fail(res, 400, "invalid_request");
