@@ -18,6 +18,7 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'm04/inbox.dart';
 import 'network_ui.dart';
 import 'store.dart';
 
@@ -159,6 +160,7 @@ Text line(String text, [TextStyle? style]) =>
     Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
 void openChat(BuildContext c, OrbitStore s, String id) async {
   if (s.room(id) == null) return;
+  s.selectRoom(id);
   FocusManager.instance.primaryFocus?.unfocus();
   if (s.connected) {
     await s.phone!.select(id);
@@ -350,8 +352,18 @@ class _HomeState extends ConsumerState<Home> {
           destinations: [
             for (int i = 0; i < sections.length; i++)
               NavigationDestination(
-                icon: Icon(icons[i]),
-                selectedIcon: Icon(icons[i], color: night),
+                icon: i == 0 && totalUnread(s) > 0
+                    ? Badge(
+                        label: Text('${totalUnread(s)}'),
+                        child: Icon(icons[i]),
+                      )
+                    : Icon(icons[i]),
+                selectedIcon: i == 0 && totalUnread(s) > 0
+                    ? Badge(
+                        label: Text('${totalUnread(s)}'),
+                        child: Icon(icons[i], color: night),
+                      )
+                    : Icon(icons[i], color: night),
                 label: sections[i],
               ),
           ],
@@ -559,7 +571,34 @@ class _HomeState extends ConsumerState<Home> {
   ];
 
   List<Widget> inbox(OrbitStore s) {
-    final list = s.inbox;
+    final searching = s.search.trim().isNotEmpty;
+    // Connected (USB) status drives the offline banner honestly;
+    // otherwise the M04 controller state (preview/tests) applies.
+    final connectedOffline =
+        s.connected && s.phone!.status != 'Live' && !s.inboxState.isLoading;
+    final state = connectedOffline
+        ? InboxLoadState.offline
+        : s.inboxState.state;
+    Future<void> retry() => s.inboxState.retry(() async {
+      if (s.connected) await s.phone!.refresh();
+      // Local preview: nothing to fetch; rows already on device
+      // are re-shown and the banner clears. No sync is claimed.
+    });
+    // While searching, conversation rows are title matches and
+    // message hits get their own section below (M04 CP1).
+    final list = searching
+        ? s.inbox
+              .where(
+                (r) => s
+                    .title(r)
+                    .toLowerCase()
+                    .contains(s.search.toLowerCase().trim()),
+              )
+              .toList()
+        : s.inbox;
+    final hits = searching
+        ? searchLocalMessages(s, s.search)
+        : const <MessageSearchHit>[];
     return [
       TextField(
         controller: query,
@@ -608,39 +647,71 @@ class _HomeState extends ConsumerState<Home> {
           ],
         ),
       ),
-      if (s.connected &&
-          s.search.isEmpty &&
-          s.filter == 'All' &&
-          s.plans.isNotEmpty)
-        linkedPlan(context, s, s.plans.values.first),
-      if (!s.connected && s.search.isEmpty && s.filter == 'All')
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: InkWell(
-            onTap: () => openChat(context, s, 'friday'),
-            child: plan(s),
+      const SizedBox(height: 4),
+      if (state == InboxLoadState.offline || state == InboxLoadState.error)
+        InboxStateBanner(state: state, connected: s.connected, onRetry: retry),
+      if (state == InboxLoadState.loading)
+        const InboxLoadingList()
+      else ...[
+        if (s.connected &&
+            s.search.isEmpty &&
+            s.filter == 'All' &&
+            s.plans.isNotEmpty)
+          linkedPlan(context, s, s.plans.values.first),
+        if (!s.connected && s.search.isEmpty && s.filter == 'All')
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: InkWell(
+              onTap: () => openChat(context, s, 'friday'),
+              child: plan(s),
+            ),
           ),
-        ),
-      if (list.isEmpty)
-        OrbitEmptyState(
-          scene: OrbitScene.empty,
-          title: s.search.isNotEmpty ? 'No results' : 'No chats here',
-          hint: s.search.isNotEmpty
-              ? 'Nothing matches “${s.search}”. Try another search.'
-              : 'Start a chat or try another filter.',
-        ),
-      if (list.any((r) => s.pinned(r.id))) ...[
-        const InboxSectionHeader('Pinned'),
-        for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
-        const InboxSectionHeader('All chats'),
+        if (list.isEmpty && hits.isEmpty)
+          OrbitEmptyState(
+            scene: OrbitScene.empty,
+            title: searching ? 'No results' : 'No chats here',
+            hint: searching
+                ? 'Nothing matches \u201c${s.search}\u201d. '
+                      'Try another search.'
+                : s.filter == 'Archived'
+                ? 'Archived chats will live here. Long-press a chat '
+                      'to archive it.'
+                : s.filter == 'Unread'
+                ? 'You are all caught up.'
+                : 'Start a chat or try another filter.',
+          ),
+        if (searching && list.isNotEmpty)
+          const InboxSectionHeader('Conversations'),
+        if (!searching && list.any((r) => s.pinned(r.id))) ...[
+          const InboxSectionHeader('Pinned'),
+          for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
+          const InboxSectionHeader('All chats'),
+        ],
+        for (final r in list.where((r) => searching || !s.pinned(r.id)))
+          roomRow(s, r),
+        if (hits.isNotEmpty) ...[
+          const InboxSectionHeader('Messages'),
+          for (final hit in hits)
+            MessageHitRow(
+              roomTitle: s.title(hit.room),
+              senderName: hit.message.from == s.me
+                  ? 'You'
+                  : s.names[hit.message.from] ?? hit.message.from,
+              snippet: hit.message.text,
+              timeLabel: formatInboxTime(hit.message.time, s.clock()),
+              archived: s.archived(hit.room.id),
+              onTap: () => openChat(context, s, hit.room.id),
+            ),
+        ],
       ],
-      for (final r in list.where((r) => !s.pinned(r.id))) roomRow(s, r),
     ];
   }
 
   Widget roomRow(OrbitStore s, Room r) {
-    final id = r.id, m = s.messages(r.id).lastOrNull, draft = s.draft(id);
-    return InboxRow(
+    final id = r.id, m = s.lastMessage(id), draft = s.draft(id);
+    final unread = s.unread(id);
+    final selected = s.selectedRoomId == id;
+    final row = InboxRow(
       avatar: portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 52),
       data: InboxRowData(
         roomId: id,
@@ -654,8 +725,8 @@ class _HomeState extends ConsumerState<Home> {
                   : r.group
                   ? "${s.names[m.from]}: "
                   : ""}${m.text}',
-        timeLabel: m == null ? '' : timeOf(context, m),
-        unread: s.unread(id),
+        timeLabel: m == null ? '' : formatInboxTime(m.time, s.clock()),
+        unread: unread,
         pinned: s.pinned(id),
         muted: s.muted(id),
         isDraft: draft.isNotEmpty,
@@ -666,6 +737,25 @@ class _HomeState extends ConsumerState<Home> {
       onTogglePin: () => s.pin(id),
       onToggleMute: () =>
           s.muted(id) ? s.unmute(id) : s.muteFor(id, const Duration(hours: 1)),
+    );
+    return Semantics(
+      container: true,
+      selected: selected,
+      label:
+          '${s.title(r)}, ${r.group ? 'group chat' : 'direct chat'}'
+          '${unread > 0 ? ', $unread unread' : ''}'
+          '${s.pinned(id) ? ', pinned' : ''}'
+          '${s.muted(id) ? ', muted' : ''}'
+          '${s.archived(id) ? ', archived' : ''}',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: selected
+              ? OrbitColors.mint.withValues(alpha: .10)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: row,
+      ),
     );
   }
 

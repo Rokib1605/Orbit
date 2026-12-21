@@ -1,0 +1,229 @@
+import 'package:flutter/material.dart';
+
+import '../m03/components/design.dart';
+import '../store.dart';
+import 'inbox_state.dart';
+
+export 'inbox_state.dart';
+
+/// M04 Checkpoint 1 — connected inbox widgets and local search.
+///
+/// Everything here reads the existing [OrbitStore] projection
+/// (direct + group rooms, unread counts, pin/mute/archive flags).
+/// Search covers conversation titles and locally available
+/// messages only; it does not claim server-side search.
+
+/// One locally available message matching a search query.
+class MessageSearchHit {
+  final Room room;
+  final Message message;
+  const MessageSearchHit(this.room, this.message);
+}
+
+/// Messages (newest first) whose text or sender name matches
+/// [query], restricted to rooms the current profile can see.
+/// Archived rooms are included and labelled in the UI so a hit is
+/// never silently hidden; blocked direct chats stay hidden via
+/// [OrbitStore.canSee].
+List<MessageSearchHit> searchLocalMessages(
+  OrbitStore store,
+  String query, {
+  int limit = 50,
+}) {
+  final q = query.toLowerCase().trim();
+  if (q.isEmpty) return const [];
+  final hits = <MessageSearchHit>[];
+  for (final room in store.visibleRooms) {
+    for (final m in store.messages(room.id)) {
+      if (m.text.toLowerCase().contains(q) ||
+          (store.names[m.from]?.toLowerCase().contains(q) ?? false)) {
+        hits.add(MessageSearchHit(room, m));
+      }
+    }
+  }
+  hits.sort((a, b) => b.message.time.compareTo(a.message.time));
+  return hits.take(limit).toList();
+}
+
+/// Total unread across non-archived, non-muted conversations —
+/// the count shown on the Chats tab badge. Muted/archived unread
+/// still shows on its own row (greyed), it just does not badge
+/// the tab.
+int totalUnread(OrbitStore store) {
+  var total = 0;
+  for (final room in store.visibleRooms) {
+    if (store.archived(room.id) || store.muted(room.id)) continue;
+    total += store.unread(room.id);
+  }
+  return total;
+}
+
+/// Offline / error banner with an explicit retry action. The copy
+/// is honest about what is shown: cached/local rows stay visible
+/// underneath, nothing is claimed to have synced.
+class InboxStateBanner extends StatelessWidget {
+  final InboxLoadState state;
+  final bool connected;
+  final VoidCallback? onRetry;
+  const InboxStateBanner({
+    super.key,
+    required this.state,
+    required this.connected,
+    this.onRetry,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final offline = state == InboxLoadState.offline;
+    final label = offline
+        ? connected
+              ? 'Offline — showing chats already on this phone. '
+                    'New messages will appear after reconnecting.'
+              : 'Offline (local preview) — showing sample chats '
+                    'stored on this phone.'
+        : 'Could not refresh chats. Showing what is already '
+              'on this phone.';
+    return Semantics(
+      liveRegion: true,
+      label: label,
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+        decoration: BoxDecoration(
+          color: OrbitColors.coral.withValues(alpha: .16),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              offline ? Icons.cloud_off_outlined : Icons.error_outline,
+              size: 19,
+              color: OrbitColors.coral,
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+            TextButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh, size: 17),
+              label: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Loading state: skeleton rows with an accessible label.
+class InboxLoadingList extends StatelessWidget {
+  const InboxLoadingList({super.key});
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    label: 'Loading conversations',
+    child: const Column(
+      children: [
+        OrbitSkeletonRow(),
+        OrbitSkeletonRow(),
+        OrbitSkeletonRow(),
+        OrbitSkeletonRow(),
+        OrbitSkeletonRow(),
+      ],
+    ),
+  );
+}
+
+/// One message search result: room title, sender, snippet and
+/// timestamp. Tapping opens that conversation.
+class MessageHitRow extends StatelessWidget {
+  final String roomTitle;
+  final String senderName;
+  final String snippet;
+  final String timeLabel;
+  final bool archived;
+  final VoidCallback onTap;
+  const MessageHitRow({
+    super.key,
+    required this.roomTitle,
+    required this.senderName,
+    required this.snippet,
+    required this.timeLabel,
+    this.archived = false,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final mutedColor = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Semantics(
+      button: true,
+      label:
+          'Message in $roomTitle from $senderName: $snippet'
+          '${archived ? ', archived chat' : ''}',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(
+                  Icons.chat_bubble_outline,
+                  size: 18,
+                  color: mutedColor,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            roomTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 14.5,
+                            ),
+                          ),
+                        ),
+                        if (archived)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: Text(
+                              'Archived',
+                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            ),
+                          ),
+                        Text(
+                          timeLabel,
+                          style: TextStyle(fontSize: 12, color: mutedColor),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$senderName: $snippet',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13.5, color: mutedColor),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
