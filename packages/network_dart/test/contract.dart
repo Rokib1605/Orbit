@@ -1,9 +1,20 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import '../lib/client.dart';
 import '../lib/http_transport.dart';
 import 'recovery.dart';
 import 'room.dart';
+
+String uuid4() {
+  final r = Random.secure();
+  final b = List<int>.generate(16, (_) => r.nextInt(256));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  String h(int i) => b[i].toRadixString(16).padLeft(2, '0');
+  return '${h(0)}${h(1)}${h(2)}${h(3)}-${h(4)}${h(5)}-${h(6)}${h(7)}-'
+      '${h(8)}${h(9)}-${h(10)}${h(11)}${h(12)}${h(13)}${h(14)}${h(15)}';
+}
 
 void check(bool ok) {
   if (!ok) throw StateError('Network v1 contract mismatch');
@@ -101,6 +112,30 @@ Future<void> main() async {
       check(changes['events'][0]['kind'] == 'heart');
       check(changes['events'][1]['kind'] == 'unheart');
       await exerciseRoom(transport, pair['access'], fixture['b']);
+      // B01/B06 two-client exercise (synthetic, experimental).
+      await observer.setPresence(visible: true);
+      await observer.setTyping(room);
+      final presenceState = await b.roomState(room);
+      check(presenceState.typing.contains(fixture['aid']));
+      check(presenceState.online.contains(fixture['aid']));
+      await observer.clearTyping(room);
+      check(!(await b.roomState(room)).typing.contains(fixture['aid']));
+      final job = await observer.schedule(
+        room,
+        uuid4(),
+        payload,
+        DateTime.now().add(const Duration(hours: 1)),
+      );
+      check(job['status'] == 'pending');
+      check((await observer.scheduled()).length == 1);
+      check((await b.scheduled()).isEmpty);
+      final moved = await observer.reschedule(
+        job['id'],
+        DateTime.now().add(const Duration(hours: 2)),
+      );
+      check(moved['status'] == 'pending');
+      final cancelled = await observer.cancelScheduled(job['id']);
+      check(cancelled['status'] == 'cancelled');
     } finally {
       observer.close();
     }

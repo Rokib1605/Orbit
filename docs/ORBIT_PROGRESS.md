@@ -211,3 +211,17 @@ PostgreSQL 17 passed all 32 tests, including backup/restore. Embedded passed
 analysis and the two-client HTTP contract. Local root checks passed 55
 tests, type checking and build. All 149 tracked GitHub files matched the
 working copy before this documentation-only update.
+
+### B01/B06 hardening (Muse, branch muse/b01-b06-hardening)
+
+Baseline integration 5ba270fd (Adda rename, after c08c1631).
+CP1 scheduled: atomic claim + gate linearization vs cancel/
+reschedule, competing-worker safety, original account/device/
+membership/revision verification at dispatch, conflicting clientId
+retry rejection (content/reply/device/time), migration 010 ledger
+assertion fixed. CP2 presence: per-device signals, logout/revoke/
+disconnect clears only that device, block hides both directions in
+shared groups, removed member purged. CP3 Dart: typed presence/
+typing/schedule/reschedule/cancel/list methods + two-client
+contract exercise. Server queue experimental; base64 is not
+encryption; synthetic data only.

@@ -119,5 +119,69 @@ final class NetworkClient {
     return page;
   }
 
+  // B01 presence/typing (experimental, synthetic until gates pass).
+  Future<void> setPresence({required bool visible}) async {
+    await call('presence_set', {'visible': visible});
+  }
+
+  Future<void> setTyping(String room) async {
+    await call('typing_set', {'room': room});
+  }
+
+  Future<void> clearTyping(String room) async {
+    await call('typing_clear', {'room': room});
+  }
+
+  Future<({List<String> typing, List<String> online})> roomState(
+    String room,
+  ) async {
+    final state = await call('room_state', {'room': room}) as Json;
+    List<String> ids(String key) {
+      final value = state[key];
+      if (value is! List || value.any((e) => e is! String)) {
+        throw const NetworkFailure('bad_response');
+      }
+      return value.cast<String>();
+    }
+
+    return (typing: ids('typing'), online: ids('online'));
+  }
+
+  // B06 scheduled queue (experimental server prototype; envelope is
+  // opaque, base64 is not encryption).
+  Future<Json> schedule(
+    String room,
+    String clientId,
+    String envelope,
+    DateTime sendAt, {
+    String? reply,
+  }) async =>
+      await call('schedule', {
+            'room': room,
+            'clientId': clientId,
+            'envelope': envelope,
+            'sendAt': sendAt.toUtc().toIso8601String(),
+            if (reply != null) 'reply': reply,
+          })
+          as Json;
+
+  Future<Json> reschedule(String id, DateTime sendAt) async =>
+      await call('schedule_reschedule', {
+            'id': id,
+            'sendAt': sendAt.toUtc().toIso8601String(),
+          })
+          as Json;
+
+  Future<Json> cancelScheduled(String id) async =>
+      await call('schedule_cancel', {'id': id}) as Json;
+
+  Future<List<Json>> scheduled() async {
+    final jobs = await call('schedule_list');
+    if (jobs is! List || jobs.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return jobs.cast<Json>();
+  }
+
   void close() => _access = null;
 }
