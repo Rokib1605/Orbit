@@ -35,6 +35,7 @@ test("add member with join floor, transfer owner", async (t) => {
   const first = await s.delivery.send(a, { room: group.room, rev: group.rev, clientId: uuid(), envelope: env });
   await assert.rejects(s.relationships.addMember(b,{room:group.room,rev:group.rev,member:people[3].accountId}),e=>e.code==="unavailable");
 
+  await s.delivery.read(b,{room:group.room,rev:group.rev,through:1});
   const added = await s.relationships.addMember(a, {
     room: group.room, member: people[3].accountId, rev: group.rev,
   });
@@ -45,6 +46,7 @@ test("add member with join floor, transfer owner", async (t) => {
   const page = await s.delivery.sync(d, { room: group.room, after: 0 });
   assert.equal(page.events.length, 0);
   assert.equal(page.floor, 1);
+  assert.deepEqual(page.receipts,[]);
 
   const edited = await s.delivery.edit(a,{room:group.room,rev:added.rev,clientId:uuid(),target:first.event.id,envelope:env});
   await s.delivery.send(a,{room:group.room,rev:added.rev,clientId:uuid(),reply:first.event.id,envelope:"YWJj"});
@@ -55,6 +57,12 @@ test("add member with join floor, transfer owner", async (t) => {
   assert.equal(after.events[1].reply,null);
   assert.equal(after.next,4);
   assert.equal((await s.delivery.sync(b,{room:group.room,after:1})).events[0].id,edited.event.id);
+  await s.delivery.read(b,{room:group.room,rev:added.rev,through:4});
+  const bounded=await s.delivery.sync(d,{room:group.room,after:1,limit:2});
+  assert.deepEqual(bounded.receipts,[{accountId:people[1].accountId,through:3}]);
+  const empty=await s.delivery.sync(d,{room:group.room,after:4});
+  assert.deepEqual(empty.events,[]);
+  assert.deepEqual(empty.receipts,[{accountId:people[1].accountId,through:4}]);
   // Non-owner cannot transfer; owner can.
   await assert.rejects(
     s.relationships.transferOwner(b, { room: group.room, member: people[1].accountId, rev: added.rev }),

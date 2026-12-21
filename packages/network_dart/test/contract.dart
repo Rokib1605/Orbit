@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import '../lib/client.dart';
 import '../lib/http_transport.dart';
+import 'recovery.dart';
 
 void check(bool ok) {
   if (!ok) throw StateError('Network v1 contract mismatch');
@@ -81,6 +82,15 @@ Future<void> main() async {
       check(e.code == 'sign_in');
     }
     await b.call('read', {'room': room, 'rev': 1, 'through': 4});
+    final observer = NetworkClient(pair['access'], transport);
+    try {
+      final state = await observer.sync(room, 4);
+      final receipt = (state['receipts'] as List).single;
+      check(receipt['accountId'] == fixture['bid'] && receipt['through'] == 4);
+      await recovery(transport, b, pair['access'], room, fixture['recoveryId']);
+    } finally {
+      observer.close();
+    }
     await b.call('block', {'id': fixture['aid']});
     check((await b.call('rooms') as List).isEmpty);
     try {

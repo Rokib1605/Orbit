@@ -166,7 +166,7 @@ test("authorization, current membership, invisible history and receipt monotonic
     await db.query("INSERT INTO orbit_members(room_id,account_id,joined_after) VALUES($1,$2,3)",[group,x.accountId]);
   });
   const empty=await h.api.sync(x,{room:group});
-  assert.deepEqual(empty,{rev:3,floor:3,events:[],next:3,more:false});
+  assert.deepEqual(empty,{rev:3,floor:3,events:[],receipts:[],next:3,more:false});
   await assert.rejects(h.api.send(x,{...packet(group,3),reply:sent.event.id}),rejected("bad_reply"));
   await assert.rejects(h.api.read(x,{room:group,rev:3,through:3}),rejected("invalid_request"));
   await h.api.send(x,packet(group,3));
@@ -366,7 +366,7 @@ test("two Dart clients exercise versioned network transport over an isolated loo
     const child=spawn("dart",[script],{stdio:["pipe","inherit","inherit"],timeout:45000});
     const exit=once(child,"exit");
     child.stdin.end(JSON.stringify({port:address.port,a:A.access,b:B.access,refresh:A.refresh,aid:a.accountId,bid:b.accountId,
-      room:uuid(),otherRoom:uuid(),clientId:uuid(),replyId:uuid(),editId:uuid(),deleteId:uuid()}));
+      room:uuid(),otherRoom:uuid(),recoveryId:uuid(),clientId:uuid(),replyId:uuid(),editId:uuid(),deleteId:uuid()}));
     const [code]=await exit;
     assert.equal(code,0);
   } finally {await server.close();}

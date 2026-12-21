@@ -52,7 +52,7 @@ export function sessions(database, clock = Date.now) {
     const at=clock();
     if (!a || +a.access_until<=at || +a.expires_at<=at ||
         !await activeDevice(db,a.account_id,a.device_id)) denied();
-    return {accountId:a.account_id,deviceId:a.device_id};
+    return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
   async function rotate(refresh) {
@@ -145,6 +145,8 @@ export function sessions(database, clock = Date.now) {
   // owns the membership and room locks. It accepts no acting account field.
   return {
     issue, rotate, logout, devices, renameDevice, revokeDevice,
+    // Stable across token rotation. Never sufficient for authentication.
+    scope: access => database.transaction(db=>resolve(db,access)),
     delivery: delivery(database, resolve),
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),

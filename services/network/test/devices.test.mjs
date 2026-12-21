@@ -17,6 +17,15 @@ test("account device list, rename and revoke isolate accounts and invalidate eve
   const issue=(account,deviceId)=>s.issue({issuer:"test",subject:account,deviceId});
   const [A,A2,A3,B]=await Promise.all([issue(a,first),issue(a,second),issue(a,second),issue(b,other)]);
   const call=rpc(s), request=(op,data={})=>({version:1,op,data});
+  const scope=await s.scope(A.access);
+  assert.equal(scope.accountId,a);
+  assert.equal(scope.deviceId,first);
+  const parallel=await issue(a,first);
+  const before=await s.scope(parallel.access);
+  assert.notEqual(scope.sessionId,before.sessionId);
+  const rotated=await s.rotate(parallel.refresh);
+  assert.deepEqual(await s.scope(rotated.access),before);
+  assert.equal((await call(rotated.access,request("scope",{accountId:b}))).status,400);
   const invoke=(access,op,data)=>call(access,request(op,data));
   let r=await invoke(A.access,"devices");
   assert.equal(r.status,200);

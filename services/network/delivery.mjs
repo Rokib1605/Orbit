@@ -151,7 +151,15 @@ export function delivery(database, resolve = async (_db, principal) => principal
         return event;
       });
       const next = events.at(-1)?.seq ?? start;
-      return { rev: r.revision, floor, events, next, more: next < r.last_seq };
+      // Include current read progress even when no new event was sent.
+      // Hide pre-join reads and never jump past this page.
+      const {rows:receipts}=await db.query(`SELECT x.account_id AS "accountId",
+          LEAST(x.through,$3::int) AS through
+        FROM orbit_receipts x JOIN orbit_members m USING(room_id,account_id)
+        WHERE x.room_id=$1 AND m.active
+          AND LEAST(x.through,$3::int)>GREATEST($2::int,m.joined_after)
+        ORDER BY x.account_id`, [room,floor,next]);
+      return { rev: r.revision, floor, events, next, receipts, more: next < r.last_seq };
     });
   }
 
