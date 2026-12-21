@@ -57,4 +57,21 @@ test("pin/archive/mute sync per account with version conflicts", async (t) => {
     (e) => e.code === "unavailable");
   await s.chatControls.save(b, { room: group, eventId: sent.event.id, saved: false });
   assert.deepEqual(await s.chatControls.savedList(b), []);
+  const bookmark = { room: group, eventId: sent.event.id, saved: true };
+  await s.chatControls.save(b, bookmark);
+  await db.transaction(c => c.query(
+    "UPDATE orbit_members SET joined_after=1 WHERE room_id=$1 AND account_id=$2",
+    [group, people[1].accountId]));
+  assert.deepEqual(await s.chatControls.savedList(b), []);
+  await assert.rejects(s.chatControls.save(b, bookmark), { code: "unavailable" });
+  await s.chatControls.save(a, bookmark);
+  const deleted = await s.delivery.delete(a, {
+    room: group, rev: 1, clientId: uuid(), target: sent.event.id,
+  });
+  assert.deepEqual(await s.chatControls.savedList(a), []);
+  await assert.rejects(s.chatControls.save(a, bookmark), { code: "unavailable" });
+  await assert.rejects(s.chatControls.save(a, { ...bookmark, eventId: deleted.event.id }),
+    { code: "unavailable" });
+  await db.transaction(c => c.query("UPDATE orbit_rooms SET closed=true WHERE id=$1",[group]));
+  assert.deepEqual(await s.chatControls.list(a), []);
 });

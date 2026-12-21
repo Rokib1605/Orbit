@@ -66,8 +66,47 @@ export function callService(database, resolve, clock = Date.now) {
     id: call.id, caller: call.caller, callee: call.callee,
     video: call.video, state: call.state, endReason: call.endReason,
   });
-  const busy = (accountId) => [...calls.values()].some((c) =>
+  // Advance deadlines on all paths, including when neither user polls.
+  function sweep() {
+    const now = clock();
+    for (const [id, current] of calls) {
+      const call = expireIfRinging(current, now);
+      if (call.state === "ended" && now > call.ringDeadline + 300_000) calls.delete(id);
+      else if (current !== call) calls.set(id, call);
+    }
+  }
+  const busy = accountId => [...calls.values()].some(c =>
     c.state !== "ended" && (c.caller === accountId || c.callee === accountId));
+
+  const permitted = (db, a, b) => callOne(db,
+    `SELECT 1 FROM orbit_friends WHERE ((a=$1 AND b=$2) OR (a=$2 AND b=$1))
+       AND NOT EXISTS (SELECT 1 FROM orbit_blocks WHERE
+         (actor=$1 AND target=$2) OR (actor=$2 AND target=$1))`, [a, b]);
+
+  async function currentCall(db, id) {
+    const before = calls.get(id);
+    if (!before || before.state === "ended") return before;
+    const allowed = await permitted(db, before.caller, before.callee);
+    // Another request can cancel, accept or disconnect during the SQL read.
+    const latest = calls.get(id);
+    if (!latest) return;
+    const now = clock();
+    const call = allowed ? expireIfRinging(latest, now) :
+      transition(latest, "ended", { now, reason: "disconnected" });
+    calls.set(id, call);
+    return call;
+  }
+
+  async function incoming(access) {
+    return database.transaction(async db => {
+      const principal = await resolve(db, access);
+      sweep();
+      const pending = [...calls.values()].find(c =>
+        c.callee === principal.accountId && c.state === "ringing");
+      const call = pending && await currentCall(db, pending.id);
+      return { call: call?.state === "ringing" ? view(call) : null };
+    });
+  }
 
   async function invite(access, data) {
     callCheck(data && callUuidOk(data.callee) &&
@@ -75,16 +114,8 @@ export function callService(database, resolve, clock = Date.now) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       callCheck(data.callee !== principal.accountId);
-      const blocked = await callOne(db,
-        `SELECT 1 FROM orbit_blocks WHERE (actor=$1 AND target=$2)
-           OR (actor=$2 AND target=$1)`,
-        [principal.accountId, data.callee]);
-      callCheck(!blocked, "unavailable");
-      const friend = await callOne(db,
-        `SELECT 1 FROM orbit_friends WHERE (a=$1 AND b=$2) OR (a=$2 AND b=$1)`,
-        [principal.accountId, data.callee]);
-      callCheck(friend, "unavailable");
-      callCheck(!busy(principal.accountId) && !busy(data.callee), "unavailable");
+      callCheck(await permitted(db, principal.accountId, data.callee), "unavailable");
+      sweep();
       // Recheck busy synchronously with the map write below: no await
       // between this check and calls.set, so concurrent invites
       // cannot both pass.
@@ -107,8 +138,8 @@ export function callService(database, resolve, clock = Date.now) {
       callCheck(call, "unavailable");
       callCheck([call.caller, call.callee].includes(principal.accountId),
         "unavailable");
-      call = expireIfRinging(call, clock());
-      calls.set(call.id, call);
+      call = await currentCall(db, data.id);
+      callCheck(call, "unavailable");
       return work(principal, call);
     });
   }
@@ -126,6 +157,10 @@ export function callService(database, resolve, clock = Date.now) {
 
   const end = (reason) => (access, data) => act(access, data, (principal, call) => {
     if (call.state === "ended") return view(call); // idempotent
+    if (reason === "declined" || reason === "cancelled") {
+      callCheck(call.state === "ringing" && principal.accountId ===
+        (reason === "declined" ? call.callee : call.caller), "unavailable");
+    }
     const next = transition(call, "ended", { now: clock(), reason });
     calls.set(call.id, next);
     return view(next);
@@ -147,7 +182,7 @@ export function callService(database, resolve, clock = Date.now) {
   }
 
   return {
-    invite, accept, state, disconnect,
+    invite, incoming, accept, state, disconnect,
     decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
   };
 }

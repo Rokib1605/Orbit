@@ -147,7 +147,11 @@ Future<void> main() async {
       check(peer == fixture['bid']);
       final incoming = await observer.callInvite(peer);
       check(incoming['state'] == 'ringing');
-      check((await b.callAccept(incoming['id']))['state'] == 'accepted');
+      check(await observer.incomingCall() == null);
+      final ring = await b.incomingCall();
+      check(ring?['id'] == incoming['id']);
+      check((await b.callAccept(ring!['id']))['state'] == 'accepted');
+      check(await b.incomingCall() == null);
       check((await observer.callHangup(incoming['id']))['state'] == 'ended');
       check((await b.callState(incoming['id']))['state'] == 'ended');
     } finally {

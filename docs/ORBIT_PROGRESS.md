@@ -254,3 +254,30 @@ Load/soak script scripts/load-soak.mjs (synthetic, loopback-only,
 refuses non-loopback) + docs/LOAD_PLAN.md; smoke p50 5.6-9.7ms,
 p95 10.9-18.4ms at 8 clients embedded PGlite (not capacity proof).
 Security audit fixes + B08 verification docs added.
+
+### 2026-12-21 · Adda integration review
+
+Reviewed Muse backend d4de5132 → f1f244ad and Android snapshot 84051c31.
+Preserved the integration workflows. Reviewed the Android snapshot by file
+content because its parent history differs. The older d636b846 snapshot
+predates the two call screens.
+
+- B03/B04 now uses the direct room roster to find the other account.
+  Foreground Network Lab polling discovers rings for that account. Call
+  checks cover timeouts without polling, participant roles, blocks after
+  invite and explicit video consent. Signalling is in memory, with no media.
+- B06 sends and marks completion in one database transaction. The recovery
+  test interrupts commit and replays older unfinished claims. No continuous
+  dispatch service runs yet.
+- B07 hides saved events after deletion, rejoin or room closure.
+- A07 migration 015 restricts attachment metadata to the original roster
+  revision. Existing unversioned entries stay unavailable. Reservations
+  serialize per account and identical retries work at quota. The A07 flag
+  includes push registration. No byte transfer or push delivery is enabled.
+- Added Dart voice note and local search tests to both network jobs.
+  Root checks passed 55 tests locally. An eight-client, five-second
+  loopback smoke finished without errors. This does not establish capacity.
+
+Keep synthetic data only. Remaining gates include real identity and device
+proof, CP02 reviewed encryption and secure storage, real media and
+notification delivery, staging and acceptance on two physical phones.

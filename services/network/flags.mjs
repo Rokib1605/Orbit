@@ -3,13 +3,13 @@
 // Production promotion requires each gate in docs/B08_VERIFICATION.md.
 const FEATURES = {
   b01: ["presence_set", "typing_set", "typing_clear", "room_state"],
-  b03: ["call_invite", "call_accept", "call_decline", "call_cancel",
+  b03: ["call_incoming", "call_invite", "call_accept", "call_decline", "call_cancel",
     "call_hangup", "call_state"],
   b05: ["availability_set", "availability_clear", "availability_friends"],
   b06: ["schedule", "schedule_reschedule", "schedule_cancel", "schedule_list"],
   b07: ["chat_pref_set", "chat_pref_list", "saved_set", "saved_list"],
   a07: ["attachment_reserve", "attachment_complete", "attachment_list",
-    "attachment_remove"],
+    "attachment_remove", "push_register", "push_unregister"],
 };
 const OP_FEATURE = new Map(
   Object.entries(FEATURES).flatMap(([feature, ops]) =>

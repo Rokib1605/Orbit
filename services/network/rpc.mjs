@@ -1,5 +1,6 @@
 // Transport-neutral v1 dispatch. No listener, token issuance endpoint,
 // provider integration or production crypto in this module.
+import { createHash } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 import { featureFlags } from "./flags.mjs";
 
@@ -52,6 +53,7 @@ export function rpc(session, flags = featureFlags()) {
     ["chat_pref_list", [[],access=>session.chatControls.list(access)]],
     ["saved_set", [null,(access,p)=>session.chatControls.save(access,p)]],
     ["saved_list", [[],access=>session.chatControls.savedList(access)]],
+    ["call_incoming", [[],access=>session.calls.incoming(access)]],
     ["call_invite", [null,(access,p)=>session.calls.invite(access,p)]],
     ["call_accept", [null,(access,p)=>session.calls.accept(access,p)]],
     ["call_decline", [null,(access,p)=>session.calls.decline(access,p)]],
@@ -78,13 +80,16 @@ export function rpc(session, flags = featureFlags()) {
   const rateCheck = (access, op) => {
     const limit = limits.get(op);
     if (!limit || typeof access !== "string") return;
-    const key = op + ":" + access;
+    const key = op + ":" + createHash("sha256").update(access).digest("hex");
     const now = Date.now();
     const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
     if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
     if (++bucket.count > limit) reject("rate_limited");
     buckets.set(key, bucket);
-    if (buckets.size > 10000) buckets.clear();
+    if (buckets.size > 10000) {
+      for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+      if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
+    }
   };
   return async (access,request)=>{
     try {

@@ -10,10 +10,7 @@ import 'network_ui.dart';
 /// camera is always off, and video calls require explicit consent
 /// (default answer: No) before an invite is sent or accepted.
 ///
-/// Limitation: the typed client has no "list incoming calls" op, so
-/// a real incoming call can only be shown when a call id is handed
-/// to [IncomingCallScreen] (e.g. by a future push integration).
-/// Until then the Live tab offers a clearly labelled synthetic demo.
+/// Network Lab polls for incoming signals. The local Live demo is synthetic.
 const callSignallingLabel =
     'Signalling only — no audio/video media in this build. Camera is off.';
 
@@ -226,16 +223,21 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
   }
 
   Future<void> _invite() async {
-    final view = await widget.controller.inviteCall(
+    final controller = widget.controller;
+    final view = await controller.inviteCall(
       widget.calleeId,
       video: widget.video,
     );
-    if (!mounted) return;
+    if (!mounted || _endedLocally) {
+      if (view != null && !view.ended) await controller.hangupCall(view.id);
+      return;
+    }
     setState(() => _view = view);
     if (view != null && !view.ended) {
       _poll = Timer.periodic(const Duration(seconds: 2), (_) async {
         final next = await widget.controller.fetchCallState(view.id);
-        if (!mounted || next == null) return;
+        if (!mounted || next == null || (_view?.ended ?? false)) return;
+        if (_view?.state == 'accepted' && next.state == 'ringing') return;
         setState(() => _view = next);
         if (next.ended) _poll?.cancel();
       });
@@ -257,6 +259,10 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
   @override
   void dispose() {
     _poll?.cancel();
+    final view = _view;
+    if (view != null && !view.ended) {
+      unawaited(widget.controller.hangupCall(view.id));
+    }
     super.dispose();
   }
 
@@ -298,8 +304,7 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
 class IncomingCallScreen extends StatefulWidget {
   final NetworkUiController controller;
 
-  /// Real call id from a future push integration; null in the
-  /// synthetic demo (the typed client cannot list incoming calls).
+  /// Server call id in Network Lab, null in the synthetic demo.
   final String? callId;
   final String callerName;
   final bool video;
@@ -334,7 +339,8 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
     if (!_synthetic && id != null) {
       _poll = Timer.periodic(const Duration(seconds: 2), (_) async {
         final next = await widget.controller.fetchCallState(id);
-        if (!mounted || next == null) return;
+        if (!mounted || next == null || (_view?.ended ?? false)) return;
+        if (_view?.state == 'accepted' && next.state == 'ringing') return;
         setState(() => _view = next);
         if (next.ended) _poll?.cancel();
       });
@@ -342,7 +348,6 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   }
 
   Future<void> _accept() async {
-    _poll?.cancel();
     if (_synthetic || widget.callId == null) {
       setState(
         () => _localStatus = 'Accepted (synthetic demo — no media is flowing)',
@@ -354,7 +359,9 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
       cameraConsent: widget.video && _cameraConsent,
     );
     if (!mounted) return;
-    setState(() => _view = view);
+    if (view != null && !(_view?.ended ?? false)) {
+      setState(() => _view = view);
+    }
   }
 
   Future<void> _decline() async {
@@ -382,6 +389,10 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   @override
   void dispose() {
     _poll?.cancel();
+    final view = _view;
+    if (view != null && !view.ended) {
+      unawaited(widget.controller.hangupCall(view.id));
+    }
     super.dispose();
   }
 

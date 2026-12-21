@@ -21,10 +21,11 @@ export function attachments(database, resolve, clock = Date.now) {
   async function member(db, principal, room) {
     check(uuid(room));
     const row = await one(db,
-      `SELECT 1 FROM orbit_members m JOIN orbit_rooms r ON r.id=m.room_id
-       WHERE m.room_id=$1 AND m.account_id=$2 AND m.active AND NOT r.closed`,
-      [room, principal.accountId]);
-    check(row, "unavailable");
+      "SELECT revision FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE", [room]);
+    check(row && await one(db,
+      "SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2 AND active",
+      [room, principal.accountId]), "unavailable");
+    return row.revision;
   }
 
   async function reserve(access, data) {
@@ -36,31 +37,36 @@ export function attachments(database, resolve, clock = Date.now) {
       ["image", "voice", "file"].includes(data.kind));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      await member(db, principal, data.room);
+      // Serialize reservations even across distinct rooms on this account.
+      await db.query("SELECT id FROM orbit_accounts WHERE id=$1 FOR NO KEY UPDATE",
+        [principal.accountId]);
+      const revision = await member(db, principal, data.room);
+      const now = new Date(clock());
+      const existing = await one(db,
+        "SELECT * FROM orbit_attachments WHERE account_id=$1 AND blob_ref=$2",
+        [principal.accountId, data.blobRef]);
+      if (existing) {
+        check(existing.room_id === data.room &&
+          Number(existing.size_bytes) === data.sizeBytes &&
+          existing.kind === data.kind, "id_conflict");
+        check(existing.roster_revision === revision && existing.expires_at > now &&
+          ["pending", "ready"].includes(existing.status), "unavailable");
+        return { ...view(existing), duplicate: true };
+      }
       const usage = await one(db,
         `SELECT COALESCE(SUM(size_bytes),0)::bigint AS total
          FROM orbit_attachments WHERE account_id=$1
-           AND status IN ('pending','ready') AND expires_at > clock_timestamp()`,
-        [principal.accountId]);
+           AND status IN ('pending','ready') AND expires_at > $2`,
+        [principal.accountId, now]);
       check(Number(usage.total) + data.sizeBytes <= ATTACHMENT_QUOTA_BYTES,
         "unavailable");
       const row = await one(db,
         `INSERT INTO orbit_attachments(id,account_id,room_id,blob_ref,
-           size_bytes,kind,expires_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7)
-         ON CONFLICT(account_id,blob_ref) DO NOTHING RETURNING *`,
+           size_bytes,kind,expires_at,roster_revision)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
         [randomUUID(), principal.accountId, data.room, data.blobRef,
          data.sizeBytes, data.kind,
-         new Date(clock() + 30 * 24 * 3600_000)]);
-      if (!row) {
-        const existing = await one(db,
-          "SELECT * FROM orbit_attachments WHERE account_id=$1 AND blob_ref=$2",
-          [principal.accountId, data.blobRef]);
-        check(existing && existing.room_id === data.room &&
-          Number(existing.size_bytes) === data.sizeBytes &&
-          existing.kind === data.kind, "id_conflict");
-        return { ...view(existing), duplicate: true };
-      }
+         new Date(+now + 30 * 24 * 3600_000), revision]);
       return { ...view(row), duplicate: false };
     });
   }
@@ -69,11 +75,16 @@ export function attachments(database, resolve, clock = Date.now) {
     check(data && uuid(data.id));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      const pending = await one(db,
+        "SELECT room_id FROM orbit_attachments WHERE id=$1 AND account_id=$2",
+        [data.id, principal.accountId]);
+      check(pending, "unavailable");
+      const revision = await member(db, principal, pending.room_id);
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready'
          WHERE id=$1 AND account_id=$2 AND status='pending'
-           AND expires_at > clock_timestamp() RETURNING *`,
-        [data.id, principal.accountId]);
+           AND expires_at > $3 AND roster_revision=$4 RETURNING *`,
+        [data.id, principal.accountId, new Date(clock()), revision]);
       check(row, "unavailable");
       return view(row);
     });
@@ -83,12 +94,12 @@ export function attachments(database, resolve, clock = Date.now) {
     check(data && uuid(data.room));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      await member(db, principal, data.room);
+      const revision = await member(db, principal, data.room);
       const { rows } = await db.query(
         `SELECT * FROM orbit_attachments WHERE room_id=$1
-           AND status='ready' AND expires_at > clock_timestamp()
+           AND status='ready' AND expires_at > $2 AND roster_revision=$3
          ORDER BY created_at`,
-        [data.room]);
+        [data.room, new Date(clock()), revision]);
       return rows.map(view);
     });
   }

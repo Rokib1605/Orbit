@@ -197,6 +197,52 @@ void main() {
     await t.pumpAndSettle();
     expect(fake.dataOf('presence_set')['visible'], isTrue);
   });
+  testWidgets('lab discovers a call and clears it on revocation', (t) async {
+    final failures = <String, String>{};
+    final fake = FakeTransport(
+      failures: failures,
+      results: {
+        'scope': {'accountId': 'a'},
+        'rooms': [
+          {
+            'room': 'r',
+            'kind': 'direct',
+            'members': ['a', 'b'],
+            'rev': 1,
+          },
+        ],
+        'sync': {
+          'rev': 1,
+          'floor': 0,
+          'next': 0,
+          'more': false,
+          'receipts': [],
+          'events': [],
+        },
+        'room_state': {'typing': [], 'online': []},
+        'chat_pref_list': [],
+        'call_incoming': {
+          'call': {
+            'id': 'signal',
+            'caller': 'b',
+            'callee': 'a',
+            'state': 'ringing',
+          },
+        },
+      },
+    );
+    final chat = LabChat(NetworkClient('synthetic', fake.call));
+    await t.pumpWidget(MaterialApp(home: NetworkRoom(chat: chat)));
+    await t.pumpAndSettle();
+    expect(find.text('Incoming call from Nila'), findsOneWidget);
+    failures['room_state'] = 'sign_in';
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.text('Incoming call from Nila'), findsNothing);
+    expect(find.text('Session ended'), findsOneWidget);
+    expect(chat.closed, isTrue);
+  });
+
   group('B06 scheduled messages (Experimental)', () {
     test('schedule/reschedule/cancel/list ops + base64 envelope', () async {
       final sendAt = DateTime.now().add(const Duration(hours: 2));

@@ -67,6 +67,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
   @override
   void initState() {
     super.initState();
+    ui.onSessionEnded = widget.chat?.close;
     ui.addListener(_onUi);
     if (widget.chat != null) _run();
   }
@@ -128,6 +129,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
           children: [
             const Text('USB test · Fictional messages only'),
             if (!locked) _presenceStrip(),
+            if (!locked && ui.incoming != null) _ring(ui.incoming!),
             if (busy) const LinearProgressIndicator(),
             if (chat == null || chat.closed)
               Expanded(
@@ -220,6 +222,27 @@ class _NetworkRoomState extends State<NetworkRoom> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _ring(CallView call) {
+    return TextButton.icon(
+      icon: const Icon(Icons.phone_in_talk),
+      label: const Text('Incoming call from Nila'),
+      onPressed: () async {
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => IncomingCallScreen(
+              controller: ui,
+              callerName: 'Nila',
+              callId: call.id,
+              video: call.video,
+            ),
+          ),
+        );
+        if (mounted) await ui.refreshRoomState();
+      },
     );
   }
 

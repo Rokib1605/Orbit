@@ -26,7 +26,7 @@ export function chatControls(database, resolve, clock = Date.now) {
     const row = await one(
       db,
       `SELECT 1 FROM orbit_members m JOIN orbit_rooms r ON r.id=m.room_id
-       WHERE m.room_id=$1 AND m.account_id=$2 AND m.active AND NOT r.closed`,
+       WHERE m.room_id=$1 AND m.account_id=$2 AND m.active AND NOT r.closed FOR UPDATE OF r`,
       [room, principal.accountId],
     );
     check(row, "unavailable");
@@ -95,6 +95,7 @@ export function chatControls(database, resolve, clock = Date.now) {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
         `SELECT p.* FROM orbit_chat_prefs p
+         JOIN orbit_rooms r ON r.id=p.room_id AND NOT r.closed
          JOIN orbit_members m ON m.room_id=p.room_id
            AND m.account_id=p.account_id AND m.active
          WHERE p.account_id=$1 ORDER BY p.pinned DESC, p.updated_at DESC`,
@@ -115,7 +116,9 @@ export function chatControls(database, resolve, clock = Date.now) {
           db,
           `SELECT 1 FROM orbit_events e JOIN orbit_members m
              ON m.room_id=e.room_id AND m.account_id=$3 AND m.active
-           WHERE e.id=$1 AND e.room_id=$2 AND e.seq > m.joined_after`,
+           WHERE e.id=$1 AND e.room_id=$2 AND e.seq > m.joined_after AND e.kind='message'
+           AND NOT EXISTS (SELECT 1 FROM orbit_events d
+             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete')`,
           [data.eventId, data.room, principal.accountId],
         );
         check(event, "unavailable");
@@ -142,7 +145,11 @@ export function chatControls(database, resolve, clock = Date.now) {
          FROM orbit_saved_messages s
          JOIN orbit_members m ON m.room_id=s.room_id
            AND m.account_id=s.account_id AND m.active
-         WHERE s.account_id=$1 ORDER BY s.saved_at DESC`,
+         JOIN orbit_rooms r ON r.id=s.room_id AND NOT r.closed
+         JOIN orbit_events e ON e.room_id=s.room_id AND e.id=s.event_id
+         WHERE s.account_id=$1 AND e.seq > m.joined_after AND e.kind='message'
+           AND NOT EXISTS (SELECT 1 FROM orbit_events d
+             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete') ORDER BY s.saved_at DESC`,
         [principal.accountId],
       );
       return rows;

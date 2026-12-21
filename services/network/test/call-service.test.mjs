@@ -28,6 +28,11 @@ test("invite/accept/hangup, busy, block, timeout, video consent", async (t) => {
 
   const call = await s.calls.invite(ta, { callee: b.accountId });
   assert.equal(call.state, "ringing");
+  assert.equal((await s.calls.incoming(tb)).call.id, call.id);
+  assert.equal((await s.calls.incoming(tc)).call, null);
+  assert.equal((await s.calls.incoming(ta)).call, null);
+  await assert.rejects(s.calls.cancel(tb, { id: call.id }), {code: "unavailable"});
+  await assert.rejects(s.calls.decline(ta, { id: call.id }), {code: "unavailable"});
   // Busy: A cannot start another; C cannot call busy A.
   await assert.rejects(s.calls.invite(ta, { callee: c.accountId }),
     (e) => e.code === "unavailable");
@@ -47,6 +52,9 @@ test("invite/accept/hangup, busy, block, timeout, video consent", async (t) => {
   // Ring timeout.
   const call3 = await s.calls.invite(ta, { callee: b.accountId });
   now += 46000;
+  const replacement = await s.calls.invite(ta, { callee: b.accountId });
+  assert.equal((await s.calls.incoming(tb)).call.id, replacement.id);
+  await s.calls.cancel(ta, { id: replacement.id });
   const timed = await s.calls.state(tb, { id: call3.id });
   assert.equal(timed.state, "ended");
   assert.equal(timed.endReason, "timeout");
@@ -58,11 +66,14 @@ test("invite/accept/hangup, busy, block, timeout, video consent", async (t) => {
     { id: call4.id, cameraConsent: true })).state, "accepted");
   await s.calls.hangup(tb, { id: call4.id });
 
+  const ringing = await s.calls.invite(ta, { callee: b.accountId });
   // Blocked friend cannot call.
   await db.transaction(async (conn) => {
     await conn.query("INSERT INTO orbit_blocks(actor,target) VALUES($1,$2)",
       [b.accountId, a.accountId]);
   });
+  assert.equal((await s.calls.incoming(tb)).call, null);
+  await assert.rejects(s.calls.accept(tb, { id: ringing.id }), { code: "unavailable" });
   await assert.rejects(s.calls.invite(ta, { callee: b.accountId }),
     (e) => e.code === "unavailable");
 });

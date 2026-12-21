@@ -233,6 +233,11 @@ final class NetworkClient {
   Future<Json> callInvite(String callee, {bool video = false}) async =>
       await call('call_invite', {'callee': callee, 'video': video}) as Json;
 
+  Future<Json?> incomingCall() async {
+    final result = await call('call_incoming') as Json;
+    return result['call'] as Json?;
+  }
+
   Future<Json> callAccept(String id, {bool cameraConsent = false}) async =>
       await call('call_accept', {
             'id': id,

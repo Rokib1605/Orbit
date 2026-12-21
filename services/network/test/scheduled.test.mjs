@@ -164,3 +164,26 @@ test("revoked device and other-device session never send", async (t) => {
   assert.ok(res.some((r) => r.id === job2.id && r.status === "failed"));
   assert.equal((await s.delivery.sync(b, { room: group, after: 0 })).events.length, 0);
 });
+
+test("interruption before commit rolls back both delivery and status", async t => {
+  const { db, group, s, tokens: [a,b], now, advance } = await setup(t);
+  const job = await s.scheduled.schedule(a, { room: group, clientId: uuid(),
+    envelope: env("atomic"), sendAt: now() + 1000 });
+  const interrupted = sessions({
+    transaction: work => db.transaction(async c => {
+      const result = await work(c);
+      if (result?.status === "sent") throw Error("interrupted");
+      return result;
+    }),
+  }, now);
+  assert.deepEqual(await s.scheduled.dispatchDue(() => a, now() + 2000), []);
+  advance(2000);
+  assert.equal((await interrupted.scheduled.dispatchDue(() => a))[0].failure, "internal_error");
+  assert.equal((await s.scheduled.list(a))[0].status, "pending");
+  assert.equal((await s.delivery.sync(b, { room: group, after: 0 })).events.length, 0);
+  await db.transaction(c => c.query("UPDATE orbit_scheduled SET status='sending' WHERE id=$1",[job.id]));
+  assert.equal((await s.scheduled.dispatchDue(() => a))[0].status, "sent");
+  await db.transaction(c => c.query("UPDATE orbit_scheduled SET failure='inflight' WHERE id=$1",[job.id]));
+  assert.equal((await s.scheduled.dispatchDue(() => a))[0].duplicate, true);
+  assert.equal((await s.delivery.sync(b, { room: group, after: 0 })).events.length, 1);
+});

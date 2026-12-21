@@ -63,4 +63,24 @@ test("availability friends-only with expiry; attachments quota+auth", async (t) 
   assert.equal((await s.attachments.list(tb, { room: group })).length, 1);
   await s.attachments.remove(ta, { id: reserved.id });
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
+
+  const upload = i => s.attachments.reserve(ta, {
+    room: group, blobRef: "quota_ref_" + i, sizeBytes: 25 * 1024 * 1024, kind: "file",
+  });
+  const uploads = [];
+  for (let i=0; i<7; i++) uploads.push(await upload(i));
+  const last = await Promise.allSettled([upload(7), upload(8)]);
+  assert.equal(last.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(last.find(r => r.status === "rejected").reason.code, "unavailable");
+  assert.equal((await upload(0)).duplicate, true);
+  await s.attachments.complete(ta, { id: uploads[0].id });
+  await db.transaction(c => c.query("UPDATE orbit_rooms SET revision=revision+1 WHERE id=$1", [group]));
+  assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
+  await assert.rejects(s.attachments.complete(ta, { id: uploads[1].id }), { code: "unavailable" });
+  now += 31 * 86400000;
+  ta = await issue(a);
+  const fresh = await upload(9);
+  await db.transaction(c => c.query(
+    "UPDATE orbit_members SET active=false WHERE account_id=$1 AND room_id=$2", [a.accountId, group]));
+  await assert.rejects(s.attachments.complete(ta, { id: fresh.id }), { code: "unavailable" });
 });

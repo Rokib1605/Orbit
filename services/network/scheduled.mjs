@@ -42,7 +42,7 @@ export function rescheduleJob(job, sendAt, now = Date.now()) {
 
 // --- B06 session-bound protected queue (appended; pure logic above kept) ---
 import { randomUUID as scheduledUuid } from "node:crypto";
-import { NetworkFailure as ScheduledFailure } from "./delivery.mjs";
+import { delivery, NetworkFailure as ScheduledFailure } from "./delivery.mjs";
 const scheduledUuidOk = (v) =>
   typeof v === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
@@ -61,7 +61,7 @@ const scheduledView = (row) => ({
   attempts: row.attempts, failure: row.failure,
 });
 
-export function scheduledQueue(database, resolve, deliveryApi, clock = Date.now) {
+export function scheduledQueue(database, resolve, clock = Date.now) {
   async function memberRoom(db, principal, room) {
     const r = await scheduledOne(db,
       "SELECT revision FROM orbit_rooms WHERE id=$1 AND NOT closed", [room]);
@@ -140,103 +140,51 @@ export function scheduledQueue(database, resolve, deliveryApi, clock = Date.now)
     });
   }
   async function dispatchDue(credentialsFor, now = clock()) {
-    // Claim due jobs atomically; competing workers lose the claim.
-    // Also recover 'sent'+inflight jobs (crash after gate, before ack):
-    // resend dedupes on clientId, so delivery stays single.
-    const claimId = scheduledUuid();
-    const claimed = await database.transaction(async (db) => {
-      const { rows } = await db.query(
-        `UPDATE orbit_scheduled SET status='sending',claim_id=$2,
-           claimed_at=clock_timestamp()
-         WHERE id IN (SELECT id FROM orbit_scheduled
-           WHERE (status='pending' AND send_at<=$1)
-              OR (status='sent' AND failure='inflight')
-           ORDER BY send_at LIMIT 50)
-           AND ((status='pending' AND send_at<=$1)
-             OR (status='sent' AND failure='inflight'))
-         RETURNING *`,
-        [new Date(now), claimId]);
-      return rows;
-    });
+    // Recover unfinished claims left by older workers. The existing sender +
+    // clientId constraint makes replay safe if an earlier append committed.
+    const due = `send_at <= $1 AND (status IN ('pending','sending')
+      OR (status='sent' AND failure='inflight'))`;
+    const cutoff = new Date(Math.min(now, clock()));
+    const { rows } = await database.transaction(db => db.query(
+      `SELECT id FROM orbit_scheduled WHERE ${due} ORDER BY send_at,id LIMIT 50`,
+      [cutoff]));
     const results = [];
-    for (const job of claimed) {
-      const fail = async (code, permanent) => {
-        await database.transaction(async (db) => {
-          await db.query(
-            `UPDATE orbit_scheduled SET attempts=attempts+1,failure=$3,
-               claim_id=NULL,claimed_at=NULL,
-               status=CASE WHEN $4 THEN 'failed' ELSE 'pending' END
-             WHERE id=$1 AND claim_id=$2 AND status='sending'`,
-            [job.id, claimId, code, permanent]);
-        });
-        results.push({ id: job.id,
-          status: permanent ? "failed" : "pending", failure: code });
-      };
+    for (const { id } of rows) {
       try {
-        const credential = credentialsFor(job);
-        // Verify original account/device, membership, revision, device
-        // not revoked — never send on another device's session.
-        const verified = await database.transaction(async (db) => {
-          const principal = await resolve(db, credential);
-          if (principal.accountId !== job.account_id ||
-              principal.deviceId !== job.device_id) return "unavailable";
-          const device = await scheduledOne(db,
-            "SELECT revoked_at FROM orbit_devices WHERE id=$1 AND account_id=$2",
-            [job.device_id, job.account_id]);
-          if (!device || device.revoked_at) return "unavailable";
-          const room = await scheduledOne(db,
-            "SELECT revision,closed FROM orbit_rooms WHERE id=$1", [job.room_id]);
-          if (!room || room.closed) return "unavailable";
-          if (room.revision !== job.revision) return "roster_changed";
-          const member = await scheduledOne(db,
-            `SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2
-             AND active`, [job.room_id, job.account_id]);
-          return member ? null : "unavailable";
-        });
-        if (verified) { await fail(verified, true); continue; }
-        // Gate: linearize against cancel/reschedule. If either landed
-        // after claim, claim_id/status changed and gate fails -> no send.
-        // If gate wins, cancel sees 'sent' and cannot cancel a sent job.
-        const gated = await database.transaction(async (db) => {
-          const row = await scheduledOne(db,
-            `UPDATE orbit_scheduled SET status='sent',failure='inflight'
-             WHERE id=$1 AND claim_id=$2 AND status='sending' RETURNING id`,
-            [job.id, claimId]);
-          return Boolean(row);
-        });
-        if (!gated) {
-          results.push({ id: job.id, status: "skipped" });
-          continue;
-        }
-        const sent = await deliveryApi.send(credential, {
-          room: job.room_id, rev: job.revision, clientId: job.client_id,
-          envelope: job.envelope,
-          ...(job.reply ? { reply: job.reply } : {}),
-        });
-        await database.transaction(async (db) => {
+        const result = await database.transaction(async db => {
+          const job = await scheduledOne(db,
+            `SELECT * FROM orbit_scheduled WHERE ${due} AND id=$2
+             FOR UPDATE SKIP LOCKED`, [cutoff, id]);
+          if (!job) return;
+          let outcome;
+          try {
+            const principal = await resolve(db, await credentialsFor({ ...job }));
+            scheduledCheck(principal.accountId === job.account_id &&
+              principal.deviceId === job.device_id, "unavailable");
+            // Reuse the normal send checks and room lock. Append and completion
+            // must commit together even if the process dies between statements.
+            const writer = delivery({ transaction: work => work(db) });
+            const sent = await writer.send(principal, {
+              room: job.room_id, rev: job.revision, clientId: job.client_id,
+              envelope: job.envelope, ...(job.reply ? { reply: job.reply } : {}),
+            });
+            outcome = { id, status: "sent", duplicate: sent.duplicate };
+          } catch (error) {
+            if (!(error instanceof ScheduledFailure) ||
+                !["roster_changed","unavailable","id_conflict","bad_reply",
+                  "sign_in","invalid_request"].includes(error.code)) throw error;
+            outcome = { id, status: "failed", failure: error.code };
+          }
           await db.query(
-            `UPDATE orbit_scheduled SET attempts=attempts+1,failure=NULL,
-               claim_id=NULL,claimed_at=NULL
-             WHERE id=$1 AND claim_id=$2 AND status='sent'`,
-            [job.id, claimId]);
+            `UPDATE orbit_scheduled SET attempts=attempts+1,status=$2,
+               failure=$3,claim_id=NULL,claimed_at=NULL WHERE id=$1`,
+            [id, outcome.status, outcome.failure ?? null]);
+          return outcome;
         });
-        results.push({ id: job.id, status: "sent", duplicate: sent.duplicate });
-      } catch (error) {
-        const code = error instanceof ScheduledFailure ? error.code : "internal_error";
-        const permanent = ["roster_changed", "unavailable", "id_conflict",
-          "bad_reply", "sign_in"].includes(code);
-        // Post-gate failures: job is sent+inflight; revert for retry or
-        // fail permanently, only while our claim still holds.
-        await database.transaction(async (db) => {
-          await db.query(
-            `UPDATE orbit_scheduled SET attempts=attempts+1,failure=$3,
-               claim_id=NULL,claimed_at=NULL,
-               status=CASE WHEN $4 THEN 'failed' ELSE 'pending' END
-             WHERE id=$1 AND claim_id=$2 AND status IN ('sending','sent')`,
-            [job.id, claimId, code, permanent]);
-        });
-        results.push({ id: job.id,
-          status: permanent ? "failed" : "pending", failure: code });
+        if (result) results.push(result);
+      } catch {
+        // A database/worker fault rolls the entire job back for the next tick.
+        results.push({ id, status: "pending", failure: "internal_error" });
       }
     }
     return results;

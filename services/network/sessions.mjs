@@ -172,7 +172,7 @@ export function sessions(database, clock = Date.now) {
     delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
-    scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
+    scheduled: scheduledQueue(database, resolve, clock),
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,

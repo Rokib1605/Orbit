@@ -156,6 +156,9 @@ class NetworkUiController extends ChangeNotifier {
   /// (Network Lab knows its synthetic peer as "Nila").
   String? peerLabel;
   String? peerId;
+  CallView? incoming;
+  VoidCallback? onSessionEnded;
+  bool _refreshing = false;
 
   final Duration pollInterval;
   final Duration heartbeatInterval;
@@ -268,7 +271,10 @@ class NetworkUiController extends ChangeNotifier {
         final roomJson = rooms.single as Json;
         room = roomJson['room'] as String?;
         final members = roomJson['members'];
-        if (members is List) {
+        if (roomJson['kind'] == 'direct' &&
+            members is List &&
+            members.length == 2 &&
+            members.contains(me)) {
           peerId = members
               .whereType<String>()
               .where((id) => id != me)
@@ -280,19 +286,41 @@ class NetworkUiController extends ChangeNotifier {
       return;
     }
     await refreshRoomState();
-    startPolling();
+    if (!_disposed && client != null) startPolling();
   }
 
   Future<void> refreshRoomState() async {
     final c = client, r = room;
-    if (c == null || r == null) return;
+    if (c == null || r == null || _refreshing || _disposed) return;
+    _refreshing = true;
     try {
-      final state = await c.roomState(r);
-      online = state.online;
-      typingIds = state.typing;
+      try {
+        final state = await c.roomState(r);
+        online = state.online;
+        typingIds = state.typing;
+      } catch (e) {
+        online = typingIds = const [];
+        if (e is NetworkFailure && e.code == 'sign_in') rethrow;
+        _setError(e);
+      }
+      if (_disposed) return;
+      if (peerId != null) {
+        final data = await c.incomingCall();
+        final call = data == null ? null : CallView.fromJson(data);
+        incoming = call?.caller == peerId && call?.callee == me ? call : null;
+      }
       _notify();
     } catch (e) {
+      incoming = null;
+      if (e is NetworkFailure && e.code == 'sign_in' && !_disposed) {
+        stopPolling();
+        _heartbeat?.cancel();
+        client = null;
+        onSessionEnded?.call();
+      }
       _setError(e);
+    } finally {
+      _refreshing = false;
     }
   }
 
