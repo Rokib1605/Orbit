@@ -249,5 +249,54 @@ final class NetworkClient {
   Future<Json> callState(String id) async =>
       await call('call_state', {'id': id}) as Json;
 
+  // B05 availability / quiet hours.
+  Future<Json> setAvailability(
+    String status,
+    int ttlMinutes, {
+    int? quietStart,
+    int? quietEnd,
+  }) async =>
+      await call('availability_set', {
+            'status': status,
+            'ttlMinutes': ttlMinutes,
+            if (quietStart != null) 'quietStart': quietStart,
+            if (quietEnd != null) 'quietEnd': quietEnd,
+          })
+          as Json;
+
+  Future<List<Json>> friendsAvailability() async {
+    final list = await call('availability_friends');
+    if (list is! List || list.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return list.cast<Json>();
+  }
+
+  // A07 attachment manifest (metadata only, no content).
+  Future<Json> reserveAttachment(
+    String room,
+    String blobRef,
+    int sizeBytes,
+    String kind,
+  ) async =>
+      await call('attachment_reserve', {
+            'room': room,
+            'blobRef': blobRef,
+            'sizeBytes': sizeBytes,
+            'kind': kind,
+          })
+          as Json;
+
+  Future<Json> completeAttachment(String id) async =>
+      await call('attachment_complete', {'id': id}) as Json;
+
+  Future<List<Json>> attachments(String room) async {
+    final list = await call('attachment_list', {'room': room});
+    if (list is! List || list.any((e) => e is! Json)) {
+      throw const NetworkFailure('bad_response');
+    }
+    return list.cast<Json>();
+  }
+
   void close() => _access = null;
 }

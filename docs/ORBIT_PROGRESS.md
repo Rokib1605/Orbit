@@ -241,3 +241,9 @@ accept, video needs explicit camera consent, logout/revoke ends
 device calls. Dart typed chat-controls + call methods, two-client
 contract extended. No media/SDP/relay credentials; WebRTC waits
 infrastructure + review.
+
+### B05/A07 + regression (Muse)
+Availability/quiet-hours (Dhaka, friends-only, expiry) and A07
+attachment manifest (metadata only, quota/expiry/auth, migration
+012) prototypes; Dart typed methods. Regression group presence+
+scheduled+chat-controls+calls+availability/attachments 13/13.
