@@ -80,3 +80,14 @@ backup/restore rehearsal, rollback, monitoring),
 `scripts/staging-smoke.mjs`. Tests `test/config.test.mjs`: 3 pass.
 Not verified: Docker unavailable on this machine (compose is a template),
 no hosting purchased, nothing deployed, 500-user capacity not measured.
+
+## MB02 — A03 authentication (contract + concurrency tests, provider blocked)
+
+Existing signed device approval/OIDC enrollment already covers duplicate
+enrollment and concurrent approval (enrollment tests). Added:
+`docs/ADDA_AUTH_ARCHITECTURE.md` (verified provider config contract,
+passkey + recovery architecture, Android Keystore contract) and
+`test/session-concurrency.test.mjs` (parallel refresh rotation/reuse,
+revoked-device rotation) — 2 pass. Blocked: real provider selection and
+credentials, App Links domain, physical-device proof. No real-provider
+verification simulated.

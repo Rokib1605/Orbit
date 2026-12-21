@@ -1,0 +1,44 @@
+// MB02 session concurrency: parallel refresh rotation, reuse kills
+// the family, revocation during rotation fails closed.
+import { randomUUID as uuid } from "node:crypto";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { testDatabase } from "./database-fixture.mjs";
+import { sessions } from "../sessions.mjs";
+
+async function setup(t) {
+  const db = await testDatabase(t);
+  const person = { accountId: uuid(), deviceId: uuid() };
+  await db.transaction(async (c) => {
+    await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",
+      [person.accountId, person.accountId]);
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [person.deviceId, person.accountId]);
+  });
+  const s = sessions(db);
+  const pair = await s.issue({ issuer: "test", subject: person.accountId,
+    deviceId: person.deviceId });
+  return { db, person, s, pair };
+}
+
+test("parallel rotation with same refresh: at most one succeeds", async (t) => {
+  const { s, pair } = await setup(t);
+  const results = await Promise.allSettled([
+    s.rotate(pair.refresh), s.rotate(pair.refresh), s.rotate(pair.refresh),
+  ]);
+  const ok = results.filter((r) => r.status === "fulfilled");
+  assert.ok(ok.length <= 1, "reuse must not mint multiple families");
+  // After detected reuse the family is dead: even the winner's new
+  // refresh must not rotate again if reuse was observed.
+  if (results.some((r) => r.status === "rejected") && ok.length === 1) {
+    await assert.rejects(s.rotate(ok[0].value.refresh),
+      (e) => e.code === "sign_in");
+  }
+});
+
+test("revoked device cannot rotate or resolve", async (t) => {
+  const { person, s, pair } = await setup(t);
+  await s.revokeDevice(pair.access, person.deviceId);
+  await assert.rejects(s.rotate(pair.refresh), (e) => e.code === "sign_in");
+  await assert.rejects(s.devices(pair.access), (e) => e.code === "sign_in");
+});
