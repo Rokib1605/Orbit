@@ -247,3 +247,10 @@ Availability/quiet-hours (Dhaka, friends-only, expiry) and A07
 attachment manifest (metadata only, quota/expiry/auth, migration
 012) prototypes; Dart typed methods. Regression group presence+
 scheduled+chat-controls+calls+availability/attachments 13/13.
+
+### Flags + load (Muse)
+Feature flags ADDA_FLAGS per B01/B03/B05/B06/B07/A07, RPC-gated.
+Load/soak script scripts/load-soak.mjs (synthetic, loopback-only,
+refuses non-loopback) + docs/LOAD_PLAN.md; smoke p50 5.6-9.7ms,
+p95 10.9-18.4ms at 8 clients embedded PGlite (not capacity proof).
+Security audit fixes + B08 verification docs added.
