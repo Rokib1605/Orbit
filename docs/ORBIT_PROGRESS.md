@@ -225,3 +225,11 @@ shared groups, removed member purged. CP3 Dart: typed presence/
 typing/schedule/reschedule/cancel/list methods + two-client
 contract exercise. Server queue experimental; base64 is not
 encryption; synthetic data only.
+
+### B07 + B02 continuation (Muse, branch muse/b07-b02-continuation)
+B07 chat controls sync prototype (migration 011): pin/archive/
+mute/read-receipt prefs + saved messages, account isolation,
+optimistic versioning; drafts local-only. B02 voice-note recording/
+upload state machine (pure Dart): hold/lock/cancel/preview, max
+duration, resumable chunk offsets, discard-on-cancel. Both isolated
+prototypes; B02 media/encryption waits A05/A07.
