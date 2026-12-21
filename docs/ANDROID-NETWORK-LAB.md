@@ -12,6 +12,9 @@ USB app keep their existing entry points, IDs and storage.
 2. A disposable Android 14 emulator connects via adb reverse on device port
    4197 to a numeric loopback listener on the CI runner. The service uses
    the network migrations in an isolated temporary PGlite database.
+   Both ends bind port 4197 because adb preserves the HTTP Host header.
+   A test-only change can reuse an unexpired APK from an ancestor push
+   on this branch when the mobile inputs and build steps are identical.
 3. The test creates two fictional users, one device each, and a direct
    room through an invitation. It provisions only a short-lived synthetic
    access token using Android run-as and the private files directory. The app consumes
@@ -22,7 +25,10 @@ USB app keep their existing entry points, IDs and storage.
    reply. The other session verifies the server-side text and receipt,
    marks it read, and reacts. The phone refreshes, shows Seen, edits and
    deletes its own reply. The service checks the ordered target IDs.
-5. Revoking the synthetic phone device makes refresh fail closed. The
+5. The peer invites the phone to a synthetic call. Foreground polling
+   discovers the signal, and the peer verifies the phone declined it.
+   There is no audio or video transport.
+6. The foreground poll detects revocation of the synthetic device. The
    conversation disappears. Teardown clears the debug package's data,
    removes the port mapping, and closes the service and temporary database.
 
@@ -38,8 +44,7 @@ or physical phone pairing. The lab accepts exactly one direct room. The
 client retries an uncertain write with its original ID during that app
 session. A process restart discards its pending action and messages.
 Do not confuse this with the separate PacketStore restart test. Errors that
-invalidate authorization clear the room when detected. No remote kill or
-automatic revocation polling is implied.
+invalidate authorization clear the room when detected. There is no background revocation service.
 
 ## Running checks
 

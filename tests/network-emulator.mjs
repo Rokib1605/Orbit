@@ -59,9 +59,14 @@ test("Android 14 direct conversation over adb reverse",async t=>{
   await s.relationships.create(phone.access,{room,members:[peer.id]});
   await s.delivery.send(peer.access,{room,rev:1,clientId:uuid(),
     envelope:Buffer.from("Ready for the lake?").toString("base64url")});
-  const service=createNetworkServer(s);
+  // adb reverse forwards bytes without rewriting the Host header. Pin both
+  // ends to the port in the debug APK so the strict loopback check passes.
+  const service=createNetworkServer(s,{port:4197});
   const {port}=await service.listen();
   try {
+    const health=await fetch("http://127.0.0.1:4197/healthz");
+    assert.equal(health.status,200);
+    assert.equal((await health.json()).ok,true);
     await adb("reverse","tcp:4197","tcp:"+port);
     await shell("wm","dismiss-keyguard");
     const provision=spawnSync("adb",["shell","-T",
