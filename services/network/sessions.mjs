@@ -63,6 +63,7 @@ export function sessions(database, clock = Date.now) {
 
   const presenceApi = presenceService(database, resolve, clock);
   const callsApi = callService(database, resolve, clock);
+  const availabilityApi = availabilityService(database, resolve, clock);
 
   async function rotate(refresh) {
     if (!valid(refresh)) denied();
@@ -104,6 +105,7 @@ export function sessions(database, clock = Date.now) {
     });
     presenceApi.disconnect(principal.accountId, principal.deviceId);
     callsApi.disconnect(principal.accountId, principal.deviceId);
+    availabilityApi.disconnect(principal.accountId);
   }
 
   // Internal account-scoped device management. An external provider and
@@ -154,6 +156,7 @@ export function sessions(database, clock = Date.now) {
     });
     presenceApi.disconnect(result.accountId, id);
     callsApi.disconnect(result.accountId, id);
+    availabilityApi.disconnect(result.accountId);
     const {accountId, ...view} = result;
     return view;
   }
@@ -172,7 +175,7 @@ export function sessions(database, clock = Date.now) {
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,
-    availability: availabilityService(database, resolve, clock),
+    availability: availabilityApi,
     attachments: attachments(database, resolve, clock),
   };
 }

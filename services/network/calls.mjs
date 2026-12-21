@@ -85,6 +85,10 @@ export function callService(database, resolve, clock = Date.now) {
         [principal.accountId, data.callee]);
       callCheck(friend, "unavailable");
       callCheck(!busy(principal.accountId) && !busy(data.callee), "unavailable");
+      // Recheck busy synchronously with the map write below: no await
+      // between this check and calls.set, so concurrent invites
+      // cannot both pass.
+      callCheck(!busy(principal.accountId) && !busy(data.callee), "unavailable");
       let call = createCall({
         id: callUuid(), caller: principal.accountId, callee: data.callee,
         video: data.video ?? false, now: clock(),

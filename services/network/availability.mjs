@@ -68,8 +68,14 @@ export function availabilityService(database, resolve, clock = Date.now) {
         [principal.accountId],
       );
       const now = clock();
+      const { rows: blocks } = await db.query(
+        `SELECT actor,target FROM orbit_blocks WHERE actor=$1 OR target=$1`,
+        [principal.accountId]);
+      const blockedIds = new Set(blocks.map((b) =>
+        b.actor === principal.accountId ? b.target : b.actor));
       const result = [];
       for (const { id } of rows) {
+        if (blockedIds.has(id)) continue;
         const entry = entries.get(id);
         if (!entry) continue;
         if (entry.expiresAt <= now) { entries.delete(id); continue; }
@@ -85,5 +91,5 @@ export function availabilityService(database, resolve, clock = Date.now) {
     });
   }
 
-  return { set, clear, friends };
+  return { set, clear, friends, disconnect: (accountId) => entries.delete(accountId) };
 }

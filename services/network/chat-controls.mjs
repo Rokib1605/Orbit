@@ -113,8 +113,10 @@ export function chatControls(database, resolve, clock = Date.now) {
       if (data.saved) {
         const event = await one(
           db,
-          "SELECT 1 FROM orbit_events WHERE id=$1 AND room_id=$2",
-          [data.eventId, data.room],
+          `SELECT 1 FROM orbit_events e JOIN orbit_members m
+             ON m.room_id=e.room_id AND m.account_id=$3 AND m.active
+           WHERE e.id=$1 AND e.room_id=$2 AND e.seq > m.joined_after`,
+          [data.eventId, data.room, principal.accountId],
         );
         check(event, "unavailable");
         await db.query(

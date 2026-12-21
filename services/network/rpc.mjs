@@ -5,7 +5,7 @@ import { NetworkFailure } from "./delivery.mjs";
 const statuses = new Map(Object.entries({
   invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
   invite_unavailable: 409, roster_changed: 409, cursor_ahead: 409,
-  id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429,
+  id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429, rate_limited: 429,
   unsupported_version: 400, unsupported_operation: 400,
 }));
 const reject=(code)=>{throw new NetworkFailure(code);};
@@ -66,6 +66,23 @@ export function rpc(session) {
     ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
+  // Per-session token buckets for abuse-prone ops (prototype limits).
+  const limits = new Map(Object.entries({
+    send: 60, typing_set: 30, room_state: 60, call_invite: 5,
+    schedule: 20, invite: 10,
+  }));
+  const buckets = new Map();
+  const rateCheck = (access, op) => {
+    const limit = limits.get(op);
+    if (!limit || typeof access !== "string") return;
+    const key = op + ":" + access;
+    const now = Date.now();
+    const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
+    if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+    if (++bucket.count > limit) reject("rate_limited");
+    buckets.set(key, bucket);
+    if (buckets.size > 10000) buckets.clear();
+  };
   return async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
@@ -74,6 +91,7 @@ export function rpc(session) {
       if(!method) reject("unsupported_operation");
       const [schema,handler]=method;
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
+      rateCheck(access, request.op);
       return {status:200,body:{version:1,result:await handler(access,request.data)}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
