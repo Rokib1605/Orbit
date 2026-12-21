@@ -47,7 +47,8 @@ class QuoteData {
 /// Gestures: long-press opens actions, swipe sideways replies,
 /// double-tap hearts. TalkBack/keyboard users get the same actions
 /// through semantics custom actions and focus + Enter/Space.
-/// No presence, receipts or other invented state is shown.
+/// Receipts are passed in by the caller from real projection state;
+/// no presence or other invented state is shown.
 class MessageBubble extends StatefulWidget {
   final String text;
   final bool mine;
@@ -77,6 +78,15 @@ class MessageBubble extends StatefulWidget {
   final VoidCallback? onActions;
   final VoidCallback? onHeart;
 
+  /// M04 CP2: receipt chip for my messages (sent/read/queued or
+  /// honest local-preview label), shown in the footer.
+  final Widget? receipt;
+
+  /// M04 CP2 selection mode: highlighted with a check badge, tap
+  /// toggles via [onTap] instead of the usual gestures.
+  final bool selected;
+  final VoidCallback? onTap;
+
   const MessageBubble({
     super.key,
     required this.text,
@@ -96,6 +106,9 @@ class MessageBubble extends StatefulWidget {
     this.onReply,
     this.onActions,
     this.onHeart,
+    this.receipt,
+    this.selected = false,
+    this.onTap,
   });
 
   @override
@@ -173,6 +186,9 @@ class _MessageBubbleState extends State<MessageBubble> {
       decoration: BoxDecoration(
         color: w.mine ? M02Colors.mine : M02Colors.panel,
         borderRadius: _radius,
+        border: w.selected
+            ? Border.all(color: M02Colors.mint, width: 1.6)
+            : null,
       ),
       padding: const EdgeInsets.fromLTRB(13, 9, 13, 7),
       child: Column(
@@ -246,6 +262,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                 '${w.edited ? "Edited · " : ""}${w.timeLabel}',
                 style: const TextStyle(fontSize: 11, color: M02Colors.muted),
               ),
+              ?w.receipt,
             ],
           ),
         ],
@@ -255,6 +272,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     final label = '${w.senderName != null ? "${w.senderName}: " : ""}${w.text}';
     final interactive = Semantics(
       label: label,
+      selected: w.selected,
       customSemanticsActions: {
         if (w.onReply != null)
           const CustomSemanticsAction(label: 'Reply'): w.onReply!,
@@ -275,6 +293,7 @@ class _MessageBubbleState extends State<MessageBubble> {
           ),
         },
         child: GestureDetector(
+          onTap: w.onTap,
           onLongPress: () {
             HapticFeedback.selectionClick();
             w.onActions?.call();
@@ -321,6 +340,19 @@ class _MessageBubbleState extends State<MessageBubble> {
                   Icons.reply,
                   size: 20,
                   color: _armed ? M02Colors.mint : M02Colors.muted,
+                ),
+              ),
+            ),
+          if (w.selected)
+            Positioned.fill(
+              child: Align(
+                alignment: w.mine
+                    ? Alignment.centerLeft
+                    : Alignment.centerRight,
+                child: const Icon(
+                  Icons.check_circle,
+                  size: 20,
+                  color: M02Colors.mint,
                 ),
               ),
             ),

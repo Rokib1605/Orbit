@@ -206,6 +206,12 @@ class _ThreadState extends ConsumerState<Thread> {
   String? reply, edit;
   String? sendError;
   bool sending = false;
+
+  /// M04 CP2 selection mode (message ids) and jump-to-latest state.
+  final _selected = <String>{};
+  bool _showJump = false;
+  int? _countWhenScrolledUp;
+  bool get _selecting => _selected.isNotEmpty;
   late final AppLifecycleListener lifecycle;
   NetworkUiController? _ui;
   String get id => widget.id;
@@ -218,6 +224,7 @@ class _ThreadState extends ConsumerState<Thread> {
       ..configure(room: id, me: s.me, names: s.names)
       ..addListener(_onNetworkUi);
     lifecycle = AppLifecycleListener(onInactive: s.flush);
+    scroll.addListener(_onScroll);
     focus.addListener(() {
       if (focus.hasFocus && scroll.hasClients) {
         // Let the keyboard inset settle, then pin to the latest message.
@@ -242,8 +249,60 @@ class _ThreadState extends ConsumerState<Thread> {
     if (mounted) setState(() {});
   }
 
+  /// Reverse list: offset 0 is the newest message. Show the
+  /// jump-to-latest pill once scrolled well away from it, and
+  /// remember the message count then so arrivals can be badged.
+  void _onScroll() {
+    if (!scroll.hasClients) return;
+    final away = scroll.offset > 240;
+    if (away == _showJump) return;
+    setState(() {
+      _showJump = away;
+      _countWhenScrolledUp = away
+          ? ref.read(storeProvider).messages(id).length
+          : null;
+    });
+  }
+
+  void _jumpToLatest() {
+    if (!scroll.hasClients) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      scroll.jumpTo(0);
+    } else {
+      scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  void _toggleSelected(String messageId) {
+    setState(() {
+      if (!_selected.remove(messageId)) _selected.add(messageId);
+    });
+  }
+
+  Future<void> _copyMessages(OrbitStore s, List<Message> messages) async {
+    if (messages.isEmpty) return;
+    await Clipboard.setData(
+      ClipboardData(text: copyTextFor(messages, s.names)),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          messages.length == 1
+              ? 'Message copied'
+              : '${messages.length} messages copied',
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    scroll.removeListener(_onScroll);
     _ui?.removeListener(_onNetworkUi);
     _ui?.clearTypingNow();
     lifecycle.dispose();
@@ -375,6 +434,7 @@ class _ThreadState extends ConsumerState<Thread> {
     if (s.queued.containsKey(m.id)) {
       final clientId = s.queued[m.id]!;
       sheet(context, 'Pending message', [
+        (Icons.copy, 'Copy', () => _copyMessages(s, [m])),
         if (s.delivery[m.id] != 'Review required')
           (Icons.sync, 'Retry sync', s.phone!.refresh),
         (
@@ -416,6 +476,38 @@ class _ThreadState extends ConsumerState<Thread> {
         s.saved(m.id) ? 'Unsave' : 'Save',
         () => s.bookmark(m.id),
       ),
+      (Icons.copy, 'Copy', () => _copyMessages(s, [m])),
+      (
+        Icons.check_circle_outline,
+        'Select',
+        () => setState(() => _selected.add(m.id)),
+      ),
+      if (s.connected && m.from == s.me) ...[
+        (
+          Icons.edit_outlined,
+          'Edit — not available in connected mode yet',
+          () => ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Editing needs a server edit operation, which the '
+                'connected contract does not have yet.',
+              ),
+            ),
+          ),
+        ),
+        (
+          Icons.delete_outline,
+          'Delete — not available in connected mode yet',
+          () => ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Deleting needs a server delete operation, which the '
+                'connected contract does not have yet.',
+              ),
+            ),
+          ),
+        ),
+      ],
       if (!s.connected && m.from == s.me) ...[
         (
           Icons.edit_outlined,
@@ -480,29 +572,6 @@ class _ThreadState extends ConsumerState<Thread> {
     }
   }
 
-  String dayLabel(DateTime d) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final day = DateTime(d.year, d.month, d.day);
-    if (day == today) return 'Today';
-    if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    return '${d.day} ${months[d.month - 1]} ${d.year}';
-  }
-
   Widget bubble(
     OrbitStore s,
     Message m,
@@ -524,7 +593,7 @@ class _ThreadState extends ConsumerState<Thread> {
     return Column(
       key: ValueKey(m.id),
       children: [
-        if (showDay) DayDivider(dayLabel(m.time)),
+        if (showDay) DayDivider(dayLabelFor(m.time, s.clock())),
         MessageEntrance(
           animate: newest,
           child: MessageBubble(
@@ -532,9 +601,17 @@ class _ThreadState extends ConsumerState<Thread> {
             mine: mine,
             senderName: group && !mine ? s.names[m.from] : null,
             senderColor: tones[s.avatar(m.from)] ?? mint,
-            timeLabel: status == null
-                ? timeOf(context, m)
-                : '${timeOf(context, m)} · $status',
+            timeLabel: timeOf(context, m),
+            receipt: switch (receiptFor(
+              mine: mine,
+              connected: s.connected,
+              delivery: status,
+            )) {
+              null => null,
+              final r => ReceiptChip(state: r.state, label: r.label),
+            },
+            selected: _selected.contains(m.id),
+            onTap: _selecting ? () => _toggleSelected(m.id) : null,
             edited: m.edited,
             quote: m.reply == null
                 ? null
@@ -551,9 +628,11 @@ class _ThreadState extends ConsumerState<Thread> {
             mediaLabel: m.lake ? 'Sailboat at sunset' : null,
             position: position,
             avatar: group && !mine ? portrait(s.avatar(m.from), 30) : null,
-            onReply: pending ? null : replyTo,
-            onActions: () => actions(s, m),
-            onHeart: pending ? null : () => react(s, m),
+            onReply: pending || _selecting ? null : replyTo,
+            onActions: _selecting
+                ? () => _toggleSelected(m.id)
+                : () => actions(s, m),
+            onHeart: pending || _selecting ? null : () => react(s, m),
           ),
         ),
       ],
@@ -572,254 +651,298 @@ class _ThreadState extends ConsumerState<Thread> {
     final ui = s.networkUi;
     final peer = r.group ? null : s.peer(r);
     final typing = ui.typingLabel;
-    return Scaffold(
-      appBar: AppBar(
-        leading: s.connected
-            ? IconButton(
-                tooltip: 'Chats',
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => s.phone!.select(null),
-              )
-            : null,
-        titleSpacing: 0,
-        title: Row(
-          children: [
-            AvatarWithOnline(
-              online: ui.isOnline(peer),
-              child: portrait(r.group ? r.id : s.avatar(peer ?? r.id), 36),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  line(
-                    s.title(r),
-                    const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-                  ),
-                  line(
-                    typing ??
-                        (ui.isOnline(peer)
-                            ? 'Online'
-                            : s.connected
-                            ? '${s.phone!.status} · ${r.members.length} people'
-                            : r.group
-                            ? '${r.members.length} friends · Local only'
-                            : 'Local only'),
-                    small,
-                  ),
-                ],
+    final newSinceScrollUp = _showJump && _countWhenScrolledUp != null
+        ? (items.length > _countWhenScrolledUp!
+              ? items.length - _countWhenScrolledUp!
+              : 0)
+        : 0;
+    return PopScope(
+      // Back exits selection mode first instead of leaving the chat.
+      canPop: !_selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selecting) setState(_selected.clear);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: s.connected
+              ? IconButton(
+                  tooltip: 'Chats',
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: () => s.phone!.select(null),
+                )
+              : null,
+          titleSpacing: 0,
+          title: Row(
+            children: [
+              AvatarWithOnline(
+                online: ui.isOnline(peer),
+                child: portrait(r.group ? r.id : s.avatar(peer ?? r.id), 36),
               ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    line(
+                      s.title(r),
+                      const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    line(
+                      typing ??
+                          (ui.isOnline(peer)
+                              ? 'Online'
+                              : s.connected
+                              ? '${s.phone!.status} · ${r.members.length} people'
+                              : r.group
+                              ? '${r.members.length} friends · Local only'
+                              : 'Local only'),
+                      small,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            if (!r.group && peer != null) ...[
+              IconButton(
+                tooltip: 'Voice call (signalling only)',
+                onPressed: () => startOutgoingCall(
+                  context,
+                  controller: ui,
+                  calleeId: peer,
+                  calleeName: s.names[peer] ?? peer,
+                  video: false,
+                  avatar: portrait(s.avatar(peer), 104),
+                ),
+                icon: const Icon(Icons.call_outlined),
+              ),
+              IconButton(
+                tooltip: 'Video call (signalling only)',
+                onPressed: () => startOutgoingCall(
+                  context,
+                  controller: ui,
+                  calleeId: peer,
+                  calleeName: s.names[peer] ?? peer,
+                  video: true,
+                  avatar: portrait(s.avatar(peer), 104),
+                ),
+                icon: const Icon(Icons.videocam_outlined),
+              ),
+            ],
+            if (s.connected)
+              IconButton(
+                tooltip: 'Retry sync',
+                onPressed: s.phone!.refresh,
+                icon: const Icon(Icons.sync),
+              ),
+            IconButton(
+              tooltip: 'Chat settings',
+              onPressed: () => threadMenu(context, s, r),
+              icon: const Icon(Icons.more_horiz),
             ),
           ],
         ),
-        actions: [
-          if (!r.group && peer != null) ...[
-            IconButton(
-              tooltip: 'Voice call (signalling only)',
-              onPressed: () => startOutgoingCall(
-                context,
-                controller: ui,
-                calleeId: peer,
-                calleeName: s.names[peer] ?? peer,
-                video: false,
-                avatar: portrait(s.avatar(peer), 104),
-              ),
-              icon: const Icon(Icons.call_outlined),
-            ),
-            IconButton(
-              tooltip: 'Video call (signalling only)',
-              onPressed: () => startOutgoingCall(
-                context,
-                controller: ui,
-                calleeId: peer,
-                calleeName: s.names[peer] ?? peer,
-                video: true,
-                avatar: portrait(s.avatar(peer), 104),
-              ),
-              icon: const Icon(Icons.videocam_outlined),
-            ),
-          ],
-          if (s.connected)
-            IconButton(
-              tooltip: 'Retry sync',
-              onPressed: s.phone!.refresh,
-              icon: const Icon(Icons.sync),
-            ),
-          IconButton(
-            tooltip: 'Chat settings',
-            onPressed: () => threadMenu(context, s, r),
-            icon: const Icon(Icons.more_horiz),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: LayoutBuilder(
-          builder: (context, space) {
-            final compact = space.maxHeight < 390;
-            return Column(
-              children: [
-                if (s.connected && r.group && !compact)
-                  if (s.plans[id] != null)
-                    linkedPlan(context, s, s.plans[id]!)
-                  else
-                    TextButton.icon(
-                      onPressed: () => proposePlan(context, s, id),
-                      icon: const Icon(Icons.event_outlined),
-                      label: const Text('Plan a meetup'),
+        body: SafeArea(
+          top: false,
+          child: LayoutBuilder(
+            builder: (context, space) {
+              final compact = space.maxHeight < 390;
+              return Column(
+                children: [
+                  if (_selecting)
+                    SelectionBar(
+                      count: _selected.length,
+                      onClose: () => setState(_selected.clear),
+                      onCopy: () async {
+                        final chosen = [
+                          for (final m in s.messages(id))
+                            if (_selected.contains(m.id)) m,
+                        ];
+                        await _copyMessages(s, chosen);
+                        if (mounted) setState(_selected.clear);
+                      },
                     ),
-                if (id == 'friday' && !compact)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-                    child: MeetupCard(
-                      title: 'Chikli Lake',
-                      timeLabel: '5 PM',
-                      attendees: [
-                        for (final u in s.going)
-                          Attendee(
-                            avatar: portrait(u, 28),
-                            name: s.names[u] ?? u,
-                            isMe: u == s.me,
+                  if (s.connected && r.group && !compact)
+                    if (s.plans[id] != null)
+                      linkedPlan(context, s, s.plans[id]!)
+                    else
+                      TextButton.icon(
+                        onPressed: () => proposePlan(context, s, id),
+                        icon: const Icon(Icons.event_outlined),
+                        label: const Text('Plan a meetup'),
+                      ),
+                  if (id == 'friday' && !compact)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                      child: MeetupCard(
+                        title: 'Chikli Lake',
+                        timeLabel: '5 PM',
+                        attendees: [
+                          for (final u in s.going)
+                            Attendee(
+                              avatar: portrait(u, 28),
+                              name: s.names[u] ?? u,
+                              isMe: u == s.me,
+                            ),
+                        ],
+                        joined: s.going.contains(s.me),
+                        onToggleRsvp: s.rsvp,
+                      ),
+                    ),
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: items.isEmpty && r.group
+                              ? const Center(child: Text('Say hello 👋'))
+                              : ListView.builder(
+                                  controller: scroll,
+                                  reverse: true,
+                                  keyboardDismissBehavior:
+                                      ScrollViewKeyboardDismissBehavior.onDrag,
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    14,
+                                    12,
+                                    0,
+                                  ),
+                                  itemCount:
+                                      items.length +
+                                      (!r.group && items.length < 8 ? 1 : 0),
+                                  itemBuilder: (_, i) {
+                                    if (!r.group && i == items.length) {
+                                      final peer = s.peer(r) ?? r.id;
+                                      return FriendIntroCard(
+                                        avatar: portrait(s.avatar(peer), 64),
+                                        name: s.names[peer] ?? peer,
+                                        subtitle: s.connected
+                                            ? 'Direct chat · USB lab'
+                                            : 'Local preview · Sample friend on this phone',
+                                      );
+                                    }
+                                    final m = items[i];
+                                    final newer = i > 0 ? items[i - 1] : null;
+                                    final older = i + 1 < items.length
+                                        ? items[i + 1]
+                                        : null;
+                                    return bubble(
+                                      s,
+                                      m,
+                                      r.group,
+                                      newest: i == 0,
+                                      position: groupPosition(
+                                        sender: m.from,
+                                        time: m.time,
+                                        olderSender: older?.from,
+                                        olderTime: older?.time,
+                                        newerSender: newer?.from,
+                                        newerTime: newer?.time,
+                                      ),
+                                      showDay: needsDaySeparator(m, older),
+                                    );
+                                  },
+                                ),
+                        ),
+                        if (_showJump)
+                          Positioned(
+                            right: 12,
+                            bottom: 12,
+                            child: JumpToLatestButton(
+                              newCount: newSinceScrollUp,
+                              onPressed: _jumpToLatest,
+                            ),
                           ),
                       ],
-                      joined: s.going.contains(s.me),
-                      onToggleRsvp: s.rsvp,
                     ),
                   ),
-                Expanded(
-                  child: items.isEmpty && r.group
-                      ? const Center(child: Text('Say hello 👋'))
-                      : ListView.builder(
-                          controller: scroll,
-                          reverse: true,
-                          keyboardDismissBehavior:
-                              ScrollViewKeyboardDismissBehavior.onDrag,
-                          padding: const EdgeInsets.fromLTRB(12, 14, 12, 0),
-                          itemCount:
-                              items.length +
-                              (!r.group && items.length < 8 ? 1 : 0),
-                          itemBuilder: (_, i) {
-                            if (!r.group && i == items.length) {
-                              final peer = s.peer(r) ?? r.id;
-                              return FriendIntroCard(
-                                avatar: portrait(s.avatar(peer), 64),
-                                name: s.names[peer] ?? peer,
-                                subtitle: s.connected
-                                    ? 'Direct chat · USB lab'
-                                    : 'Local preview · Sample friend on this phone',
-                              );
-                            }
-                            final m = items[i];
-                            final newer = i > 0 ? items[i - 1] : null;
-                            final older = i + 1 < items.length
-                                ? items[i + 1]
-                                : null;
-                            return bubble(
-                              s,
-                              m,
-                              r.group,
-                              newest: i == 0,
-                              position: groupPosition(
-                                sender: m.from,
-                                time: m.time,
-                                olderSender: older?.from,
-                                olderTime: older?.time,
-                                newerSender: newer?.from,
-                                newerTime: newer?.time,
-                              ),
-                              showDay:
-                                  older == null ||
-                                  older.time.day != m.time.day ||
-                                  older.time.month != m.time.month ||
-                                  older.time.year != m.time.year,
-                            );
+                  if (s.connected &&
+                      s.unread(id) > 0 &&
+                      items.isNotEmpty &&
+                      !compact)
+                    TextButton(
+                      onPressed: () async {
+                        try {
+                          await s.phone!.markRead();
+                        } catch (_) {
+                          await s.phone!.refresh();
+                        }
+                      },
+                      child: const Text('Mark as read'),
+                    ),
+                  if (edit != null || reply != null)
+                    ReplyBar(
+                      label: edit != null
+                          ? 'Editing message'
+                          : 'Reply to ${s.names[s.message(reply)?.from] ?? ''} · ${s.message(reply)?.text}',
+                      onCancel: () => endMode(s),
+                    ),
+                  if (sendError != null)
+                    SendErrorBar(message: sendError!, onRetry: () => submit(s)),
+                  if (ui.error != null)
+                    NetworkErrorBanner(
+                      message: ui.error!,
+                      onDismiss: ui.clearError,
+                    ),
+                  if (typing != null) TypingIndicator(label: typing),
+                  OrbitComposer(
+                    controller: field,
+                    focusNode: focus,
+                    editing: edit != null,
+                    compact: compact,
+                    maxRunes: OrbitStore.maxRunes,
+                    onChanged: (v) {
+                      if (edit == null) s.type(id, v);
+                      ui.onComposerChanged(v);
+                    },
+                    onSubmit: sending ? null : () => submit(s),
+                    onLongPressSubmit: sending ? null : () => scheduleSubmit(s),
+                    leading: IconButton(
+                      tooltip: 'Magic',
+                      onPressed: () => sheet(context, 'Magic', [
+                        if (id == 'friday')
+                          (
+                            Icons.wb_twilight,
+                            s.going.contains(s.me)
+                                ? 'Leave lake plan'
+                                : 'Join lake plan',
+                            s.rsvp,
+                          ),
+                        (
+                          Icons.waving_hand_outlined,
+                          'Insert a wave',
+                          () {
+                            field.text += '👋';
+                            if (edit == null) s.type(id, field.text);
+                            focus.requestFocus();
                           },
                         ),
-                ),
-                if (s.connected &&
-                    s.unread(id) > 0 &&
-                    items.isNotEmpty &&
-                    !compact)
-                  TextButton(
-                    onPressed: () async {
-                      try {
-                        await s.phone!.markRead();
-                      } catch (_) {
-                        await s.phone!.refresh();
-                      }
-                    },
-                    child: const Text('Mark as read'),
-                  ),
-                if (edit != null || reply != null)
-                  ReplyBar(
-                    label: edit != null
-                        ? 'Editing message'
-                        : 'Reply to ${s.names[s.message(reply)?.from] ?? ''} · ${s.message(reply)?.text}',
-                    onCancel: () => endMode(s),
-                  ),
-                if (sendError != null)
-                  SendErrorBar(message: sendError!, onRetry: () => submit(s)),
-                if (ui.error != null)
-                  NetworkErrorBanner(
-                    message: ui.error!,
-                    onDismiss: ui.clearError,
-                  ),
-                if (typing != null) TypingIndicator(label: typing),
-                OrbitComposer(
-                  controller: field,
-                  focusNode: focus,
-                  editing: edit != null,
-                  compact: compact,
-                  maxRunes: OrbitStore.maxRunes,
-                  onChanged: (v) {
-                    if (edit == null) s.type(id, v);
-                    ui.onComposerChanged(v);
-                  },
-                  onSubmit: sending ? null : () => submit(s),
-                  onLongPressSubmit: sending ? null : () => scheduleSubmit(s),
-                  leading: IconButton(
-                    tooltip: 'Magic',
-                    onPressed: () => sheet(context, 'Magic', [
-                      if (id == 'friday')
                         (
-                          Icons.wb_twilight,
-                          s.going.contains(s.me)
-                              ? 'Leave lake plan'
-                              : 'Join lake plan',
-                          s.rsvp,
+                          Icons.schedule_send_outlined,
+                          'Scheduled messages (Experimental)',
+                          () => openScheduled(context, s),
                         ),
-                      (
-                        Icons.waving_hand_outlined,
-                        'Insert a wave',
-                        () {
-                          field.text += '👋';
-                          if (edit == null) s.type(id, field.text);
-                          focus.requestFocus();
-                        },
-                      ),
-                      (
-                        Icons.schedule_send_outlined,
-                        'Scheduled messages (Experimental)',
-                        () => openScheduled(context, s),
-                      ),
-                      (
-                        Icons.push_pin_outlined,
-                        s.pinned(id) ? 'Unpin' : 'Pin to top',
-                        () => s.pin(id),
-                      ),
-                      (
-                        Icons.volume_off,
-                        s.muted(id) ? 'Unmute' : 'Mute',
-                        () => s.mute(id),
-                      ),
-                    ]),
-                    icon: const Icon(Icons.auto_awesome, color: lilac),
+                        (
+                          Icons.push_pin_outlined,
+                          s.pinned(id) ? 'Unpin' : 'Pin to top',
+                          () => s.pin(id),
+                        ),
+                        (
+                          Icons.volume_off,
+                          s.muted(id) ? 'Unmute' : 'Mute',
+                          () => s.mute(id),
+                        ),
+                      ]),
+                      icon: const Icon(Icons.auto_awesome, color: lilac),
+                    ),
                   ),
-                ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );

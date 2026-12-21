@@ -19,6 +19,7 @@ import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
 import 'm04/inbox.dart';
+import 'm04/thread_extras.dart';
 import 'network_ui.dart';
 import 'store.dart';
 

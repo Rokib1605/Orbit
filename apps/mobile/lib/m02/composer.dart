@@ -128,6 +128,10 @@ class _OrbitComposerState extends State<OrbitComposer> {
       _longFired = false;
       return;
     }
+    // Empty composer: the button is styled/semantically disabled
+    // (below), and a tap is a no-op. onPressed stays wired so a
+    // tap in the same frame as typing still sends.
+    if (widget.controller.text.trim().isEmpty) return;
     widget.onSubmit?.call();
   }
 
@@ -190,15 +194,36 @@ class _OrbitComposerState extends State<OrbitComposer> {
             ),
           ),
           const SizedBox(width: 6),
-          Listener(
-            onPointerDown: _pointerDown,
-            onPointerUp: _pointerEnd,
-            onPointerCancel: _pointerEnd,
-            child: IconButton.filled(
-              tooltip: editing ? 'Apply edit' : 'Send',
-              onPressed: widget.onSubmit == null ? null : _pressed,
-              icon: Icon(editing ? Icons.check : Icons.arrow_upward),
-            ),
+          // Send shows a disabled state until there is
+          // non-whitespace text (M04 CP2 send-button state). The
+          // Listener stays outside so long-press-to-schedule still
+          // fires its hint on an empty composer. onPressed stays
+          // wired (with an empty-text guard in _pressed) so a tap
+          // in the same frame as typing still sends.
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            builder: (_, value, _) {
+              final hasText = value.text.trim().isNotEmpty;
+              return Listener(
+                onPointerDown: _pointerDown,
+                onPointerUp: _pointerEnd,
+                onPointerCancel: _pointerEnd,
+                child: Semantics(
+                  enabled: hasText,
+                  child: IconButton.filled(
+                    tooltip: editing ? 'Apply edit' : 'Send',
+                    style: hasText
+                        ? null
+                        : IconButton.styleFrom(
+                            backgroundColor: M02Colors.panel,
+                            foregroundColor: M02Colors.muted,
+                          ),
+                    onPressed: widget.onSubmit == null ? null : _pressed,
+                    icon: Icon(editing ? Icons.check : Icons.arrow_upward),
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),

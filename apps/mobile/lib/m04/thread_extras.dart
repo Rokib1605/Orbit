@@ -1,0 +1,193 @@
+import 'package:flutter/material.dart';
+
+import '../m02/theme.dart';
+import '../store.dart' show Message;
+
+/// M04 CP2 messaging-screen extras: honest receipt states, message
+/// selection bar, jump-to-latest, day separators and copy formatting.
+///
+/// Receipt honesty rules:
+/// * Connected (USB lab) mode derives state from the server
+///   projection only: queued outbox items, `Sent`, or `Read by N`
+///   from members' read-through sequence. There is no separate
+///   "delivered" signal in the current RPC contract, so none is
+///   invented here.
+/// * Local preview has no server at all, so own messages are
+///   labelled "Local preview" — never Sent/Delivered/Read.
+enum ReceiptState { queued, reviewRequired, sent, read, localPreview }
+
+/// Receipt for one of my messages, or null for other people's.
+({ReceiptState state, String label})? receiptFor({
+  required bool mine,
+  required bool connected,
+  String? delivery,
+}) {
+  if (!mine) return null;
+  if (!connected) {
+    return (state: ReceiptState.localPreview, label: 'Local preview');
+  }
+  return switch (delivery) {
+    'Queued' => (state: ReceiptState.queued, label: 'Queued'),
+    'Review required' => (
+      state: ReceiptState.reviewRequired,
+      label: 'Review required',
+    ),
+    String s when s.startsWith('Read by ') => (
+      state: ReceiptState.read,
+      label: s,
+    ),
+    _ => (state: ReceiptState.sent, label: 'Sent'),
+  };
+}
+
+/// Small icon + label shown in my bubble footer.
+class ReceiptChip extends StatelessWidget {
+  final ReceiptState state;
+  final String label;
+  const ReceiptChip({super.key, required this.state, required this.label});
+
+  IconData get _icon => switch (state) {
+    ReceiptState.queued => Icons.schedule,
+    ReceiptState.reviewRequired => Icons.error_outline,
+    ReceiptState.sent => Icons.done,
+    ReceiptState.read => Icons.done_all,
+    ReceiptState.localPreview => Icons.phone_android_outlined,
+  };
+
+  Color get _color => switch (state) {
+    ReceiptState.reviewRequired => M02Colors.coral,
+    ReceiptState.read => M02Colors.mint,
+    _ => M02Colors.muted,
+  };
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: 'Message status: $label',
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(_icon, size: 13, color: _color),
+        const SizedBox(width: 3),
+        Flexible(
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 11, color: _color),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Day separator label for [d] relative to [now]:
+/// Today / Yesterday / "21 Dec 2026".
+String dayLabelFor(DateTime d, DateTime now) {
+  final today = DateTime(now.year, now.month, now.day);
+  final day = DateTime(d.year, d.month, d.day);
+  if (day == today) return 'Today';
+  if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  return '${d.day} ${months[d.month - 1]} ${d.year}';
+}
+
+/// Whether a day separator belongs before [m] given the next-older
+/// message [older] (null at the start of history).
+bool needsDaySeparator(Message m, Message? older) =>
+    older == null ||
+    older.time.day != m.time.day ||
+    older.time.month != m.time.month ||
+    older.time.year != m.time.year;
+
+/// Clipboard text for copied messages, chronological. A single
+/// message copies as its bare text; several copy as "Name: text"
+/// lines so the conversation stays readable when pasted.
+String copyTextFor(List<Message> messages, Map<String, String> names) {
+  final sorted = [...messages]..sort((a, b) => a.time.compareTo(b.time));
+  if (sorted.length == 1) return sorted.single.text;
+  return sorted.map((m) => '${names[m.from] ?? m.from}: ${m.text}').join('\n');
+}
+
+/// Bar shown while messages are selected: count, copy, close.
+class SelectionBar extends StatelessWidget {
+  final int count;
+  final VoidCallback onCopy;
+  final VoidCallback onClose;
+  const SelectionBar({
+    super.key,
+    required this.count,
+    required this.onCopy,
+    required this.onClose,
+  });
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: M02Colors.panel,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(4, 2, 8, 2),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Exit selection',
+            onPressed: onClose,
+            icon: const Icon(Icons.close),
+          ),
+          Expanded(
+            child: Text(
+              '$count selected',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          TextButton.icon(
+            onPressed: count == 0 ? null : onCopy,
+            icon: const Icon(Icons.copy, size: 18),
+            label: const Text('Copy'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// Floating "jump to latest" pill, shown when scrolled away from
+/// the newest message. [newCount] badges messages that arrived
+/// while scrolled up.
+class JumpToLatestButton extends StatelessWidget {
+  final int newCount;
+  final VoidCallback onPressed;
+  const JumpToLatestButton({
+    super.key,
+    required this.newCount,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: newCount > 0
+        ? 'Jump to latest message, $newCount new'
+        : 'Jump to latest message',
+    child: FilledButton.tonalIcon(
+      onPressed: onPressed,
+      icon: const Icon(Icons.arrow_downward, size: 18),
+      label: Text(newCount > 0 ? '$newCount new' : 'Latest'),
+      style: FilledButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      ),
+    ),
+  );
+}
