@@ -92,3 +92,8 @@ proof + two physical phones.
   floor + owner transfer, Dart HTTP transport with loopback guard.
   All new network tests pass locally; push/CI pending owner approval
   of the branch-creation card.
+- B01 presence/typing (ephemeral, opt-in visibility, expiry), B06
+  scheduled-message queue logic (roster-change fails safe), B03/B04
+  call signalling state machine (decline/timeout beats late accept,
+  idempotent hang-up): pure modules + tests passing. Media/WebRTC,
+  push and provider integration remain pending.
