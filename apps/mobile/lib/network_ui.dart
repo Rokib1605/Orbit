@@ -1,7 +1,76 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:orbit_network_contract/client.dart';
+
+String newUuid() {
+  final rng = Random.secure();
+  final bytes = List.generate(16, (_) => rng.nextInt(256));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  final hex = bytes.map((v) => v.toRadixString(16).padLeft(2, '0')).join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+      '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
+
+String formatWhen(DateTime d) {
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  final local = d.toLocal();
+  final hour = local.hour % 12 == 0 ? 12 : local.hour % 12;
+  final minute = local.minute.toString().padLeft(2, '0');
+  final ampm = local.hour < 12 ? 'AM' : 'PM';
+  return '${local.day} ${months[local.month - 1]} ${local.year}, '
+      '$hour:$minute $ampm';
+}
+
+/// One pending scheduled message. Server jobs never include the
+/// envelope/text, so [text] is only set for local-preview jobs.
+class ScheduledJob {
+  final String id;
+  final String room;
+  final DateTime sendAt;
+  final String status;
+  final String? text;
+  const ScheduledJob({
+    required this.id,
+    required this.room,
+    required this.sendAt,
+    required this.status,
+    this.text,
+  });
+
+  factory ScheduledJob.fromJson(Json j) => ScheduledJob(
+    id: j['id']?.toString() ?? '',
+    room: j['room']?.toString() ?? '',
+    sendAt:
+        DateTime.tryParse(j['sendAt']?.toString() ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0),
+    status: j['status']?.toString() ?? 'pending',
+  );
+
+  ScheduledJob copyWith({DateTime? sendAt}) => ScheduledJob(
+    id: id,
+    room: room,
+    sendAt: sendAt ?? this.sendAt,
+    status: status,
+    text: text,
+  );
+}
 
 /// UI-facing wrapper around the typed [NetworkClient] B01–B06 surface.
 ///
@@ -243,6 +312,107 @@ class NetworkUiController extends ChangeNotifier {
     }
   }
 
+  // ---- B06 scheduled messages (experimental) ----
+
+  List<ScheduledJob> scheduledJobs = [];
+
+  /// Schedule [text] for [sendAt]. The envelope is base64Url-encoded
+  /// UTF-8 — base64 encoding, not encryption. Returns false (and
+  /// sets [error]) on failure so callers keep the composer text.
+  Future<bool> scheduleMessage({
+    required String room,
+    required String text,
+    required DateTime sendAt,
+    String? reply,
+  }) async {
+    if (!sendAt.isAfter(clock())) {
+      error = 'Choose a future time for the scheduled message.';
+      _notify();
+      return false;
+    }
+    final c = client;
+    if (c == null) {
+      scheduledJobs = [
+        ...scheduledJobs,
+        ScheduledJob(
+          id: 'local-${newUuid()}',
+          room: room,
+          sendAt: sendAt,
+          status: 'pending (local preview)',
+          text: text,
+        ),
+      ]..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+      error = null;
+      _notify();
+      return true;
+    }
+    try {
+      final envelope = base64Url.encode(utf8.encode(text)).replaceAll('=', '');
+      await c.schedule(room, newUuid(), envelope, sendAt, reply: reply);
+      error = null;
+      await refreshScheduled();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
+  Future<void> refreshScheduled() async {
+    final c = client;
+    if (c == null) return;
+    try {
+      final jobs = await c.scheduled();
+      scheduledJobs = [for (final j in jobs) ScheduledJob.fromJson(j)]
+        ..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+      _notify();
+    } catch (e) {
+      _setError(e);
+    }
+  }
+
+  Future<bool> cancelScheduledJob(String id) async {
+    final c = client;
+    if (c == null) {
+      scheduledJobs = scheduledJobs.where((j) => j.id != id).toList();
+      _notify();
+      return true;
+    }
+    try {
+      await c.cancelScheduled(id);
+      await refreshScheduled();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
+  Future<bool> rescheduleJob(String id, DateTime sendAt) async {
+    if (!sendAt.isAfter(clock())) {
+      error = 'Choose a future time for the scheduled message.';
+      _notify();
+      return false;
+    }
+    final c = client;
+    if (c == null) {
+      scheduledJobs = [
+        for (final j in scheduledJobs)
+          j.id == id ? j.copyWith(sendAt: sendAt) : j,
+      ]..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+      _notify();
+      return true;
+    }
+    try {
+      await c.reschedule(id, sendAt);
+      await refreshScheduled();
+      return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
@@ -395,6 +565,195 @@ class PresenceToggleTile extends StatelessWidget {
       ),
       value: controller.presenceVisible,
       onChanged: (v) => controller.setPresenceVisible(v),
+    ),
+  );
+}
+
+/// Experimental scheduled-send time picker. Presets plus a
+/// date/time picker; the chosen time must be in the future.
+Future<DateTime?> showSchedulePicker(BuildContext context) {
+  final now = DateTime.now();
+  final tomorrow9 = DateTime(now.year, now.month, now.day + 1, 9);
+  return showModalBottomSheet<DateTime>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (sheetContext) => SafeArea(
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 4, 20, 4),
+              child: Text(
+                'Schedule message (Experimental)',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                'The message is stored as base64 encoding, not '
+                'encryption. Do not schedule secrets.',
+                style: TextStyle(fontSize: 13),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.schedule),
+              title: const Text('In 1 hour'),
+              subtitle: Text(formatWhen(now.add(const Duration(hours: 1)))),
+              onTap: () => Navigator.pop(
+                sheetContext,
+                now.add(const Duration(hours: 1)),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.wb_sunny_outlined),
+              title: const Text('Tomorrow, 9:00 AM'),
+              subtitle: Text(formatWhen(tomorrow9)),
+              onTap: () => Navigator.pop(sheetContext, tomorrow9),
+            ),
+            ListTile(
+              leading: const Icon(Icons.calendar_month_outlined),
+              title: const Text('Pick date & time…'),
+              onTap: () async {
+                final date = await showDatePicker(
+                  context: sheetContext,
+                  initialDate: now.add(const Duration(days: 1)),
+                  firstDate: now,
+                  lastDate: now.add(const Duration(days: 365)),
+                );
+                if (date == null || !sheetContext.mounted) return;
+                final time = await showTimePicker(
+                  context: sheetContext,
+                  initialTime: const TimeOfDay(hour: 9, minute: 0),
+                );
+                if (time == null || !sheetContext.mounted) return;
+                Navigator.pop(
+                  sheetContext,
+                  DateTime(
+                    date.year,
+                    date.month,
+                    date.day,
+                    time.hour,
+                    time.minute,
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// Pending scheduled messages (Experimental): cancel / reschedule.
+/// Server jobs show room/time/status only — the server does not
+/// return the message text, and the UI says so instead of guessing.
+class ScheduledListScreen extends StatelessWidget {
+  final NetworkUiController controller;
+  final Map<String, String> roomNames;
+  const ScheduledListScreen({
+    super.key,
+    required this.controller,
+    this.roomNames = const {},
+  });
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('Scheduled (Experimental)'),
+      actions: [
+        if (!controller.isLocal)
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: controller.refreshScheduled,
+            icon: const Icon(Icons.refresh),
+          ),
+      ],
+    ),
+    body: ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final jobs = controller.scheduledJobs;
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+          children: [
+            Text(
+              controller.isLocal
+                  ? 'Local preview only — these stay on this phone and '
+                        'are not sent by a server.'
+                  : 'Stored on the server as base64 encoding, not '
+                        'encryption.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (controller.error != null) ...[
+              const SizedBox(height: 8),
+              NetworkErrorBanner(
+                message: controller.error!,
+                onDismiss: controller.clearError,
+              ),
+            ],
+            const SizedBox(height: 12),
+            if (jobs.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(top: 48),
+                child: Column(
+                  children: [
+                    Icon(Icons.schedule, size: 44),
+                    SizedBox(height: 12),
+                    Text('No scheduled messages'),
+                    SizedBox(height: 6),
+                    Text(
+                      'Long-press the send button in a chat to schedule one.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ),
+              ),
+            for (final job in jobs)
+              Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: ListTile(
+                  leading: const Icon(Icons.schedule_send_outlined),
+                  title: Text(
+                    job.text ??
+                        'Scheduled message (text is not returned by the server)',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${roomNames[job.room] ?? job.room} · '
+                    '${formatWhen(job.sendAt)} · ${job.status}',
+                  ),
+                  trailing: PopupMenuButton<String>(
+                    tooltip: 'Scheduled message actions',
+                    onSelected: (action) async {
+                      if (action == 'cancel') {
+                        await controller.cancelScheduledJob(job.id);
+                      } else if (action == 'reschedule') {
+                        final when = await showSchedulePicker(context);
+                        if (when != null) {
+                          await controller.rescheduleJob(job.id, when);
+                        }
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: 'reschedule',
+                        child: Text('Reschedule…'),
+                      ),
+                      PopupMenuItem(value: 'cancel', child: Text('Cancel')),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     ),
   );
 }

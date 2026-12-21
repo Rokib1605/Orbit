@@ -129,6 +129,11 @@ void threadMenu(BuildContext c, OrbitStore s, Room r) {
       () => ui.setPresenceVisible(!ui.presenceVisible),
     ),
     (
+      Icons.schedule_send_outlined,
+      'Scheduled messages (Experimental)',
+      () => openScheduled(c, s),
+    ),
+    (
       Icons.push_pin_outlined,
       s.pinned(r.id) ? 'Unpin' : 'Pin to top',
       () => s.pin(r.id),
@@ -139,6 +144,19 @@ void threadMenu(BuildContext c, OrbitStore s, Room r) {
       () => s.mute(r.id),
     ),
   ]);
+}
+
+void openScheduled(BuildContext c, OrbitStore s) {
+  if (!s.networkUi.isLocal) s.networkUi.refreshScheduled();
+  Navigator.push(
+    c,
+    MaterialPageRoute<void>(
+      builder: (_) => ScheduledListScreen(
+        controller: s.networkUi,
+        roomNames: {for (final r in s.inbox) r.id: s.title(r)},
+      ),
+    ),
+  );
 }
 
 class Thread extends ConsumerStatefulWidget {
@@ -275,6 +293,46 @@ class _ThreadState extends ConsumerState<Thread> {
         () => sendError = field.text.trim().runes.length > OrbitStore.maxRunes
             ? 'Message is too long (max 4,000 characters).'
             : 'Not sent. Your text is kept here.',
+      );
+    }
+  }
+
+  Future<void> scheduleSubmit(OrbitStore s) async {
+    final text = field.text.trim();
+    if (edit != null || text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Type a message first, then long-press send to schedule it (Experimental).',
+          ),
+        ),
+      );
+      return;
+    }
+    final when = await showSchedulePicker(context);
+    if (when == null || !mounted) return;
+    final ok = await s.networkUi.scheduleMessage(
+      room: id,
+      text: text,
+      sendAt: when,
+      reply: reply,
+    );
+    if (!mounted) return;
+    if (ok) {
+      // Clear only on success; errors keep the text in the composer.
+      if (field.text.trim() == text) {
+        field.clear();
+        s.type(id, '');
+        _ui?.clearTypingNow();
+      }
+      setState(() => reply = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Scheduled (Experimental) for ${formatWhen(when)}'
+            '${s.networkUi.isLocal ? ' · local preview only' : ''}',
+          ),
+        ),
       );
     }
   }
@@ -659,6 +717,7 @@ class _ThreadState extends ConsumerState<Thread> {
                     ui.onComposerChanged(v);
                   },
                   onSubmit: sending ? null : () => submit(s),
+                  onLongPressSubmit: sending ? null : () => scheduleSubmit(s),
                   leading: IconButton(
                     tooltip: 'Magic',
                     onPressed: () => sheet(context, 'Magic', [
@@ -678,6 +737,11 @@ class _ThreadState extends ConsumerState<Thread> {
                           if (edit == null) s.type(id, field.text);
                           focus.requestFocus();
                         },
+                      ),
+                      (
+                        Icons.schedule_send_outlined,
+                        'Scheduled messages (Experimental)',
+                        () => openScheduled(context, s),
                       ),
                       (
                         Icons.push_pin_outlined,

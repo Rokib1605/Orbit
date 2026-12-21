@@ -159,16 +159,62 @@ class _NetworkRoomState extends State<NetworkRoom> {
                       onPressed: active ? () => _run('read') : null,
                       child: const Text('Mark read'),
                     ),
-                    FilledButton.icon(
-                      onPressed: active ? () => _run('send') : null,
-                      icon: const Icon(Icons.send_rounded),
-                      label: const Text('Send sample'),
+                    GestureDetector(
+                      onLongPress: active ? _scheduleSample : null,
+                      child: FilledButton.icon(
+                        onPressed: active ? () => _run('send') : null,
+                        icon: const Icon(Icons.send_rounded),
+                        label: const Text('Send sample'),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: active
+                          ? () {
+                              ui.refreshScheduled();
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) => ScheduledListScreen(
+                                    controller: ui,
+                                    roomNames: {ui.room ?? '': 'Nila'},
+                                  ),
+                                ),
+                              );
+                            }
+                          : null,
+                      icon: const Icon(Icons.schedule_send_outlined),
+                      label: const Text('Scheduled (Experimental)'),
                     ),
                   ],
                 ),
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+
+  /// Long-press "Send sample" schedules the sample text instead
+  /// (Experimental). Errors keep the lab usable and surface in the
+  /// presence strip / scheduled list.
+  Future<void> _scheduleSample() async {
+    final room = ui.room;
+    if (room == null) return;
+    final when = await showSchedulePicker(context);
+    if (when == null || !mounted) return;
+    final ok = await ui.scheduleMessage(
+      room: room,
+      text: 'চলো! See you at five',
+      sendAt: when,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Sample scheduled (Experimental) for ${formatWhen(when)}'
+              : ui.error ?? 'Could not schedule the sample.',
         ),
       ),
     );
