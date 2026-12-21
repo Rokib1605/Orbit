@@ -1,0 +1,72 @@
+// CP03 multi-room inbox: summaries, unread, pagination, visibility.
+import { randomUUID as uuid } from "node:crypto";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { testDatabase } from "./database-fixture.mjs";
+import { sessions } from "../sessions.mjs";
+
+const env = (text) => Buffer.from(text).toString("base64url");
+
+test("inbox across direct+groups: unread, last message, cursor pages", async (t) => {
+  const db = await testDatabase(t);
+  const people = Array.from({ length: 5 }, () => ({ accountId: uuid(), deviceId: uuid() }));
+  const [a, b, c, d, e] = people;
+  await db.transaction(async (conn) => {
+    for (const p of people) {
+      await conn.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)", [p.accountId, p.accountId]);
+      await conn.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)", [p.deviceId, p.accountId]);
+    }
+    for (const other of [b, c, d, e]) {
+      const [x, y] = a.accountId < other.accountId ? [a, other] : [other, a];
+      await conn.query("INSERT INTO orbit_friends(a,b) VALUES($1,$2)", [x.accountId, y.accountId]);
+    }
+  });
+  const s = sessions(db);
+  const issue = async (p) =>
+    (await s.issue({ issuer: "test", subject: p.accountId, deviceId: p.deviceId })).access;
+  const [ta, tb, tc] = await Promise.all([a, b, c].map(issue));
+
+  const direct = (await s.relationships.create(ta, { room: uuid(), members: [b.accountId] })).room;
+  const group = (await s.relationships.create(ta, { room: uuid(), members: [b.accountId, c.accountId] })).room;
+  const quiet = (await s.relationships.create(ta, { room: uuid(), members: [d.accountId] })).room;
+
+  await s.delivery.send(tb, { room: direct, rev: 1, clientId: uuid(), envelope: env("হ্যালো") });
+  await s.delivery.send(tb, { room: direct, rev: 1, clientId: uuid(), envelope: env("second") });
+  await s.delivery.send(tc, { room: group, rev: 1, clientId: uuid(), envelope: env("group hi 🎉") });
+  await s.delivery.send(ta, { room: group, rev: 1, clientId: uuid(), envelope: env("mine") });
+
+  const inbox = await s.inbox.summary(ta, { limit: 10 });
+  assert.equal(inbox.rooms.length, 3);
+  const byRoom = Object.fromEntries(inbox.rooms.map((r) => [r.room, r]));
+  assert.equal(byRoom[direct].unread, 2);
+  assert.equal(byRoom[group].unread, 1); // own message not unread
+  assert.equal(byRoom[quiet].unread, 0);
+  assert.equal(byRoom[quiet].lastMessage, null);
+  assert.equal(byRoom[direct].lastMessage.envelope, env("second"));
+  // Most recent activity first, quiet room last.
+  assert.equal(inbox.rooms.at(-1).room, quiet);
+
+  // Read receipt clears unread.
+  await s.delivery.read(ta, { room: direct, rev: 1, through: 2 });
+  const after = await s.inbox.summary(ta, {});
+  assert.equal(after.rooms.find((r) => r.room === direct).unread, 0);
+
+  // Cursor pagination walks all rooms exactly once.
+  const seen = [];
+  let cursor;
+  do {
+    const page = await s.inbox.summary(ta, { limit: 1, cursor });
+    seen.push(...page.rooms.map((r) => r.room));
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.equal(new Set(seen).size, 3);
+
+  // Deleted last message falls back; duplicate retry does not duplicate.
+  const clientId = uuid();
+  const sent = await s.delivery.send(tb, { room: direct, rev: 1, clientId, envelope: env("gone") });
+  const dup = await s.delivery.send(tb, { room: direct, rev: 1, clientId, envelope: env("gone") });
+  assert.equal(dup.duplicate, true);
+  await s.delivery.delete(tb, { room: direct, rev: 1, clientId: uuid(), target: sent.event.id });
+  const final = await s.inbox.summary(ta, {});
+  assert.equal(final.rooms.find((r) => r.room === direct).lastMessage.envelope, env("second"));
+});

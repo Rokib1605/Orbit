@@ -23,6 +23,7 @@ export function rpc(session, flags = featureFlags()) {
     ["block", [["id"],(access,p)=>r.block(access,p.id)]],
     ["unblock", [["id"],(access,p)=>r.unblock(access,p.id)]],
     ["rooms", [[],access=>r.rooms(access)]],
+    ["inbox", [null,(access,p)=>session.inbox.summary(access,p)]],
     ["create", [null,(access,p)=>r.create(access,p)]],
     ["send", [null,(access,p)=>d.send(access,p)]],
     ["edit", [null,(access,p)=>d.edit(access,p)]],
