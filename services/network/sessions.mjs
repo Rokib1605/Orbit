@@ -7,6 +7,7 @@ import { relationships } from "./relationships.mjs";
 import { polls } from "./polls.mjs";
 import { scheduledQueue } from "./scheduled.mjs";
 import { presenceService } from "./presence.mjs";
+import { chatControls } from "./chat-controls.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -163,5 +164,6 @@ export function sessions(database, clock = Date.now) {
     polls: polls(database, resolve, clock),
     scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
     presence: presenceApi,
+    chatControls: chatControls(database, resolve, clock),
   };
 }

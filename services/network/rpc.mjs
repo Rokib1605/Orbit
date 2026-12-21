@@ -47,6 +47,10 @@ export function rpc(session) {
     ["schedule_reschedule", [null,(access,p)=>session.scheduled.reschedule(access,p)]],
     ["schedule_cancel", [null,(access,p)=>session.scheduled.cancel(access,p)]],
     ["schedule_list", [[],access=>session.scheduled.list(access)]],
+    ["chat_pref_set", [null,(access,p)=>session.chatControls.set(access,p)]],
+    ["chat_pref_list", [[],access=>session.chatControls.list(access)]],
+    ["saved_set", [null,(access,p)=>session.chatControls.save(access,p)]],
+    ["saved_list", [[],access=>session.chatControls.savedList(access)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{
