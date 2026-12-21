@@ -157,3 +157,20 @@ embedded/local environment explicitly skips this drill. Production
 backup/restore and real provider gates remain pending. Additional poll
 tests reject direct and closed rooms, and group capacity has an explicit
 regression. Real server evidence is pending at this checkpoint.
+
+### Tested recovery checkpoint
+
+Code SHA `336f27c991b22b0bdfc7e0259e74c25bad49f045`:
+[network CI run 50789377601](https://github.com/Rokib1605/Orbit/actions/runs/50789377601)
+passed both jobs. Real PostgreSQL 17: **22/22 passed, zero skipped**,
+including the genuine pg_dump/pg_restore exercise and Dart HTTP contract.
+Embedded: **21 passed, 1 expected skip** (server-only backup), zero
+failures, including Dart HTTP. [Browser pilot 50789377628](https://github.com/Rokib1605/Orbit/actions/runs/50789377628)
+passed. Local root check: 55/55 tests, type check and web build.
+No tracked files removed relative to cb021ff6; all 138 tracked files
+matched the pushed content. No Android source changes. The final note
+is documentation only. The provider/device proof, independently reviewed
+CP02 privacy gate, real network Android adapter, durable client outbox
+and physical two-phone demonstration remain unfinished. Resume A03
+provider/device registration and A04 client recovery; no public staging
+or real user data until gates/owner authorization.
