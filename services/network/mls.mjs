@@ -254,6 +254,50 @@ export function mlsService(database, resolve, clock = Date.now) {
     });
   }
 
+  // Durable welcome delivery: a roster member queues an opaque
+  // welcome for a newly added device; only that device can claim it,
+  // exactly once, before expiry.
+  async function queueWelcome(access, data) {
+    check(data && uuidOk(data.room) && uuidOk(data.deviceId) &&
+      Number.isInteger(data.epoch) && data.epoch >= 0 && blobOk(data.welcome));
+    return database.transaction(async (db) => {
+      const p = await resolve(db, access);
+      await roomMember(db, p, data.room);
+      check(await one(db,
+        `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
+         AND removed_epoch IS NULL`, [data.room, p.deviceId]), "unavailable");
+      check(await one(db,
+        `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
+         AND removed_epoch IS NULL`, [data.room, data.deviceId]), "unavailable");
+      const id = randomUUID();
+      try {
+        await db.query(
+          `INSERT INTO orbit_mls_welcomes
+             (id,room_id,device_id,epoch,welcome,expires_at)
+           VALUES($1,$2,$3,$4,$5,$6)`,
+          [id, data.room, data.deviceId, data.epoch, data.welcome,
+            new Date(clock() + 7 * 24 * 3600_000)]);
+      } catch (e) {
+        if (e.code === "23505") check(false, "id_conflict");
+        throw e;
+      }
+      return { id };
+    });
+  }
+
+  async function claimWelcomes(access) {
+    return database.transaction(async (db) => {
+      const p = await resolve(db, access);
+      const { rows } = await db.query(
+        `UPDATE orbit_mls_welcomes SET claimed_at=$2
+         WHERE device_id=$1 AND claimed_at IS NULL AND expires_at>$2
+         RETURNING id,room_id,epoch,welcome`,
+        [p.deviceId, new Date(clock())]);
+      return rows.map((r) => ({ id: r.id, room: r.room_id,
+        epoch: r.epoch, welcome: r.welcome }));
+    });
+  }
+
   return { registerKeyPackage, claimKeyPackage, createGroup, commit,
-    queueRevocation, assertSendAllowed, state };
+    queueRevocation, assertSendAllowed, state, queueWelcome, claimWelcomes };
 }

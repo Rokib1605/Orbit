@@ -149,3 +149,14 @@ rollback by reverting commits (drop orbit_mls_*/orbit_meetups on
 disposable DBs). Remaining: MLS library selection/integration, real
 IdP, staging host + real-PostgreSQL verification, push/object-store/
 TURN providers, physical-device and two-phone acceptance.
+
+## Continuation after marathon report
+
+- MLS welcome delivery queue (migration 020, `mls_welcome_queue/claim`,
+  a05 default off): member queues opaque welcome, target device claims
+  exactly once before 7-day expiry. Tests: mls.test.mjs 4 pass.
+- Load smoke (synthetic, loopback, embedded PGlite, 32 clients, 30 s):
+  534 requests per op, zero errors, zero rate-limited; send p50 410 ms,
+  p95 731 ms, p99 1178 ms; RSS 475→569 MB. Embedded single-process DB
+  dominates latency; this is NOT capacity evidence for 500 users.
+  Real-PostgreSQL staging measurement still required.

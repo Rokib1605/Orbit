@@ -135,3 +135,23 @@ test("revocation suspends group until removal commit; RPC gated off",
       { version: 1, op: "mls_state", data: { room: group } });
     assert.equal(ok.status, 200);
   });
+
+test("welcome queue: member queues, target claims once", async (t) => {
+  const { people, group, s, tokens } = await setup(t);
+  await s.mls.createGroup(tokens[0], { room: group });
+  await s.mls.commit(tokens[0], {
+    room: group, commitId: uuid(), epoch: 0, commit: blob("add"),
+    add: [{ accountId: people[1].accountId, deviceId: people[1].deviceId }],
+  });
+  await s.mls.queueWelcome(tokens[0], { room: group,
+    deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") });
+  await assert.rejects(s.mls.queueWelcome(tokens[0], { room: group,
+    deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") }),
+    (e) => e.code === "id_conflict");
+  // Non-member device gets nothing; target claims exactly once.
+  assert.deepEqual(await s.mls.claimWelcomes(tokens[2]), []);
+  const claimed = await s.mls.claimWelcomes(tokens[1]);
+  assert.equal(claimed.length, 1);
+  assert.equal(claimed[0].welcome, blob("welcome1"));
+  assert.deepEqual(await s.mls.claimWelcomes(tokens[1]), []);
+});
