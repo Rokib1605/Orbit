@@ -174,3 +174,40 @@ CP02 privacy gate, real network Android adapter, durable client outbox
 and physical two-phone demonstration remain unfinished. Resume A03
 provider/device registration and A04 client recovery; no public staging
 or real user data until gates/owner authorization.
+
+## 21 December 2026 — network sign-in, recovery and interactions
+
+Branch `codex/alpha1-android-integration`. No changes to main or Muse's
+branches. The existing Android builds are still local preview and USB
+rehearsal builds. No APK includes these new network operations yet.
+
+| Checkpoint | Verified scope | Evidence |
+| --- | --- | --- |
+| A03 internal enrollment | OIDC authorization code with PKCE, signed simulated provider, limited single-use challenges, P-256 signing-key possession, account isolation and revoked-key denial. First-device races serialize. | [b3794d4e](https://github.com/Rokib1605/Orbit/actions/runs/50791897451) |
+| Muse review | Imported the five source/test files from 023189de. Reproduced and fixed dispatch before due time, incorrect room dispatch, expired presence revival, and stale call acceptance. The pure B01/B03/B04/B06 helpers do not implement signaling, media or device dispatch. | [e01feee2](https://github.com/Rokib1605/Orbit/actions/runs/50792048415) |
+| A04 client recovery | A Dart session-specific outbox retains stable IDs through a lost acknowledgement and reopen. Server-derived scope remains stable across refresh. Changed room revision stops retries. Storage is temporary and test-only. | [5a75492a](https://github.com/Rokib1605/Orbit/actions/runs/50792363908) |
+| A06 network interactions | Active-member read cursors on sync and ordered heart changes over RPC. Server limits receipts to visible progress, hides reactions to pre-join messages and enforces deletion, block and retry rules. | [507fdc6f](https://github.com/Rokib1605/Orbit/actions/runs/50792687101) |
+
+### Remaining release gates
+
+1. A03 needs verified Android App Links, Android Keystore, managed provider
+   configuration, multi-device approval, passkeys and recovery. Current
+   enrollment is internal and denies unknown devices on existing accounts.
+2. A04 needs an encrypted mobile store, membership-driven cleanup, durable
+   cursor plus event commits and reconnect scheduling. The outbox requires a
+   single owner and manual purge on confirmed revocation or logout.
+3. CP02 still requires independently reviewed MLS, key verification and
+   protected storage. No public listener, staging users or real content.
+4. A06 needs the dedicated gated Android adapter and UI. Keep preview and
+   USB behavior separate. Rerun emulator and two-phone checks on a build
+   that actually includes the adapter. No phone action for this checkpoint.
+
+### Verification at 507fdc6f
+
+GitHub Actions passed the [network suite](https://github.com/Rokib1605/Orbit/actions/runs/50792687101)
+and [browser pilot](https://github.com/Rokib1605/Orbit/actions/runs/50792686999).
+PostgreSQL 17 passed all 32 tests, including backup/restore. Embedded passed
+31 with only the server-specific backup test skipped. Both ran Dart format,
+analysis and the two-client HTTP contract. Local root checks passed 55
+tests, type checking and build. All 149 tracked GitHub files matched the
+working copy before this documentation-only update.
