@@ -6,6 +6,7 @@ import { delivery, NetworkFailure } from "./delivery.mjs";
 import { relationships } from "./relationships.mjs";
 import { polls } from "./polls.mjs";
 import { scheduledQueue } from "./scheduled.mjs";
+import { presenceService } from "./presence.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -56,6 +57,8 @@ export function sessions(database, clock = Date.now) {
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
+  const presenceApi = presenceService(database, resolve, clock);
+
   async function rotate(refresh) {
     if (!valid(refresh)) denied();
     const result = await database.transaction(async db => {
@@ -85,13 +88,16 @@ export function sessions(database, clock = Date.now) {
 
   async function logout(access) {
     if (!valid(access)) denied();
+    let principal;
     await database.transaction(async db=>{
       const s=await one(db,"SELECT * FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR UPDATE",[hash(access)]);
       const at=clock();
       if (!s || +s.access_until<=at || +s.expires_at<=at ||
           !await activeDevice(db,s.account_id,s.device_id)) denied();
+      principal={accountId:s.account_id,deviceId:s.device_id};
       await end(db,s.id,new Date(at));
     });
+    presenceApi.disconnect(principal.accountId, principal.deviceId);
   }
 
   // Internal account-scoped device management. An external provider and
@@ -130,7 +136,7 @@ export function sessions(database, clock = Date.now) {
 
   async function revokeDevice(access,id) {
     if (!uuid(id)) throw new NetworkFailure("invalid_request");
-    return deviceMutation(access,async(db,principal)=>{
+    const result = await deviceMutation(access,async(db,principal)=>{
       // No need to update other session rows: every access and refresh locks
       // and rechecks the device. This avoids session/device lock inversion.
       const result=await one(db,`UPDATE orbit_devices
@@ -138,8 +144,11 @@ export function sessions(database, clock = Date.now) {
         WHERE id=$1 AND account_id=$2 RETURNING id,revoked_at AS "revokedAt"`,
         [id,principal.accountId,new Date(clock())]);
       if (!result) throw new NetworkFailure("unavailable");
-      return result;
+      return {...result, accountId: principal.accountId};
     });
+    presenceApi.disconnect(result.accountId, id);
+    const {accountId, ...view} = result;
+    return view;
   }
 
   // The authenticated entry resolves the token while the same SQL transaction
@@ -153,5 +162,6 @@ export function sessions(database, clock = Date.now) {
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
     scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
+    presence: presenceApi,
   };
 }
