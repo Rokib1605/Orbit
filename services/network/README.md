@@ -1,12 +1,13 @@
 # Alpha 1 network delivery foundation
 
-This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It includes a synthetic loopback HTTP adapter, but has no authentication provider or network Android client. Internal access and refresh sessions are implemented. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
+This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It includes a synthetic loopback HTTP adapter, but has no live identity provider or network Android UI. Internal access and refresh sessions are implemented. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
 
 ## Run tests
 
 From the root with Node 24:
 
 ```sh
+npm ci --ignore-scripts
 npm ci --prefix services/network --ignore-scripts
 npm test --prefix services/network
 ```
@@ -62,7 +63,7 @@ Without the environment flag the Dart scenario is explicitly skipped. Both netwo
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
 - Connected edit/delete UI, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migrations 001 through 007 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 through 008 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
 
 ## Reviewed takeover extension (synthetic lab only)
 
@@ -115,7 +116,7 @@ listed or mutated. Revocation is irreversible in this prototype, repeat
 revocations return the same timestamp, and all access/refresh families for
 the device become unusable. Self-revocation also ends access. Revoked
 records remain visible to another active device of the same account.
-Provider-backed enrollment, recovery, encryption-device verification,
+Live provider enrollment, recovery, encryption-device verification,
 protected client storage and authentication UI are not implemented.
 
 ### A02 isolated backup/restore drill
@@ -140,3 +141,27 @@ a separate database to rehearse rollback. Cut over only with explicit owner
 approval, and revoke affected sessions/rotate credentials if restoring a
 snapshot older than a security change. Retain and delete backups according
 to an approved retention policy. Never commit snapshots, tokens or secrets.
+
+### A03 internal sign-in ceremony
+
+Migration 008 retains one public-key thumbprint per device, including revoked
+devices. The internal enrollment module uses the existing OIDC provider
+with PKCE S256, state, nonce, verified email and signature checks. Configuration
+comes from the server (OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and
+a fixed HTTPS OIDC_REDIRECT_URI). Tests explicitly use a simulated provider
+and locally generated keys. Never accept fixture mode from request data.
+
+The initiating client supplies a P-256 public key in base64url DER SPKI.
+Only the authorization URL goes to the external browser. Keep the handle
+private in the initiating app. Finish once with that handle, the callback
+URL from the verified app link and a base64url DER SHA256withECDSA signature
+over the UTF-8 challenge. Server-side state expires after five minutes,
+allows at most 256 pending operations and is lost on restart. Do not log
+these inputs. Account identity is always the provider issuer and subject.
+
+A first enrollment creates one account and one device under a transaction
+lock. Further sessions require that same active key. Additional devices,
+legacy accounts and recovery fail closed pending separate approval.
+This proves signing-key possession only. Android Keystore integration,
+attestation, browser/app-link binding, passkeys, live provider validation,
+rate limits and reviewed MLS remain open. No HTTP sign-in endpoint is exposed.

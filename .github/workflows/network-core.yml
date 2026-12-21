@@ -2,9 +2,9 @@ name: PostgreSQL network core
 on:
   push:
     branches: [codex/alpha1-android-integration]
-    paths: ['services/network/**', 'packages/network_dart/**', '.github/workflows/network-core.yml']
+    paths: ['services/network/**', 'services/identity/**', 'services/alpha/**', 'package*.json', 'packages/network_dart/**', '.github/workflows/network-core.yml']
   pull_request:
-    paths: ['services/network/**', 'packages/network_dart/**', '.github/workflows/network-core.yml']
+    paths: ['services/network/**', 'services/identity/**', 'services/alpha/**', 'package*.json', 'packages/network_dart/**', '.github/workflows/network-core.yml']
 permissions:
   contents: read
 jobs:
@@ -28,6 +28,7 @@ jobs:
           sdk: '3.10.7'
       - run: dart format --output=none --set-exit-if-changed ../../packages/network_dart
       - run: dart analyze ../../packages/network_dart
+      - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test
         env:
@@ -66,6 +67,7 @@ jobs:
           sdk: '3.10.7'
       - run: dart format --output=none --set-exit-if-changed ../../packages/network_dart
       - run: dart analyze ../../packages/network_dart
+      - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test
         env:
