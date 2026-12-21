@@ -120,6 +120,7 @@ class OrbitStore extends ChangeNotifier {
     _phone = link;
     me = link.uid;
     _flags = {};
+    _muteUntil = {};
     _draft = {};
     _read = {};
     _hearts = {};
@@ -233,6 +234,9 @@ class OrbitStore extends ChangeNotifier {
           ? message(k.split(':').last) == null
           : !serverRooms.containsKey(k.split(':').last),
     );
+    _muteUntil.removeWhere(
+      (k, v) => !serverRooms.containsKey(k.split(':').last),
+    );
     notifyListeners();
   }
 
@@ -241,6 +245,7 @@ class OrbitStore extends ChangeNotifier {
   late List<Room> _rooms;
   late List<Message> _messages;
   late Set<String> _flags;
+  Map<String, DateTime> _muteUntil = {};
   late Map<String, String> _draft;
   late Map<String, int> _read;
   late Map<String, List<String>> _hearts;
@@ -379,6 +384,13 @@ class OrbitStore extends ChangeNotifier {
     ];
 
     _flags = _strings(metaData['flags'] ?? ['going:nila', 'going:maya']);
+    // Backward compatible: older meta has no muteUntil map; the
+    // indefinite 'mute:' flag still works on its own.
+    _muteUntil = {
+      for (final e in _map(metaData['muteUntil']).entries)
+        if (e.value is int)
+          e.key: DateTime.fromMillisecondsSinceEpoch(e.value as int),
+    };
     _draft = {
       for (final e in _map(metaData['drafts']).entries)
         if (e.value is String && (e.value as String).isNotEmpty)
@@ -450,6 +462,9 @@ class OrbitStore extends ChangeNotifier {
     'read': _read,
     'hearts': _hearts,
     'pending': _pending,
+    'muteUntil': {
+      for (final e in _muteUntil.entries) e.key: e.value.millisecondsSinceEpoch,
+    },
     'next': _next,
   });
 
@@ -597,7 +612,43 @@ class OrbitStore extends ChangeNotifier {
     if (!revoked) toggle("revoked:$me");
   }
 
-  bool muted(String id) => _flags.contains('mute:$me:$id');
+  /// Muted indefinitely (legacy flag) or until an unexpired
+  /// [muteUntil] instant.
+  bool muted(String id) =>
+      _flags.contains('mute:$me:$id') || muteUntil(id) != null;
+  DateTime? muteUntil(String id) {
+    final until = _muteUntil['$me:$id'];
+    return until != null && until.isAfter(clock()) ? until : null;
+  }
+
+  bool archived(String id) => _flags.contains('archive:$me:$id');
+  void setArchived(String id, bool value) {
+    if (value) {
+      _flags.add('archive:$me:$id');
+    } else {
+      _flags.remove('archive:$me:$id');
+    }
+    _changed();
+  }
+
+  void setMuteUntil(String id, DateTime? until) {
+    _flags.remove('mute:$me:$id');
+    if (until == null) {
+      _muteUntil.remove('$me:$id');
+    } else {
+      _muteUntil['$me:$id'] = until;
+    }
+    _changed();
+  }
+
+  void muteFor(String id, Duration duration) =>
+      setMuteUntil(id, clock().add(duration));
+  void unmute(String id) {
+    _flags.remove('mute:$me:$id');
+    _muteUntil.remove('$me:$id');
+    _changed();
+  }
+
   bool saved(String id) => _flags.contains('save:$me:$id');
   bool pinned(String id) => _flags.contains('pin:$me:$id');
   void toggle(String key) {
@@ -605,7 +656,7 @@ class OrbitStore extends ChangeNotifier {
     _changed();
   }
 
-  void mute(String id) => toggle('mute:$me:$id');
+  void mute(String id) => muted(id) ? unmute(id) : toggle('mute:$me:$id');
   void pin(String id) => toggle('pin:$me:$id');
   void bookmark(String id) {
     if (message(id) != null) toggle('save:$me:$id');
@@ -637,6 +688,7 @@ class OrbitStore extends ChangeNotifier {
         .where(
           (r) =>
               canSee(r) &&
+              (filter == 'Archived' ? archived(r.id) : !archived(r.id)) &&
               (filter != 'Groups' || r.group) &&
               (filter != 'Direct' || !r.group) &&
               (filter != 'Unread' || unread(r.id) > 0) &&

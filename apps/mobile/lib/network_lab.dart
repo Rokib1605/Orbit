@@ -91,6 +91,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
       offline = false;
       if (!chat.closed && ui.room == null) {
         await ui.discoverLab();
+        await ui.refreshChatPrefs();
       } else if (!chat.closed) {
         await ui.refreshRoomState();
       }
@@ -251,11 +252,46 @@ class _NetworkRoomState extends State<NetworkRoom> {
             ],
           ),
           PresenceToggleTile(controller: ui),
+          _chatPrefControls(),
           if (ui.error != null)
             NetworkErrorBanner(message: ui.error!, onDismiss: ui.clearError),
           if (typing != null) TypingIndicator(label: typing),
         ],
       ),
+    );
+  }
+
+  /// Pin/archive/mute for the lab room, synced via chat prefs.
+  Widget _chatPrefControls() {
+    final room = ui.room;
+    if (room == null) return const SizedBox.shrink();
+    final pref = ui.chatPrefsByRoom[room] ?? ChatPref(room: room);
+    return Wrap(
+      spacing: 4,
+      children: [
+        TextButton.icon(
+          onPressed: () => ui.syncChatPref(room, pinned: !pref.pinned),
+          icon: Icon(pref.pinned ? Icons.push_pin : Icons.push_pin_outlined),
+          label: Text(pref.pinned ? 'Unpin chat' : 'Pin chat'),
+        ),
+        TextButton.icon(
+          onPressed: () => ui.syncChatPref(room, archived: !pref.archived),
+          icon: const Icon(Icons.archive_outlined),
+          label: Text(pref.archived ? 'Unarchive chat' : 'Archive chat'),
+        ),
+        TextButton.icon(
+          onPressed: () => pref.muted
+              ? ui.syncChatPref(room, clearMute: true)
+              : ui.syncChatPref(
+                  room,
+                  muteUntil: DateTime.now().add(const Duration(hours: 1)),
+                ),
+          icon: Icon(
+            pref.muted ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+          ),
+          label: Text(pref.muted ? 'Unmute chat' : 'Mute chat 1h'),
+        ),
+      ],
     );
   }
 

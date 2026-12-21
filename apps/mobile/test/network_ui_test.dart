@@ -355,4 +355,138 @@ void main() {
     expect(fake.opNames, contains('schedule'));
     expect(fake.dataOf('schedule')['room'], 'r');
   });
+  group('B07 inbox pin/archive/mute', () {
+    test('archive hides from inbox, Archived filter shows it', () {
+      final store = OrbitStore(seed, now: () => DateTime(2026, 12, 18, 16));
+      expect(store.inbox.map((r) => r.id), contains('nila-rokib'));
+      store.setArchived('nila-rokib', true);
+      expect(store.inbox.map((r) => r.id), isNot(contains('nila-rokib')));
+      store.setFilter('Archived');
+      expect(store.inbox.map((r) => r.id), ['nila-rokib']);
+      store.setArchived('nila-rokib', false);
+      expect(store.inbox, isEmpty);
+      store.setFilter('All');
+      expect(store.inbox.map((r) => r.id), contains('nila-rokib'));
+    });
+
+    test('mute expiry honoured; persisted in meta, backward compatible', () {
+      var now = DateTime(2026, 12, 18, 16);
+      final store = OrbitStore(seed, now: () => now);
+      store.muteFor('nila-rokib', const Duration(hours: 1));
+      expect(store.muted('nila-rokib'), isTrue);
+      now = now.add(const Duration(hours: 2));
+      expect(store.muted('nila-rokib'), isFalse);
+      expect(store.muteUntil('nila-rokib'), isNull);
+
+      store.setArchived('maya-rokib', true);
+      store.muteFor('maya-rokib', const Duration(days: 7));
+      final restored = OrbitStore(
+        seed,
+        saved: store.encodeHistory(),
+        savedMeta: store.encodeMeta(),
+        now: () => now,
+      );
+      expect(restored.archived('maya-rokib'), isTrue);
+      expect(restored.muted('maya-rokib'), isTrue);
+
+      // Old meta without muteUntil still loads; legacy mute flag works.
+      final legacy = OrbitStore(
+        seed,
+        savedMeta: '{"me":"rokib","flags":["mute:rokib:nila-rokib"]}',
+        now: () => now,
+      );
+      expect(legacy.muted('nila-rokib'), isTrue);
+      legacy.unmute('nila-rokib');
+      expect(legacy.muted('nila-rokib'), isFalse);
+    });
+
+    test('chat_pref_set payloads incl expectedVersion', () async {
+      final fake = FakeTransport(
+        results: {
+          'chat_pref_list': [
+            {
+              'room': 'r1',
+              'pinned': false,
+              'archived': false,
+              'muteUntil': null,
+              'readReceipts': true,
+              'version': 3,
+            },
+          ],
+          'chat_pref_set': {
+            'room': 'r1',
+            'pinned': true,
+            'archived': true,
+            'muteUntil': '2026-12-19T00:00:00.000Z',
+            'readReceipts': true,
+            'version': 4,
+          },
+        },
+      );
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      await ui.refreshChatPrefs();
+      final until = DateTime.utc(2026, 12, 19);
+      expect(
+        await ui.syncChatPref(
+          'r1',
+          pinned: true,
+          archived: true,
+          muteUntil: until,
+        ),
+        isTrue,
+      );
+      final data = fake.dataOf('chat_pref_set');
+      expect(data['pinned'], isTrue);
+      expect(data['archived'], isTrue);
+      expect(data['muteUntil'], until.toIso8601String());
+      expect(data['expectedVersion'], 3);
+      expect(ui.chatPrefsByRoom['r1']!.version, 4);
+
+      expect(await ui.syncChatPref('r1', clearMute: true), isTrue);
+      expect(fake.dataOf('chat_pref_set')['muteUntil'], isNull);
+      expect(fake.dataOf('chat_pref_set')['expectedVersion'], 4);
+    });
+
+    test('version conflict reloads prefs and reports honestly', () async {
+      final fake = FakeTransport(
+        results: {
+          'chat_pref_list': [
+            {'room': 'r1', 'pinned': true, 'version': 9},
+          ],
+        },
+        failures: {'chat_pref_set': 'version_conflict'},
+      );
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      expect(await ui.syncChatPref('r1', pinned: false), isFalse);
+      expect(ui.error, contains('another device'));
+      expect(fake.opNames, ['chat_pref_set', 'chat_pref_list']);
+      expect(ui.chatPrefsByRoom['r1']!.version, 9);
+    });
+  });
+
+  testWidgets('inbox archive -> Archived chip -> unarchive', (t) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final store = OrbitStore(seed, now: () => DateTime(2026, 12, 18, 16));
+    await t.pumpWidget(preview(store));
+    await t.pumpAndSettle();
+    await t.longPress(find.text('Nila').first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Archive'));
+    await t.pumpAndSettle();
+    expect(store.archived('nila-rokib'), isTrue);
+    await t.ensureVisible(find.text('Archived'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Archived'));
+    await t.pumpAndSettle();
+    expect(find.text('Nila'), findsWidgets);
+    await t.longPress(find.text('Nila').first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Unarchive'));
+    await t.pumpAndSettle();
+    expect(store.archived('nila-rokib'), isFalse);
+  });
 }

@@ -72,6 +72,35 @@ class ScheduledJob {
   );
 }
 
+/// Synced per-chat preference (B07 chat controls).
+class ChatPref {
+  final String room;
+  final bool pinned;
+  final bool archived;
+  final DateTime? muteUntil;
+  final bool readReceipts;
+  final int version;
+  const ChatPref({
+    required this.room,
+    this.pinned = false,
+    this.archived = false,
+    this.muteUntil,
+    this.readReceipts = true,
+    this.version = 0,
+  });
+
+  factory ChatPref.fromJson(Json j) => ChatPref(
+    room: j['room']?.toString() ?? '',
+    pinned: j['pinned'] == true,
+    archived: j['archived'] == true,
+    muteUntil: DateTime.tryParse(j['muteUntil']?.toString() ?? ''),
+    readReceipts: j['readReceipts'] != false,
+    version: j['version'] is int ? j['version'] as int : 0,
+  );
+
+  bool get muted => muteUntil != null && muteUntil!.isAfter(DateTime.now());
+}
+
 /// UI-facing wrapper around the typed [NetworkClient] B01–B06 surface.
 ///
 /// Two modes:
@@ -407,6 +436,67 @@ class NetworkUiController extends ChangeNotifier {
       await c.reschedule(id, sendAt);
       await refreshScheduled();
       return true;
+    } catch (e) {
+      _setError(e);
+      return false;
+    }
+  }
+
+  // ---- B07 chat prefs sync (pin/archive/mute) ----
+
+  Map<String, ChatPref> chatPrefsByRoom = {};
+
+  Future<void> refreshChatPrefs() async {
+    final c = client;
+    if (c == null) return;
+    try {
+      final prefs = await c.chatPrefs();
+      chatPrefsByRoom = {
+        for (final j in prefs) ChatPref.fromJson(j).room: ChatPref.fromJson(j),
+      };
+      _notify();
+    } catch (e) {
+      _setError(e);
+    }
+  }
+
+  /// Sync one pref change with optimistic-concurrency
+  /// [expectedVersion]. On a version conflict the latest prefs are
+  /// reloaded and an honest message is shown; the change is not
+  /// silently overwritten. Local mode is a no-op success (the store
+  /// owns local pin/archive/mute, labelled local preview).
+  Future<bool> syncChatPref(
+    String room, {
+    bool? pinned,
+    bool? archived,
+    DateTime? muteUntil,
+    bool clearMute = false,
+  }) async {
+    final c = client;
+    if (c == null) return true;
+    try {
+      final result = await c.setChatPref(
+        room,
+        pinned: pinned,
+        archived: archived,
+        muteUntil: muteUntil,
+        clearMute: clearMute,
+        expectedVersion: chatPrefsByRoom[room]?.version,
+      );
+      final pref = ChatPref.fromJson(result);
+      if (pref.room.isNotEmpty) chatPrefsByRoom[pref.room] = pref;
+      error = null;
+      _notify();
+      return true;
+    } on NetworkFailure catch (e) {
+      if (e.code.contains('version') || e.code.contains('conflict')) {
+        await refreshChatPrefs();
+        error = messageForCode('version_conflict');
+        _notify();
+      } else {
+        _setError(e);
+      }
+      return false;
     } catch (e) {
       _setError(e);
       return false;

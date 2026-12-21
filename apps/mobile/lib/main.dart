@@ -557,7 +557,13 @@ class _HomeState extends ConsumerState<Home> {
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            for (final name in ['All', 'Groups', 'Direct', 'Unread'])
+            for (final name in [
+              'All',
+              'Groups',
+              'Direct',
+              'Unread',
+              'Archived',
+            ])
               Padding(
                 padding: const EdgeInsets.only(right: 7),
                 child: ChoiceChip(
@@ -631,7 +637,8 @@ class _HomeState extends ConsumerState<Home> {
       onTap: () => openChat(context, s, id),
       onLongPress: () => roomMenu(context, s, r),
       onTogglePin: () => s.pin(id),
-      onToggleMute: () => s.mute(id),
+      onToggleMute: () =>
+          s.muted(id) ? s.unmute(id) : s.muteFor(id, const Duration(hours: 1)),
     );
   }
 

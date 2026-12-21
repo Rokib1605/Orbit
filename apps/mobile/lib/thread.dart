@@ -98,6 +98,28 @@ void sheet(BuildContext c, String title, List<Option> items) {
   );
 }
 
+void muteMenu(BuildContext c, OrbitStore s, Room r) {
+  sheet(c, 'Mute ${s.title(r)}', [
+    (
+      Icons.volume_off_outlined,
+      'Mute for 1 hour',
+      () => s.muteFor(r.id, const Duration(hours: 1)),
+    ),
+    (
+      Icons.volume_off_outlined,
+      'Mute for 8 hours',
+      () => s.muteFor(r.id, const Duration(hours: 8)),
+    ),
+    (
+      Icons.volume_off_outlined,
+      'Mute for 1 week',
+      () => s.muteFor(r.id, const Duration(days: 7)),
+    ),
+    if (s.muted(r.id))
+      (Icons.volume_up_outlined, 'Unmute', () => s.unmute(r.id)),
+  ]);
+}
+
 void roomMenu(BuildContext c, OrbitStore s, Room r) {
   final id = r.id;
   sheet(c, s.title(r), [
@@ -109,9 +131,16 @@ void roomMenu(BuildContext c, OrbitStore s, Room r) {
       () => s.pin(id),
     ),
     (
+      Icons.archive_outlined,
+      s.archived(id) ? 'Unarchive' : 'Archive',
+      () => s.setArchived(id, !s.archived(id)),
+    ),
+    (
       Icons.volume_off_outlined,
-      s.muted(id) ? 'Unmute' : 'Mute',
-      () => s.mute(id),
+      s.muted(id)
+          ? 'Unmute${s.muteUntil(id) != null ? ' (muted until ${formatWhen(s.muteUntil(id)!)})' : ''}'
+          : 'Mute…',
+      () => s.muted(id) ? s.unmute(id) : muteMenu(c, s, r),
     ),
   ]);
 }
@@ -139,9 +168,14 @@ void threadMenu(BuildContext c, OrbitStore s, Room r) {
       () => s.pin(r.id),
     ),
     (
+      Icons.archive_outlined,
+      s.archived(r.id) ? 'Unarchive' : 'Archive',
+      () => s.setArchived(r.id, !s.archived(r.id)),
+    ),
+    (
       Icons.volume_off_outlined,
-      s.muted(r.id) ? 'Unmute' : 'Mute',
-      () => s.mute(r.id),
+      s.muted(r.id) ? 'Unmute' : 'Mute…',
+      () => s.muted(r.id) ? s.unmute(r.id) : muteMenu(c, s, r),
     ),
   ]);
 }
