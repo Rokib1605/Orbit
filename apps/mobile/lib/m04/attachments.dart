@@ -1210,18 +1210,22 @@ class _PreviewPicker implements AttachmentPicker {
 
 /// Notification settings: permission flow, content-free default,
 /// per-chat mute note, quiet-hours placeholder (MA06), push
-/// token lifecycle. No delivery is claimed.
+/// token lifecycle. Quiet hours completed in MA06. No delivery is claimed.
 class NotificationSettingsScreen extends StatefulWidget {
   final NotificationPermissionGateway gateway;
   final NotificationPrefs prefs;
   final PushTokenRegistry tokens;
   final String accountId;
+
+  /// MA06: opens quiet-hours & reminder scheduling.
+  final VoidCallback? onQuietHours;
   const NotificationSettingsScreen({
     super.key,
     this.gateway = const _PreviewGateway(),
     required this.prefs,
     this.tokens = const _PreviewTokens(),
     this.accountId = 'preview',
+    this.onQuietHours,
   });
 
   @override
@@ -1345,11 +1349,15 @@ class _NotificationSettingsScreenState
               'toward the badge. Manage mute from the inbox.',
             ),
           ),
-          const ListTile(
-            leading: Icon(Icons.bedtime_outlined),
-            title: Text('Quiet hours'),
-            subtitle: Text('Arrives with Spaces & meetups (MA06).'),
-            trailing: Chip(label: Text('Soon')),
+          ListTile(
+            leading: const Icon(Icons.bedtime_outlined),
+            title: const Text('Quiet hours'),
+            subtitle: const Text(
+              'Schedule, days and meetup exceptions (MA06). '
+              'Reminders are best-effort.',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: widget.onQuietHours,
           ),
           const Divider(height: 32),
           ListTile(

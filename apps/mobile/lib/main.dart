@@ -21,6 +21,7 @@ import 'call_screen.dart';
 import 'm04/account.dart';
 import 'm04/attachments.dart';
 import 'm04/inbox.dart';
+import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
 import 'm04/thread_extras.dart';
 import 'network_ui.dart';
@@ -229,6 +230,21 @@ class _HomeState extends ConsumerState<Home> {
   final momentQuery = TextEditingController();
   String? momentFilter;
   late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
+  SpacesController? _spaces;
+
+  SpacesController spacesFor(OrbitStore s) {
+    final existing = _spaces;
+    if (existing != null && existing.me == s.me) return existing;
+    final c = SpacesController(
+      me: s.me,
+      names: s.names,
+      backend: SharedPreferencesStorageBackend(),
+    )..seedDemo();
+    c.restoreReminders();
+    _spaces = c;
+    return c;
+  }
+
   void go(int i) {
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() => tab = i);
@@ -425,7 +441,14 @@ class _HomeState extends ConsumerState<Home> {
     2 => moments(s),
     3 =>
       s.connected
-          ? linkedSpaces(context, s)
+          ? [
+              ...linkedSpaces(context, s),
+              const SizedBox(height: 16),
+              SpacesHome(
+                controller: spacesFor(s),
+                onOpenChat: (room) => openChat(context, s, room),
+              ),
+            ]
           : [
               const InboxSectionHeader('Upcoming plans'),
               MeetupCard(
@@ -456,8 +479,13 @@ class _HomeState extends ConsumerState<Home> {
                 onTap: () => openChat(context, s, 'friday'),
               ),
               const Text(
-                'Sample plan only. No alarms or notifications.',
+                'Sample plan only. Reminders below are best-effort.',
                 style: small,
+              ),
+              const SizedBox(height: 16),
+              SpacesHome(
+                controller: spacesFor(s),
+                onOpenChat: (room) => openChat(context, s, room),
               ),
             ],
     _ =>
@@ -599,7 +627,15 @@ class _HomeState extends ConsumerState<Home> {
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Notifications')),
-            body: NotificationSettingsScreen(prefs: NotificationPrefs()),
+            body: NotificationSettingsScreen(
+              prefs: NotificationPrefs(),
+              onQuietHours: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => QuietHoursScreen(controller: spacesFor(s)),
+                ),
+              ),
+            ),
           ),
         ),
       ),

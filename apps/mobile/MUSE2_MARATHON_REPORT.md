@@ -385,8 +385,8 @@ distinguished modes.
 
 ## MA05 — A07 attachments and notifications
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Status: complete, pushed.
+- Commit: `ba84b353` on `muse/adda-android-marathon`.
 - Scope: attachment manifest (photo/video/file, size limits
   25/200/100 MB, mime allow-lists, plain-name + sha256 checksum
   validation, encryption-state labelling); picker interface
@@ -446,4 +446,72 @@ distinguished modes.
   injectable backend in tests); notification prefs are
   session-local in preview; quiet hours completes in MA06.
 - Next unfinished work: MA06 Spaces/meetups, then MA07–MA11
+  as listed under MA01c.
+
+## MA06 — A08/B05 Spaces and meetups
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Scope: Spaces list/detail/create with owner/member roles,
+  leave/archive (owner leave archives locally; ownership
+  transfer is a documented backend op, not faked), space-chat
+  entry point, empty states; meetup creation with title/place
+  (text only, no fake maps), date/time picker, Asia/Dhaka
+  display with UTC storage, fictional invitees, validation
+  (missing fields, past time); polls 2–6 options, single/multi
+  choice, anonymous toggle labelled backend-dependent,
+  vote/change/close, counts + percentages, poll-to-meetup
+  conversion from winner; availability picker with 2h expiry
+  and group summary (hidden/expired never shown); RSVP
+  going/maybe/can't with capacity + waitlist, attendee list,
+  organizer confirmation, reschedule with re-confirmation
+  flags, cancel with reason + history; agenda grouped by
+  Dhaka day; add-to-calendar interface with honest fake and
+  pure-Dart .ics generation/export; reminder preferences
+  (off/15m/1h/1d/custom), quiet hours completing the MA05
+  placeholder (start/end, days, overnight windows, meetup
+  exception), exact-alarm permission states with denied
+  handling, persisted reminder registry restored on launch
+  (reboot design), best-effort labelling everywhere;
+  injectable SpacesTransport mirroring polls/availability ops
+  with offline RSVP/vote queue (MA04 pattern) and documented
+  meetup/RSVP ops for Muse 1. Spaces tab integrated in both
+  preview and connected modes without breaking tabs/badges;
+  Notifications quiet-hours tile now opens scheduling.
+- Changed files: `lib/m04/spaces.dart` (new),
+  `lib/m04/attachments.dart` (quiet-hours entry),
+  `lib/main.dart` (Spaces tab + controller),
+  `test/m04_ma06_spaces_test.dart` (new),
+  `MA06_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies.
+- Screenshots: `m04_ma06_spaces.png`, `m04_ma06_meetup.png`,
+  `m04_ma06_quiet.png` (360x720, goal files; visually
+  inspected — agenda/space/poll, RSVP/attendees, quiet-hours
+  schedule all readable, no overflow).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **236 passed / 26 skipped / 0 failed** (216 previous
+  + 20 new MA06; +3 screenshot tests skip without goldens).
+  New tests cover meetup validation, space roles/archive,
+  agenda grouping, poll vote/change/multi/close/conversion,
+  RSVP waitlist/reschedule/cancel, availability expiry/privacy,
+  quiet-hours boundaries (start inclusive, end exclusive,
+  overnight, days, meetup exception), reminder registry
+  restore + denied permission, .ics generation, offline queue
+  flush, Dhaka labels, widget flows 360dp dark + light.
+- APK / CI: unchanged; no workflow files modified, marathon
+  pushes do not trigger the path-filtered APK workflows.
+- Backend/platform dependency requirements: Muse 1 space/
+  meetup/RSVP/confirm/reschedule/cancel/history ops with rev
+  conflict rule, anonymous-poll identity protection, durable
+  reminder dispatch (A08); native exact-alarm + BOOT_COMPLETED
+  + calendar intent channels; physical-device verification.
+  Detail in `MA06_INTEGRATION.md`.
+- Known bugs / limitations: Spaces data is synthetic and
+  session-local in preview (reminder registry + quiet hours
+  persist via SharedPreferences backend); meetup sync, real
+  alarms and calendar creation are not live; anonymous voting
+  not enforced until backend support; reschedule UI offers
+  +1 day shortcut (full picker in create flow).
+- Next unfinished work: MA07 advanced chat, then MA08–MA11
   as listed under MA01c.
