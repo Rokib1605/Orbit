@@ -52,5 +52,20 @@ export function workers({ database, scheduled, reminders, sweeps = [], clock = D
     return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped };
   }
 
-  return { runOnce, sweepExhausted };
+  // MB05 worker health: queue depths only, no content.
+  async function health() {
+    return database.transaction(async (db) => {
+      const one = async (sql) =>
+        Number((await db.query(sql)).rows[0].n);
+      return {
+        scheduledPending: await one(
+          "SELECT count(*)::int AS n FROM orbit_scheduled WHERE status='pending'"),
+        scheduledFailed: await one(
+          "SELECT count(*)::int AS n FROM orbit_scheduled WHERE status='failed'"),
+        remindersPending: await one(
+          "SELECT count(*)::int AS n FROM orbit_reminder_jobs WHERE status IN ('pending','claimed')"),
+      };
+    });
+  }
+  return { runOnce, sweepExhausted, health };
 }
