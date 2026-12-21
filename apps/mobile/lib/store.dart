@@ -183,6 +183,27 @@ class OrbitStore extends ChangeNotifier {
       }
       final title = room['kind'] == 'group' ? link.title(room) : '';
       _rooms.add(Room(id, title, members));
+      // MA01b: map CP03 inbox summary fields into inbox UI state
+      // when present (absent in older projections = local flags).
+      if (room['pinned'] is bool) {
+        room['pinned'] == true
+            ? _flags.add('pin:$me:$id')
+            : _flags.remove('pin:$me:$id');
+      }
+      if (room['archived'] is bool) {
+        room['archived'] == true
+            ? _flags.add('archive:$me:$id')
+            : _flags.remove('archive:$me:$id');
+      }
+      if (room.containsKey('muteUntil')) {
+        final until = room['muteUntil'];
+        final parsed = until is String ? DateTime.tryParse(until) : null;
+        if (parsed != null) {
+          _muteUntil['$me:$id'] = parsed;
+        } else {
+          _muteUntil.remove('$me:$id');
+        }
+      }
       final events = link.history(id);
       final plan = projectMeetup(events, room, now, captions);
       if (plan != null) plans[id] = plan;
@@ -209,10 +230,14 @@ class OrbitStore extends ChangeNotifier {
         if (author == me) {
           final clientId = event['clientId'];
           if (clientId is String) confirmed.add(clientId);
-          final reads = people
-              .where((p) => p['uid'] != me && p['through'] >= event['seq'])
-              .length;
-          delivery[mid] = reads == 0 ? 'Sent' : 'Read by $reads';
+          // MA01b: `people[].through` cannot distinguish PRIVATE
+          // read progress from PUBLIC receipts, so it must not be
+          // shown as "Read by N" (that would publish private
+          // progress). Honest weaker state until the snapshot
+          // exposes public receipts separately (API need); the
+          // multi-room layer derives public counts from sync_all
+          // receipts instead.
+          delivery[mid] = 'Sent';
         }
       }
     }

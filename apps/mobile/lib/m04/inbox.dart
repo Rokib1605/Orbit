@@ -75,7 +75,11 @@ class InboxStateBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final offline = state == InboxLoadState.offline;
-    final label = offline
+    final revoked = state == InboxLoadState.revoked;
+    final label = revoked
+        ? 'Session ended — this device is no longer signed in. '
+              'Sign in again to reconnect. Nothing is live.'
+        : offline
         ? connected
               ? 'Offline — showing chats already on this phone. '
                     'New messages will appear after reconnecting.'
@@ -97,17 +101,22 @@ class InboxStateBanner extends StatelessWidget {
         child: Row(
           children: [
             Icon(
-              offline ? Icons.cloud_off_outlined : Icons.error_outline,
+              revoked
+                  ? Icons.lock_outline
+                  : offline
+                  ? Icons.cloud_off_outlined
+                  : Icons.error_outline,
               size: 19,
               color: OrbitColors.coral,
             ),
             const SizedBox(width: 10),
             Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
-            TextButton.icon(
-              onPressed: onRetry,
-              icon: const Icon(Icons.refresh, size: 17),
-              label: const Text('Retry'),
-            ),
+            if (onRetry != null)
+              TextButton.icon(
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh, size: 17),
+                label: const Text('Retry'),
+              ),
           ],
         ),
       ),

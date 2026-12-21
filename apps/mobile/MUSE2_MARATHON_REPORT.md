@@ -1,0 +1,145 @@
+# Adda Android Marathon — Muse 2 report
+
+Branch: `muse/adda-android-marathon` (continuation of
+`muse/android-m04-connected`). Baseline: reviewed integration
+`codex/alpha1-android-integration` @ `6b6f6b32` (multi-room API +
+signed device approval contracts; Android app code unchanged from
+`ff8e9d42`). Ownership: `apps/mobile/**` only. Fictional/synthetic
+data only; base64 is not encryption; no fake live/security/receipt
+claims. Preview, USB rehearsal and Network Lab remain clearly
+distinguished modes.
+
+## M04 CP1 — Connected inbox
+
+- Status: pushed. Commit: `28b94972` on
+  `muse/android-m04-connected` (parent of marathon branch).
+- Changed: `lib/m04/inbox.dart`, `lib/m04/inbox_state.dart`,
+  `lib/main.dart`, `lib/store.dart`, `test/m04_inbox_test.dart`
+  (5 files, +884/−32).
+- Screenshots: `m04_cp1_inbox.png`, `m04_cp1_search.png`,
+  `m04_cp1_offline.png` (goal files).
+- Tests: `flutter analyze` clean; `flutter test`
+  **87 passed / 12 skipped** (golden PNGs absent).
+- Backend dependencies: multi-room list/sync RPC (delivered as
+  CP03 `inbox`/`sync_all`, consumed in MA01b).
+- Limitations: search local-only; pin/mute/archive local flags in
+  main app; retry treated refresh completion as success — fixed
+  in MA01b per ChatGPT review.
+- Next: CP2 messaging screen.
+
+## M04 CP2 — Complete messaging screen
+
+- Status: pushed. Commit: `4090c601` on
+  `muse/adda-android-marathon`.
+- Changed: `lib/m04/thread_extras.dart`, `lib/thread.dart`,
+  `lib/store.dart`, `test/m04_thread_test.dart`.
+- Screenshots: `m04_cp2_thread.png`, `m04_cp2_selection_long.png`
+  (goal files).
+- Tests: `flutter analyze` clean; `flutter test`
+  **103 passed / 12 skipped**.
+- Limitations: receipt derivation from USB snapshot `through`
+  could not distinguish private progress from public receipts —
+  split in MA01b.
+- Next: MA01b retry fix + connected multi-room layer.
+
+## MA01b — Verified retry + multi-room inbox/sync_all connected layer
+
+- Status: complete locally; commit: **this commit** on
+  `muse/adda-android-marathon` (parent fills the pushed SHA in the
+  next checkpoint's report update).
+- Scope: ChatGPT CP1 review points 1, 3, 4, 5.
+- Changed files:
+  - `lib/m04/inbox_state.dart` — `RetryOutcome` verified-retry
+    design: only a probe returning `verifiedLive` (real round-trip
+    + live status) clears offline as live; refresh-completes-but-
+    not-live stays offline; session failure is a distinct
+    `revoked` state; legacy local reload records `localReloaded`
+    and never sets `verifiedLive`; installed verified probe
+    cannot be bypassed via `retry()`.
+  - `lib/m04/connected.dart` (new) — `MultiRoomController` over
+    injectable RPC v1 transport (adapter over existing
+    `NetworkClient.call`): `inbox` pagination with cursor restart
+    on refresh and room de-duplication; `sync_all` batching
+    (≤20 rooms, rooms×limit ≤200), per-room cursors, per-room
+    error isolation, wrong-room event dropping, duplicate
+    suppression, seq-gap hold, edit-supplies-preview /
+    delete-never-previews, pinned/archived/muteUntil mapping,
+    foreground sync, reconnect backoff resuming cursors,
+    401-class revocation clearing sensitive in-memory state,
+    per-account isolation of rooms/cursors/events/drafts/pending.
+  - `lib/m04/connected_panel.dart` (new) — Network Lab connected
+    multi-room panel, mode-labelled synthetic, verified Retry.
+  - `lib/network_lab.dart` — panel wired to the lab client;
+    account adopted after discovery.
+  - `lib/main.dart` — connected inbox retry is verified
+    (refresh + `status == 'Live'` check; closed = revoked);
+    preview retry stays labelled local; revoked banner state.
+  - `lib/m04/inbox.dart` — revoked banner copy/icon.
+  - `lib/m04/thread_extras.dart` — `ReceiptSource` split:
+    "Read by N" only from public, privacy-enforced receipts;
+    private/unknown sources downgrade to `Sent`.
+  - `lib/store.dart` — USB snapshot `people[].through` no longer
+    shown as "Read by N" (cannot distinguish private progress);
+    CP03 pinned/archived/muteUntil mapped into inbox UI state
+    when present.
+  - `test/m04_connected_test.dart` (new) — 19 connected-mode
+    tests with scripted fake transport.
+  - `MUSE2_MARATHON_REPORT.md` (this file).
+- Screenshots: `m04_ma01b_connected_offline.png` (goal files;
+  connected panel + offline banner with verified Retry, rooms,
+  unread badge, pin/mute icons; visually inspected, no overflow).
+  Plus CP1/CP2 screenshots listed above.
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**;
+  `flutter test` full suite — **122 passed / 12 skipped / 0 failed**
+  (103 previous + 19 new MA01b). New tests cover: retry
+  verifies live / refresh-ok-but-not-live stays offline / throw →
+  error / session throw → revoked / local reload never live /
+  probe bypass impossible / verifyLive round-trip outcomes;
+  inbox pagination dedupe + refresh restart + muteUntil;
+  sync_all cursor advance, per-room error isolation, wrong-room
+  drop, dedupe, seq-gap hold, edit/delete preview rules, `more`
+  draining, contract batching limits; private unread vs public
+  receipts; revocation clears state; account isolation;
+  reconnect resumes cursors and stops on revocation; connected
+  panel widget with verified retry.
+- APK / CI: read-only workflow inspection — `alpha-android.yml`
+  and `android-network-lab.yml` trigger on push to
+  `codex/alpha1-android-integration` only (path-filtered), so
+  pushing `muse/adda-android-marathon` does **not** trigger APK
+  CI. No workflow files modified (ownership). APK artifacts will
+  exist only after ChatGPT integration to the codex branch or a
+  workflow trigger change by its owner.
+- Backend dependency requirements (for Muse 1 / ChatGPT):
+  1. Typed `network_dart` methods `inbox(limit, cursor)` and
+     `syncAll(cursors, limit, waitMs)` with `sync`-grade
+     validation (Android currently uses generic
+     `NetworkClient.call` via an adapter in `apps/mobile`).
+  2. Typed connection-state stream (replace status-string parsing
+     in USB mode: `Live`/`Reconnecting`/…).
+  3. USB snapshot must expose PUBLIC receipts separately from
+     private read progress; until then Android shows `Sent`
+     instead of "Read by N" in USB mode.
+  4. Room display names/aliases in `inbox` summaries (panel
+     currently shows Direct/Group + preview; member aliases are
+     not in the CP03 summary shape).
+- Known bugs / limitations:
+  - Connected multi-room UI lives in Network Lab mode; the main
+    connected (USB) inbox still projects the paired-account
+    snapshot, now with verified retry and summary-field mapping.
+    Unifying both on `MultiRoomController` needs the typed client
+    + account session in the main app (MA01/MA03).
+  - Drafts/pending/cursors are in-memory only (encryption-gated
+    storage is MA04); revocation clears them.
+  - Preview envelopes are synthetic decode only; production
+    previews must come from verified decrypted events.
+  - Bangla glyphs render as tofu in headless screenshot harness
+    (known font gap since M03); device rendering unaffected.
+- Next unfinished work: MA01 remainder (group membership, friend
+  requests/blocking UI on connected layer, pagination UI in main
+  inbox, multi-device sync behaviour), then MA02 premium UI /
+  branding, MA03 account/device, MA04 offline storage, MA05
+  attachments/notifications, MA06 Spaces/meetups, MA07 advanced
+  chat, MA08 voice messages, MA09 calls, MA10 APK/verification,
+  MA11 Phase-3 prototypes — each pushed as its own checkpoint
+  with this report updated.

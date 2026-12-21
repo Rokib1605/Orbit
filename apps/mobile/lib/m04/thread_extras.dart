@@ -6,21 +6,48 @@ import '../store.dart' show Message;
 /// M04 CP2 messaging-screen extras: honest receipt states, message
 /// selection bar, jump-to-latest, day separators and copy formatting.
 ///
-/// Receipt honesty rules:
-/// * Connected (USB lab) mode derives state from the server
-///   projection only: queued outbox items, `Sent`, or `Read by N`
-///   from members' read-through sequence. There is no separate
-///   "delivered" signal in the current RPC contract, so none is
-///   invented here.
+/// Receipt honesty rules (MA01b: private unread vs public receipts):
+/// * "Read by N" may ONLY come from PUBLIC receipts — the
+///   `sync_all`/`sync` receipts the server publishes after enforcing
+///   each reader's read-receipt privacy preference
+///   (docs/ADDA_MULTIROOM_API.md @ 6b6f6b32).
+/// * PRIVATE read progress (the per-account cursor that clears
+///   unread on the reader's own devices) must never be displayed as
+///   a public receipt. Disabling public receipts does not block
+///   private unread clearing, and re-enabling them does not publish
+///   old private progress.
+/// * Projections that cannot distinguish the two (e.g. the USB
+///   snapshot `people[].through`) are [ReceiptSource.unknownProjection]
+///   and downgrade to the honest weaker state, `Sent`.
+///   API NEED: the snapshot should expose public receipts
+///   separately from private progress.
+/// * There is no separate "delivered" signal in the current RPC
+///   contract, so none is invented here.
 /// * Local preview has no server at all, so own messages are
 ///   labelled "Local preview" — never Sent/Delivered/Read.
 enum ReceiptState { queued, reviewRequired, sent, read, localPreview }
 
+/// Where a read-through signal came from.
+enum ReceiptSource {
+  /// Server-published, privacy-enforced public receipts.
+  publicSync,
+
+  /// Private per-account read progress. Never displayable.
+  privateProgress,
+
+  /// A projection that cannot distinguish private from public.
+  unknownProjection,
+}
+
 /// Receipt for one of my messages, or null for other people's.
+/// [source] defaults to [ReceiptSource.publicSync] for callers
+/// whose delivery string was already derived from public receipts;
+/// any other source downgrades "Read by N" to `Sent`.
 ({ReceiptState state, String label})? receiptFor({
   required bool mine,
   required bool connected,
   String? delivery,
+  ReceiptSource source = ReceiptSource.publicSync,
 }) {
   if (!mine) return null;
   if (!connected) {
@@ -32,13 +59,17 @@ enum ReceiptState { queued, reviewRequired, sent, read, localPreview }
       state: ReceiptState.reviewRequired,
       label: 'Review required',
     ),
-    String s when s.startsWith('Read by ') => (
-      state: ReceiptState.read,
-      label: s,
-    ),
+    String s
+        when s.startsWith('Read by ') && source == ReceiptSource.publicSync =>
+      (state: ReceiptState.read, label: s),
     _ => (state: ReceiptState.sent, label: 'Sent'),
   };
 }
+
+/// Public receipt label from a verified public read count, or the
+/// weaker `Sent` when no public receipt covers the message.
+String publicReceiptLabel(int publicReadCount) =>
+    publicReadCount > 0 ? 'Read by $publicReadCount' : 'Sent';
 
 /// Small icon + label shown in my bubble footer.
 class ReceiptChip extends StatelessWidget {

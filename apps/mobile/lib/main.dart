@@ -576,15 +576,35 @@ class _HomeState extends ConsumerState<Home> {
     // Connected (USB) status drives the offline banner honestly;
     // otherwise the M04 controller state (preview/tests) applies.
     final connectedOffline =
-        s.connected && s.phone!.status != 'Live' && !s.inboxState.isLoading;
-    final state = connectedOffline
+        s.connected &&
+        !s.phone!.closed &&
+        s.phone!.status != 'Live' &&
+        !s.inboxState.isLoading;
+    final state = s.connected && s.phone!.closed
+        ? InboxLoadState.revoked
+        : connectedOffline
         ? InboxLoadState.offline
         : s.inboxState.state;
-    Future<void> retry() => s.inboxState.retry(() async {
-      if (s.connected) await s.phone!.refresh();
-      // Local preview: nothing to fetch; rows already on device
-      // are re-shown and the banner clears. No sync is claimed.
-    });
+    // MA01b verified retry: a refresh that completes without
+    // throwing is NOT proof of liveness (PhoneInbox.refresh
+    // swallows failures into its status). Connected retry only
+    // clears offline when the post-refresh status is actually
+    // Live; a closed session is revoked, anything else stays
+    // offline. Preview retry is a labelled local reload only.
+    Future<void> retry() async {
+      if (!s.connected) {
+        await s.inboxState.retry();
+        return;
+      }
+      await s.inboxState.retryVerified(() async {
+        await s.phone!.refresh();
+        if (s.phone!.closed) return RetryOutcome.revoked;
+        return s.phone!.status == 'Live'
+            ? RetryOutcome.verifiedLive
+            : RetryOutcome.stillOffline;
+      });
+    }
+
     // While searching, conversation rows are title matches and
     // message hits get their own section below (M04 CP1).
     final list = searching
@@ -649,8 +669,14 @@ class _HomeState extends ConsumerState<Home> {
         ),
       ),
       const SizedBox(height: 4),
-      if (state == InboxLoadState.offline || state == InboxLoadState.error)
-        InboxStateBanner(state: state, connected: s.connected, onRetry: retry),
+      if (state == InboxLoadState.offline ||
+          state == InboxLoadState.error ||
+          state == InboxLoadState.revoked)
+        InboxStateBanner(
+          state: state,
+          connected: s.connected,
+          onRetry: state == InboxLoadState.revoked ? null : retry,
+        ),
       if (state == InboxLoadState.loading)
         const InboxLoadingList()
       else ...[
