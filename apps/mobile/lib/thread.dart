@@ -614,6 +614,32 @@ class _ThreadState extends ConsumerState<Thread> {
           ],
         ),
         actions: [
+          if (!r.group && peer != null) ...[
+            IconButton(
+              tooltip: 'Voice call (signalling only)',
+              onPressed: () => startOutgoingCall(
+                context,
+                controller: ui,
+                calleeId: peer,
+                calleeName: s.names[peer] ?? peer,
+                video: false,
+                avatar: portrait(s.avatar(peer), 104),
+              ),
+              icon: const Icon(Icons.call_outlined),
+            ),
+            IconButton(
+              tooltip: 'Video call (signalling only)',
+              onPressed: () => startOutgoingCall(
+                context,
+                controller: ui,
+                calleeId: peer,
+                calleeName: s.names[peer] ?? peer,
+                video: true,
+                avatar: portrait(s.avatar(peer), 104),
+              ),
+              icon: const Icon(Icons.videocam_outlined),
+            ),
+          ],
           if (s.connected)
             IconButton(
               tooltip: 'Retry sync',

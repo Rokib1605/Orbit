@@ -7,6 +7,7 @@ import 'package:orbit_network_contract/http_transport.dart';
 import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
+import 'call_screen.dart';
 import 'network_ui.dart';
 
 /// CI writes one synthetic access token to private app storage via
@@ -167,6 +168,32 @@ class _NetworkRoomState extends State<NetworkRoom> {
                         icon: const Icon(Icons.send_rounded),
                         label: const Text('Send sample'),
                       ),
+                    ),
+                    TextButton.icon(
+                      onPressed: active
+                          ? () => startOutgoingCall(
+                              context,
+                              controller: ui,
+                              calleeId: ui.peerId ?? 'nila',
+                              calleeName: 'Nila',
+                              video: false,
+                            )
+                          : null,
+                      icon: const Icon(Icons.call_outlined),
+                      label: const Text('Voice call'),
+                    ),
+                    TextButton.icon(
+                      onPressed: active
+                          ? () => startOutgoingCall(
+                              context,
+                              controller: ui,
+                              calleeId: ui.peerId ?? 'nila',
+                              calleeName: 'Nila',
+                              video: true,
+                            )
+                          : null,
+                      icon: const Icon(Icons.videocam_outlined),
+                      label: const Text('Video call'),
                     ),
                     TextButton.icon(
                       onPressed: active

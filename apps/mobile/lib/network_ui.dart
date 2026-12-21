@@ -101,6 +101,36 @@ class ChatPref {
   bool get muted => muteUntil != null && muteUntil!.isAfter(DateTime.now());
 }
 
+/// Call signalling view (B03/B04). States: inviting / ringing /
+/// accepted / ended. No media, SDP or credentials are involved.
+class CallView {
+  final String id;
+  final String caller;
+  final String callee;
+  final bool video;
+  final String state;
+  final String? endReason;
+  const CallView({
+    required this.id,
+    required this.caller,
+    required this.callee,
+    required this.video,
+    required this.state,
+    this.endReason,
+  });
+
+  factory CallView.fromJson(Json j) => CallView(
+    id: j['id']?.toString() ?? '',
+    caller: j['caller']?.toString() ?? '',
+    callee: j['callee']?.toString() ?? '',
+    video: j['video'] == true,
+    state: j['state']?.toString() ?? 'ended',
+    endReason: j['endReason']?.toString(),
+  );
+
+  bool get ended => state == 'ended';
+}
+
 /// UI-facing wrapper around the typed [NetworkClient] B01–B06 surface.
 ///
 /// Two modes:
@@ -125,6 +155,7 @@ class NetworkUiController extends ChangeNotifier {
   /// Fallback label for a typing peer whose id has no known name
   /// (Network Lab knows its synthetic peer as "Nila").
   String? peerLabel;
+  String? peerId;
 
   final Duration pollInterval;
   final Duration heartbeatInterval;
@@ -234,7 +265,15 @@ class NetworkUiController extends ChangeNotifier {
           throw const NetworkFailure('unavailable');
         }
         me = scope['accountId'] as String?;
-        room = (rooms.single as Json)['room'] as String?;
+        final roomJson = rooms.single as Json;
+        room = roomJson['room'] as String?;
+        final members = roomJson['members'];
+        if (members is List) {
+          peerId = members
+              .whereType<String>()
+              .where((id) => id != me)
+              .firstOrNull;
+        }
       }
     } catch (e) {
       _setError(e);
@@ -500,6 +539,68 @@ class NetworkUiController extends ChangeNotifier {
     } catch (e) {
       _setError(e);
       return false;
+    }
+  }
+
+  // ---- B03/B04 call signalling (no WebRTC/media) ----
+
+  Future<CallView?> inviteCall(String callee, {bool video = false}) async {
+    final c = client;
+    if (c == null) return null;
+    try {
+      final view = CallView.fromJson(await c.callInvite(callee, video: video));
+      error = null;
+      _notify();
+      return view;
+    } catch (e) {
+      _setError(e);
+      return null;
+    }
+  }
+
+  Future<CallView?> acceptCall(String id, {bool cameraConsent = false}) async {
+    final c = client;
+    if (c == null) return null;
+    try {
+      return CallView.fromJson(
+        await c.callAccept(id, cameraConsent: cameraConsent),
+      );
+    } catch (e) {
+      _setError(e);
+      return null;
+    }
+  }
+
+  Future<CallView?> declineCall(String id) async {
+    final c = client;
+    if (c == null) return null;
+    try {
+      return CallView.fromJson(await c.callDecline(id));
+    } catch (e) {
+      _setError(e);
+      return null;
+    }
+  }
+
+  Future<CallView?> hangupCall(String id) async {
+    final c = client;
+    if (c == null) return null;
+    try {
+      return CallView.fromJson(await c.callHangup(id));
+    } catch (e) {
+      _setError(e);
+      return null;
+    }
+  }
+
+  Future<CallView?> fetchCallState(String id) async {
+    final c = client;
+    if (c == null) return null;
+    try {
+      return CallView.fromJson(await c.callState(id));
+    } catch (e) {
+      _setError(e);
+      return null;
     }
   }
 

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:orbit/call_screen.dart';
 import 'package:orbit/main.dart';
 import 'package:orbit/network_lab.dart' show NetworkRoom;
 import 'package:orbit/network_ui.dart';
@@ -488,5 +489,227 @@ void main() {
     await t.tap(find.text('Unarchive'));
     await t.pumpAndSettle();
     expect(store.archived('nila-rokib'), isFalse);
+  });
+  group('B03/B04 call signalling', () {
+    Map<String, Object?> callResults() => {
+      'call_invite': {
+        'id': 'call1',
+        'caller': 'me',
+        'callee': 'nila',
+        'video': true,
+        'state': 'ringing',
+      },
+      'call_accept': {
+        'id': 'call1',
+        'caller': 'nila',
+        'callee': 'me',
+        'video': true,
+        'state': 'accepted',
+      },
+      'call_decline': {
+        'id': 'call1',
+        'caller': 'nila',
+        'callee': 'me',
+        'video': false,
+        'state': 'ended',
+        'endReason': 'declined',
+      },
+      'call_hangup': {
+        'id': 'call1',
+        'caller': 'me',
+        'callee': 'nila',
+        'video': false,
+        'state': 'ended',
+        'endReason': 'cancelled',
+      },
+      'call_state': {
+        'id': 'call1',
+        'caller': 'me',
+        'callee': 'nila',
+        'video': false,
+        'state': 'ringing',
+      },
+    };
+
+    test('invite/accept/decline/hangup/state ops', () async {
+      final fake = FakeTransport(results: callResults());
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      final view = await ui.inviteCall('nila', video: true);
+      expect(view!.state, 'ringing');
+      expect(fake.dataOf('call_invite'), {'callee': 'nila', 'video': true});
+
+      await ui.acceptCall('call1', cameraConsent: true);
+      expect(fake.dataOf('call_accept')['cameraConsent'], isTrue);
+      await ui.acceptCall('call1');
+      expect(
+        fake.dataOf('call_accept').containsKey('cameraConsent'),
+        isFalse,
+        reason: 'no consent is never sent as consent',
+      );
+
+      expect((await ui.declineCall('call1'))!.endReason, 'declined');
+      expect((await ui.hangupCall('call1'))!.ended, isTrue);
+      expect((await ui.fetchCallState('call1'))!.state, 'ringing');
+    });
+
+    test('unavailable invite surfaces honest error', () async {
+      final fake = FakeTransport(failures: {'call_invite': 'unavailable'});
+      final ui = controller(fake);
+      addTearDown(ui.dispose);
+      expect(await ui.inviteCall('nila'), isNull);
+      expect(ui.error, contains('not available'));
+    });
+  });
+
+  testWidgets('incoming video: Accept gated on camera consent', (t) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final fake = FakeTransport(
+      results: {
+        'call_accept': {
+          'id': 'call1',
+          'caller': 'nila',
+          'callee': 'me',
+          'video': true,
+          'state': 'accepted',
+        },
+        'call_state': {
+          'id': 'call1',
+          'caller': 'nila',
+          'callee': 'me',
+          'video': true,
+          'state': 'ringing',
+        },
+      },
+    );
+    final ui = controller(fake);
+    addTearDown(ui.dispose);
+    await t.pumpWidget(
+      MaterialApp(
+        home: IncomingCallScreen(
+          controller: ui,
+          callId: 'call1',
+          callerName: 'Nila',
+          video: true,
+        ),
+      ),
+    );
+    await t.pump();
+    expect(find.textContaining('Signalling only'), findsOneWidget);
+    expect(find.text('Video call · camera off'), findsOneWidget);
+    // Accept is disabled until consent is checked.
+    await t.tap(find.byIcon(Icons.videocam_outlined));
+    await t.pump();
+    expect(fake.opNames, isNot(contains('call_accept')));
+    await t.tap(find.byType(Checkbox));
+    await t.pump();
+    await t.tap(find.byIcon(Icons.videocam_outlined));
+    await t.pumpAndSettle();
+    expect(fake.dataOf('call_accept')['cameraConsent'], isTrue);
+    expect(find.textContaining('Connected (signalling only'), findsOneWidget);
+    expect(find.text('End call'), findsOneWidget);
+  });
+
+  testWidgets('incoming voice decline + outgoing cancel', (t) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final fake = FakeTransport(
+      results: {
+        'call_decline': {
+          'id': 'c2',
+          'caller': 'nila',
+          'callee': 'me',
+          'video': false,
+          'state': 'ended',
+          'endReason': 'declined',
+        },
+        'call_invite': {
+          'id': 'c3',
+          'caller': 'me',
+          'callee': 'nila',
+          'video': false,
+          'state': 'ringing',
+        },
+        'call_hangup': {
+          'id': 'c3',
+          'caller': 'me',
+          'callee': 'nila',
+          'video': false,
+          'state': 'ended',
+          'endReason': 'cancelled',
+        },
+        'call_state': {
+          'id': 'c3',
+          'caller': 'me',
+          'callee': 'nila',
+          'video': false,
+          'state': 'ringing',
+        },
+      },
+    );
+    final ui = controller(fake);
+    addTearDown(ui.dispose);
+    await t.pumpWidget(
+      MaterialApp(
+        home: IncomingCallScreen(
+          controller: ui,
+          callId: 'c2',
+          callerName: 'Nila',
+        ),
+      ),
+    );
+    await t.pump();
+    await t.tap(find.byIcon(Icons.call_end));
+    await t.pumpAndSettle();
+    expect(fake.opNames, contains('call_decline'));
+    expect(find.text('Call declined'), findsOneWidget);
+
+    await t.pumpWidget(
+      MaterialApp(
+        home: OutgoingCallScreen(
+          controller: ui,
+          calleeId: 'nila',
+          calleeName: 'Nila',
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(fake.dataOf('call_invite')['video'], isFalse);
+    expect(find.text('Ringing…'), findsOneWidget);
+    await t.tap(find.byIcon(Icons.call_end));
+    await t.pumpAndSettle();
+    expect(fake.opNames, contains('call_hangup'));
+    expect(find.text('Call cancelled'), findsOneWidget);
+  });
+
+  testWidgets('thread video call asks consent, default No places no call', (
+    t,
+  ) async {
+    t.view.physicalSize = const Size(720, 1440);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.reset);
+    final store = OrbitStore(seed, now: () => DateTime(2026, 12, 18, 16));
+    await t.pumpWidget(preview(store));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Nila').first);
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('Video call (signalling only)'));
+    await t.pumpAndSettle();
+    expect(find.text('Start a video call?'), findsOneWidget);
+    await t.tap(find.text('No'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Outgoing'), findsNothing);
+    await t.tap(find.byTooltip('Video call (signalling only)'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Yes, signal video'));
+    await t.pumpAndSettle();
+    expect(
+      find.textContaining('local preview — no call was placed'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Signalling only'), findsOneWidget);
   });
 }
