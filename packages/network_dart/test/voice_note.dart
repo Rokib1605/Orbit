@@ -5,6 +5,15 @@ void check(bool ok, String label) {
   if (!ok) throw StateError('voice note check failed: $label');
 }
 
+void expectRejected(void Function() action) {
+  try {
+    action();
+  } on StateError {
+    return;
+  }
+  throw StateError('voice note: invalid transition accepted');
+}
+
 void main() {
   // Hold, lock, preview, resumable upload with retry.
   final v = VoiceNoteSession();
@@ -50,11 +59,22 @@ void main() {
   check(m.state == VoiceNoteState.preview, 'max duration preview');
   check(m.duration == VoiceNoteSession.maxDuration, 'capped');
 
+  expectRejected(m.beginUpload);
+  m.stopToPreview(80000);
+  m.beginUpload();
+  expectRejected(() => m.chunkUploaded(80000));
+  m.fail('offline');
+  check(!m.discard, 'first chunk retry keeps the finalized clip');
+  m.beginUpload();
+  check(m.nextChunk().$1 == 0, 'retry from zero');
+
   // Permission denial fails cleanly.
   final p = VoiceNoteSession();
   p.startRecording();
   p.fail('permission_denied');
   check(p.discard && p.failure == 'permission_denied', 'denial discards');
 
+  expectRejected(p.beginUpload);
+  expectRejected(p.resetUpload);
   print('PASS voice note state machine');
 }

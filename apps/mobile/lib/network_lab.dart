@@ -67,7 +67,10 @@ class _NetworkRoomState extends State<NetworkRoom> {
   @override
   void initState() {
     super.initState();
-    ui.onSessionEnded = widget.chat?.close;
+    ui.onSessionEnded = () {
+      widget.chat?.close();
+      if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
+    };
     ui.addListener(_onUi);
     if (widget.chat != null) _run();
   }

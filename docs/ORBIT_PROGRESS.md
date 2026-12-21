@@ -281,3 +281,11 @@ predates the two call screens.
 Keep synthetic data only. Remaining gates include real identity and device
 proof, CP02 reviewed encryption and secure storage, real media and
 notification delivery, staging and acceptance on two physical phones.
+
+The follow-up review also fixed reminder timestamps and crash recovery.
+Workers must pass the returned claim object to markSent or markSkipped.
+Validate the latest plan and attendee before dispatch. Providers will still
+need to deduplicate on jobId. Push registrations are removed on sign-out
+and revocation. The voice-note prototype now requires finalized bytes,
+including when it reaches the recording limit, and rejects oversized chunk
+acknowledgements. No microphone or provider has been enabled.

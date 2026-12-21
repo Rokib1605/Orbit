@@ -168,10 +168,10 @@ Widget _roundAction({
         padding: const EdgeInsets.all(20),
       ),
       onPressed: onPressed,
-      child: Icon(icon, size: 28),
+      child: Icon(icon, size: 28, semanticLabel: label),
     ),
     const SizedBox(height: 6),
-    Text(label),
+    ExcludeSemantics(child: Text(label)),
   ],
 );
 

@@ -103,6 +103,8 @@ export function sessions(database, clock = Date.now) {
           !await activeDevice(db,s.account_id,s.device_id)) denied();
       principal={accountId:s.account_id,deviceId:s.device_id};
       await end(db,s.id,new Date(at));
+      await db.query("DELETE FROM orbit_push_tokens WHERE device_id=$1 AND account_id=$2",
+        [s.device_id,s.account_id]);
     });
     presenceApi.disconnect(principal.accountId, principal.deviceId);
     callsApi.disconnect(principal.accountId, principal.deviceId);
@@ -153,6 +155,8 @@ export function sessions(database, clock = Date.now) {
         WHERE id=$1 AND account_id=$2 RETURNING id,revoked_at AS "revokedAt"`,
         [id,principal.accountId,new Date(clock())]);
       if (!result) throw new NetworkFailure("unavailable");
+      await db.query("DELETE FROM orbit_push_tokens WHERE device_id=$1 AND account_id=$2",
+        [id,principal.accountId]);
       return {...result, accountId: principal.accountId};
     });
     presenceApi.disconnect(result.accountId, id);

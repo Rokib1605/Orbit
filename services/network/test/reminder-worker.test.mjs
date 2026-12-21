@@ -3,7 +3,7 @@ import { randomUUID as uuid } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { testDatabase } from "./database-fixture.mjs";
-import { reminderWorker } from "../reminders.mjs";
+import { reminderWorker, reminderStillValid } from "../reminders.mjs";
 
 test("enqueue dedupes, two workers claim once, settle once", async (t) => {
   const db = await testDatabase(t);
@@ -26,7 +26,12 @@ test("enqueue dedupes, two workers claim once, settle once", async (t) => {
   assert.equal(w1.length + w2.length, 1);
   const job = [...w1, ...w2][0];
   assert.equal(job.offsetMinutes, 30);
-  assert.equal(await worker.markSent(job.jobId), true);
-  assert.equal(await worker.markSent(job.jobId), false);
+  assert.equal(reminderStillValid(job, plan, attendees[0], dueAt), true);
+  assert.deepEqual(await worker.claimDue(dueAt + 59_999), []);
+  const [reclaimed] = await reminderWorker(db).claimDue(dueAt + 60_000);
+  assert.equal(reclaimed.jobId, job.jobId);
+  assert.equal(await worker.markSkipped(job), false);
+  assert.equal(await worker.markSent(reclaimed), true);
+  assert.equal(await worker.markSent(reclaimed), false);
   assert.deepEqual(await worker.claimDue(dueAt), []);
 });

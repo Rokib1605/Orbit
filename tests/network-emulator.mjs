@@ -94,8 +94,15 @@ test("Android 14 direct conversation over adb reverse",async t=>{
     assert.deepEqual(changes.events.map(e=>e.kind),["heart","edit","delete"]);
     assert.ok(changes.events.every(e=>e.target===sent.id));
     console.log("PASS reaction, edit and delete");
+    const signal=await s.calls.invite(peer.access,{callee:phone.id});
+    await find("Incoming call from Nila",true);
+    await find("Decline",true);
+    await find("Close");
+    assert.equal((await s.calls.state(peer.access,{id:signal.id})).endReason,"declined");
+    await find("Close",true);
+    console.log("PASS incoming call signal and decline");
     await s.revokeDevice(phone.access,phone.deviceId);
-    await find("Refresh",true);
+    // Foreground polling must clear the revoked session without a tap.
     await find("Session ended");
     console.log("PASS device revocation clears Android session");
   } finally {

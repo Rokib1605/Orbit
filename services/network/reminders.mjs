@@ -1,5 +1,4 @@
-// Pure synthetic reminder planning. A durable claim/dedup worker and OS
-// dispatch remain pending; the job ID alone does not prove exactly once.
+// Synthetic reminder planning plus a durable worker. OS dispatch is pending.
 const offsets = [30,10];
 const eligible = attendee => attendee?.going === true && attendee?.muted === false &&
   attendee.active !== false && typeof attendee.accountId === "string" && attendee.accountId.length>0;
@@ -15,7 +14,7 @@ export function planReminders(plan,attendees,now=Date.now()) {
     if (at<=now) continue;
     // Ambiguous duplicated recipients must not receive a reminder.
     for (const a of attendees) {
-      if (!eligible(a) || attendees.filter(x=>x.accountId===a.accountId).length!==1) continue;
+      if (!eligible(a) || attendees.filter(x=>x?.accountId===a.accountId).length!==1) continue;
       jobs.push({jobId:jobId(plan,a,offsetMinutes),planId:plan.id,revision:plan.revision,accountId:a.accountId,offsetMinutes,at});
     }
   }
@@ -38,7 +37,7 @@ export function dhakaLabel(utcMs) {
 
 // --- A08 durable claim/dedup worker (pure planner above kept) ---
 // Jobs persist with deterministic IDs; claiming is atomic so two
-// workers cannot fire the same reminder. OS push dispatch is out of
+// workers cannot own the same live lease. OS push dispatch is out of
 // scope: claimDue returns jobs for the notification layer to send,
 // then markSent/markSkipped settle them.
 export function reminderWorker(database, clock = Date.now) {
@@ -61,29 +60,32 @@ export function reminderWorker(database, clock = Date.now) {
     });
   }
 
+  // A lease can be reclaimed after a crash. claimed_at is the fencing value
+  // for each job. The notification provider must deduplicate by jobId too.
   async function claimDue(now = clock()) {
-    return database.transaction(async (db) => {
+    const lease = new Date(now - 60_000);
+    return database.transaction(async db => {
       const { rows } = await db.query(
-        `UPDATE orbit_reminder_jobs SET status='claimed',
-           claimed_at=clock_timestamp()
+        `UPDATE orbit_reminder_jobs SET status='claimed', claimed_at=$1
          WHERE job_id IN (SELECT job_id FROM orbit_reminder_jobs
-           WHERE status='pending' AND at<=$1 ORDER BY at LIMIT 100)
-           AND status='pending'
+           WHERE at <= $1 AND (status='pending' OR
+             (status='claimed' AND claimed_at <= $2))
+           ORDER BY at,job_id LIMIT 100 FOR UPDATE SKIP LOCKED)
          RETURNING job_id AS "jobId", plan_id AS "planId", revision,
-           account_id AS "accountId", offset_minutes AS "offsetMinutes", at`,
-        [new Date(now)],
-      );
-      return rows;
+           account_id AS "accountId", offset_minutes AS "offsetMinutes",
+           at, claimed_at AS "claimedAt"`, [new Date(now), lease]);
+      // The pure planner and reminderStillValid use epoch milliseconds.
+      return rows.map(row => ({ ...row, at: +row.at, claimedAt: +row.claimedAt }));
     });
   }
 
-  async function settle(jobId, status) {
-    return database.transaction(async (db) => {
+  async function settle(job, status) {
+    if (!Number.isSafeInteger(job?.claimedAt)) return false;
+    return database.transaction(async db => {
       const { rows } = await db.query(
         `UPDATE orbit_reminder_jobs SET status=$2
-         WHERE job_id=$1 AND status='claimed' RETURNING job_id`,
-        [jobId, status],
-      );
+         WHERE job_id=$1 AND status='claimed' AND claimed_at=$3 RETURNING job_id`,
+        [job.jobId, status, new Date(job.claimedAt)]);
       return rows.length === 1;
     });
   }
@@ -91,7 +93,7 @@ export function reminderWorker(database, clock = Date.now) {
   return {
     enqueue,
     claimDue,
-    markSent: (jobId) => settle(jobId, "sent"),
-    markSkipped: (jobId) => settle(jobId, "skipped"),
+    markSent: job => settle(job, "sent"),
+    markSkipped: job => settle(job, "skipped"),
   };
 }

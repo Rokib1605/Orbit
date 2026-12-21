@@ -30,11 +30,11 @@ final class VoiceNoteSession {
   int get uploadedBytes => _uploadedBytes;
   String? get failure => _failure;
 
-  /// True when the local recording must be deleted (cancel/failure
-  /// before upload completes leaves no abandoned recording).
+  /// Discard failed recordings. Keep a finalized clip for upload retries,
+  /// including a failure before the first chunk was acknowledged.
   bool get discard =>
       _state == VoiceNoteState.cancelled ||
-      (_state == VoiceNoteState.failed && _uploadedBytes == 0);
+      (_state == VoiceNoteState.failed && _totalBytes == 0);
 
   double get uploadProgress =>
       _totalBytes == 0 ? 0 : _uploadedBytes / _totalBytes;
@@ -53,6 +53,7 @@ final class VoiceNoteSession {
 
   void tick(Duration elapsed) {
     _require({VoiceNoteState.recording, VoiceNoteState.locked});
+    if (elapsed.isNegative) throw ArgumentError.value(elapsed);
     _duration += elapsed;
     if (_duration >= maxDuration) {
       _duration = maxDuration;
@@ -68,7 +69,10 @@ final class VoiceNoteSession {
 
   /// Release hold (or stop when locked) -> preview before send.
   void stopToPreview(int totalBytes) {
-    _require({VoiceNoteState.recording, VoiceNoteState.locked});
+    // The time cap can fire before the recorder returns its final size.
+    if (_state != VoiceNoteState.preview || _totalBytes != 0) {
+      _require({VoiceNoteState.recording, VoiceNoteState.locked});
+    }
     if (totalBytes <= 0 || _duration == Duration.zero) {
       _state = VoiceNoteState.cancelled;
       return;
@@ -96,12 +100,14 @@ final class VoiceNoteSession {
       VoiceNoteState.preview,
       VoiceNoteState.uploading,
     });
+    if (_state != VoiceNoteState.uploading) _totalBytes = 0;
     _failure = reason;
     _state = VoiceNoteState.failed;
   }
 
   void beginUpload() {
     _require({VoiceNoteState.preview, VoiceNoteState.failed});
+    if (_totalBytes <= 0) throw StateError('voice note: no finalized audio');
     _failure = null;
     _state = VoiceNoteState.uploading;
   }
@@ -116,7 +122,7 @@ final class VoiceNoteSession {
 
   void chunkUploaded(int bytes) {
     _require({VoiceNoteState.uploading});
-    if (bytes <= 0 || _uploadedBytes + bytes > _totalBytes) {
+    if (bytes <= 0 || bytes > nextChunk().$2) {
       throw StateError('voice note: bad chunk ack');
     }
     _uploadedBytes += bytes;
@@ -126,6 +132,7 @@ final class VoiceNoteSession {
   /// Server lost the partial upload: restart from zero, keep preview.
   void resetUpload() {
     _require({VoiceNoteState.uploading, VoiceNoteState.failed});
+    if (_totalBytes <= 0) throw StateError('voice note: no finalized audio');
     _uploadedBytes = 0;
     _state = VoiceNoteState.preview;
   }

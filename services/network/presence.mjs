@@ -70,7 +70,7 @@ export function presenceService(database, resolve, clock = Date.now, {
   async function authorizeRoom(db, principal, room) {
     presenceCheck(presenceUuid(room));
     const r = await presenceOne(db,
-      "SELECT kind FROM orbit_rooms WHERE id=$1 AND NOT closed", [room]);
+      "SELECT kind FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE", [room]);
     presenceCheck(r, "unavailable");
     const member = await presenceOne(db,
       "SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2 AND active",

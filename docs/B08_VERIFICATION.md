@@ -152,8 +152,8 @@ CP02 + real-auth gates pass.
       build; M02 gesture and M03 device checks still owed.
 - [ ] **Two-phone acceptance** (section 4) not yet run.
 - [ ] Battery measurements on entry-level hardware.
-- [ ] Independent review of `muse/b01-b06-hardening` and
-      `muse/b07-b02-continuation` by ChatGPT/owner.
+- [x] Integration review of Muse snapshots d4de5132, f1f244ad and 84051c31.
+      See ORBIT_PROGRESS.md for fixes and remaining release gates.
 
 ## 7. Existing automated evidence inventory
 
