@@ -42,13 +42,13 @@ export function polls(database, resolve, clock = Date.now) {
       const r = await room(db, principal, data.room);
       check(r.revision === data.rev, "roster_changed");
       // A stable client-generated poll UUID makes create retries idempotent.
-      let poll = await one(db, "SELECT * FROM orbit_polls WHERE id=$1", [data.poll]);
+      let poll = await one(db, "SELECT * FROM orbit_polls WHERE id=$1 FOR SHARE", [data.poll]);
       if (!poll) {
         check(deadline === null || deadline > clock());
         poll = await one(db, `INSERT INTO orbit_polls(id,room_id,creator,question,options,closes_at,revision)
           VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING RETURNING *`,
           [data.poll,data.room,principal.accountId,question,JSON.stringify(options),closesAt,data.rev]);
-        if (!poll) poll = await one(db, "SELECT * FROM orbit_polls WHERE id=$1", [data.poll]);
+        if (!poll) poll = await one(db, "SELECT * FROM orbit_polls WHERE id=$1 FOR SHARE", [data.poll]);
       }
       check(poll && poll.room_id===data.room && poll.creator===principal.accountId &&
         poll.revision===data.rev && poll.question===question && JSON.stringify(poll.options)===JSON.stringify(options) &&

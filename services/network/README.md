@@ -117,3 +117,26 @@ the device become unusable. Self-revocation also ends access. Revoked
 records remain visible to another active device of the same account.
 Provider-backed enrollment, recovery, encryption-device verification,
 protected client storage and authentication UI are not implemented.
+
+### A02 isolated backup/restore drill
+
+On the PostgreSQL server CI job, the automated backup test creates a randomly
+named source schema and distinct disposable restore database. It seeds
+synthetic test identities, sends one message, rotates a session, renames a
+device and revokes another. PostgreSQL 17's own `pg_dump` and `pg_restore`
+perform a custom-format schema backup and restore inside the service
+container. The restored service must deduplicate a retry, preserve the
+message, session rotation, device label and revocation, and accept a new
+message without modifying the original database. The fixture drops only
+its generated schema/database at teardown.
+
+The backup test is skipped on embedded PostgreSQL and intentionally refuses
+any configuration other than the disposable CI database/container. It is
+not a production command or disaster-recovery certification. For a future
+approved staging migration: provision an isolated restore environment,
+take an encrypted backup with access limited to the owner, validate schema
+and event/session counts, run smoke and revocation checks, and restore into
+a separate database to rehearse rollback. Cut over only with explicit owner
+approval, and revoke affected sessions/rotate credentials if restoring a
+snapshot older than a security change. Retain and delete backups according
+to an approved retention policy. Never commit snapshots, tokens or secrets.

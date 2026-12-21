@@ -136,3 +136,24 @@ No provider credentials or real device registration were assumed.
 Next: provider verification and device enrollment proof (simulation
 cannot satisfy that gate); continue isolated A04 client recovery and
 A02 backup/restore preparation while waiting for provider/staging decisions.
+
+### Confirmed takeover CI and A02 recovery drill
+
+Review checkpoint b563fac0: verified both embedded and real PostgreSQL
+jobs, 19/19 tests each, no skips, including real Dart HTTP; browser
+pilot passed. Device checkpoint
+`09a6768540b45e23de3825b88b6141ef359a51b5`: both
+[network CI jobs](https://github.com/Rokib1605/Orbit/actions/runs/50788967919)
+and [browser pilot](https://github.com/Rokib1605/Orbit/actions/runs/50788967847)
+passed. Android source was unchanged; the existing
+[M03 preview APK](https://github.com/Rokib1605/Orbit/actions/runs/50661808082/artifacts/17380678296)
+remains the verified local preview artifact, not a network APK.
+
+A02: added a server-only PostgreSQL 17 backup/restore drill in the
+disposable CI container. It restores a separate database, checks durable
+message sequence and retry, session rotation, device metadata and
+revocation, and proves restored writes do not alter the source. The
+embedded/local environment explicitly skips this drill. Production
+backup/restore and real provider gates remain pending. Additional poll
+tests reject direct and closed rooms, and group capacity has an explicit
+regression. Real server evidence is pending at this checkpoint.

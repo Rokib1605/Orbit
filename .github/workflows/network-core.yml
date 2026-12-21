@@ -71,3 +71,4 @@ jobs:
         env:
           ORBIT_DART_CONTRACT: '1'
           ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-ci-only@127.0.0.1:5432/orbit_test
+          ORBIT_PG_CONTAINER: ${{ job.services.postgres.id }}

@@ -8,7 +8,7 @@ import { sessions } from "../sessions.mjs";
 test("poll lifecycle", async (t) => {
   const db = await testDatabase(t);
   const people = [0, 1, 2, 3, 4].map(() => ({ accountId: uuid(), deviceId: uuid() }));
-  const room = uuid();
+  const room = uuid(), direct = uuid();
   await db.transaction(async (c) => {
     for (const p of people) {
       await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)", [p.accountId, p.accountId]);
@@ -18,6 +18,8 @@ test("poll lifecycle", async (t) => {
     for (const p of people.slice(0, 4)) {
       await c.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)", [room, p.accountId]);
     }
+    await c.query("INSERT INTO orbit_rooms(id,kind,owner) VALUES($1,'direct',$2)",[direct,people[0].accountId]);
+    for(const p of people.slice(0,2)) await c.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)",[direct,p.accountId]);
   });
   let now=Date.now();
   const s = sessions(db,()=>now);
@@ -30,6 +32,7 @@ test("poll lifecycle", async (t) => {
     question: "শুক্রবার কোথায় যাবো?",
     options: ["Chikli Lake", "Campus adda"],
   };
+  await assert.rejects(s.polls.create(a,{...input,room:direct}),e=>e.code==="unavailable");
   const poll = await s.polls.create(a,input);
   assert.equal((await s.polls.create(a,input)).id,poll.id);
   await assert.rejects(s.polls.create(a,{...input,question:"different"}),e=>e.code==="id_conflict");
@@ -69,4 +72,6 @@ test("poll lifecycle", async (t) => {
   await assert.rejects(s.polls.get(a,{poll:poll.id}),e=>e.code==="unavailable");
   const fresh=await s.polls.create(a,{...input,poll:uuid(),rev:2});
   assert.deepEqual(fresh.counts,[0,0]);
+  await s.delivery.remove(a,{room,rev:2,member:people[1].accountId});
+  await assert.rejects(s.polls.get(a,{poll:fresh.id}),e=>e.code==="unavailable");
 });

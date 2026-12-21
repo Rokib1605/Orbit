@@ -73,3 +73,20 @@ test("add member with join floor, transfer owner", async (t) => {
   assert.deepEqual(rejoin.events,[]);
   assert.equal(restored.members.length,4);
 });
+
+test("owner cannot exceed the bounded group roster",async t=>{
+  const db=await testDatabase(t);
+  const owner=uuid(), device=uuid(), target=uuid(), room=uuid();
+  const members=[owner,...Array.from({length:31},()=>uuid())];
+  await db.transaction(async c=>{
+    for(const id of [...members,target]) await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",[id,id]);
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[device,owner]);
+    await c.query("INSERT INTO orbit_rooms(id,kind,owner) VALUES($1,'group',$2)",[room,owner]);
+    for(const id of members) await c.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)",[room,id]);
+    await c.query("INSERT INTO orbit_friends VALUES($1,$2)",[owner,target].sort());
+  });
+  const s=sessions(db);
+  const access=(await s.issue({issuer:"test",subject:owner,deviceId:device})).access;
+  await assert.rejects(s.relationships.addMember(access,{room,rev:1,member:target}),e=>e.code==="room_full");
+  assert.equal((await s.relationships.rooms(access))[0].rev,1);
+});
