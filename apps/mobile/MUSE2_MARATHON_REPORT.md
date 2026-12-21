@@ -44,9 +44,8 @@ distinguished modes.
 
 ## MA01b — Verified retry + multi-room inbox/sync_all connected layer
 
-- Status: complete locally; commit: **this commit** on
-  `muse/adda-android-marathon` (parent fills the pushed SHA in the
-  next checkpoint's report update).
+- Status: pushed. Commit: `56c1ddfa` on
+  `muse/adda-android-marathon`.
 - Scope: ChatGPT CP1 review points 1, 3, 4, 5.
 - Changed files:
   - `lib/m04/inbox_state.dart` — `RetryOutcome` verified-retry
@@ -139,6 +138,57 @@ distinguished modes.
   requests/blocking UI on connected layer, pagination UI in main
   inbox, multi-device sync behaviour), then MA02 premium UI /
   branding, MA03 account/device, MA04 offline storage, MA05
+  attachments/notifications, MA06 Spaces/meetups, MA07 advanced
+  chat, MA08 voice messages, MA09 calls, MA10 APK/verification,
+  MA11 Phase-3 prototypes — each pushed as its own checkpoint
+  with this report updated.
+
+## MA01c — Complete M04 connected messaging
+
+- Status: complete locally; commit: **this commit** on
+  `muse/adda-android-marathon` (parent fills the pushed SHA in
+  the next checkpoint's report update).
+- Scope: remaining M04/MA01 items. Connected conversation in
+  Network Lab (open room from panel, sync_all projection, send
+  with stable clientId, reply/edit/delete/heart/read via
+  existing ops, dedupe by id/seq/clientId, failed-retry bubble);
+  group membership UI (list/add/remove/transfer/leave, owner
+  gating, honest errors) + labelled preview; friends/blocking
+  (invite/accept/block/unblock, blocked direct excluded, groups
+  stay) + labelled preview; message-history pagination
+  (window + older `sync` slices, scroll retained); draft
+  restoration via in-memory per-account vault across controller
+  recreation; multi-device behaviour (prefs sync, remote send
+  once, private read clears unread without public receipt);
+  scheduled/saved/Moments/availability/voice-note/attachment/
+  call entry points reachable and labelled prototype.
+- Changed files: `lib/m04/connected.dart`,
+  `lib/m04/connected_conversation.dart` (new),
+  `lib/m04/connected_panel.dart`, `test/m04_ma01c_test.dart`
+  (new), `M04_REPORT.md` (new), `M04_INTEGRATION.md` (new),
+  `MUSE2_MARATHON_REPORT.md` (this file). `apps/mobile/**` only.
+- Screenshots: `m04_ma01c_conversation.png`,
+  `m04_ma01c_members.png`, `m04_ma01c_friends.png` (goal files;
+  visually inspected, no overflow).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **131 passed / 12 skipped / 0 failed** (122 previous +
+  9 new MA01c).
+- APK / CI: unchanged — marathon pushes do not trigger the
+  path-filtered workflows; no workflow files modified.
+- Backend dependency requirements: typed `inbox`/`syncAll`
+  client methods; room/member aliases in summaries; delivered
+  signal; confirm membership/friends result shapes and
+  owner-leave semantics; edit/delete in alpha/phone contract;
+  public-vs-private receipts in USB snapshot; before-cursor
+  history op. Detail in `M04_INTEGRATION.md`.
+- Known bugs / limitations: connected multi-room UI in Network
+  Lab mode (main-app unification needs typed client + session,
+  MA03); drafts/pending/cursors in-memory until MA04; synthetic
+  envelope decode only; membership/friends shapes parsed
+  defensively pending Muse 1 confirmation.
+- Next unfinished work: MA02 premium UI/branding, then MA03
+  account/device, MA04 offline storage, MA05
   attachments/notifications, MA06 Spaces/meetups, MA07 advanced
   chat, MA08 voice messages, MA09 calls, MA10 APK/verification,
   MA11 Phase-3 prototypes — each pushed as its own checkpoint

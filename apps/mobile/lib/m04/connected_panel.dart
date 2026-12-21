@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'connected.dart';
+import 'connected_conversation.dart';
 import 'inbox.dart';
 
 /// MA01b — connected multi-room inbox panel (Network Lab mode).
@@ -82,49 +83,60 @@ class ConnectedInboxPanel extends StatelessWidget {
               )
             else
               for (final r in rooms.take(6))
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Row(
-                    children: [
-                      Icon(
-                        r.isGroup
-                            ? Icons.groups_outlined
-                            : Icons.person_outline,
-                        size: 18,
+                InkWell(
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ConnectedConversationScreen(
+                        controller: controller,
+                        room: r.room,
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          [
-                            r.isGroup ? 'Group' : 'Direct',
-                            if (r.previewText != null) r.previewText!,
-                            if (r.previewStale) 'Preview refreshing…',
-                          ].join(' · '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Row(
+                      children: [
+                        Icon(
+                          r.isGroup
+                              ? Icons.groups_outlined
+                              : Icons.person_outline,
+                          size: 18,
                         ),
-                      ),
-                      if (r.pinned) const Icon(Icons.push_pin, size: 15),
-                      if (r.archived)
-                        const Icon(Icons.archive_outlined, size: 15),
-                      if (r.mutedAt(now))
-                        const Icon(Icons.volume_off_outlined, size: 15),
-                      if (r.unread > 0)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 6),
-                          child: Semantics(
-                            label: '${r.unread} unread',
-                            child: CircleAvatar(
-                              radius: 10,
-                              child: Text(
-                                '${r.unread}',
-                                style: const TextStyle(fontSize: 11),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            [
+                              r.isGroup ? 'Group' : 'Direct',
+                              if (r.previewText != null) r.previewText!,
+                              if (r.previewStale) 'Preview refreshing…',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                        if (r.pinned) const Icon(Icons.push_pin, size: 15),
+                        if (r.archived)
+                          const Icon(Icons.archive_outlined, size: 15),
+                        if (r.mutedAt(now))
+                          const Icon(Icons.volume_off_outlined, size: 15),
+                        if (r.unread > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: Semantics(
+                              label: '${r.unread} unread',
+                              child: CircleAvatar(
+                                radius: 10,
+                                child: Text(
+                                  '${r.unread}',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
             Wrap(
@@ -165,6 +177,17 @@ class ConnectedInboxPanel extends StatelessWidget {
                         },
                   icon: const Icon(Icons.sync, size: 17),
                   label: const Text('Sync all'),
+                ),
+                TextButton.icon(
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) =>
+                          ConnectedFriendsScreen(controller: controller),
+                    ),
+                  ),
+                  icon: const Icon(Icons.people_outline, size: 17),
+                  label: const Text('Friends'),
                 ),
                 if (controller.inboxHasMore)
                   TextButton(

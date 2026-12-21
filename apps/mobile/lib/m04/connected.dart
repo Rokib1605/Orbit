@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
@@ -192,6 +193,10 @@ class _AccountState {
   final Map<String, int> privateReadThrough = {};
   String? inboxCursor;
   bool inboxHasMore = false;
+  final List<String> friendIds = [];
+  final List<String> blockedIds = [];
+  final Map<String, String> aliases = {};
+  final Map<String, int> historyWindow = {};
 
   void clearSensitive() {
     order.clear();
@@ -206,8 +211,71 @@ class _AccountState {
     privateReadThrough.clear();
     inboxCursor = null;
     inboxHasMore = false;
+    friendIds.clear();
+    blockedIds.clear();
+    aliases.clear();
+    historyWindow.clear();
   }
 }
+
+/// In-memory draft vault keyed by account+room, shared across
+/// controller instances within the session so drafts survive
+/// leaving/re-entering a thread and controller recreation.
+/// Durable storage is MA04 (encryption-gated); nothing here is
+/// written to disk. Cleared per account on revocation/logout.
+class DraftVault {
+  static final Map<String, String> _drafts = {};
+  static String _key(String account, String room) => '$account|$room';
+  static String get(String account, String room) =>
+      _drafts[_key(account, room)] ?? '';
+  static void set(String account, String room, String text) {
+    if (text.isEmpty) {
+      _drafts.remove(_key(account, room));
+    } else {
+      _drafts[_key(account, room)] = text;
+    }
+  }
+
+  static void clearAccount(String account) =>
+      _drafts.removeWhere((k, _) => k.startsWith('$account|'));
+  static void clearAll() => _drafts.clear();
+}
+
+/// Projected connected message (from sync events + pending sends).
+class ConnectedMessage {
+  final String id;
+  final int seq;
+  final String sender;
+  String? text;
+  final String? replyTo;
+  final String? clientId;
+  bool edited = false;
+  bool deleted = false;
+  final Set<String> hearts = {};
+  bool pending = false;
+  bool failed = false;
+  ConnectedMessage({
+    required this.id,
+    required this.seq,
+    required this.sender,
+    this.text,
+    this.replyTo,
+    this.clientId,
+  });
+}
+
+String newClientId() {
+  final rng = Random.secure();
+  final bytes = List.generate(16, (_) => rng.nextInt(256));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  final h = bytes.map((v) => v.toRadixString(16).padLeft(2, '0')).join();
+  return '${h.substring(0, 8)}-${h.substring(8, 12)}-'
+      '${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
+}
+
+String encodeEnvelope(String text) =>
+    base64Url.encode(utf8.encode(text)).replaceAll('=', '');
 
 class MultiRoomController extends ChangeNotifier {
   final ConnectedRpc _rpc;
@@ -287,8 +355,9 @@ class MultiRoomController extends ChangeNotifier {
 
   // Drafts / pending: in memory only until encrypted storage is
   // reviewed (M04 rule). Keyed by account via _AccountState.
-  String draftFor(String room) => _a.drafts[room] ?? '';
+  String draftFor(String room) => DraftVault.get(_accountId, room);
   void setDraft(String room, String text) {
+    DraftVault.set(_accountId, room, text);
     if (text.isEmpty) {
       _a.drafts.remove(room);
     } else {
@@ -314,6 +383,7 @@ class MultiRoomController extends ChangeNotifier {
   void handleRevoked() {
     _foregroundTimer?.cancel();
     _foregroundTimer = null;
+    DraftVault.clearAccount(_accountId);
     _a.clearSensitive();
     _accounts.remove(_accountId);
     _setState(ConnectedState.revoked);
@@ -640,6 +710,484 @@ class MultiRoomController extends ChangeNotifier {
     return map.entries
         .where((e) => e.key != _accountId && e.value >= seq)
         .length;
+  }
+
+  // ---- MA01c: connected conversation, groups, friends ----
+
+  int _revFor(String room) => _a.rooms[room]?.rev ?? 1;
+
+  /// Project messages for [room] from synced events (message /
+  /// edit / delete / heart / unheart), oldest first, plus pending
+  /// optimistic sends at the end. [window] limits to the latest N
+  /// projected messages for history pagination.
+  List<ConnectedMessage> messagesFor(String room, {int? window}) {
+    final byId = <String, ConnectedMessage>{};
+    for (final e in eventsFor(room)) {
+      final kind = e['kind'];
+      if (kind == 'message') {
+        final id = e['id'] as String;
+        byId[id] = ConnectedMessage(
+          id: id,
+          seq: (e['seq'] as num?)?.toInt() ?? 0,
+          sender: e['sender'] as String? ?? '',
+          text: decodeEnvelopePreview(e['envelope']),
+          replyTo: e['reply'] as String?,
+          clientId: e['clientId'] as String?,
+        );
+      } else if (kind == 'edit' || kind == 'delete') {
+        final m = byId[e['target']];
+        if (m != null && e['sender'] == m.sender) {
+          m.deleted = kind == 'delete';
+          m.edited = !m.deleted;
+          m.text = m.deleted
+              ? 'Message deleted'
+              : decodeEnvelopePreview(e['envelope']);
+          if (m.deleted) m.hearts.clear();
+        }
+      } else if (kind == 'heart' || kind == 'unheart') {
+        final m = byId[e['target']];
+        if (m != null && !m.deleted) {
+          kind == 'heart'
+              ? m.hearts.add(e['sender'] as String? ?? '')
+              : m.hearts.remove(e['sender']);
+        }
+      }
+    }
+    final list = byId.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
+    for (final p in _a.pending[room] ?? const <Json>[]) {
+      if (list.any((m) => m.clientId == p['clientId'])) continue;
+      list.add(
+        ConnectedMessage(
+            id: 'pending:${p['clientId']}',
+            seq: 1 << 30,
+            sender: _accountId,
+            text: p['text'] as String?,
+            replyTo: p['reply'] as String?,
+            clientId: p['clientId'] as String?,
+          )
+          ..pending = true
+          ..failed = p['failed'] == true,
+      );
+    }
+    final w = window ?? _a.historyWindow[room];
+    if (w != null && list.length > w) return list.sublist(list.length - w);
+    return list;
+  }
+
+  bool hasOlderMessages(String room) {
+    final w = _a.historyWindow[room];
+    if (w == null) return false;
+    return messagesFor(room, window: 1 << 30).length > w;
+  }
+
+  /// History pagination: widen the visible window by [pageSize]
+  /// and, when the window reaches beyond loaded events, fetch the
+  /// next older slice with the existing `sync` op (forward from
+  /// the room floor, de-duplicated by id/seq). Returns whether
+  /// older messages may still exist. Scroll retention is the
+  /// caller's (reverse list) responsibility.
+  Future<bool> loadOlderMessages(String room, {int pageSize = 20}) async {
+    final a = _a;
+    final current = a.historyWindow[room] ?? pageSize;
+    a.historyWindow[room] = current + pageSize;
+    final loaded = eventsFor(room);
+    final summary = a.rooms[room];
+    final firstSeq = loaded.isEmpty
+        ? null
+        : (loaded.first['seq'] as num?)?.toInt();
+    if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
+      try {
+        final result = await _call('sync', {
+          'room': room,
+          'after': summary.floor,
+          'limit': (firstSeq - summary.floor - 1).clamp(1, 100),
+        });
+        if (result is Json && result['events'] is List) {
+          for (final e in result['events'] as List) {
+            if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+          }
+        }
+      } on ConnectedFailure catch (e) {
+        if (e.isSession) rethrow;
+        a.roomErrors[room] = e.code;
+      }
+    }
+    _touch();
+    return hasOlderMessages(room);
+  }
+
+  void setHistoryWindow(String room, int window) {
+    _a.historyWindow[room] = window;
+    _touch();
+  }
+
+  /// Ingest one event outside sync_all ordering (send/edit/etc.
+  /// result or older-history fetch). De-duplicates by id, seq and
+  /// clientId; a matching pending send is confirmed and removed,
+  /// so echo/retry never duplicates a bubble.
+  bool _ingestEvent(String room, Json event, {bool advanceCursor = true}) {
+    final a = _a;
+    if (event['room'] != room) {
+      droppedWrongRoom++;
+      return false;
+    }
+    final id = event['id'];
+    final seq = (event['seq'] as num?)?.toInt();
+    if (id is! String || seq == null) return false;
+    final byId = a.eventsById.putIfAbsent(room, () => {});
+    final seqs = a.seqs.putIfAbsent(room, () => {});
+    if (event['clientId'] is String) {
+      removePending(room, event['clientId'] as String);
+    }
+    if (byId.containsKey(id) || seqs.contains(seq)) {
+      droppedDuplicates++;
+      return false;
+    }
+    byId[id] = Map<String, dynamic>.from(event);
+    seqs.add(seq);
+    if (advanceCursor && seq == cursorFor(room) + 1) {
+      a.cursors[room] = seq;
+    }
+    _applyEventToSummary(room, event);
+    return true;
+  }
+
+  Future<bool> _writeOp(
+    String op,
+    String room,
+    Json data, {
+    Json? pendingItem,
+  }) async {
+    try {
+      final result = await _call(op, data);
+      if (result is Json && result['event'] is Json) {
+        _ingestEvent(room, result['event'] as Json);
+      }
+      if (pendingItem != null) {
+        removePending(room, pendingItem['clientId'] as String);
+      }
+      _touch();
+      return true;
+    } catch (e) {
+      if (pendingItem != null && !isSessionFailure(e)) {
+        pendingItem['failed'] = true;
+      }
+      _touch();
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  /// Send with a stable client message ID. The pending bubble is
+  /// shown immediately; failure keeps it (failed, retryable with
+  /// the SAME clientId, so the server dedupes). Returns success.
+  Future<bool> sendMessage(
+    String room,
+    String text, {
+    String? replyTo,
+    String? clientId,
+  }) async {
+    final id = clientId ?? newClientId();
+    final item = <String, dynamic>{
+      'clientId': id,
+      'text': text,
+      'reply': replyTo,
+      'failed': false,
+    };
+    addPending(room, item);
+    return _writeOp('send', room, {
+      'room': room,
+      'rev': _revFor(room),
+      'clientId': id,
+      'envelope': encodeEnvelope(text),
+      if (replyTo != null) 'reply': replyTo,
+    }, pendingItem: item);
+  }
+
+  /// Retry a failed pending send reusing its clientId.
+  Future<bool> retryPending(String room, String clientId) async {
+    final item = (_a.pending[room] ?? const <Json>[])
+        .where((p) => p['clientId'] == clientId)
+        .firstOrNull;
+    if (item == null) return false;
+    item['failed'] = false;
+    _touch();
+    return _writeOp('send', room, {
+      'room': room,
+      'rev': _revFor(room),
+      'clientId': clientId,
+      'envelope': encodeEnvelope(item['text'] as String? ?? ''),
+      if (item['reply'] != null) 'reply': item['reply'],
+    }, pendingItem: item);
+  }
+
+  Future<bool> editMessage(String room, String target, String text) =>
+      _writeOp('edit', room, {
+        'room': room,
+        'rev': _revFor(room),
+        'clientId': newClientId(),
+        'envelope': encodeEnvelope(text),
+        'target': target,
+      });
+
+  Future<bool> deleteMessage(String room, String target) =>
+      _writeOp('delete', room, {
+        'room': room,
+        'rev': _revFor(room),
+        'clientId': newClientId(),
+        'target': target,
+      });
+
+  Future<bool> heartMessage(
+    String room,
+    String target, {
+    required bool active,
+  }) => _writeOp('heart', room, {
+    'room': room,
+    'rev': _revFor(room),
+    'clientId': newClientId(),
+    'target': target,
+    'active': active,
+  });
+
+  /// Mark read through the synced cursor. The server contract
+  /// separates PRIVATE unread progress from PUBLIC receipts and
+  /// enforces the account's receipt-privacy preference; locally
+  /// this only clears private unread and never adds a public
+  /// receipt for this account.
+  Future<bool> markRead(String room) async {
+    final through = cursorFor(room);
+    try {
+      if (through > 0) {
+        await _call('read', {
+          'room': room,
+          'rev': _revFor(room),
+          'through': through,
+        });
+      }
+      markPrivateRead(room, through);
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  bool canManageGroup(String room) => _a.rooms[room]?.owner == _accountId;
+  bool isOwner(String room, String member) => _a.rooms[room]?.owner == member;
+
+  void _applyMembershipResult(String room, dynamic result) {
+    final summary = _a.rooms[room];
+    if (summary == null || result is! Json) return;
+    if (result['members'] is List) {
+      summary.members = [
+        for (final m in result['members'] as List)
+          if (m is String) m,
+      ];
+    }
+    if (result['owner'] is String) {
+      // ConnectedRoomSummary.owner is final; replace summary.
+      final next =
+          ConnectedRoomSummary(
+              room: summary.room,
+              kind: summary.kind,
+              owner: result['owner'] as String,
+              rev: (result['rev'] as num?)?.toInt() ?? summary.rev,
+              seq: summary.seq,
+              floor: summary.floor,
+              members: summary.members,
+              unread: summary.unread,
+              pinned: summary.pinned,
+              archived: summary.archived,
+              muteUntil: summary.muteUntil,
+            )
+            ..lastMessageId = summary.lastMessageId
+            ..lastMessageSeq = summary.lastMessageSeq
+            ..lastMessageSender = summary.lastMessageSender
+            ..lastMessageAt = summary.lastMessageAt
+            ..previewText = summary.previewText;
+      _a.rooms[room] = next;
+    } else if (result['rev'] is num) {
+      summary.rev = (result['rev'] as num).toInt();
+    }
+  }
+
+  Future<bool> _membershipOp(String op, String room, Json data) async {
+    try {
+      final result = await _call(op, data);
+      _applyMembershipResult(room, result);
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      _a.roomErrors[room] = failureCodeOf(e) ?? 'unavailable';
+      _touch();
+      return false;
+    }
+  }
+
+  Future<bool> addMember(String room, String memberId) => _membershipOp(
+    'add_member',
+    room,
+    {'room': room, 'rev': _revFor(room), 'member': memberId},
+  );
+
+  Future<bool> removeMember(String room, String memberId) => _membershipOp(
+    'remove',
+    room,
+    {'room': room, 'rev': _revFor(room), 'member': memberId},
+  );
+
+  /// Leave = remove self (where the contract supports it; the
+  /// server may reject owner-leave until ownership transfers).
+  Future<bool> leaveRoom(String room) => removeMember(room, _accountId);
+
+  Future<bool> transferOwner(String room, String memberId) => _membershipOp(
+    'transfer_owner',
+    room,
+    {'room': room, 'rev': _revFor(room), 'member': memberId},
+  );
+
+  // Friends / blocking (existing ops; shapes from the
+  // network_dart contract tests: invite->{code},
+  // accept {code}->{friends:[ids]}, block/unblock {id}).
+  List<String> get friendIds => List.unmodifiable(_a.friendIds);
+  List<String> get blockedIds => List.unmodifiable(_a.blockedIds);
+  String aliasFor(String id) => _a.aliases[id] ?? id;
+
+  void _applyFriends(dynamic result) {
+    if (result is! Json) return;
+    List<String> ids(Object? raw) => [
+      for (final e in (raw as List? ?? const []))
+        if (e is String)
+          e
+        else if (e is Json && e['id'] is String)
+          e['id'] as String,
+    ];
+    for (final key in ['friends', 'blocked']) {
+      final raw = result[key];
+      if (raw is List) {
+        for (final e in raw) {
+          if (e is Json && e['id'] is String && e['alias'] is String) {
+            _a.aliases[e['id'] as String] = e['alias'] as String;
+          }
+        }
+      }
+    }
+    if (result.containsKey('friends')) {
+      _a.friendIds
+        ..clear()
+        ..addAll(ids(result['friends']));
+    }
+    if (result.containsKey('blocked')) {
+      _a.blockedIds
+        ..clear()
+        ..addAll(ids(result['blocked']));
+    }
+  }
+
+  Future<bool> loadFriends() async {
+    try {
+      _applyFriends(await _call('friends', {}));
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  Future<String?> createInvite() async {
+    try {
+      final result = await _call('invite', {});
+      _applyFriends(result);
+      _touch();
+      return result is Json ? result['code'] as String? : null;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return null;
+    }
+  }
+
+  Future<bool> acceptInvite(String code) async {
+    try {
+      _applyFriends(await _call('accept', {'code': code}));
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  /// Block: direct rooms with this member are excluded locally at
+  /// once (contract: blocked direct rooms are excluded from
+  /// inbox); shared groups stay visible.
+  Future<bool> blockFriend(String id) async {
+    try {
+      _applyFriends(await _call('block', {'id': id}));
+      if (!_a.blockedIds.contains(id)) _a.blockedIds.add(id);
+      _a.friendIds.remove(id);
+      final direct = _a.order
+          .where(
+            (r) =>
+                _a.rooms[r] != null &&
+                !_a.rooms[r]!.isGroup &&
+                _a.rooms[r]!.members.contains(id),
+          )
+          .toList();
+      for (final r in direct) {
+        _a.order.remove(r);
+        _a.rooms.remove(r);
+      }
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  /// Unblock allows new invitations; it does not restore the old
+  /// direct chat. Inbox refresh re-lists whatever the server
+  /// still exposes.
+  Future<bool> unblockFriend(String id) async {
+    try {
+      _applyFriends(await _call('unblock', {'id': id}));
+      _a.blockedIds.remove(id);
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
+  }
+
+  /// Multi-device chat-control sync: apply server chat prefs
+  /// (pin/archive/mute set on another device) to local summaries.
+  Future<bool> syncChatPrefs() async {
+    try {
+      final result = await _call('chat_pref_list', {});
+      if (result is List) {
+        for (final raw in result) {
+          if (raw is! Json || raw['room'] is! String) continue;
+          final summary = _a.rooms[raw['room'] as String];
+          if (summary == null) continue;
+          if (raw['pinned'] is bool) summary.pinned = raw['pinned'] as bool;
+          if (raw['archived'] is bool) {
+            summary.archived = raw['archived'] as bool;
+          }
+          summary.muteUntil = raw['muteUntil'] is String
+              ? DateTime.tryParse(raw['muteUntil'] as String)
+              : null;
+        }
+      }
+      _touch();
+      return true;
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      return false;
+    }
   }
 
   @override
