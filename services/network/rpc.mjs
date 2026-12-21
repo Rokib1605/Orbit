@@ -39,6 +39,10 @@ export function rpc(session) {
     ["devices", [[],access=>session.devices(access)]],
     ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],
     ["device_revoke", [["id"],(access,p)=>session.revokeDevice(access,p.id)]],
+    ["schedule", [null,(access,p)=>session.scheduled.schedule(access,p)]],
+    ["schedule_reschedule", [null,(access,p)=>session.scheduled.reschedule(access,p)]],
+    ["schedule_cancel", [null,(access,p)=>session.scheduled.cancel(access,p)]],
+    ["schedule_list", [[],access=>session.scheduled.list(access)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{

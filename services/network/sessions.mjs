@@ -5,6 +5,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { delivery, NetworkFailure } from "./delivery.mjs";
 import { relationships } from "./relationships.mjs";
 import { polls } from "./polls.mjs";
+import { scheduledQueue } from "./scheduled.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -143,12 +144,14 @@ export function sessions(database, clock = Date.now) {
 
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
+  const deliveryApi = delivery(database, resolve);
   return {
     issue, rotate, logout, devices, renameDevice, revokeDevice,
     // Stable across token rotation. Never sufficient for authentication.
     scope: access => database.transaction(db=>resolve(db,access)),
-    delivery: delivery(database, resolve),
+    delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
+    scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
   };
 }
