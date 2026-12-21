@@ -1,0 +1,35 @@
+// Feature flags for B01-B07 prototypes. Default on for synthetic
+// testing; disable per feature via ADDA_FLAGS="b01:off,b06:off".
+// Production promotion requires each gate in docs/B08_VERIFICATION.md.
+const FEATURES = {
+  b01: ["presence_set", "typing_set", "typing_clear", "room_state"],
+  b03: ["call_invite", "call_accept", "call_decline", "call_cancel",
+    "call_hangup", "call_state"],
+  b05: ["availability_set", "availability_clear", "availability_friends"],
+  b06: ["schedule", "schedule_reschedule", "schedule_cancel", "schedule_list"],
+  b07: ["chat_pref_set", "chat_pref_list", "saved_set", "saved_list"],
+  a07: ["attachment_reserve", "attachment_complete", "attachment_list",
+    "attachment_remove"],
+};
+const OP_FEATURE = new Map(
+  Object.entries(FEATURES).flatMap(([feature, ops]) =>
+    ops.map((op) => [op, feature])),
+);
+
+export function featureFlags(env = process.env.ADDA_FLAGS ?? "") {
+  const disabled = new Set();
+  for (const part of env.split(",")) {
+    const [name, value] = part.trim().split(":");
+    if (name && value === "off" && FEATURES[name]) disabled.add(name);
+  }
+  return {
+    enabled: (feature) => !disabled.has(feature),
+    opEnabled: (op) => {
+      const feature = OP_FEATURE.get(op);
+      return !feature || !disabled.has(feature);
+    },
+    snapshot: () => Object.fromEntries(
+      Object.keys(FEATURES).map((f) => [f, !disabled.has(f)]),
+    ),
+  };
+}

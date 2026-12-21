@@ -1,0 +1,30 @@
+{
+ "version": 1,
+ "people": [
+  {"id":"rokib","name":"Rokib","color":"#B8ABF8"},
+  {"id":"nila","name":"Nila","color":"#F6B295"},
+  {"id":"farhan","name":"Farhan","color":"#82DFBC"},
+  {"id":"maya","name":"Maya","color":"#F7D281"},
+  {"id":"ayan","name":"Ayan","color":"#9ACFED"}
+ ],
+ "rooms": [
+  {"id":"friday","name":"Friday Adda","members":["rokib","nila","farhan","maya","ayan"]},
+  {"id":"campus","name":"Campus crew","members":["rokib","farhan","maya"]},
+  {"id":"film","name":"Movie night","members":["rokib","nila","ayan"]},
+  {"id":"nila-rokib","name":"","members":["nila","rokib"]},
+  {"id":"farhan-rokib","name":"","members":["farhan","rokib"]},
+  {"id":"maya-rokib","name":"","members":["maya","rokib"]}
+ ],
+ "messages":[
+  {"id":"m1","room":"film","from":"ayan","text":"I’ll bring the popcorn 🍿","minutes":188},
+  {"id":"m2","room":"campus","from":"farhan","text":"Library after class?","minutes":98},
+  {"id":"m3","room":"maya-rokib","from":"maya","text":"Just sent you the track 🎧","minutes":71},
+  {"id":"m4","room":"farhan-rokib","from":"farhan","text":"See you at the gate!","minutes":48},
+  {"id":"m5","room":"nila-rokib","from":"nila","text":"Can you bring your camera?","minutes":21},
+  {"id":"m6","room":"friday","from":"nila","text":"Sunset at Chikli Lake today?","minutes":18},
+  {"id":"m7","room":"friday","from":"rokib","text":"Count me in! Let’s meet at the campus gate.","minutes":15},
+  {"id":"m8","room":"friday","from":"maya","text":"This was last Friday 🌅","art":"lake","minutes":12},
+  {"id":"m9","room":"friday","from":"farhan","text":"I’ll bring the speaker.","minutes":8},
+  {"id":"m10","room":"friday","from":"nila","text":"চলো! See you at five ✨","minutes":2}
+ ]
+}

@@ -1,0 +1,96 @@
+// Internal ceremony only. No public route, mobile secret or browser token.
+import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
+import { calculateJwkThumbprint } from "jose";
+import { provider } from "../identity/provider.mjs";
+import { NetworkFailure } from "./delivery.mjs";
+import { sessions } from "./sessions.mjs";
+
+const random = () => randomBytes(32).toString("base64url");
+const requireProof = ok => { if (!ok) throw new NetworkFailure("sign_in"); };
+const single = async (db, sql, args) => (await db.query(sql, args)).rows[0];
+
+async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clock) {
+  return database.transaction(async db => {
+    // Serialize first registration with another first login and revocation.
+    await db.query("SELECT pg_advisory_xact_lock(246187103)");
+    requireProof(clock() < deadline);
+    const account = await single(db,
+      "SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2", [issuer,subject]);
+    const binding = await single(db,
+      `SELECT d.id,d.account_id,d.revoked_at FROM orbit_device_keys k
+       JOIN orbit_devices d ON d.id=k.device_id WHERE k.thumbprint=$1 FOR SHARE`, [thumbprint]);
+    if (account || binding) {
+      // New devices on existing accounts require a separate approval ceremony.
+      requireProof(account && binding && account.id===binding.account_id && !binding.revoked_at);
+      return binding.id;
+    }
+    const id=randomUUID(), device=randomUUID();
+    await db.query("INSERT INTO orbit_accounts(id,issuer,subject) VALUES($1,$2,$3)",[id,issuer,subject]);
+    await db.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[device,id]);
+    await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[device,thumbprint]);
+    return device;
+  });
+}
+
+export async function enrollment(database, {env=process.env, clock=Date.now, fixture=false}={}) {
+  const redirect=fixture ? "https://client.invalid/orbit/callback" : env.OIDC_REDIRECT_URI;
+  const trusted = new URL(redirect);
+  if (trusted.protocol!=="https:" || trusted.username || trusted.password ||
+      trusted.href!==trusted.origin+trusted.pathname)
+    throw new Error("Expected a fixed HTTPS redirect");
+  const identity=await provider(fixture,env);
+  const session=sessions(database,clock);
+  const pending=new Map();
+  let starting=0;
+
+  async function begin(spki, sample) {
+    const now=clock();
+    for (const [key,item] of pending) if (now>=item.deadline) pending.delete(key);
+    requireProof(pending.size+starting<256 && (fixture || sample===undefined));
+    starting++;
+    try {
+      // Canonical Android-compatible DER SPKI, uncompressed P-256.
+      requireProof(typeof spki==="string" && spki.length===122);
+      const key=createPublicKey({key:Buffer.from(spki,"base64url"),format:"der",type:"spki"});
+      requireProof(key.asymmetricKeyType==="ec" && key.asymmetricKeyDetails.namedCurve==="prime256v1" &&
+        key.export({type:"spki",format:"der"}).toString("base64url")===spki);
+      const thumbprint=await calculateJwkThumbprint(key.export({format:"jwk"}));
+      const {url,proof}=await identity.begin(trusted.href,sample);
+      const handle=random();
+      const challenge="ORBIT-device-v1."+random()+"."+thumbprint+"."+proof.state;
+      pending.set(handle,{proof,key,thumbprint,challenge,deadline:now+300_000});
+      // Only url goes to the external browser. Keep handle in the initiating app.
+      return {url,handle,challenge};
+    } catch {
+      requireProof(false);
+    } finally { starting--; }
+  }
+
+  async function finish(handle,callback,signature) {
+    const item=pending.get(handle);
+    pending.delete(handle); // burn on every attempt before any await
+    requireProof(item && clock()<item.deadline);
+    let verified;
+    try {
+      requireProof(typeof callback==="string" && callback.length<=8192 && !callback.includes("#"));
+      const url=new URL(callback);
+      requireProof(url.origin===trusted.origin && url.pathname===trusted.pathname &&
+        !url.username && !url.password && !url.searchParams.has("error"));
+      for (const name of ["code","state"])
+        requireProof(url.searchParams.getAll(name).length===1 && url.searchParams.get(name));
+      requireProof(url.searchParams.get("state")===item.proof.state);
+      requireProof(typeof signature==="string" && signature.length<=96);
+      const sig=Buffer.from(signature,"base64url");
+      requireProof(sig.toString("base64url")===signature &&
+        verify("sha256",Buffer.from(item.challenge),item.key,sig));
+      verified=await identity.finish(url,item.proof);
+      requireProof(verified.issuer && verified.subject && clock()<item.deadline);
+    } catch {
+      // No provider responses, secrets or callback URLs in client errors.
+      requireProof(false);
+    }
+    const deviceId=await bindDevice(database,verified,item.thumbprint,item.deadline,clock);
+    return session.issue({issuer:verified.issuer,subject:verified.subject,deviceId});
+  }
+  return {begin,finish};
+}

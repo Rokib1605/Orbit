@@ -1,0 +1,183 @@
+// Internal session lifecycle. A caller may issue only after external provider
+// verification AND device proof. This module performs neither ceremony.
+// Authentication is resolved again inside each delivery transaction.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { delivery, NetworkFailure } from "./delivery.mjs";
+import { relationships } from "./relationships.mjs";
+import { polls } from "./polls.mjs";
+import { scheduledQueue } from "./scheduled.mjs";
+import { presenceService } from "./presence.mjs";
+import { chatControls } from "./chat-controls.mjs";
+import { callService } from "./calls.mjs";
+import { availabilityService } from "./availability.mjs";
+import { attachments } from "./attachments.mjs";
+import { pushTokens } from "./push-tokens.mjs";
+
+const token = () => randomBytes(32).toString("base64url");
+const hash = value => createHash("sha256").update(value).digest("base64url");
+const valid = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
+const uuid = value => typeof value === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const denied = () => {throw new NetworkFailure("sign_in");};
+const one = async (db,sql,params) => (await db.query(sql,params)).rows[0];
+const accessMs = 10*60_000, familyMs = 24*60*60_000;
+
+export function sessions(database, clock = Date.now) {
+  function pair(at, deadline) {
+    const access = token(), refresh = token();
+    return { access, refresh, accessUntil: new Date(Math.min(at+accessMs,deadline)), expiresAt: new Date(deadline) };
+  }
+  async function activeDevice(db, account, device) {
+    return one(db,`SELECT id FROM orbit_devices
+      WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,[device,account]);
+  }
+  async function end(db,id,at) {
+    await db.query(`UPDATE orbit_sessions SET ended_at=$2,access_hash=NULL
+      WHERE id=$1 AND ended_at IS NULL`,[id,at]);
+  }
+  async function issue(verified) {
+    // Only an internal verified provider/device adapter may call this.
+    // Never map untrusted request fields directly to this argument.
+    if (typeof verified?.issuer !== "string" || typeof verified?.subject !== "string" ||
+        !uuid(verified?.deviceId)) denied();
+    return database.transaction(async db => {
+      const account = await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
+        [verified.issuer,verified.subject]);
+      if (!account || !await activeDevice(db,account.id,verified.deviceId)) denied();
+      const at=clock(), p=pair(at,at+familyMs), id=randomUUID();
+      await db.query(`INSERT INTO orbit_sessions(id,account_id,device_id,access_hash,access_until,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6)`,[id,account.id,verified.deviceId,hash(p.access),p.accessUntil,p.expiresAt]);
+      await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),id]);
+      return p;
+    });
+  }
+
+  async function resolve(db, access) {
+    if (!valid(access)) denied();
+    const a = await one(db,`SELECT id,account_id,device_id,access_until,expires_at
+      FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR SHARE`,[hash(access)]);
+    const at=clock();
+    if (!a || +a.access_until<=at || +a.expires_at<=at ||
+        !await activeDevice(db,a.account_id,a.device_id)) denied();
+    return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
+  }
+
+  const presenceApi = presenceService(database, resolve, clock);
+  const callsApi = callService(database, resolve, clock);
+  const availabilityApi = availabilityService(database, resolve, clock);
+
+  async function rotate(refresh) {
+    if (!valid(refresh)) denied();
+    const result = await database.transaction(async db => {
+      const key=hash(refresh);
+      const found=await one(db,"SELECT session_id FROM orbit_refresh WHERE hash=$1",[key]);
+      if (!found) return;
+      const s=await one(db,"SELECT * FROM orbit_sessions WHERE id=$1 FOR UPDATE",[found.session_id]);
+      if (!s || s.ended_at) return;
+      const current=await one(db,"SELECT used_at FROM orbit_refresh WHERE hash=$1",[key]);
+      const at=clock(), now=new Date(at);
+      if (!current || current.used_at || +s.expires_at<=at ||
+          !await activeDevice(db,s.account_id,s.device_id)) {
+        // Commit family invalidation before reporting the error.
+        await end(db,s.id,now);
+        return;
+      }
+      const p=pair(at,+s.expires_at);
+      await db.query("UPDATE orbit_refresh SET used_at=$2 WHERE hash=$1",[key,now]);
+      await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),s.id]);
+      await db.query("UPDATE orbit_sessions SET access_hash=$2,access_until=$3 WHERE id=$1",
+        [s.id,hash(p.access),p.accessUntil]);
+      return p;
+    });
+    if (!result) denied();
+    return result;
+  }
+
+  async function logout(access) {
+    if (!valid(access)) denied();
+    let principal;
+    await database.transaction(async db=>{
+      const s=await one(db,"SELECT * FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR UPDATE",[hash(access)]);
+      const at=clock();
+      if (!s || +s.access_until<=at || +s.expires_at<=at ||
+          !await activeDevice(db,s.account_id,s.device_id)) denied();
+      principal={accountId:s.account_id,deviceId:s.device_id};
+      await end(db,s.id,new Date(at));
+    });
+    presenceApi.disconnect(principal.accountId, principal.deviceId);
+    callsApi.disconnect(principal.accountId, principal.deviceId);
+    availabilityApi.disconnect(principal.accountId);
+  }
+
+  // Internal account-scoped device management. An external provider and
+  // device proof must still gate real-user session issuance.
+  async function devices(access) {
+    return database.transaction(async db=>{
+      const principal=await resolve(db,access);
+      const {rows}=await db.query(`SELECT id,label,revoked_at AS "revokedAt"
+        FROM orbit_devices WHERE account_id=$1 ORDER BY id`,[principal.accountId]);
+      return rows.map(row=>({...row,current:row.id===principal.deviceId}));
+    });
+  }
+
+  async function deviceMutation(access,work) {
+    return database.transaction(async db=>{
+      // Serialize device mutations before resolving the acting session, so two
+      // devices cannot deadlock by each trying to revoke the other's device.
+      await db.query("SELECT pg_advisory_xact_lock(246187103)");
+      const principal=await resolve(db,access);
+      return work(db,principal);
+    });
+  }
+
+  async function renameDevice(access,id,label) {
+    if (!uuid(id) || typeof label!=="string" || !label.isWellFormed() ||
+        /[\u0000-\u001f\u007f]/u.test(label) || [...label.trim()].length<1 ||
+        [...label.trim()].length>64) throw new NetworkFailure("invalid_request");
+    return deviceMutation(access,async(db,principal)=>{
+      const result=await one(db,`UPDATE orbit_devices SET label=$3
+        WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL
+        RETURNING id,label`,[id,principal.accountId,label.trim()]);
+      if (!result) throw new NetworkFailure("unavailable");
+      return result;
+    });
+  }
+
+  async function revokeDevice(access,id) {
+    if (!uuid(id)) throw new NetworkFailure("invalid_request");
+    const result = await deviceMutation(access,async(db,principal)=>{
+      // No need to update other session rows: every access and refresh locks
+      // and rechecks the device. This avoids session/device lock inversion.
+      const result=await one(db,`UPDATE orbit_devices
+        SET revoked_at=COALESCE(revoked_at,$3)
+        WHERE id=$1 AND account_id=$2 RETURNING id,revoked_at AS "revokedAt"`,
+        [id,principal.accountId,new Date(clock())]);
+      if (!result) throw new NetworkFailure("unavailable");
+      return {...result, accountId: principal.accountId};
+    });
+    presenceApi.disconnect(result.accountId, id);
+    callsApi.disconnect(result.accountId, id);
+    availabilityApi.disconnect(result.accountId);
+    const {accountId, ...view} = result;
+    return view;
+  }
+
+  // The authenticated entry resolves the token while the same SQL transaction
+  // owns the membership and room locks. It accepts no acting account field.
+  const deliveryApi = delivery(database, resolve);
+  return {
+    issue, rotate, logout, devices, renameDevice, revokeDevice,
+    // Stable across token rotation. Never sufficient for authentication.
+    scope: access => database.transaction(db=>resolve(db,access)),
+    delivery: deliveryApi,
+    relationships: relationships(database, resolve, clock),
+    polls: polls(database, resolve, clock),
+    scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
+    presence: presenceApi,
+    chatControls: chatControls(database, resolve, clock),
+    calls: callsApi,
+    availability: availabilityApi,
+    attachments: attachments(database, resolve, clock),
+    pushTokens: pushTokens(database, resolve),
+  };
+}
