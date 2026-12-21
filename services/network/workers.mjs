@@ -6,7 +6,7 @@
 import {MAX_SCHEDULED_ATTEMPTS} from "./scheduled.mjs";
 export {MAX_SCHEDULED_ATTEMPTS};
 
-export function workers({ database, scheduled, reminders, clock = Date.now }) {
+export function workers({ database, scheduled, reminders, sweeps = [], clock = Date.now }) {
   async function sweepExhausted() {
     return database.transaction(async (db) => {
       const { rows } = await db.query(
@@ -26,6 +26,8 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
     if (notify && typeof validateReminder!=="function")
       throw new Error("Reminder dispatch requires current plan and attendee validation");
     const exhausted = await sweepExhausted();
+    let swept = 0;
+    for (const sweep of sweeps) swept += sweep() ?? 0;
     const scheduledResults = credentialsFor
       ? await scheduled.dispatchDue(credentialsFor, clock())
       : [];
@@ -47,7 +49,7 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
         }
       }
     }
-    return { exhausted, scheduled: scheduledResults, remindersSent, remindersSkipped };
+    return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped };
   }
 
   return { runOnce, sweepExhausted };

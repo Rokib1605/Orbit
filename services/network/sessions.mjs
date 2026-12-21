@@ -190,6 +190,7 @@ export function sessions(database, clock = Date.now) {
     pushTokens: pushTokens(database, resolve),
     inbox: inbox(database, resolve, deliveryApi),
     reminders: remindersApi,
-    workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi, clock }),
+    workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi,
+      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep], clock }),
   };
 }

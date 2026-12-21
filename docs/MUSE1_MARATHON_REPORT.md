@@ -1,0 +1,56 @@
+# Muse 1 — Adda Backend Marathon Report
+
+Branch: `muse/adda-backend-marathon`, created from reviewed integration
+`codex/alpha1-android-integration` at `6b6f6b32d19a27cebc072249ef5d8aa9aebbf980`.
+Backend only (`services/network/**`, backend scripts, own docs). Muse 2 owns
+`apps/mobile`. No merge to main, no public deployment, synthetic data and
+loopback testing only. Real messaging/media stay disabled until CP02 gates pass.
+
+## Checkpoint 0 — Corrected reapply of sweeps/metrics/concurrent test
+
+ChatGPT reviewed `0eca6740` on `muse/backend-a06-multiroom`; its fixes were
+already integrated at `6b6f6b32`. This checkpoint reapplies the two later
+improvements on top of that baseline, with review corrections, without
+overwriting ChatGPT's multi-room, unread-privacy (migration 017),
+authentication or worker-reliability fixes.
+
+Changes:
+
+- `services/network/rpc.mjs` — bounded-cardinality RPC metrics.
+  `handler.metrics()` returns per-operation/outcome counters for known
+  operations only; unknown operation names (including non-strings and
+  attacker-chosen long names) collapse into one fixed
+  `unknown:<code>` counter, so the map cannot grow without limit.
+- `services/network/presence.mjs` — `presenceService.sweep()` removes
+  expired per-device online and typing entries and prunes empty maps.
+- `services/network/availability.mjs` — `sweep()` removes expired entries.
+- `services/network/calls.mjs` — existing internal sweep now exported and
+  returns the removed count; ended calls are deleted after ring deadline
+  + 300 s retention.
+- `services/network/workers.mjs` — `workers({..., sweeps})`; `runOnce()`
+  runs sweeps each tick and reports `swept`.
+- `services/network/sessions.mjs` — wires presence/calls/availability
+  sweeps into the worker tick.
+- `services/network/test/sweeps-metrics.test.mjs` — regression tests:
+  unknown-op grouping, expired presence cleanup, typing cleanup,
+  availability cleanup, ended-call cleanup, worker-tick swept count.
+- `services/network/test/concurrent.test.mjs` — description corrected:
+  40 messages from 4 accounts sent in parallel; sequence numbers gapless
+  1..40, sync returns 40 events.
+
+Tests (embedded PGlite, this machine, 2026-12-22): complete available
+network regression suite run per file: **62 pass, 0 fail, 2 skipped**
+(backup/restore needs real PostgreSQL; one delivery test is gated).
+Enrollment tests initially failed locally only because `jose` /
+`openid-client` were absent from this partial checkout; after installing
+them locally (not committed) all 9 enrollment/enrollment-lab tests pass.
+No real-PostgreSQL, device, or CI verification is claimed from this run.
+
+API changes for Muse 2: none. Metrics are server-internal; worker
+`runOnce()` result gains a `swept` count (additive).
+
+Migration/rollback: no migration. Revert this commit to roll back.
+
+Remaining priorities: MB01 encryption foundations, MB02 authentication,
+MB06 staging readiness first (per owner priority), then MB03–MB05,
+MB07–MB10 as independent work allows.

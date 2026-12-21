@@ -93,7 +93,15 @@ export function rpc(session, flags = featureFlags()) {
       if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
     }
   };
-  return async (access,request)=>{
+  // Bounded-cardinality counters: known op + outcome only. Unknown
+  // operation names collapse into one fixed "unknown" counter so
+  // attacker-chosen names cannot grow the map without limit.
+  const counters = new Map();
+  const count = (op, outcome) => {
+    const key = (methods.has(op) ? op : "unknown") + ":" + outcome;
+    counters.set(key, (counters.get(key) ?? 0) + 1);
+  };
+  const handler = async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
       if(request.version!==1) reject("unsupported_version");
@@ -103,12 +111,17 @@ export function rpc(session, flags = featureFlags()) {
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
       rateCheck(access, request.op);
       if(!flags.opEnabled(request.op)) reject("unavailable");
-      return {status:200,body:{version:1,result:await handler(access,request.data)}};
+      const result = await handler(access,request.data);
+      count(request.op, "ok");
+      return {status:200,body:{version:1,result}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
         ? error.code : "internal_error";
+      count(request?.op, code);
       // Do not serialize stack traces, queries, credentials or packet content.
       return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
     }
   };
+  handler.metrics = () => Object.fromEntries(counters);
+  return handler;
 }

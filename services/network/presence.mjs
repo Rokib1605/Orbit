@@ -188,5 +188,24 @@ export function presenceService(database, resolve, clock = Date.now, {
       for (const roomMap of typing.values()) roomMap.delete(accountId);
     }
   }
-  return { setPresence, setTyping, clearTyping, roomState, disconnect };
+  // Remove expired signals and prune empty maps so idle rooms and
+  // accounts do not accumulate. Returns entries removed.
+  function sweep(now = clock()) {
+    let removed = 0;
+    for (const [accountId, devices] of online) {
+      for (const [deviceId, entry] of devices)
+        if (entry.expiresAt <= now) { devices.delete(deviceId); removed++; }
+      if (!devices.size) online.delete(accountId);
+    }
+    for (const [room, roomMap] of typing) {
+      for (const [accountId, devices] of roomMap) {
+        for (const [deviceId, expiresAt] of devices)
+          if (expiresAt <= now) { devices.delete(deviceId); removed++; }
+        if (!devices.size) roomMap.delete(accountId);
+      }
+      if (!roomMap.size) typing.delete(room);
+    }
+    return removed;
+  }
+  return { setPresence, setTyping, clearTyping, roomState, disconnect, sweep };
 }
