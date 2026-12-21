@@ -6,6 +6,7 @@ import 'package:orbit_delivery/delivery.dart' show decodeMessage;
 import 'package:orbit_delivery/meetup.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'network_ui.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -69,6 +70,12 @@ class OrbitStore extends ChangeNotifier {
 
   final Save? save;
   final String seed;
+
+  /// B01–B06 network UI state. The main app has no network session,
+  /// so this stays in local-preview mode (client == null) and is
+  /// labelled as such in the UI; Network Lab owns its own controller
+  /// bound to the real typed client.
+  final NetworkUiController networkUi = NetworkUiController();
   final DateTime Function() clock;
   final Random _random = Random.secure();
 
@@ -492,6 +499,7 @@ class OrbitStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    networkUi.dispose();
     _tick?.cancel();
     _debounce?.cancel();
     super.dispose();

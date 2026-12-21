@@ -17,6 +17,7 @@ import 'm03/components/sections.dart';
 import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
+import 'network_ui.dart';
 import 'store.dart';
 
 part 'thread.dart';

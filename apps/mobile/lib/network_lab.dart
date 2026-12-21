@@ -7,6 +7,7 @@ import 'package:orbit_network_contract/http_transport.dart';
 import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
+import 'network_ui.dart';
 
 /// CI writes one synthetic access token to private app storage via
 /// run-as before launch. Never compile a credential or refresh token into APKs.
@@ -55,14 +56,28 @@ class _NetworkRoomState extends State<NetworkRoom> {
   bool busy = false;
   bool offline = false;
 
+  /// B01 presence/typing bound to the lab's real typed client.
+  /// Room/account are discovered via scope/rooms after first sync.
+  late final NetworkUiController ui = NetworkUiController(
+    client: widget.chat?.client,
+    peerLabel: 'Nila',
+  );
+
   @override
   void initState() {
     super.initState();
+    ui.addListener(_onUi);
     if (widget.chat != null) _run();
+  }
+
+  void _onUi() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    ui.removeListener(_onUi);
+    ui.dispose();
     widget.chat?.close();
     super.dispose();
   }
@@ -74,8 +89,14 @@ class _NetworkRoomState extends State<NetworkRoom> {
     try {
       await chat.run(op, target);
       offline = false;
+      if (!chat.closed && ui.room == null) {
+        await ui.discoverLab();
+      } else if (!chat.closed) {
+        await ui.refreshRoomState();
+      }
     } on NetworkFailure {
       offline = true;
+      if (chat.closed) ui.stopPolling();
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -104,6 +125,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
         child: Column(
           children: [
             const Text('USB test · Fictional messages only'),
+            if (!locked) _presenceStrip(),
             if (busy) const LinearProgressIndicator(),
             if (chat == null || chat.closed)
               Expanded(
@@ -148,6 +170,45 @@ class _NetworkRoomState extends State<NetworkRoom> {
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _presenceStrip() {
+    final typing = ui.typingLabel;
+    final peerOnline = ui.online.any((id) => id != ui.me);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              AvatarWithOnline(
+                online: peerOnline,
+                child: const CircleAvatar(
+                  radius: 14,
+                  child: Icon(Icons.person_outline, size: 16),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  typing ??
+                      (peerOnline
+                          ? 'Nila · Online'
+                          : 'Nila · Online status hidden or offline'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          PresenceToggleTile(controller: ui),
+          if (ui.error != null)
+            NetworkErrorBanner(message: ui.error!, onDismiss: ui.clearError),
+          if (typing != null) TypingIndicator(label: typing),
+        ],
       ),
     );
   }

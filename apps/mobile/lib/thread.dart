@@ -116,6 +116,31 @@ void roomMenu(BuildContext c, OrbitStore s, Room r) {
   ]);
 }
 
+void threadMenu(BuildContext c, OrbitStore s, Room r) {
+  final ui = s.networkUi;
+  sheet(c, s.title(r), [
+    if (s.connected && r.group && s.phone!.active == r.id)
+      (Icons.group_outlined, 'Group members', () => groupMembers(c, s, r)),
+    (
+      Icons.visibility_outlined,
+      ui.presenceVisible
+          ? 'Hide my online status'
+          : 'Show my online status (off by default)',
+      () => ui.setPresenceVisible(!ui.presenceVisible),
+    ),
+    (
+      Icons.push_pin_outlined,
+      s.pinned(r.id) ? 'Unpin' : 'Pin to top',
+      () => s.pin(r.id),
+    ),
+    (
+      Icons.volume_off_outlined,
+      s.muted(r.id) ? 'Unmute' : 'Mute',
+      () => s.mute(r.id),
+    ),
+  ]);
+}
+
 class Thread extends ConsumerStatefulWidget {
   final String id;
   const Thread(this.id, {super.key});
@@ -130,12 +155,16 @@ class _ThreadState extends ConsumerState<Thread> {
   String? sendError;
   bool sending = false;
   late final AppLifecycleListener lifecycle;
+  NetworkUiController? _ui;
   String get id => widget.id;
   @override
   void initState() {
     super.initState();
     final s = ref.read(storeProvider);
     field.text = s.draft(id);
+    _ui = s.networkUi
+      ..configure(room: id, me: s.me, names: s.names)
+      ..addListener(_onNetworkUi);
     lifecycle = AppLifecycleListener(onInactive: s.flush);
     focus.addListener(() {
       if (focus.hasFocus && scroll.hasClients) {
@@ -157,8 +186,14 @@ class _ThreadState extends ConsumerState<Thread> {
     });
   }
 
+  void _onNetworkUi() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _ui?.removeListener(_onNetworkUi);
+    _ui?.clearTypingNow();
     lifecycle.dispose();
     scroll.dispose();
     focus.dispose();
@@ -197,6 +232,7 @@ class _ThreadState extends ConsumerState<Thread> {
         if (field.text.trim() == text) {
           field.clear();
           s.type(id, '');
+          _ui?.clearTypingNow();
         }
         if (target == reply) reply = null;
         sendError = null;
@@ -215,7 +251,10 @@ class _ThreadState extends ConsumerState<Thread> {
     if (editing
         ? s.revise(edit!, field.text)
         : s.send(id, field.text, reply: reply)) {
-      if (!editing) field.clear();
+      if (!editing) {
+        field.clear();
+        _ui?.clearTypingNow();
+      }
       sendError = null;
       endMode(s);
       if (!editing && scroll.hasClients) {
@@ -438,6 +477,9 @@ class _ThreadState extends ConsumerState<Thread> {
         body: const Center(child: Text('Chat unavailable')),
       );
     final items = s.messages(id).reversed.toList();
+    final ui = s.networkUi;
+    final peer = r.group ? null : s.peer(r);
+    final typing = ui.typingLabel;
     return Scaffold(
       appBar: AppBar(
         leading: s.connected
@@ -450,7 +492,10 @@ class _ThreadState extends ConsumerState<Thread> {
         titleSpacing: 0,
         title: Row(
           children: [
-            portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 36),
+            AvatarWithOnline(
+              online: ui.isOnline(peer),
+              child: portrait(r.group ? r.id : s.avatar(peer ?? r.id), 36),
+            ),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -461,11 +506,14 @@ class _ThreadState extends ConsumerState<Thread> {
                     const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                   ),
                   line(
-                    s.connected
-                        ? '${s.phone!.status} · ${r.members.length} people'
-                        : r.group
-                        ? '${r.members.length} friends · Local only'
-                        : 'Local only',
+                    typing ??
+                        (ui.isOnline(peer)
+                            ? 'Online'
+                            : s.connected
+                            ? '${s.phone!.status} · ${r.members.length} people'
+                            : r.group
+                            ? '${r.members.length} friends · Local only'
+                            : 'Local only'),
                     small,
                   ),
                 ],
@@ -482,7 +530,7 @@ class _ThreadState extends ConsumerState<Thread> {
             ),
           IconButton(
             tooltip: 'Chat settings',
-            onPressed: () => roomMenu(context, s, r),
+            onPressed: () => threadMenu(context, s, r),
             icon: const Icon(Icons.more_horiz),
           ),
         ],
@@ -594,6 +642,12 @@ class _ThreadState extends ConsumerState<Thread> {
                   ),
                 if (sendError != null)
                   SendErrorBar(message: sendError!, onRetry: () => submit(s)),
+                if (ui.error != null)
+                  NetworkErrorBanner(
+                    message: ui.error!,
+                    onDismiss: ui.clearError,
+                  ),
+                if (typing != null) TypingIndicator(label: typing),
                 OrbitComposer(
                   controller: field,
                   focusNode: focus,
@@ -602,6 +656,7 @@ class _ThreadState extends ConsumerState<Thread> {
                   maxRunes: OrbitStore.maxRunes,
                   onChanged: (v) {
                     if (edit == null) s.type(id, v);
+                    ui.onComposerChanged(v);
                   },
                   onSubmit: sending ? null : () => submit(s),
                   leading: IconButton(
