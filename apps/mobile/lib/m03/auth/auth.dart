@@ -348,8 +348,9 @@ class _AuthFlowState extends State<AuthFlow> {
               ...children,
               const SizedBox(height: 18),
               const Text(
-                'Preview only · Mock authentication — no real account, '
-                'SMS or password storage.',
+                'Preview sign-in — not verified identity. '
+                'Mock authentication: no real account, SMS or '
+                'password storage.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: OrbitColors.mutedDark),
               ),
@@ -362,8 +363,8 @@ class _AuthFlowState extends State<AuthFlow> {
   Widget build(BuildContext context) => switch (_step) {
     _Step.welcome => _shell(
       'Welcome to Adda',
-      'Your people, your Adda. Create an account or sign in — '
-          'this preview uses a mock adapter.',
+      'Preview sign-in — not verified identity. '
+          'Create an account or sign in with the mock adapter.',
       [
         const OrbitIllustration(OrbitScene.friends, height: 190),
         const SizedBox(height: 24),
@@ -389,11 +390,21 @@ class _AuthFlowState extends State<AuthFlow> {
           child: const Text('Sign in'),
         ),
         const SizedBox(height: 12),
+        OutlinedButton(
+          onPressed: null,
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size.fromHeight(54),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+          ),
+          child: const Text('Verified provider — not configured in this build'),
+        ),
         TextButton(
           onPressed: _busy
               ? null
               : () => _act(widget.gateway.passkeySignIn, _Step.done),
-          child: const Text('Use a passkey (preview)'),
+          child: const Text('Use a passkey (prototype — not verified)'),
         ),
         TextButton(
           onPressed: widget.onSkipPreview,

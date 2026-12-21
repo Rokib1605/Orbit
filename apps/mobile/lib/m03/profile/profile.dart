@@ -186,11 +186,16 @@ class SettingsScreen extends StatelessWidget {
   final AppearancePrefs prefs;
   final VoidCallback? onLogout;
   final VoidCallback? onPreviewRow;
+
+  /// MA03: opens the account & devices experience when provided;
+  /// otherwise the rows stay labelled previews.
+  final VoidCallback? onAccountDevices;
   const SettingsScreen({
     super.key,
     required this.prefs,
     this.onLogout,
     this.onPreviewRow,
+    this.onAccountDevices,
   });
 
   void _preview(BuildContext context, String what) {
@@ -325,8 +330,10 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.devices_outlined,
           title: 'Linked devices',
-          subtitle: 'Preview',
-          onTap: () => _preview(context, 'Linked devices'),
+          subtitle: onAccountDevices == null
+              ? 'Preview'
+              : 'Sessions, signed device approval (synthetic lab)',
+          onTap: onAccountDevices ?? () => _preview(context, 'Linked devices'),
         ),
         SettingsTile(
           icon: Icons.block,
@@ -337,8 +344,12 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.manage_accounts_outlined,
           title: 'Account management',
-          subtitle: 'Preview',
-          onTap: () => _preview(context, 'Account management'),
+          subtitle: onAccountDevices == null
+              ? 'Preview sign-in — not verified identity'
+              : 'Preview sign-in — not verified identity · '
+                    'sessions and devices',
+          onTap:
+              onAccountDevices ?? () => _preview(context, 'Account management'),
         ),
         const Divider(height: 32),
         ListTile(

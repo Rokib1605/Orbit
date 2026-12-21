@@ -196,8 +196,8 @@ distinguished modes.
 
 ## MA02 — M05 Adda premium UI and branding (reconciled onto MA01c)
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (SHA filled by parent after push).
+- Status: pushed. Commit: `aa0af833` on
+  `muse/adda-android-marathon`.
   Reconciled from a duplicate-base MA02 patch onto the correct
   marathon head (MA01c f39c251c); MA01 connected features and
   tests preserved intact.
@@ -239,3 +239,82 @@ distinguished modes.
   connected-home theme on this base).
 - Next unfinished work: MA03 account/device, then MA04–MA11 as
   listed under MA01c.
+
+## MA03 — A03 connected account and device experience
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Scope: registration/login on existing `AuthGateway` with
+  exact mock labelling ("Preview sign-in — not verified
+  identity" on welcome, footer, Profile/Settings rows and the
+  Account & devices banner); verified-provider integration
+  point (`VerifiedProviderGateway`, unconfigured adapter fails
+  honestly, UI disabled behind `AccountFlags`); Dart-side App
+  Links (`AddaDeepLink`: invite/enrollment routing, expiry,
+  malformed/foreign/sensitive-link rejection) with manifest +
+  assetlinks spec in `MA03_INTEGRATION.md`; device-proof
+  abstraction (`DeviceProofProvider`: labelled fake for
+  tests/preview, platform-channel provider that fails honestly
+  until the native Keystore side exists — Kotlin spec in
+  integration doc); explicit second-device approval per
+  `ADDA_DEVICE_APPROVAL.md` (5-minute deadline, single-use
+  handle/callback, opaque-id QR placeholder + manual code,
+  claim challenge never displayed, distinct approve/deny
+  challenges, fingerprint comparison checkbox gating Approve,
+  deny/expiry/replay/wrong-account/wrong-key fail closed,
+  claim exactly once); session/device management (list with
+  current/trusted markers, revoke one/others, current-device
+  revocation clears DraftVault + sensitive in-memory state and
+  shows revoked signed-out state, logout, account switching
+  with per-account isolation); passkey + recovery interfaces
+  behind flags, labelled prototype, no fake success, recovery
+  code format validation only. Wired from Profile
+  ("Account & devices") and Settings linked-devices/account
+  rows; preview skip, USB mode and Network Lab untouched.
+- Changed files: `lib/m04/account.dart` (new),
+  `lib/m03/auth/auth.dart` (labelling + disabled verified
+  provider entry), `lib/m03/profile/profile.dart`
+  (`onAccountDevices` wiring + labels), `lib/main.dart`
+  (Account & devices tile/route), `test/m04_ma03_account_test.dart`
+  (new), `MA03_INTEGRATION.md` (new),
+  `MUSE2_MARATHON_REPORT.md` (this file). `apps/mobile/**` only,
+  no new dependencies.
+- Screenshots: `m04_ma03_signin.png`, `m04_ma03_sessions.png`,
+  `m04_ma03_approval.png` (360x720, goal files; visually
+  inspected — mock labelling, disabled verified provider,
+  sessions with Revoke, candidate fingerprint + consent gate
+  all readable; headless harness renders the OrbitButton label
+  as blocks, a pre-existing font artifact, other text fine).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **186 passed / 19 skipped / 0 failed** (162 previous
+  + 24 new MA03; +3 screenshot tests skip without goldens).
+  New tests cover mock-vs-verified labelling, verified/passkey
+  honest failure, fake-vs-platform proof, deep-link
+  valid/expired/malformed/sensitive, fingerprint format +
+  mismatch, enrollment happy/deny/expire/wrong-account/
+  wrong-key/re-review invalidation/bad signature/single-use
+  replay/claim-once, session revoke/revocation-clears-state/
+  logout/account-switch isolation, recovery validation, and
+  widget flows at 360dp dark + light.
+- APK / CI: unchanged; no workflow files modified, marathon
+  pushes do not trigger the path-filtered APK workflows.
+- Backend/platform dependency requirements: public approval
+  transport (lab is loopback/fixture, process-local state);
+  candidate-SPKI conveyance for `review` (QR may only carry
+  the opaque id); verified OIDC provider config + App Links
+  domain/assetlinks + manifest intent filters (no `android/`
+  folder in this snapshot — exact spec in
+  `MA03_INTEGRATION.md`); native Keystore channel
+  implementation + physical-device tests; typed
+  session/device list + revoke ops in `network_dart`;
+  Credential Manager passkeys; reviewed recovery policy;
+  reviewed QR encode/scan plugin decision.
+- Known bugs / limitations: account/session/enrollment data
+  in the UI is synthetic (labelled); enrollment runs against
+  the in-memory fake transport implementing the contract, not
+  the HTTP lab; QR is a non-scannable placeholder with manual
+  entry; sign-in-again after revocation is preview-only and
+  does not restore sessions.
+- Next unfinished work: MA04 offline/local storage, then
+  MA05–MA11 as listed under MA01c.

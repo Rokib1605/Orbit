@@ -18,6 +18,7 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'm04/account.dart';
 import 'm04/inbox.dart';
 import 'm04/thread_extras.dart';
 import 'network_ui.dart';
@@ -551,6 +552,22 @@ class _HomeState extends ConsumerState<Home> {
       ),
     ),
     SettingsTile(
+      icon: Icons.devices_outlined,
+      title: 'Account & devices',
+      subtitle:
+          'Preview sign-in — not verified identity · sessions, '
+          'signed device approval',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Account & devices')),
+            body: const AccountScreen(),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
       icon: Icons.settings_outlined,
       title: 'Settings',
       subtitle: 'Appearance, language, notifications',
@@ -561,6 +578,15 @@ class _HomeState extends ConsumerState<Home> {
             appBar: AppBar(title: const Text('Settings')),
             body: SettingsScreen(
               prefs: prefs,
+              onAccountDevices: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => Scaffold(
+                    appBar: AppBar(title: const Text('Account & devices')),
+                    body: const AccountScreen(),
+                  ),
+                ),
+              ),
               onLogout: () {
                 Navigator.pop(context);
                 ScaffoldMessenger.of(context).showSnackBar(
