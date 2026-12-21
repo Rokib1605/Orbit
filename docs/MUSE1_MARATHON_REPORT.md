@@ -91,3 +91,31 @@ passkey + recovery architecture, Android Keystore contract) and
 revoked-device rotation) — 2 pass. Blocked: real provider selection and
 credentials, App Links domain, physical-device proof. No real-provider
 verification simulated.
+
+## MB04 — A07 media/notifications foundation (synthetic, gated)
+
+`services/network/transfer.mjs`: provider-independent resumable chunked
+upload (missing-chunk status, idempotent chunk retry, SHA-256 completion
+check, size cap), range download, cancel, orphan sweep; content-free
+notification queue with dedup and revocation. Tests
+`test/transfer.test.mjs`: 2 pass. Real object storage/push provider and
+encrypted attachment handling wait for CP02 + provider selection.
+
+## MB03/MB05 — reliability + workers
+
+MB03: existing multi-room sync/inbox/blocked/unread-privacy coverage kept;
+added RPC rate-limit regression (typing_set 30/min, metrics counted).
+Real-PostgreSQL concurrency still CI-only (skipped locally).
+MB05: `deferForQuietHours` (Asia/Dhaka), worker `health()` queue depths;
+existing atomic scheduled dispatch/reminder claim tests unchanged and
+passing. Tests in `test/marathon-mb.test.mjs` (+ polls/reminders/workers
+regression): 11 pass in that run.
+
+## MB07/MB08 — poll-to-meetup, TURN foundation
+
+MB07: migration `019-meetups.sql`, `polls.convert` (closed poll, winning
+option, creator/owner, idempotent) + RPC `poll_convert`.
+MB08: `services/network/turn.mjs` short-lived TURN REST credentials +
+verification behind a provider interface. No media/SDP/ICE; actual calls
+unverified without end-to-end media and physical devices. Voice-note
+transfer lifecycle reuses MB04 chunked transfer with kind=voice manifest.
