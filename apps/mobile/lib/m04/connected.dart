@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
 import 'inbox_state.dart';
+import 'storage.dart';
 
 /// MA01b — connected multi-room layer (Android side).
 ///
@@ -153,6 +154,34 @@ class ConnectedRoomSummary {
     previewText = decodeEnvelopePreview(raw['envelope']);
   }
 
+  /// Wire-shaped JSON for MA04 local persistence (synthetic
+  /// envelope only; preview text is re-encoded, never stored as
+  /// a claim of encryption).
+  Json toJson() => {
+    'room': room,
+    'kind': kind,
+    'owner': owner,
+    'rev': rev,
+    'seq': seq,
+    'floor': floor,
+    'members': members,
+    'unread': unread,
+    'pinned': pinned,
+    'archived': archived,
+    'muteUntil': muteUntil?.toIso8601String(),
+    'lastMessage': lastMessageId == null
+        ? null
+        : {
+            'id': lastMessageId,
+            'seq': lastMessageSeq,
+            'sender': lastMessageSender,
+            'at': lastMessageAt?.toIso8601String(),
+            'envelope': previewText == null
+                ? null
+                : encodeEnvelope(previewText!),
+          },
+  };
+
   void updateFrom(ConnectedRoomSummary other) {
     rev = other.rev;
     seq = other.seq;
@@ -221,8 +250,9 @@ class _AccountState {
 /// In-memory draft vault keyed by account+room, shared across
 /// controller instances within the session so drafts survive
 /// leaving/re-entering a thread and controller recreation.
-/// Durable storage is MA04 (encryption-gated); nothing here is
-/// written to disk. Cleared per account on revocation/logout.
+/// MA04 persists drafts (synthetic only) through
+/// [AccountLocalStore]; this vault remains the in-session cache.
+/// Cleared per account on revocation/logout.
 class DraftVault {
   static final Map<String, String> _drafts = {};
   static String _key(String account, String room) => '$account|$room';
@@ -279,6 +309,11 @@ String encodeEnvelope(String text) =>
 
 class MultiRoomController extends ChangeNotifier {
   final ConnectedRpc _rpc;
+
+  /// MA04 durable local store (synthetic data only until CP02
+  /// encryption lands). Null = in-memory only (preview/tests).
+  final AccountLocalStore? localStore;
+  final DateTime Function() _clock;
   String _accountId;
   final Map<String, _AccountState> _accounts = {};
   ConnectedState _state = ConnectedState.unknown;
@@ -290,17 +325,156 @@ class MultiRoomController extends ChangeNotifier {
   int droppedWrongRoom = 0;
   int droppedDuplicates = 0;
 
-  MultiRoomController({required ConnectedRpc rpc, required String accountId})
-    : _rpc = rpc,
-      _accountId = accountId;
+  MultiRoomController({
+    required ConnectedRpc rpc,
+    required String accountId,
+    this.localStore,
+    DateTime Function()? clock,
+  }) : _rpc = rpc,
+       _accountId = accountId,
+       _clock = clock ?? DateTime.now;
 
   factory MultiRoomController.fromClient(
     NetworkClient client, {
     required String accountId,
+    AccountLocalStore? localStore,
   }) => MultiRoomController(
     rpc: rpcFromNetworkClient(client),
     accountId: accountId,
+    localStore: localStore,
   );
+
+  /// Last successful sync/inbox round-trip (persisted), for
+  /// honest offline "last synced" labelling.
+  DateTime? lastSyncedAt;
+
+  /// True when local state was restored from disk (stale until
+  /// the next verified-live sync) or corruption was quarantined.
+  bool restoredFromLocal = false;
+  bool storageRecoveredFromCorruption = false;
+
+  List<OutboxEntry> get outboxEntries => [
+    for (final room in _a.order)
+      for (final item in _a.pending[room] ?? const <Json>[])
+        if (item['outbox'] is OutboxEntry) item['outbox'] as OutboxEntry,
+  ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  int get queuedCount =>
+      outboxEntries.where((e) => e.state == OutboxState.queued).length;
+  int get failedOutboxCount =>
+      outboxEntries.where((e) => e.state == OutboxState.failed).length;
+
+  PersistedAccountState _snapshot() {
+    final a = _a;
+    return PersistedAccountState(
+      rooms: [for (final r in rooms) r.toJson()],
+      cursors: Map.of(a.cursors),
+      privateReadThrough: Map.of(a.privateReadThrough),
+      drafts: Map.of(a.drafts),
+      outbox: outboxEntries,
+      events: {
+        for (final e in a.eventsById.entries)
+          e.key:
+              (e.value.values.toList()..sort(
+                    (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
+                      (y['seq'] as num?)?.toInt() ?? 0,
+                    ),
+                  ))
+                  .take(200)
+                  .toList(),
+      },
+      lastSyncedAt: lastSyncedAt,
+    );
+  }
+
+  Future<void> _persistChain = Future.value();
+
+  /// Persist current account state (synthetic only). Serialized
+  /// so rapid mutations cannot interleave writes; failures keep
+  /// in-memory state and never crash the UI.
+  Future<void> persistLocal() {
+    final store = localStore;
+    if (store == null || isRevoked) return Future.value();
+    final account = _accountId;
+    final snapshot = _snapshot();
+    _persistChain = _persistChain.then((_) async {
+      try {
+        await store.save(account, snapshot);
+      } catch (_) {}
+    });
+    return _persistChain;
+  }
+
+  void _persistSoon() => unawaited(persistLocal());
+
+  /// Restore durable inbox/cursors/private-read/drafts/outbox/
+  /// events for the current account after a restart. Restored
+  /// data is stale until a verified-live sync; cursors resume
+  /// exactly where they left off (never past a refused gap —
+  /// the MA01b rule is preserved by _applyRoomSync).
+  Future<void> restoreLocal() async {
+    final store = localStore;
+    if (store == null) return;
+    final load = await store.load(_accountId);
+    storageRecoveredFromCorruption = load.recoveredFromCorruption;
+    final state = load.state;
+    final a = _a;
+    a.clearSensitive();
+    for (final raw in state.rooms) {
+      if (raw['room'] is! String) continue;
+      final summary = ConnectedRoomSummary.fromJson(raw);
+      a.rooms[summary.room] = summary;
+      a.order.add(summary.room);
+    }
+    a.cursors.addAll(state.cursors);
+    a.privateReadThrough.addAll(state.privateReadThrough);
+    for (final e in state.drafts.entries) {
+      a.drafts[e.key] = e.value;
+      DraftVault.set(_accountId, e.key, e.value);
+    }
+    for (final entry in state.outbox) {
+      (a.pending[entry.room] ??= []).add({
+        'clientId': entry.clientId,
+        'text': decodeEnvelopePreview(entry.envelope) ?? '',
+        'reply': entry.replyTo,
+        'failed': entry.state == OutboxState.failed || entry.attempts > 0,
+        'outbox': entry,
+      });
+      if (!a.order.contains(entry.room)) a.order.add(entry.room);
+    }
+    for (final e in state.events.entries) {
+      final byId = a.eventsById.putIfAbsent(e.key, () => {});
+      final seqs = a.seqs.putIfAbsent(e.key, () => {});
+      for (final event in e.value) {
+        if (event['id'] is String && event['seq'] is num) {
+          byId[event['id'] as String] = Map<String, dynamic>.from(event);
+          seqs.add((event['seq'] as num).toInt());
+        }
+      }
+    }
+    lastSyncedAt = state.lastSyncedAt;
+    restoredFromLocal = state.rooms.isNotEmpty || state.outbox.isNotEmpty;
+    if (_state == ConnectedState.unknown && restoredFromLocal) {
+      _state = ConnectedState.offline;
+    }
+    _touch();
+  }
+
+  /// Logout: wipe this account's durable namespace + in-memory
+  /// state. Other accounts' stored data is untouched.
+  Future<void> logoutLocal() async {
+    final account = _accountId;
+    DraftVault.clearAccount(account);
+    _a.clearSensitive();
+    _accounts.remove(account);
+    lastSyncedAt = null;
+    restoredFromLocal = false;
+    _setState(ConnectedState.unknown);
+    await localStore?.wipeAccount(account);
+  }
+
+  /// Clear-local-data setting: same wipe as logout, without
+  /// changing sign-in state.
+  Future<void> clearLocalData() => logoutLocal();
 
   String get accountId => _accountId;
   ConnectedState get state => _state;
@@ -346,15 +520,22 @@ class MultiRoomController extends ChangeNotifier {
   /// account keeps its own isolated in-memory state.
   void switchAccount(String accountId) {
     if (accountId == _accountId) return;
+    _persistSoon(); // previous account's state, under its namespace
     _accountId = accountId;
     droppedWrongRoom = 0;
     droppedDuplicates = 0;
+    lastSyncedAt = null;
+    restoredFromLocal = false;
     _state = ConnectedState.unknown;
     _touch();
+    // Restore only the new account's namespace; the previous
+    // account's inbox/drafts/outbox are never exposed here.
+    unawaited(restoreLocal());
   }
 
-  // Drafts / pending: in memory only until encrypted storage is
-  // reviewed (M04 rule). Keyed by account via _AccountState.
+  // Drafts / pending: persisted synthetic-only via MA04 local
+  // store when configured; in-memory otherwise. Keyed by
+  // account via _AccountState.
   String draftFor(String room) => DraftVault.get(_accountId, room);
   void setDraft(String room, String text) {
     DraftVault.set(_accountId, room, text);
@@ -363,6 +544,7 @@ class MultiRoomController extends ChangeNotifier {
     } else {
       _a.drafts[room] = text;
     }
+    _persistSoon();
     _touch();
   }
 
@@ -383,10 +565,16 @@ class MultiRoomController extends ChangeNotifier {
   void handleRevoked() {
     _foregroundTimer?.cancel();
     _foregroundTimer = null;
-    DraftVault.clearAccount(_accountId);
+    final account = _accountId;
+    DraftVault.clearAccount(account);
     _a.clearSensitive();
-    _accounts.remove(_accountId);
+    _accounts.remove(account);
+    lastSyncedAt = null;
+    restoredFromLocal = false;
     _setState(ConnectedState.revoked);
+    // Revocation stops the outbox and wipes the durable
+    // namespace (MA04); nothing queued is sent after this.
+    unawaited(localStore?.wipeAccount(account) ?? Future.value());
   }
 
   Future<dynamic> _call(String op, Json data) async {
@@ -470,6 +658,9 @@ class MultiRoomController extends ChangeNotifier {
     final next = result['nextCursor'];
     a.inboxCursor = next is String ? next : null;
     a.inboxHasMore = a.inboxCursor != null;
+    lastSyncedAt = _clock();
+    restoredFromLocal = false;
+    _persistSoon();
     _touch();
     return rooms;
   }
@@ -605,6 +796,8 @@ class MultiRoomController extends ChangeNotifier {
       // Empty cursor set returns immediately after authentication:
       // a genuine auth/liveness probe.
       await _call('sync_all', {'cursors': <String, int>{}, 'waitMs': 0});
+      lastSyncedAt = _clock();
+      _persistSoon();
       _touch();
       return;
     }
@@ -637,6 +830,9 @@ class MultiRoomController extends ChangeNotifier {
       }
       if (!anyMore) break;
     }
+    lastSyncedAt = _clock();
+    restoredFromLocal = false;
+    _persistSoon();
     _touch();
   }
 
@@ -654,6 +850,10 @@ class MultiRoomController extends ChangeNotifier {
     for (var attempt = 0; attempt < attempts; attempt++) {
       try {
         await syncAll();
+        // Verified-live only (sync round-trip succeeded): resume
+        // cursors (done by syncAll) and flush the outbox in
+        // per-room order. Flush failures do not negate liveness.
+        await flushOutbox();
         return true;
       } on ConnectedFailure catch (e) {
         if (e.isSession) return false;
@@ -697,6 +897,7 @@ class MultiRoomController extends ChangeNotifier {
     if (throughSeq > prev) a.privateReadThrough[room] = throughSeq;
     final summary = a.rooms[room];
     if (summary != null && throughSeq >= summary.seq) summary.unread = 0;
+    _persistSoon();
     _touch();
   }
 
@@ -866,11 +1067,15 @@ class MultiRoomController extends ChangeNotifier {
       if (pendingItem != null) {
         removePending(room, pendingItem['clientId'] as String);
       }
+      _persistSoon();
       _touch();
       return true;
     } catch (e) {
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;
+        final entry = pendingItem['outbox'];
+        if (entry is OutboxEntry) entry.recordFailure(_clock());
+        _persistSoon();
       }
       _touch();
       if (isSessionFailure(e)) rethrow;
@@ -888,13 +1093,22 @@ class MultiRoomController extends ChangeNotifier {
     String? clientId,
   }) async {
     final id = clientId ?? newClientId();
+    final entry = OutboxEntry(
+      clientId: id,
+      room: room,
+      envelope: encodeEnvelope(text),
+      replyTo: replyTo,
+      createdAt: _clock(),
+    );
     final item = <String, dynamic>{
       'clientId': id,
       'text': text,
       'reply': replyTo,
       'failed': false,
+      'outbox': entry,
     };
     addPending(room, item);
+    _persistSoon();
     return _writeOp('send', room, {
       'room': room,
       'rev': _revFor(room),
@@ -911,6 +1125,8 @@ class MultiRoomController extends ChangeNotifier {
         .firstOrNull;
     if (item == null) return false;
     item['failed'] = false;
+    final entry = item['outbox'];
+    if (entry is OutboxEntry) entry.resetForManualRetry();
     _touch();
     return _writeOp('send', room, {
       'room': room,
@@ -920,6 +1136,45 @@ class MultiRoomController extends ChangeNotifier {
       if (item['reply'] != null) 'reply': item['reply'],
     }, pendingItem: item);
   }
+
+  /// Flush queued outbox entries that are due (or all queued
+  /// when [force]), preserving per-room order: a failure stops
+  /// later entries in that room but not other rooms. Ack/echo
+  /// removes the entry (dedupe by clientId); exhausted entries
+  /// stay failed for manual retry. Never runs when revoked.
+  Future<int> flushOutbox({bool force = false}) async {
+    if (isRevoked) return 0;
+    var sent = 0;
+    final blockedRooms = <String>{};
+    for (final entry in outboxEntries) {
+      if (blockedRooms.contains(entry.room)) continue;
+      if (!force && !entry.dueAt(_clock())) {
+        if (entry.state == OutboxState.queued) blockedRooms.add(entry.room);
+        continue;
+      }
+      if (entry.state == OutboxState.failed && !force) continue;
+      final ok = await _writeOp('send', entry.room, {
+        'room': entry.room,
+        'rev': _revFor(entry.room),
+        'clientId': entry.clientId,
+        'envelope': entry.envelope,
+        if (entry.replyTo != null) 'reply': entry.replyTo,
+      }, pendingItem: _pendingItem(entry));
+      if (ok) {
+        sent++;
+      } else {
+        blockedRooms.add(entry.room);
+        if (isRevoked) break;
+      }
+    }
+    _persistSoon();
+    return sent;
+  }
+
+  Json? _pendingItem(OutboxEntry entry) =>
+      (_a.pending[entry.room] ?? const <Json>[])
+          .where((p) => p['clientId'] == entry.clientId)
+          .firstOrNull;
 
   Future<bool> editMessage(String room, String target, String text) =>
       _writeOp('edit', room, {

@@ -20,6 +20,7 @@ import 'm03/profile/profile.dart';
 import 'call_screen.dart';
 import 'm04/account.dart';
 import 'm04/inbox.dart';
+import 'm04/storage.dart' hide Json;
 import 'm04/thread_extras.dart';
 import 'network_ui.dart';
 import 'store.dart';
@@ -563,6 +564,25 @@ class _HomeState extends ConsumerState<Home> {
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Account & devices')),
             body: const AccountScreen(),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.storage_outlined,
+      title: 'Storage & offline',
+      subtitle:
+          'Offline data on this device · synthetic only, '
+          'not encrypted yet',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Storage & offline')),
+            body: StorageSettingsScreen(
+              store: AccountLocalStore(SharedPreferencesStorageBackend()),
+              accountId: 'preview-${s.me}',
+            ),
           ),
         ),
       ),

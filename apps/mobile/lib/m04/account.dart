@@ -737,10 +737,16 @@ class SessionController extends ChangeNotifier {
   AccountSessionState state = AccountSessionState.signedIn;
   final void Function(String accountId)? onSensitiveStateCleared;
 
+  /// MA04: durable local-data wipe for this account (logout /
+  /// revocation). Wired to AccountLocalStore.wipeAccount so the
+  /// stored namespace is removed, not just in-memory state.
+  final Future<void> Function(String accountId)? onWipeLocalData;
+
   SessionController({
     required Map<String, List<DeviceSession>> seed,
     required String accountId,
     this.onSensitiveStateCleared,
+    this.onWipeLocalData,
   }) : _byAccount = {
          for (final e in seed.entries) e.key: [...e.value],
        },
@@ -808,6 +814,11 @@ class SessionController extends ChangeNotifier {
   void _clearSensitive(String accountId) {
     DraftVault.clearAccount(accountId);
     onSensitiveStateCleared?.call(accountId);
+    final wipe = onWipeLocalData;
+    if (wipe != null) {
+      // Fire-and-forget: sign-out UI must not block on storage.
+      wipe(accountId).catchError((Object _) {});
+    }
   }
 
   /// Revoke one session/device. Revoking the current device

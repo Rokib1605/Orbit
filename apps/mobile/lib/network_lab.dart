@@ -11,6 +11,7 @@ import 'call_screen.dart';
 import 'm04/connected.dart';
 import 'm04/connected_panel.dart';
 import 'm04/inbox_state.dart';
+import 'm04/storage.dart';
 import 'network_ui.dart';
 
 /// CI writes one synthetic access token to private app storage via
@@ -77,6 +78,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
           (a, r) async => throw const NetworkFailure('sign_in'),
         ),
     accountId: 'lab-pending',
+    localStore: AccountLocalStore(SharedPreferencesStorageBackend()),
   );
   final InboxController labInboxState = InboxController();
 
@@ -114,7 +116,12 @@ class _NetworkRoomState extends State<NetworkRoom> {
       offline = false;
       if (!chat.closed && ui.room == null) {
         await ui.discoverLab();
-        if (ui.me != null) multiRoom.switchAccount(ui.me!);
+        if (ui.me != null) {
+          multiRoom.switchAccount(ui.me!);
+          // MA04: restore durable inbox/cursors/outbox for the
+          // discovered account (synthetic lab data only).
+          await multiRoom.restoreLocal();
+        }
         await ui.refreshChatPrefs();
       } else if (!chat.closed) {
         await ui.refreshRoomState();

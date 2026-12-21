@@ -5,6 +5,7 @@ import 'connected.dart';
 import 'design_tokens.dart';
 import 'connected_conversation.dart';
 import 'inbox.dart';
+import 'storage.dart' show formatLastSynced;
 
 /// MA01b — connected multi-room inbox panel (Network Lab mode).
 ///
@@ -73,6 +74,43 @@ class ConnectedInboxPanel extends StatelessWidget {
                   onRetry: inboxState.state == InboxLoadState.revoked
                       ? null
                       : () => inboxState.retryVerified(controller.verifyLive),
+                ),
+              ),
+            if (!controller.isLive && !controller.isRevoked)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  'Offline · last synced '
+                  '${formatLastSynced(controller.lastSyncedAt, now)}'
+                  '${controller.restoredFromLocal ? ' · restored from this device (stale)' : ''}'
+                  '${controller.storageRecoveredFromCorruption ? ' · local data was corrupt and quarantined' : ''}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            if (controller.queuedCount > 0 || controller.failedOutboxCount > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  children: [
+                    Icon(
+                      controller.failedOutboxCount > 0
+                          ? Icons.error_outline
+                          : Icons.schedule_outlined,
+                      size: 16,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        [
+                          if (controller.queuedCount > 0)
+                            '${controller.queuedCount} queued to send',
+                          if (controller.failedOutboxCount > 0)
+                            '${controller.failedOutboxCount} failed — open the chat to retry',
+                        ].join(' · '),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             if (rooms.isEmpty)

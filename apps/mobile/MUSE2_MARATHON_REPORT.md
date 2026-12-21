@@ -242,8 +242,8 @@ distinguished modes.
 
 ## MA03 — A03 connected account and device experience
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Status: pushed.
+- Commit: `682673a7` on `muse/adda-android-marathon`.
 - Scope: registration/login on existing `AuthGateway` with
   exact mock labelling ("Preview sign-in — not verified
   identity" on welcome, footer, Profile/Settings rows and the
@@ -318,3 +318,67 @@ distinguished modes.
   does not restore sessions.
 - Next unfinished work: MA04 offline/local storage, then
   MA05–MA11 as listed under MA01c.
+
+## MA04 — A04/A05 offline and local storage
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Scope: versioned per-account local store (schema v2, v1→v2
+  migration, corruption quarantine + labelled recovery) over
+  injectable backends (in-memory tests/preview;
+  SharedPreferences app-private durable backend, lazy/guarded
+  where the platform plugin is absent); durable inbox
+  summaries, per-room sync cursors, private read progress,
+  drafts, events (capped 200/room) and outbox restored after
+  restart with stale/last-synced labelling; outbox with stable
+  clientId, per-room ordered flush, ack/echo dedupe, backoff
+  2–60s, max 5 attempts then failed/manual retry; reconnect
+  resumes cursors and flushes only after a verified-live sync;
+  multi-account isolation by encoded namespace; logout/
+  revocation/clear-data wipe one account only (revocation
+  stops the outbox); `EnvelopeCodec` boundary for Muse 1's
+  reviewed encryption library with synthetic base64 codec
+  labelled "not encryption"; `SecureKeyStore` boundary with
+  labelled fake and honest platform-channel provider;
+  offline/queued/failed UI indicators and Storage & offline
+  settings (usage, honesty labels, clear local data).
+  Synthetic data only — ordinary storage is never called
+  encrypted and no E2EE is claimed.
+- Changed files: `lib/m04/storage.dart` (new),
+  `lib/m04/connected.dart`, `lib/m04/connected_panel.dart`,
+  `lib/m04/account.dart` (wipe hook), `lib/network_lab.dart`,
+  `lib/main.dart` (storage tile),
+  `test/m04_ma04_storage_test.dart` (new),
+  `MA04_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies.
+- Screenshots: `m04_ma04_offline.png`, `m04_ma04_storage.png`
+  (360x720, goal files; visually inspected — offline
+  last-synced/stale/queued labelling and storage honesty copy
+  readable, no overflow).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **196 passed / 21 skipped / 0 failed** (186 previous
+  + 10 new MA04; +2 screenshot tests skip without goldens).
+  New tests cover restart restore, reconnect flush/no
+  duplicates, backoff/exhaustion/manual retry, account
+  isolation, logout/revocation wipe, SessionController wipe
+  hook, corruption/migration, codec/key-store honesty, and
+  widget offline/storage states dark + light.
+- APK / CI: unchanged; no workflow files modified, marathon
+  pushes do not trigger the path-filtered APK workflows.
+- Backend/platform dependency requirements: Muse 1 reviewed
+  MLS/encryption library behind `EnvelopeCodec` (CP02) before
+  any real protected data is stored; native `adda/secure_keys`
+  Keystore channel; durable-store upgrade decision
+  (files/SQLite + backup rules) for real data; typed
+  `inbox`/`syncAll` in `network_dart`; physical-device
+  restart/airplane-mode/wipe/key-invalidation tests. Detail in
+  `MA04_INTEGRATION.md`.
+- Known bugs / limitations: persisted data is synthetic only
+  and not encrypted; SharedPreferences backend is ordinary
+  app-private storage; events capped at 200/room; preview
+  storage screen uses a preview account namespace; native
+  Keystore channel not yet implemented (provider fails
+  honestly).
+- Next unfinished work: MA05 attachments/notifications, then
+  MA06–MA11 as listed under MA01c.
