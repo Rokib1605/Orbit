@@ -119,3 +119,18 @@ MB08: `services/network/turn.mjs` short-lived TURN REST credentials +
 verification behind a provider interface. No media/SDP/ICE; actual calls
 unverified without end-to-end media and physical devices. Voice-note
 transfer lifecycle reuses MB04 chunked transfer with kind=voice manifest.
+
+## MB10 — Phase 3 preparation (flags only, gated)
+
+Phase 3 features registered default-off with no ops
+(`p3_double_lock/parallel_chat/ghost/vault/memory/fair_meet`);
+`docs/ADDA_PHASE3_FOUNDATIONS.md` records prerequisites and honest
+limits. Nothing implemented as product behavior.
+
+## MB09 — Alpha 2 backend verification
+
+Five-account fixture re-run OK (Bangla/English/emoji, inbox unread).
+Full network suite re-run per file at marathon end; results appended
+below. Backup/restore and real-PostgreSQL concurrency remain skipped
+locally (need real PostgreSQL/CI). Authorization/privacy boundaries
+covered by existing + new tests; no regressions accepted silently.

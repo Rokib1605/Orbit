@@ -13,8 +13,13 @@ const FEATURES = {
   // A05 MLS coordination: default OFF until CP02 gates pass.
   a05: ["mls_key_package_register", "mls_key_package_claim",
     "mls_group_create", "mls_commit", "mls_state"],
+  // Phase 3 foundations (MB10): registered, default OFF, no ops yet.
+  // Prerequisites (identity + CP02 encryption) must pass first.
+  p3_double_lock: [], p3_parallel_chat: [], p3_ghost: [],
+  p3_vault: [], p3_memory: [], p3_fair_meet: [],
 };
-const DEFAULT_OFF = new Set(["a05"]);
+const DEFAULT_OFF = new Set(["a05", "p3_double_lock", "p3_parallel_chat",
+  "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet"]);
 const OP_FEATURE = new Map(
   Object.entries(FEATURES).flatMap(([feature, ops]) =>
     ops.map((op) => [op, feature])),
