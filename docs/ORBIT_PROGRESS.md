@@ -66,3 +66,50 @@ from the text-only commit must still be reviewed against actual renders.
 Local combined-source checks: Dart formatting passed; root type check,
 55 Node tests and web build passed. Flutter SDK is unavailable locally,
 so Flutter analysis, tests and APK build depend on integration CI.
+
+## 21 December 2026 — reviewed Muse takeover
+
+- Muse continuation `097c95bb8fbf079f83cf5d307244f25a39c1ed19` compared
+  against the exact integration tree `cb021ff6`. The 19 changed/added
+  files were independently read. The four missing integration workflows
+  were **not deleted**. The Muse branch remains unchanged. No newer
+  Antigravity/media branch or Alpha 2 continuation was present.
+- A01 VERIFIED in previous CI at cb021ff6:
+  [Preview](https://github.com/Rokib1605/Orbit/actions/runs/50661808082),
+  [USB APK and emulator](https://github.com/Rokib1605/Orbit/actions/runs/50661807993),
+  [browser pilot](https://github.com/Rokib1605/Orbit/actions/runs/50661807979).
+  Physical phone checks still pending; no Android source changes in this
+  takeover review.
+- A03/A04 SIMULATED: imported authenticated HTTP RPC and refresh, owner-only
+  add/transfer, join floors and strict loopback adapters. Removed remote
+  opt-in, rejected DNS rebinding/browser origins, invalid encodings and
+  oversized requests, bounded Dart response/timeout and disabled redirects.
+  Strengthened exact requester schema and room limits. Five accounts now
+  have a 30-send/150-attempt restart regression.
+- A06 SIMULATED: ordered edits/deletes, redacted amendments and reply
+  references to pre-join history, same-ID retry, rejected tombstone
+  mutations and invalid targets. Original migration 002 events and sessions
+  are now genuinely inserted before upgrade and tested after restart.
+  Connected Android UI, encrypted storage and full search/cache
+  reconciliation remain unfinished.
+- B05 REVIEW NEEDED (isolated prototype): poll creation retries, group-only
+  access, room-locked checks, expiry and roster-revision retirement.
+  Migration 006 retires legacy unversioned polls. Continuing polls after
+  voter removal, conversion to a meetup and Social Battery remain TODO.
+- A08 SIMULATED: reminder planner and validation now bind the job to the
+  actual plan, recipient, revision and time window. No durable scheduler,
+  rescheduling UI or OS notification claims.
+- Tests: original Muse snapshot 16 passed / 1 Dart skipped locally.
+  Reviewed source 18 network tests passed / 1 Dart skipped; root type
+  check, 55 tests and web build passed. The new tests now select both
+  embedded and real PostgreSQL in CI, rather than always using PGlite.
+  No local Dart SDK in this session; network CI must analyze, format and
+  run the real Dart HTTP contract on both databases.
+- A02 still needs backup/restore and deployment runbook, A03 provider
+  identity and verified device registration, A04 live catch-up/outbox,
+  A05 independent MLS privacy review, A06 real Android adapter/UI.
+  A07–A10 and Alpha 2 release gates remain open. No public deployment,
+  secrets, real user data or release decisions made.
+
+Next unfinished internal checkpoint: A03 authenticated device list,
+rename and revocation, then verified provider/device proof.

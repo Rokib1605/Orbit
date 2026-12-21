@@ -123,6 +123,20 @@ test("network PostgreSQL migration, durable sequence, five participants and idem
   t.diagnostic(real?"PostgreSQL server with separate connections":"Embedded PostgreSQL; server concurrency is covered by separate CI");
 });
 
+test("five accounts converge on exactly 30 messages after 150 concurrent attempts and restart",async t=>{
+  const h=await harness(t), people=[h.a,h.b,h.c,h.d,h.e];
+  const intended=Array.from({length:30},(_,i)=>({sender:people[i%5],packet:packet(h.group)}));
+  const results=await Promise.all(intended.flatMap(({sender,packet:p})=>
+    Array.from({length:5},()=>h.api.send(sender,p))));
+  assert.equal(results.filter(r=>!r.duplicate).length,30);
+  assert.equal(new Set(results.map(r=>r.event.id)).size,30);
+  await h.restart();
+  const expected=(await h.api.sync(h.a,{room:h.group})).events;
+  assert.equal(expected.length,30);
+  assert.deepEqual(expected.map(e=>e.seq),Array.from({length:30},(_,i)=>i+1));
+  for(const person of people) assert.deepEqual((await h.api.sync(person,{room:h.group})).events,expected);
+});
+
 test("authorization, current membership, invisible history and receipt monotonicity", async t => {
   const h=await harness(t),{a,b,c,d,e,x,group,direct}=h;
   const p=packet(group);
@@ -288,18 +302,27 @@ test("upgrade an existing session and direct thread from migration 002", async t
   const s=sessions({transaction:h.transaction});
   const A=(await s.issue({issuer:"test",subject:a.accountId,deviceId:a.deviceId})).access;
   const B=(await s.issue({issuer:"test",subject:b.accountId,deviceId:b.deviceId})).access;
-  const p=packet(direct), first=await s.delivery.send(A,p);
+  // Insert a genuine legacy message through the old schema, before upgrading.
+  const p=packet(direct), id=uuid();
+  await h.transaction(async db=>{
+    await db.query(`INSERT INTO orbit_events(room_id,seq,id,sender,device_id,client_id,revision,envelope)
+      VALUES($1,1,$2,$3,$4,$5,1,$6)`,[direct,id,a.accountId,a.deviceId,p.clientId,p.envelope]);
+    await db.query("UPDATE orbit_rooms SET last_seq=1 WHERE id=$1",[direct]);
+  });
   await h.upgrade();
   await h.restart();
-  assert.equal((await s.delivery.send(A,p)).event.id,first.event.id);
-  assert.equal((await s.delivery.sync(B,{room:direct})).events[0].id,first.event.id);
+  const duplicate=await s.delivery.send(A,p);
+  assert.equal(duplicate.event.id,id);
+  assert.equal(duplicate.event.kind,"message");
+  assert.equal(duplicate.duplicate,true);
+  assert.equal((await s.delivery.sync(B,{room:direct})).events[0].id,id);
   await s.relationships.accept(B,(await s.relationships.invite(A)).code);
   const existing=await s.relationships.create(B,{room:uuid(),members:[a.accountId]});
   assert.equal(existing.room,direct);
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3]);
+  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6]);
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {
@@ -328,39 +351,23 @@ test("two Dart clients exercise versioned network transport over an isolated loo
   skip: process.env.ORBIT_DART_CONTRACT !== "1",
 }, async t => {
   const {sessions}=await import("../sessions.mjs");
-  const {rpc}=await import("../rpc.mjs");
-  const {createServer}=await import("node:http");
+  const {createNetworkServer}=await import("../http.mjs");
   const {spawn}=await import("node:child_process");
   const {once}=await import("node:events");
   const {fileURLToPath}=await import("node:url");
   const h=await harness(t,false),{a,b}=h;
-  const s=sessions({transaction:h.transaction}), dispatch=rpc(s);
-  const issue=async p=>(await s.issue({issuer:"test",subject:p.accountId,deviceId:p.deviceId})).access;
+  const s=sessions({transaction:h.transaction});
+  const issue=p=>s.issue({issuer:"test",subject:p.accountId,deviceId:p.deviceId});
   const A=await issue(a), B=await issue(b);
-  const server=createServer(async(req,res)=>{
-    // No enrolment, only synthetic tokens on a temporary local server.
-    try {
-      if(req.url!=="/test-only" || req.method!=="POST" ||
-        req.headers.host!=="127.0.0.1:"+server.address().port) {
-        res.writeHead(404).end();return;
-      }
-      let raw="";
-      req.setEncoding("utf8");
-      for await(const chunk of req) {raw+=chunk;if(raw.length>24000){res.writeHead(413).end();return;}}
-      const access=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization||"")?.[1];
-      const result=await dispatch(access,JSON.parse(raw));
-      res.writeHead(result.status,{"content-type":"application/json","cache-control":"no-store"});
-      res.end(JSON.stringify(result.body));
-    } catch {res.writeHead(400).end();}
-  });
-  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const server=createNetworkServer(s);
+  const address=await server.listen();
   try {
     const script=fileURLToPath(new URL("../../../packages/network_dart/test/contract.dart",import.meta.url));
     const child=spawn("dart",[script],{stdio:["pipe","inherit","inherit"],timeout:45000});
     const exit=once(child,"exit");
-    child.stdin.end(JSON.stringify({port:server.address().port,a:A,b:B,aid:a.accountId,bid:b.accountId,
-      room:uuid(),otherRoom:uuid(),clientId:uuid(),replyId:uuid()}));
+    child.stdin.end(JSON.stringify({port:address.port,a:A.access,b:B.access,refresh:A.refresh,aid:a.accountId,bid:b.accountId,
+      room:uuid(),otherRoom:uuid(),clientId:uuid(),replyId:uuid(),editId:uuid(),deleteId:uuid()}));
     const [code]=await exit;
     assert.equal(code,0);
-  } finally {await new Promise(resolve=>server.close(resolve));}
+  } finally {await server.close();}
 });

@@ -1,6 +1,6 @@
 # Alpha 1 network delivery foundation
 
-This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It has no HTTP server, authentication provider or network Android client. Internal access and refresh sessions are implemented. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
+This is an internal database module for the next stage of ORBIT. It is separate from the local SQLite / USB rehearsal. It includes a synthetic loopback HTTP adapter, but has no authentication provider or network Android client. Internal access and refresh sessions are implemented. It must never be exposed as an API until a server-side principal boundary and the CP02 encryption gate are implemented.
 
 ## Run tests
 
@@ -40,11 +40,11 @@ The direct `delivery(database)` entry is an internal storage interface for testi
 
 Migration 003 adds single-use hashed invitations, friendship pairs, directional blocks, invitation invalidation and direct-thread mappings. The authenticated session entry can issue/accept an invite, block/unblock, create a direct or group room, and list current rooms. The same friend invitation and shared-group policy as the USB lab is applied. The old direct room is permanently retired on block. The small pilot serializes graph mutations with a database advisory lock. Delivery is serialized per room. Future load tests must determine a finer-grained graph lock strategy.
 
-A direct chat opens under a unique sorted friendship pair. Concurrent requests from either side converge on one room. Group creation needs an existing friendship with each invitee, and no blocked pair in the selected membership. This stage has no group-add or owner-transfer flow. All methods are internal until the verified provider and device boundary is available.
+A direct chat opens under a unique sorted friendship pair. Concurrent requests from either side converge on one room. Group creation needs an existing friendship with each invitee, and no blocked pair in the selected membership. Owner-only group-add and owner-transfer are now available in the reviewed synthetic extension. All methods are internal until the verified provider and device boundary is available.
 
 ## Dart / service v1 contract
 
-The transport-independent dispatcher in `rpc.mjs` accepts exactly `{version, op, data}` and an opaque access token from the future transport. It returns a status and a versioned result or stable error. Unknown operations and versions are rejected. Internal SQL errors are replaced with a generic error. Token issuance is absent from the dispatcher.
+The transport-independent dispatcher in `rpc.mjs` accepts exactly `{version, op, data}` and an opaque access token from the synthetic HTTP transport. It returns a status and a versioned result or stable error. Unknown operations and versions are rejected. Internal SQL errors are replaced with a generic error. Token issuance is absent from the dispatcher.
 
 `packages/network_dart/lib/client.dart` is a separate transport-neutral Dart adapter. It validates version, session continuity, sync cursor and contiguous room events. It is not mounted into either Android build. The integration test binds a disposable HTTP listener to loopback, issues two synthetic sessions internally and runs two Dart clients through actual session and PostgreSQL operations. No public server or real content is included. With Dart 3.10.7 on PATH:
 
@@ -57,9 +57,50 @@ Without the environment flag the Dart scenario is explicitly skipped. Both netwo
 
 ## Remaining network work
 
-- NestJS transport, managed provider and device verification, refresh and logout endpoints, expiry pruning, expose the internal friend and room operations through the authenticated transport, add group members and transfer ownership.
+- Production transport, managed provider and device verification, expiry pruning, rate and resource limits. Synthetic refresh/logout and friend/group operations are now available.
 - Real device registration, encrypted stores and interoperable MLS with independently reviewed libraries. Membership changes must retire the correct encryption keys before further sends.
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
-- Edit/delete, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
+- Connected edit/delete UI, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migrations 001 through 003 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 through 006 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+
+## Reviewed takeover extension (synthetic lab only)
+
+The HTTP adapter now binds only numeric loopback addresses (127.0.0.1 or ::1).
+It does not expose signup, provider login, or session issuance. Both RPC and
+refresh reject remote/browser-origin traffic, redirects and non-JSON or
+oversized bodies; the Dart adapter uses a direct bounded request. The former
+remote opt-in is intentionally removed. Do not tunnel this listener. The
+two-client Dart contract test now runs through the actual HTTP adapter.
+No production rate-limit, TLS, provider proof or encrypted local storage
+is implied by these checks.
+
+Ordered `edit` and `delete` events accept room, revision, stable clientId and
+target; edits also carry an envelope. Only the original author can amend a
+visible message. Duplicate retries preserve the original acknowledgement;
+new edits/deletes or replies to a tombstoned message are rejected. Sync uses
+`kind: "hidden"` with only room, seq and rev when an amendment targets
+pre-join history. A reply to pre-join history has its reference hidden.
+The client must advance the cursor for hidden events without rendering them.
+An immutable envelope and tombstone are not physical erasure or E2EE.
+
+Group add/transfer is owner-only, with a 32-member limit, current revision,
+friend/block checks and a fresh join floor on re-add. Existing room rules
+are preserved.
+
+Polls (B05 prototype) require a client-generated poll UUID, room revision,
+two to eight distinct options, and optionally a future UTC millisecond
+deadline; retries yield one poll. All polling requires open group membership
+under the room lock. A roster change retires the old poll, including votes,
+rather than exposing its history to new members. This conservative prototype
+does not yet support a continuing poll after voter removal, conversion into a
+meetup or Social Battery. Poll question/options are synthetic plaintext.
+Reminder calculation is a pure function, not a durable scheduler. It checks
+plan/recipient identity, revision, eligibility and the dispatch window;
+real dispatch still needs persistent deduplication and OS integration.
+
+Migrations 004–006 extend the isolated network schema, not the USB lab.
+Existing events default to message. Legacy experimental polls without a
+recorded revision are retired. Restore from a pre-upgrade snapshot into a
+disposable instance to roll back; older source cannot safely interpret newer
+event kinds. Never migrate production or persist user content before review.

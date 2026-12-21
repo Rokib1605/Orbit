@@ -23,9 +23,17 @@ export function rpc(session) {
     ["rooms", [[],access=>r.rooms(access)]],
     ["create", [null,(access,p)=>r.create(access,p)]],
     ["send", [null,(access,p)=>d.send(access,p)]],
+    ["edit", [null,(access,p)=>d.edit(access,p)]],
+    ["delete", [null,(access,p)=>d.delete(access,p)]],
     ["sync", [null,(access,p)=>d.sync(access,p)]],
     ["read", [null,(access,p)=>d.read(access,p)]],
     ["remove", [null,(access,p)=>d.remove(access,p)]],
+    ["add_member", [null,(access,p)=>r.addMember(access,p)]],
+    ["transfer_owner", [null,(access,p)=>r.transferOwner(access,p)]],
+    ["poll_create", [null,(access,p)=>session.polls.create(access,p)]],
+    ["poll_vote", [null,(access,p)=>session.polls.vote(access,p)]],
+    ["poll_close", [null,(access,p)=>session.polls.close(access,p)]],
+    ["poll_get", [null,(access,p)=>session.polls.get(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{

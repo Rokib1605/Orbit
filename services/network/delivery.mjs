@@ -22,7 +22,7 @@ const check = (condition, code = "invalid_request") => {
 const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
 const selectEvent = `id, room_id AS room, seq, sender,
     device_id AS "deviceId", client_id AS "clientId", revision AS rev,
-    envelope, reply, created_at AS at`;
+    envelope, reply, kind, target, created_at AS at`;
 const fields = (data, required, optional = []) => {
   check(data && typeof data === "object" && !Array.isArray(data) &&
     required.every(k => Object.hasOwn(data, k)) &&
@@ -49,10 +49,31 @@ export function delivery(database, resolve = async (_db, principal) => principal
   }
 
   async function send(credentials, data) {
-    fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
-    const { room, rev, clientId, envelope: packet, reply = null } = data;
+    return append(credentials, data, "message");
+  }
+
+  async function edit(credentials, data) {
+    return append(credentials, data, "edit");
+  }
+
+  async function deleteMessage(credentials, data) {
+    return append(credentials, data, "delete");
+  }
+
+  async function append(credentials, data, kind) {
+    if (kind === "message") {
+      fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
+    } else if (kind === "edit") {
+      fields(data, ["room", "rev", "clientId", "envelope", "target"]);
+    } else {
+      fields(data, ["room", "rev", "clientId", "target"]);
+    }
+    const { room, rev, clientId, reply = null, target = null } = data;
+    // Delete tombstones carry a fixed opaque marker, never content.
+    const packet = kind === "delete" ? "dGVsZXRlZA" : data.envelope;
     check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
-      (reply === null || uuid(reply)));
+      (reply === null || uuid(reply)) &&
+      (kind === "message" ? target === null : uuid(target)));
     return database.transaction(async db => {
       const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
@@ -63,22 +84,38 @@ export function delivery(database, resolve = async (_db, principal) => principal
       const replay = event => {
         check(event.room === room && event.rev === rev &&
           event.deviceId === principal.deviceId && event.envelope === packet &&
-          event.reply === reply && event.seq > member.joined_after, "id_conflict");
+          event.reply === reply && event.kind === kind &&
+          event.target === target && event.seq > member.joined_after, "id_conflict");
         return { event, duplicate: true };
       };
       const existing = await prior();
       if (existing) return replay(existing);
       if (reply !== null) {
-        check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3",
+        check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3 AND kind='message' AND NOT EXISTS (SELECT 1 FROM orbit_events d WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')",
           [room, reply, member.joined_after]), "bad_reply");
+      }
+      if (kind !== "message") {
+        // Only the original author may edit/delete, and only a message
+        // event (not another edit/delete) they can still see.
+        const original = await one(db,
+          "SELECT sender,kind FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3",
+          [room, target, member.joined_after]);
+        check(original && original.kind === "message", "unavailable");
+        check(original.sender === principal.accountId, "unavailable");
+        {
+          const deleted = await one(db,
+            "SELECT id FROM orbit_events WHERE room_id=$1 AND target=$2 AND kind='delete'",
+            [room, target]);
+          check(!deleted, "unavailable");
+        }
       }
       check(r.last_seq < 2147483647, "room_full");
       const seq = r.last_seq + 1;
       const event = await one(db, `INSERT INTO orbit_events(
-        room_id,seq,id,sender,device_id,client_id,revision,envelope,reply)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        room_id,seq,id,sender,device_id,client_id,revision,envelope,reply,kind,target)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
         ON CONFLICT(sender,client_id) DO NOTHING RETURNING ${selectEvent}`,
-        [room,seq,randomUUID(),principal.accountId,principal.deviceId,clientId,rev,packet,reply]);
+        [room,seq,randomUUID(),principal.accountId,principal.deviceId,clientId,rev,packet,reply,kind,target]);
       // Cross-room requests with the same ID can race. ON CONFLICT waits
       // for the winning transaction. Never increment the losing room cursor.
       if (!event) {
@@ -100,9 +137,19 @@ export function delivery(database, resolve = async (_db, principal) => principal
       const { r, member } = await authorize(db, principal, room);
       check(after <= r.last_seq, "cursor_ahead");
       const floor = member.joined_after, start = Math.max(after, floor);
-      const { rows: events } = await db.query(`SELECT ${selectEvent}
-        FROM orbit_events WHERE room_id=$1 AND seq>$2 ORDER BY seq LIMIT $3`,
+      const { rows } = await db.query(`SELECT ${selectEvent},
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.target) AS target_seq,
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.reply) AS reply_seq
+        FROM orbit_events e WHERE room_id=$1 AND seq>$2 ORDER BY seq LIMIT $3`,
         [room, start, limit]);
+      // An edit may be newer than the join floor while its original is not.
+      // Preserve sequence continuity without leaking old content or target IDs.
+      const events = rows.map(({target_seq, reply_seq, ...event}) => {
+        if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if (reply_seq !== null && reply_seq <= floor) event.reply = null;
+        return event;
+      });
       const next = events.at(-1)?.seq ?? start;
       return { rev: r.revision, floor, events, next, more: next < r.last_seq };
     });
@@ -146,5 +193,5 @@ export function delivery(database, resolve = async (_db, principal) => principal
     });
   }
 
-  return { send, sync, read, remove };
+  return { send, edit, delete: deleteMessage, sync, read, remove };
 }

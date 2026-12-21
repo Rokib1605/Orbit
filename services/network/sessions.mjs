@@ -4,6 +4,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { delivery, NetworkFailure } from "./delivery.mjs";
 import { relationships } from "./relationships.mjs";
+import { polls } from "./polls.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -98,5 +99,6 @@ export function sessions(database, clock = Date.now) {
     issue, rotate, logout,
     delivery: delivery(database, resolve),
     relationships: relationships(database, resolve, clock),
+    polls: polls(database, resolve, clock),
   };
 }

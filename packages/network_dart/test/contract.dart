@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import '../lib/client.dart';
+import '../lib/http_transport.dart';
 
 void check(bool ok) {
   if (!ok) throw StateError('Network v1 contract mismatch');
@@ -9,20 +10,8 @@ void check(bool ok) {
 Future<void> main() async {
   final fixture =
       jsonDecode(await stdin.transform(utf8.decoder).join()) as Json;
-  final http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 5)
-    ..findProxy = (_) => 'DIRECT';
-  final url = Uri.parse('http://127.0.0.1:${fixture['port']}/test-only');
-  Future<Json> transport(String access, Json request) async {
-    final r = await http.postUrl(url);
-    r.followRedirects = false;
-    r.headers.contentType = ContentType.json;
-    r.headers.set('authorization', 'Bearer $access');
-    r.write(jsonEncode(request));
-    final response = await r.close();
-    return jsonDecode(await response.transform(utf8.decoder).join()) as Json;
-  }
-
+  final url = Uri.parse('http://127.0.0.1:${fixture['port']}');
+  final transport = httpTransport(url);
   final a = NetworkClient(fixture['a'], transport);
   final b = NetworkClient(fixture['b'], transport);
   try {
@@ -61,8 +50,38 @@ Future<void> main() async {
     check(
       page['next'] == 2 && page['events'][0]['reply'] == sent['event']['id'],
     );
-    await b.call('read', {'room': room, 'rev': 1, 'through': 2});
-    await a.call('block', {'id': fixture['bid']});
+    final edited = await a.edit(
+      room,
+      1,
+      fixture['editId'],
+      payload,
+      sent['event']['id'],
+    );
+    check(edited['event']['kind'] == 'edit');
+    final deleted = await a.deleteMessage(
+      room,
+      1,
+      fixture['deleteId'],
+      sent['event']['id'],
+    );
+    check(deleted['event']['kind'] == 'delete');
+    final updated = await b.sync(room, 2);
+    check(updated['next'] == 4 && updated['events'].length == 2);
+    final pair = await refreshSession(url, fixture['refresh']);
+    final rotated = NetworkClient(pair['access'], transport);
+    try {
+      check((await rotated.call('rooms') as List).length == 1);
+    } finally {
+      rotated.close();
+    }
+    try {
+      await a.call('rooms');
+      throw StateError('Old access still valid');
+    } on NetworkFailure catch (e) {
+      check(e.code == 'sign_in');
+    }
+    await b.call('read', {'room': room, 'rev': 1, 'through': 4});
+    await b.call('block', {'id': fixture['aid']});
     check((await b.call('rooms') as List).isEmpty);
     try {
       await b.sync(room, 0);
@@ -76,6 +95,5 @@ Future<void> main() async {
   } finally {
     a.close();
     b.close();
-    http.close(force: true);
   }
 }

@@ -52,6 +52,36 @@ final class NetworkClient {
           })
           as Json;
 
+  Future<Json> edit(
+    String room,
+    int rev,
+    String clientId,
+    String envelope,
+    String target,
+  ) async =>
+      await call('edit', {
+            'room': room,
+            'rev': rev,
+            'clientId': clientId,
+            'envelope': envelope,
+            'target': target,
+          })
+          as Json;
+
+  Future<Json> deleteMessage(
+    String room,
+    int rev,
+    String clientId,
+    String target,
+  ) async =>
+      await call('delete', {
+            'room': room,
+            'rev': rev,
+            'clientId': clientId,
+            'target': target,
+          })
+          as Json;
+
   Future<Json> sync(String room, int after, {int limit = 50}) async {
     final page =
         await call('sync', {'room': room, 'after': after, 'limit': limit})

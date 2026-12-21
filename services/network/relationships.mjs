@@ -1,5 +1,5 @@
 // Internal session-bound friend and room creation operations. No account
-// lookup or acting-user field is exposed. No group add/crypto ceremony yet.
+// lookup or acting-user field is exposed. No crypto ceremony yet.
 import { createHash, randomBytes } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 
@@ -141,8 +141,47 @@ export function relationships(database, resolve, clock=Date.now) {
         WHERE NOT r.closed AND m.account_id=$1 AND m.active ORDER BY r.id`,[accountId]);
     });
   }
+  function addMember(access,data) {
+    check(data && Object.keys(data).length===3 && uuid(data.room) &&
+      uuid(data.member) && Number.isInteger(data.rev));
+    return transaction(access,async(db,uid)=>{
+      const r=await one(db,"SELECT * FROM orbit_rooms WHERE id=$1 AND NOT closed FOR UPDATE",[data.room]);
+      check(r && r.kind==="group","unavailable");
+      check(r.owner===uid,"unavailable");
+      check(r.revision===data.rev,"roster_changed");
+      check(await friend(db,uid,data.member),"unavailable");
+      const existing=await one(db,"SELECT active FROM orbit_members WHERE room_id=$1 AND account_id=$2",[data.room,data.member]);
+      check(!existing?.active,"room_conflict");
+      const members=(await all(db,"SELECT account_id AS id FROM orbit_members WHERE room_id=$1 AND active",[data.room])).map(m=>m.id);
+      check(members.length<32,"room_full");
+      for (const m of members) check(!await blocked(db,m,data.member),"unavailable");
+      // New member begins after current history (join floor).
+      if (existing) {
+        await db.query("UPDATE orbit_members SET active=true,joined_after=$3 WHERE room_id=$1 AND account_id=$2",
+          [data.room,data.member,r.last_seq]);
+      } else {
+        await db.query("INSERT INTO orbit_members(room_id,account_id,joined_after) VALUES($1,$2,$3)",
+          [data.room,data.member,r.last_seq]);
+      }
+      await db.query("UPDATE orbit_rooms SET revision=revision+1 WHERE id=$1",[data.room]);
+      return roomInfo(db,data.room);
+    });
+  }
+  function transferOwner(access,data) {
+    check(data && Object.keys(data).length===3 && uuid(data.room) &&
+      uuid(data.member) && Number.isInteger(data.rev));
+    return transaction(access,async(db,uid)=>{
+      const r=await one(db,"SELECT * FROM orbit_rooms WHERE id=$1 AND NOT closed FOR UPDATE",[data.room]);
+      check(r && r.kind==="group","unavailable");
+      check(r.owner===uid && data.member!==uid,"unavailable");
+      check(r.revision===data.rev,"roster_changed");
+      check(await one(db,"SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2 AND active",[data.room,data.member]),"unavailable");
+      await db.query("UPDATE orbit_rooms SET owner=$2,revision=revision+1 WHERE id=$1",[data.room,data.member]);
+      return roomInfo(db,data.room);
+    });
+  }
   return {
-    invite,accept,block,unblock,create,rooms,
+    invite,accept,block,unblock,create,rooms,addMember,transferOwner,
     profile: access=>transaction(access,profile),
   };
 }
