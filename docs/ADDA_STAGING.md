@@ -1,0 +1,75 @@
+# Adda staging readiness (MB06)
+
+Disposable staging only. **No public deployment, no real user data, no
+hosting purchase.** Capacity target for later production planning is 500
+registered users; that figure is **not** measured or claimed here.
+Synthetic load results must be reported with CPU/RAM/latency/throughput/
+DB connections/errors from the actual run (see `scripts/load-soak.mjs`
+and `docs/LOAD_PLAN.md`); embedded-PGlite numbers are smoke evidence,
+not capacity proof.
+
+## Configuration (fail-closed, `services/network/config.mjs`)
+
+`loadConfig(env)` refuses to start outside lab mode unless set:
+`ADDA_MODE=staging|production`, `DATABASE_URL=postgres://…`,
+`OIDC_ISSUER=https://…`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`.
+`ADDA_FLAGS=a05:on` is rejected outside lab (CP02 gate). Secrets are
+validated for presence only, never logged. Localhost DB requires
+explicit `ADDA_ALLOW_LOCAL_DB=1` (disposable local staging only).
+
+## Local disposable staging
+
+```sh
+export ADDA_DB_PASSWORD="$(openssl rand -hex 16)"   # disposable only
+docker compose -f docs/staging/docker-compose.yml up -d
+export ADDA_MODE=staging ADDA_ALLOW_LOCAL_DB=1
+export DATABASE_URL="postgres://adda:$ADDA_DB_PASSWORD@127.0.0.1:54329/adda_staging"
+# run migrations + server via the existing entry points, then:
+node scripts/staging-smoke.mjs   # health + readiness + fixture checks
+docker compose -f docs/staging/docker-compose.yml down -v  # destroy
+```
+
+Docker was not available on the authoring machine, so this compose file
+is a reviewed template, **not** a verified run. Migrations are the
+numbered SQL files in `services/network/migrations/` applied by
+`migrate()` under an advisory lock; each applies atomically.
+
+## Health, readiness, logging, limits
+
+- Liveness: `GET /healthz` (process only).
+- Readiness: `readiness(database)` — DB reachable and migrations ≥ 18.
+- Logs: `logLine()` structured JSON with an allow-list of fields
+  (op/code/status/ms/count/epoch); message text, tokens and envelopes
+  are dropped by construction.
+- Existing limits: 64 KB request bodies, per-op RPC rate limits,
+  10 s statement timeout, pool max 8, header/request timeouts.
+  Reverse-proxy template caps bodies and sets HSTS/nosniff/no-store
+  (`docs/staging/Caddyfile.template`).
+
+## Backup / restore rehearsal (disposable)
+
+```sh
+pg_dump "$DATABASE_URL" -Fc -f staging-backup.dump
+createdb adda_restore && pg_restore -d adda_restore staging-backup.dump
+# verify: migration version, row counts on synthetic fixture, readiness
+```
+
+`test/backup-restore.test.mjs` covers this against real PostgreSQL when
+`ORBIT_TEST_DATABASE_URL` is set; it is skipped on embedded PGlite and
+must run in CI/staging before any real accounts.
+
+## Rollback
+
+- Code: redeploy previous commit; migrations are additive — never edit
+  an applied migration, add a compensating one.
+- Data: restore the pre-deploy dump into a fresh database, point
+  `DATABASE_URL` at it, verify readiness, then cut over.
+- Flags: `ADDA_FLAGS=b01:off,…` disables prototype features without a
+  deploy; `a05` stays off until CP02 passes.
+
+## Monitoring (minimum before real users)
+
+RPC metrics counters (`handler.metrics()`, bounded cardinality), worker
+tick results (`exhausted/swept/scheduled/remindersSent`), readiness
+probe, DB connection count, error-rate alert on `internal_error`.
+No content-bearing telemetry.

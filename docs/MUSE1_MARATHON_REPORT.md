@@ -69,3 +69,14 @@ blobs only. Blocked/open: reviewed MLS library selection/integration,
 welcome delivery, credential binding, test vectors, external review.
 Real messaging remains disabled. Rollback: revert commit; migration 018 is
 additive (drop `orbit_mls_*` tables to fully roll back a disposable DB).
+
+## MB06 — A09 staging readiness (templates + validation, not deployed)
+
+Implemented: `services/network/config.mjs` (fail-closed env validation,
+privacy-preserving `logLine`, `readiness()`), `docs/ADDA_STAGING.md`
+(config, disposable compose staging, health/readiness, limits,
+backup/restore rehearsal, rollback, monitoring),
+`docs/staging/docker-compose.yml` + `Caddyfile.template`,
+`scripts/staging-smoke.mjs`. Tests `test/config.test.mjs`: 3 pass.
+Not verified: Docker unavailable on this machine (compose is a template),
+no hosting purchased, nothing deployed, 500-user capacity not measured.
