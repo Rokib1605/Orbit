@@ -102,7 +102,9 @@ test("new device requires verified account, signed approval and signed one-time 
   await denied(auth.reviewDevice(other.access,req.id,outsider.spki));
   await denied(auth.reviewDevice(a.access,req.id,outsider.spki));
   assert.equal((await s.devices(a.access)).length,1);
+  const stale=await auth.reviewDevice(a.access,req.id,A.spki);
   const review=await auth.reviewDevice(a.access,req.id,A.spki);
+  await denied(auth.decideDevice(a.access,req.id,stale.handle,true,A.sign(stale.approveChallenge)));
   assert.equal(review.fingerprint.length,43);
   // A second session on the same key cannot reuse a review from the first.
   const a2=await signIn(auth,A,"Rokib");
@@ -201,4 +203,32 @@ test("enrollment rolls back account and device if session issuance fails",async 
   const normal=await enrollment(db,{fixture:true});
   const p=await signIn(normal,phoneA,"Ayan");
   assert.equal((await sessions(db).devices(p.access)).length,1);
+});
+
+test("claimed device binding rolls back when session issuance fails",async t=>{
+  const db=await testDatabase(t);
+  let interrupt=false;
+  const controlled={
+    transaction:work=>db.transaction(c=>work({query:(sql,...args)=>{
+      if (interrupt && sql.includes("INSERT INTO orbit_sessions")) throw new Error("interrupted claim");
+      return c.query(sql,...args);
+    }})),
+  };
+  const auth=await enrollment(controlled,{fixture:true}), s=sessions(db);
+  const A=phone(),B=phone();
+  const a=await signIn(auth,A,"Ayan");
+  const req=await startPairing(auth,B,"Ayan");
+  const review=await auth.reviewDevice(a.access,req.id,A.spki);
+  await auth.decideDevice(a.access,req.id,review.handle,true,A.sign(review.approveChallenge));
+  interrupt=true;
+  await assert.rejects(auth.claimDevice(req.id,B.sign(req.claimChallenge)),/interrupted claim/);
+  interrupt=false;
+  assert.equal((await s.devices(a.access)).length,1);
+  await denied(auth.claimDevice(req.id,B.sign(req.claimChallenge)));
+  await denied(signIn(auth,B,"Ayan"));
+  const again=await startPairing(auth,B,"Ayan");
+  const fresh=await auth.reviewDevice(a.access,again.id,A.spki);
+  await auth.decideDevice(a.access,again.id,fresh.handle,true,A.sign(fresh.approveChallenge));
+  const b=await auth.claimDevice(again.id,B.sign(again.claimChallenge));
+  assert.equal((await s.devices(b.access)).length,2);
 });

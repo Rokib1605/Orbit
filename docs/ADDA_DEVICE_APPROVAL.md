@@ -1,6 +1,6 @@
 # Adda — A03 signed device approval (internal checkpoint)
 
-Status: implemented and fixture-tested; **not a public enrollment API**.
+Status: implemented and fixture-tested, including synthetic loopback HTTP; **not a public enrollment API**.
 The existing OIDC + P-256 ceremony still creates the first device or signs
 in an already bound, active device. A second key on an existing account
 requires a separate ceremony. No real provider credentials or hardware
@@ -61,3 +61,30 @@ and its session issuance now share a transaction too.
 
 No external environment, real identity, recovery provider or live account
 has been configured by this checkpoint.
+
+## Synthetic HTTP transport for Android integration testing
+
+`createEnrollmentLab(database, {fixture: true, host: "127.0.0.1", port: 0})`
+constructs an independent test listener; the normal network server does not
+register it. The explicit fixture option is mandatory and non-loopback
+binds are refused. The only route is POST `/v1/enrollment-lab`; use
+`Content-Type: application/json` and `{version:1, op, data}`.
+
+| op | Exact data keys | Bearer required |
+| --- | --- | --- |
+| begin | spki, sample | No |
+| finish | handle, callback, signature | No |
+| request_approval | handle, callback, signature | No |
+| review | id, spki | Yes |
+| decide | id, handle, approve, signature | Yes |
+| claim | id, signature | No |
+
+Success returns `{version:1,result}`, errors
+`{version:1,error:{code}}`. Use one of the five fictional sample identities.
+No browser-origin or wrong-host access, arbitrary provider, account id,
+or extra fields are accepted; response bodies are not cacheable. Requests
+are bounded to 12 KiB, eight in flight and 120 per minute per lab process.
+These are rehearsal limits, not production abuse protection. The transport
+test checks that tokens issued via the lab work in the existing network RPC
+and revocation invalidates them. It does not expose any public listener,
+change any Flutter screen or configure a real provider.

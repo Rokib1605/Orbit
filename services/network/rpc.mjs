@@ -23,6 +23,8 @@ export function rpc(session, flags = featureFlags()) {
     ["block", [["id"],(access,p)=>r.block(access,p.id)]],
     ["unblock", [["id"],(access,p)=>r.unblock(access,p.id)]],
     ["rooms", [[],access=>r.rooms(access)]],
+    ["inbox", [null,(access,p)=>session.inbox.summary(access,p)]],
+    ["sync_all", [null,(access,p)=>session.inbox.syncAll(access,p)]],
     ["create", [null,(access,p)=>r.create(access,p)]],
     ["send", [null,(access,p)=>d.send(access,p)]],
     ["edit", [null,(access,p)=>d.edit(access,p)]],
@@ -74,7 +76,7 @@ export function rpc(session, flags = featureFlags()) {
   // Per-session token buckets for abuse-prone ops (prototype limits).
   const limits = new Map(Object.entries({
     send: 60, typing_set: 30, room_state: 60, call_invite: 5,
-    schedule: 20, invite: 10,
+    schedule: 20, invite: 10, inbox: 60, sync_all: 20,
   }));
   const buckets = new Map();
   const rateCheck = (access, op) => {

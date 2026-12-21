@@ -60,11 +60,11 @@ try {
   };
   const [a, b, c] = await Promise.all([open(), open(), open()]);
   await a.cmd("create");
-  const welcome = await a.cmd(
+  const initial = await a.cmd(
     "add",
     await Promise.all([b.cmd("offer"), c.cmd("offer")]),
   );
-  await Promise.all([b.cmd("join", welcome), c.cmd("join", welcome)]);
+  await Promise.all([b.cmd("join", initial.welcome), c.cmd("join", initial.welcome)]);
   const value = "শুক্রবার • " + randomUUID();
   const packet = await a.cmd("send", value);
   assert(!Buffer.from(packet).includes(value));
@@ -96,6 +96,9 @@ try {
   await c.cmd("read", commit);
   assert.equal(await c.cmd("exists"), false);
   await assert.rejects(c.cmd("read", post));
+  await c.reload();
+  assert.equal(await c.cmd("exists"), false);
+  await assert.rejects(c.cmd("read", post));
   const corrupted = [...post];
   corrupted[corrupted.length - 1] ^= 1;
   await assert.rejects(a.cmd("read", corrupted));
@@ -103,6 +106,34 @@ try {
   console.log(
     "PASS epoch transition, removed-client exclusion and altered ciphertext rejection",
   );
+  // Late joining must not hand over historical application secrets.
+  const d = await open();
+  const oldWelcome = initial.welcome;
+  await assert.rejects(d.cmd("join", oldWelcome));
+  assert.equal(await d.cmd("exists"), false);
+  const addition = await a.cmd("add", [await d.cmd("offer")]);
+  await b.cmd("read", addition.commit);
+  await d.cmd("join", addition.welcome);
+  assert.equal(BigInt(await a.cmd("epoch")), BigInt(after) + 1n);
+  assert.equal(await d.cmd("epoch"), await b.cmd("epoch"));
+  for (const old of [packet, delayed, post])
+    await assert.rejects(d.cmd("read", old));
+  const first = "late-join-" + randomUUID();
+  const second = "out-of-order-" + randomUUID();
+  const firstPacket = await a.cmd("send", first);
+  const secondPacket = await a.cmd("send", second);
+  await assert.rejects(c.cmd("read", firstPacket));
+  // A delayed packet within the same epoch remains readable after the later one.
+  assert.equal(await d.cmd("read", secondPacket), second);
+  await d.reload();
+  assert.equal(await d.cmd("read", firstPacket), first);
+  await assert.rejects(d.cmd("read", secondPacket));
+  assert.equal(await b.cmd("read", firstPacket), first);
+  assert.equal(await b.cmd("read", secondPacket), second);
+  console.log(
+    "PASS late join without historical plaintext, wrong welcome rejection, removed-client reload and out-of-order delivery",
+  );
+
 } finally {
   server.close();
   await browser.close();

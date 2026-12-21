@@ -160,11 +160,14 @@ allows at most 256 pending operations and is lost on restart. Do not log
 these inputs. Account identity is always the provider issuer and subject.
 
 A first enrollment creates one account and one device under a transaction
-lock. Further sessions require that same active key. Additional devices,
-legacy accounts and recovery fail closed pending separate approval.
+lock. Further sessions require that same active key. Additional devices require
+a separate signed approval by an existing trusted device and a signed claim
+by the candidate key; legacy accounts and lost-device recovery fail closed.
 This proves signing-key possession only. Android Keystore integration,
 attestation, browser/app-link binding, passkeys, live provider validation,
-rate limits and reviewed MLS remain open. No HTTP sign-in endpoint is exposed.
+rate limits and reviewed MLS remain open. A separate explicitly enabled
+[synthetic loopback enrollment lab](../../docs/ADDA_DEVICE_APPROVAL.md) tests
+HTTP compatibility. The normal network listener exposes no sign-in endpoint.
 
 ### A04 and A06 reconnect contract
 

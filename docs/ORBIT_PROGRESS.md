@@ -295,7 +295,27 @@ acknowledgements. No microphone or provider has been enabled.
 First registration and session issuance are atomic. Added bounded, single-use
 OIDC + P-256 new-device pairing, signed consent from an existing active
 session/key, and signed claim by the candidate key. Claim checks revocation,
-logout, expiry and key uniqueness in the binding transaction. Seven enrollment
+logout, expiry and key uniqueness in the binding transaction. Eight enrollment
 tests cover the original enrollment rules and new approval edge cases.
 See [the internal contract](ADDA_DEVICE_APPROVAL.md); no live provider,
 public transport, Android Keystore integration or lost-device recovery yet.
+An explicitly enabled, independent loopback enrollment lab verifies HTTP
+request boundaries and token compatibility with the existing network RPC.
+The CP02 isolated browser probe now includes a fourth late join, no pre-join
+plaintext, wrong-recipient welcome rejection, removed-device reload and
+out-of-order application delivery across reload. These are fixture checks,
+not Android interoperability, MLS integration or a security audit.
+
+### Integrated Muse 1 backend CP03 snapshot
+
+Reviewed `muse/backend-a06-multiroom` at `cc6348554d24b35561ba1caf7b5d1931d80245d4`.
+Copied its backend-only five checkpoints (inbox, multi-room catch-up, worker
+tick, additive migration 016 and five-account fixture), preserving A03 work
+and the existing Android workflows. Review fixes: latest edited-message
+preview, original timestamp precision in cursor, malformed cursor rejection,
+consistent shared-group block behavior, authenticated empty and long-poll
+sync, whole-request session expiry denial, bounded batch/response limits,
+required current reminder validation before dispatch, and bounded scheduled
+transient-failure retry accounting. See [updated API](ADDA_MULTIROOM_API.md).
+No continuous hosting, provider delivery, production E2EE or connected
+Android M04 acceptance is claimed.

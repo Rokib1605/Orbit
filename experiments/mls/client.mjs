@@ -105,7 +105,10 @@ window.probe = {
       offers.map((bytes) => m.KeyPackage.create(take(bytes))),
     );
     await call((ctx) => ctx.addClientsToConversation(group, keys));
-    return [...(await bundle.welcome.serialize())];
+    return {
+      welcome: [...(await bundle.welcome.serialize())],
+      commit: [...bundle.commit],
+    };
   },
   async join(bytes) {
     const welcome = await m.Welcome.create(take(bytes));

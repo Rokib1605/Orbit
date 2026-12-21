@@ -61,6 +61,7 @@ const scheduledView = (row) => ({
   attempts: row.attempts, failure: row.failure,
 });
 
+export const MAX_SCHEDULED_ATTEMPTS=5;
 export function scheduledQueue(database, resolve, clock = Date.now) {
   async function memberRoom(db, principal, room) {
     const r = await scheduledOne(db,
@@ -142,14 +143,14 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
   async function dispatchDue(credentialsFor, now = clock()) {
     // Recover unfinished claims left by older workers. The existing sender +
     // clientId constraint makes replay safe if an earlier append committed.
-    const due = `send_at <= $1 AND (status IN ('pending','sending')
-      OR (status='sent' AND failure='inflight'))`;
+    const due = `send_at <= $1 AND ((status='pending' AND attempts < ${MAX_SCHEDULED_ATTEMPTS})
+      OR status='sending' OR (status='sent' AND failure='inflight'))`;
     const cutoff = new Date(Math.min(now, clock()));
     const { rows } = await database.transaction(db => db.query(
-      `SELECT id FROM orbit_scheduled WHERE ${due} ORDER BY send_at,id LIMIT 50`,
+      `SELECT id,attempts,send_at::text AS send_at FROM orbit_scheduled WHERE ${due} ORDER BY send_at,id LIMIT 50`,
       [cutoff]));
     const results = [];
-    for (const { id } of rows) {
+    for (const { id,attempts,send_at } of rows) {
       try {
         const result = await database.transaction(async db => {
           const job = await scheduledOne(db,
@@ -183,8 +184,23 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
         });
         if (result) results.push(result);
       } catch {
-        // A database/worker fault rolls the entire job back for the next tick.
-        results.push({ id, status: "pending", failure: "internal_error" });
+        // The event transaction failed. Count a bounded retry only if the
+        // same job is still due and unchanged. A concurrent success, cancel,
+        // reschedule or an ambiguous commit must not be overwritten.
+        let state;
+        try {
+          state=await database.transaction(db=>scheduledOne(db,
+            `UPDATE orbit_scheduled SET attempts=attempts+1,
+               status=CASE WHEN attempts+1 >= $4 THEN 'failed' ELSE 'pending' END,
+               failure=CASE WHEN attempts+1 >= $4 THEN 'retry_exhausted' ELSE 'internal_error' END,
+               claim_id=NULL,claimed_at=NULL WHERE id=$1 AND attempts=$2 AND send_at=$3
+               AND status IN ('pending','sending') RETURNING status,failure`,
+            [id,attempts,send_at,MAX_SCHEDULED_ATTEMPTS]));
+        } catch {
+          // If even the failure record cannot commit, retain the old state.
+        }
+        if (state) results.push({id,...state});
+        else results.push({id,status:"pending",failure:"internal_error"});
       }
     }
     return results;

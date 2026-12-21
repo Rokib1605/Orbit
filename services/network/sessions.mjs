@@ -12,6 +12,9 @@ import { callService } from "./calls.mjs";
 import { availabilityService } from "./availability.mjs";
 import { attachments } from "./attachments.mjs";
 import { pushTokens } from "./push-tokens.mjs";
+import { inbox } from "./inbox.mjs";
+import { reminderWorker } from "./reminders.mjs";
+import { workers } from "./workers.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -169,6 +172,8 @@ export function sessions(database, clock = Date.now) {
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
   const deliveryApi = delivery(database, resolve);
+  const scheduledApi = scheduledQueue(database, resolve, clock);
+  const remindersApi = reminderWorker(database, clock);
   return {
     issue, rotate, logout, devices, renameDevice, revokeDevice,
     // Stable across token rotation. Never sufficient for authentication.
@@ -176,12 +181,15 @@ export function sessions(database, clock = Date.now) {
     delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
-    scheduled: scheduledQueue(database, resolve, clock),
+    scheduled: scheduledApi,
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,
     availability: availabilityApi,
     attachments: attachments(database, resolve, clock),
     pushTokens: pushTokens(database, resolve),
+    inbox: inbox(database, resolve, deliveryApi),
+    reminders: remindersApi,
+    workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi, clock }),
   };
 }
