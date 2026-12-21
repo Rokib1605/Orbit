@@ -51,6 +51,12 @@ export function rpc(session) {
     ["chat_pref_list", [[],access=>session.chatControls.list(access)]],
     ["saved_set", [null,(access,p)=>session.chatControls.save(access,p)]],
     ["saved_list", [[],access=>session.chatControls.savedList(access)]],
+    ["call_invite", [null,(access,p)=>session.calls.invite(access,p)]],
+    ["call_accept", [null,(access,p)=>session.calls.accept(access,p)]],
+    ["call_decline", [null,(access,p)=>session.calls.decline(access,p)]],
+    ["call_cancel", [null,(access,p)=>session.calls.cancel(access,p)]],
+    ["call_hangup", [null,(access,p)=>session.calls.hangup(access,p)]],
+    ["call_state", [null,(access,p)=>session.calls.state(access,p)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{

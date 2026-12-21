@@ -45,3 +45,105 @@ export function expireIfRinging(call, now = Date.now()) {
   }
   return call;
 }
+
+// --- B03/B04 session-bound signalling service (pure machine above) ---
+// Authenticated invite/accept/decline/cancel/end with block, busy,
+// revocation and ring-timeout rules. No media, SDP, ICE or relay
+// credentials pass through here; WebRTC waits for infrastructure.
+import { randomUUID as callUuid } from "node:crypto";
+import { NetworkFailure as CallFailure } from "./delivery.mjs";
+const callUuidOk = (v) =>
+  typeof v === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
+const callCheck = (c, code = "invalid_request") => {
+  if (!c) throw new CallFailure(code);
+};
+const callOne = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
+
+export function callService(database, resolve, clock = Date.now) {
+  const calls = new Map(); // id -> {...call, callerDevice, calleeDevice}
+  const view = (call) => ({
+    id: call.id, caller: call.caller, callee: call.callee,
+    video: call.video, state: call.state, endReason: call.endReason,
+  });
+  const busy = (accountId) => [...calls.values()].some((c) =>
+    c.state !== "ended" && (c.caller === accountId || c.callee === accountId));
+
+  async function invite(access, data) {
+    callCheck(data && callUuidOk(data.callee) &&
+      (data.video === undefined || typeof data.video === "boolean"));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      callCheck(data.callee !== principal.accountId);
+      const blocked = await callOne(db,
+        `SELECT 1 FROM orbit_blocks WHERE (actor=$1 AND target=$2)
+           OR (actor=$2 AND target=$1)`,
+        [principal.accountId, data.callee]);
+      callCheck(!blocked, "unavailable");
+      const friend = await callOne(db,
+        `SELECT 1 FROM orbit_friends WHERE (a=$1 AND b=$2) OR (a=$2 AND b=$1)`,
+        [principal.accountId, data.callee]);
+      callCheck(friend, "unavailable");
+      callCheck(!busy(principal.accountId) && !busy(data.callee), "unavailable");
+      let call = createCall({
+        id: callUuid(), caller: principal.accountId, callee: data.callee,
+        video: data.video ?? false, now: clock(),
+      });
+      call = transition(call, "ringing", { now: clock() });
+      calls.set(call.id, { ...call, callerDevice: principal.deviceId });
+      return view(call);
+    });
+  }
+
+  async function act(access, data, work) {
+    callCheck(data && callUuidOk(data.id));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      let call = calls.get(data.id);
+      callCheck(call, "unavailable");
+      callCheck([call.caller, call.callee].includes(principal.accountId),
+        "unavailable");
+      call = expireIfRinging(call, clock());
+      calls.set(call.id, call);
+      return work(principal, call);
+    });
+  }
+
+  const accept = (access, data) => act(access, data, (principal, call) => {
+    callCheck(principal.accountId === call.callee, "unavailable");
+    callCheck(call.state === "ringing", "unavailable");
+    // Video requires explicit callee consent; default camera off.
+    if (call.video) callCheck(data.cameraConsent === true);
+    let next = transition(call, "accepted", { now: clock() });
+    next = { ...next, calleeDevice: principal.deviceId };
+    calls.set(call.id, next);
+    return view(next);
+  });
+
+  const end = (reason) => (access, data) => act(access, data, (principal, call) => {
+    if (call.state === "ended") return view(call); // idempotent
+    const next = transition(call, "ended", { now: clock(), reason });
+    calls.set(call.id, next);
+    return view(next);
+  });
+
+  const state = (access, data) => act(access, data, (principal, call) =>
+    view(call));
+
+  // Device revocation/logout ends that device's live calls.
+  function disconnect(accountId, deviceId) {
+    for (const call of calls.values()) {
+      if (call.state === "ended") continue;
+      if ((call.caller === accountId && call.callerDevice === deviceId) ||
+          (call.callee === accountId && call.calleeDevice === deviceId)) {
+        calls.set(call.id, transition(call, "ended",
+          { now: clock(), reason: "disconnected" }));
+      }
+    }
+  }
+
+  return {
+    invite, accept, state, disconnect,
+    decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
+  };
+}

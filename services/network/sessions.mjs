@@ -8,6 +8,7 @@ import { polls } from "./polls.mjs";
 import { scheduledQueue } from "./scheduled.mjs";
 import { presenceService } from "./presence.mjs";
 import { chatControls } from "./chat-controls.mjs";
+import { callService } from "./calls.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -59,6 +60,7 @@ export function sessions(database, clock = Date.now) {
   }
 
   const presenceApi = presenceService(database, resolve, clock);
+  const callsApi = callService(database, resolve, clock);
 
   async function rotate(refresh) {
     if (!valid(refresh)) denied();
@@ -99,6 +101,7 @@ export function sessions(database, clock = Date.now) {
       await end(db,s.id,new Date(at));
     });
     presenceApi.disconnect(principal.accountId, principal.deviceId);
+    callsApi.disconnect(principal.accountId, principal.deviceId);
   }
 
   // Internal account-scoped device management. An external provider and
@@ -148,6 +151,7 @@ export function sessions(database, clock = Date.now) {
       return {...result, accountId: principal.accountId};
     });
     presenceApi.disconnect(result.accountId, id);
+    callsApi.disconnect(result.accountId, id);
     const {accountId, ...view} = result;
     return view;
   }
@@ -165,5 +169,6 @@ export function sessions(database, clock = Date.now) {
     scheduled: scheduledQueue(database, resolve, deliveryApi, clock),
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
+    calls: callsApi,
   };
 }
