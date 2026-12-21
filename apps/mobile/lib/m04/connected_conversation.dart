@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../m02/message_bubble.dart' show GroupPosition, groupPosition;
 import 'connected.dart';
+import 'design_tokens.dart';
 
 /// MA01c — connected conversation, group membership and friends
 /// screens for Network Lab (synthetic) mode, plus clearly labelled
@@ -181,7 +183,28 @@ class _ConnectedConversationScreenState
         final summary = c.room(room);
         return Scaffold(
           appBar: AppBar(
-            title: Text(roomTitle(c, room)),
+            title: Row(
+              children: [
+                if (summary?.isGroup ?? false)
+                  AddaGroupAvatar(
+                    title: roomTitle(c, room),
+                    memberNames: [
+                      for (final id in summary!.members) c.aliasFor(id),
+                    ],
+                    size: 38,
+                  )
+                else
+                  AddaAvatar(name: roomTitle(c, room), size: 38),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    roomTitle(c, room),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
             actions: [
               if (summary?.isGroup ?? false)
                 IconButton(
@@ -260,7 +283,13 @@ class _ConnectedConversationScreenState
                   ),
                 Expanded(
                   child: messages.isEmpty
-                      ? const Center(child: Text('No messages yet.'))
+                      ? const AddaStatePanel(
+                          icon: Icons.waving_hand_outlined,
+                          title: 'No messages yet',
+                          body:
+                              'Say আসসালামু আলাইকুম 👋\n'
+                              'Fictional test messages only.',
+                        )
                       : ListView.builder(
                           controller: _scroll,
                           reverse: true,
@@ -287,10 +316,52 @@ class _ConnectedConversationScreenState
                             }
                             final m = messages[i];
                             final mine = m.sender == c.accountId;
+                            final tokens = AddaTokens.of(context);
+                            final isGroup = summary?.isGroup ?? false;
+                            // Reversed list: i-1 is newer, i+1 older.
+                            // No per-message timestamp in the
+                            // connected model, so grouping is by
+                            // sender adjacency (seq-spaced times).
+                            DateTime atSeq(int seq) =>
+                                DateTime.fromMillisecondsSinceEpoch(
+                                  seq * 60000,
+                                );
+                            final position = groupPosition(
+                              sender: m.sender,
+                              time: atSeq(m.seq),
+                              olderSender: i + 1 < messages.length
+                                  ? messages[i + 1].sender
+                                  : null,
+                              olderTime: i + 1 < messages.length
+                                  ? atSeq(messages[i + 1].seq)
+                                  : null,
+                              newerSender: i > 0
+                                  ? messages[i - 1].sender
+                                  : null,
+                              newerTime: i > 0
+                                  ? atSeq(messages[i - 1].seq)
+                                  : null,
+                            );
+                            final showName =
+                                isGroup &&
+                                !mine &&
+                                (position == GroupPosition.single ||
+                                    position == GroupPosition.first);
+                            final showAvatar =
+                                isGroup &&
+                                !mine &&
+                                (position == GroupPosition.single ||
+                                    position == GroupPosition.last);
+                            final tightBottom =
+                                position == GroupPosition.first ||
+                                position == GroupPosition.middle;
+                            final tightTop =
+                                position == GroupPosition.middle ||
+                                position == GroupPosition.last;
                             final readBy = mine && !m.pending
                                 ? c.publicReadCount(room, m.seq)
                                 : 0;
-                            return Align(
+                            final bubble = Align(
                               alignment: mine
                                   ? Alignment.centerRight
                                   : Alignment.centerLeft,
@@ -299,70 +370,182 @@ class _ConnectedConversationScreenState
                                     ? null
                                     : () => _messageMenu(m),
                                 child: Container(
-                                  margin: const EdgeInsets.symmetric(
-                                    vertical: 3,
+                                  margin: EdgeInsets.only(
+                                    top: tightTop ? 1 : 4,
+                                    bottom: tightBottom ? 1 : 4,
                                   ),
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 12,
                                     vertical: 8,
                                   ),
-                                  constraints: const BoxConstraints(
-                                    maxWidth: 280,
+                                  constraints: BoxConstraints(
+                                    maxWidth:
+                                        MediaQuery.sizeOf(context).width * 0.78,
                                   ),
                                   decoration: BoxDecoration(
                                     color: mine
-                                        ? Theme.of(
-                                            context,
-                                          ).colorScheme.primaryContainer
-                                        : Theme.of(
-                                            context,
-                                          ).colorScheme.surfaceContainerHighest,
-                                    borderRadius: BorderRadius.circular(16),
+                                        ? tokens.bubbleMine
+                                        : tokens.bubbleOther,
+                                    border: Border.all(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .outlineVariant
+                                          .withValues(alpha: .35),
+                                    ),
+                                    borderRadius: BorderRadius.only(
+                                      topLeft: Radius.circular(
+                                        !mine && tightTop
+                                            ? AddaRadius.bubbleTight
+                                            : AddaRadius.bubble,
+                                      ),
+                                      topRight: Radius.circular(
+                                        mine && tightTop
+                                            ? AddaRadius.bubbleTight
+                                            : AddaRadius.bubble,
+                                      ),
+                                      bottomLeft: Radius.circular(
+                                        !mine && tightBottom
+                                            ? AddaRadius.bubbleTight
+                                            : AddaRadius.bubble,
+                                      ),
+                                      bottomRight: Radius.circular(
+                                        mine && tightBottom
+                                            ? AddaRadius.bubbleTight
+                                            : AddaRadius.bubble,
+                                      ),
+                                    ),
                                   ),
                                   child: Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      if (!mine)
-                                        Text(
-                                          c.aliasFor(m.sender),
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w700,
+                                      if (showName)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            bottom: 2,
+                                          ),
+                                          child: Text(
+                                            c.aliasFor(m.sender),
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: tokens.senderColor(
+                                                c.aliasFor(m.sender),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       if (m.replyTo != null)
-                                        const Text(
-                                          '↩ reply',
-                                          style: TextStyle(fontSize: 11),
+                                        Container(
+                                          margin: const EdgeInsets.symmetric(
+                                            vertical: 4,
+                                          ),
+                                          padding: const EdgeInsets.fromLTRB(
+                                            8,
+                                            6,
+                                            8,
+                                            6,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: tokens.quoteSurface,
+                                            borderRadius: BorderRadius.circular(
+                                              AddaRadius.sm,
+                                            ),
+                                            border: Border(
+                                              left: BorderSide(
+                                                color: Theme.of(
+                                                  context,
+                                                ).colorScheme.secondary,
+                                                width: 3,
+                                              ),
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '↩ reply',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: tokens.bubbleMeta,
+                                            ),
+                                          ),
                                         ),
-                                      Text(m.text ?? '(unreadable envelope)'),
+                                      Text(
+                                        m.text ?? '(unreadable envelope)',
+                                        style: TextStyle(
+                                          fontSize: 15.5,
+                                          height: 1.45,
+                                          color: mine
+                                              ? tokens.onBubbleMine
+                                              : tokens.onBubbleOther,
+                                        ),
+                                      ),
                                       Wrap(
                                         spacing: 6,
                                         children: [
                                           if (m.edited)
-                                            const Text(
+                                            Text(
                                               'edited',
-                                              style: TextStyle(fontSize: 11),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: tokens.bubbleMeta,
+                                              ),
                                             ),
                                           if (m.hearts.isNotEmpty)
-                                            Text(
-                                              '♥ ${m.hearts.length}',
-                                              style: const TextStyle(
-                                                fontSize: 11,
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 7,
+                                                    vertical: 2,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: tokens.reactionPill,
+                                                borderRadius:
+                                                    BorderRadius.circular(
+                                                      AddaRadius.pill,
+                                                    ),
+                                              ),
+                                              child: Text(
+                                                '♥ ${m.hearts.length}',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  color:
+                                                      m.hearts.contains(
+                                                        c.accountId,
+                                                      )
+                                                      ? const Color(0xffe5484d)
+                                                      : tokens.bubbleMeta,
+                                                ),
                                               ),
                                             ),
                                           if (m.pending && !m.failed)
-                                            const Text(
+                                            Text(
                                               'Sending…',
-                                              style: TextStyle(fontSize: 11),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: tokens.bubbleMeta,
+                                              ),
                                             ),
                                           if (readBy > 0)
-                                            Text(
-                                              'Read by $readBy',
-                                              style: const TextStyle(
-                                                fontSize: 11,
-                                              ),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.done_all,
+                                                  size: 14,
+                                                  color: Theme.of(
+                                                    context,
+                                                  ).colorScheme.primary,
+                                                ),
+                                                const SizedBox(width: 2),
+                                                Text(
+                                                  'Read by $readBy',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: Theme.of(
+                                                      context,
+                                                    ).colorScheme.primary,
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                         ],
                                       ),
@@ -376,6 +559,23 @@ class _ConnectedConversationScreenState
                                   ),
                                 ),
                               ),
+                            );
+                            if (!isGroup || mine) return bubble;
+                            return Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                SizedBox(
+                                  width: 30,
+                                  child: showAvatar
+                                      ? AddaAvatar(
+                                          name: c.aliasFor(m.sender),
+                                          size: 28,
+                                        )
+                                      : const SizedBox.shrink(),
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(child: bubble),
+                              ],
                             );
                           },
                         ),
@@ -400,8 +600,18 @@ class _ConnectedConversationScreenState
                       }),
                     ),
                   ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surface,
+                    border: Border(
+                      top: BorderSide(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.outlineVariant.withValues(alpha: .5),
+                      ),
+                    ),
+                  ),
                   child: Row(
                     children: [
                       Expanded(
@@ -418,6 +628,9 @@ class _ConnectedConversationScreenState
                       ),
                       const SizedBox(width: 8),
                       FilledButton(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(64, AddaSpace.touchTarget),
+                        ),
                         onPressed: _busy ? null : _send,
                         child: Text(_editing != null ? 'Save' : 'Send'),
                       ),
@@ -505,7 +718,10 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
                   ),
                 for (final m in members)
                   ListTile(
-                    leading: const Icon(Icons.person_outline),
+                    leading: AddaAvatar(
+                      name: m == c.accountId ? 'You' : c.aliasFor(m),
+                      size: 36,
+                    ),
                     title: Text(m == c.accountId ? 'You' : c.aliasFor(m)),
                     subtitle: Text(
                       [
@@ -675,7 +891,7 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                 const ListTile(title: Text('No friends yet')),
               for (final id in c.friendIds)
                 ListTile(
-                  leading: const Icon(Icons.person_outline),
+                  leading: AddaAvatar(name: c.aliasFor(id), size: 36),
                   title: Text(c.aliasFor(id)),
                   trailing: TextButton(
                     onPressed: () async {
@@ -697,7 +913,7 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                 const ListTile(title: Text('No blocked friends')),
               for (final id in c.blockedIds)
                 ListTile(
-                  leading: const Icon(Icons.block),
+                  leading: AddaAvatar(name: c.aliasFor(id), size: 36),
                   title: Text(c.aliasFor(id)),
                   trailing: TextButton(
                     onPressed: () async {

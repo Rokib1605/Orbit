@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../m03/inbox/inbox.dart' show InboxSectionHeader;
 import 'connected.dart';
+import 'design_tokens.dart';
 import 'connected_conversation.dart';
 import 'inbox.dart';
 
@@ -44,7 +46,7 @@ class ConnectedInboxPanel extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(AddaRadius.lg),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -74,71 +76,46 @@ class ConnectedInboxPanel extends StatelessWidget {
                 ),
               ),
             if (rooms.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 6),
-                child: Text(
-                  'No connected rooms loaded yet.',
-                  style: TextStyle(fontSize: 13),
-                ),
-              )
-            else
-              for (final r in rooms.take(6))
-                InkWell(
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => ConnectedConversationScreen(
-                        controller: controller,
-                        room: r.room,
+              // Compact inline empty state: AddaStatePanel is a
+              // full-screen panel and would overflow this card.
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Column(
+                  children: [
+                    Icon(
+                      Icons.forum_outlined,
+                      size: 32,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'No connected rooms loaded yet.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Load the inbox to sync synthetic rooms.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        height: 1.4,
                       ),
                     ),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Row(
-                      children: [
-                        Icon(
-                          r.isGroup
-                              ? Icons.groups_outlined
-                              : Icons.person_outline,
-                          size: 18,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            [
-                              r.isGroup ? 'Group' : 'Direct',
-                              if (r.previewText != null) r.previewText!,
-                              if (r.previewStale) 'Preview refreshing…',
-                            ].join(' · '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13),
-                          ),
-                        ),
-                        if (r.pinned) const Icon(Icons.push_pin, size: 15),
-                        if (r.archived)
-                          const Icon(Icons.archive_outlined, size: 15),
-                        if (r.mutedAt(now))
-                          const Icon(Icons.volume_off_outlined, size: 15),
-                        if (r.unread > 0)
-                          Padding(
-                            padding: const EdgeInsets.only(left: 6),
-                            child: Semantics(
-                              label: '${r.unread} unread',
-                              child: CircleAvatar(
-                                radius: 10,
-                                child: Text(
-                                  '${r.unread}',
-                                  style: const TextStyle(fontSize: 11),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
+                  ],
                 ),
+              )
+            else ...[
+              if (rooms.any((r) => r.pinned)) ...[
+                const InboxSectionHeader('Pinned'),
+                for (final r in rooms.where((r) => r.pinned).take(6))
+                  _roomRow(context, r, now),
+                const InboxSectionHeader('All chats'),
+                for (final r in rooms.where((r) => !r.pinned).take(6))
+                  _roomRow(context, r, now),
+              ] else
+                for (final r in rooms.take(6)) _roomRow(context, r, now),
+            ],
             Wrap(
               spacing: 8,
               children: [
@@ -203,6 +180,73 @@ class ConnectedInboxPanel extends StatelessWidget {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _roomRow(BuildContext context, ConnectedRoomSummary r, DateTime now) {
+    return Semantics(
+      button: true,
+      label:
+          '${r.isGroup ? 'Group' : 'Direct'}, ${r.unread} unread'
+          '${r.pinned ? ', pinned' : ''}${r.archived ? ', archived' : ''}'
+          '${r.mutedAt(now) ? ', muted' : ''}',
+      child: InkWell(
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ConnectedConversationScreen(
+              controller: controller,
+              room: r.room,
+            ),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(
+            children: [
+              if (r.isGroup)
+                AddaGroupAvatar(
+                  title: 'Group',
+                  memberNames: r.members,
+                  size: 36,
+                )
+              else
+                const AddaAvatar(name: 'Direct', size: 36),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  [
+                    r.isGroup ? 'Group' : 'Direct',
+                    if (r.previewText != null) r.previewText!,
+                    if (r.previewStale) 'Preview refreshing…',
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              if (r.pinned) const Icon(Icons.push_pin, size: 15),
+              if (r.archived) const Icon(Icons.archive_outlined, size: 15),
+              if (r.mutedAt(now))
+                const Icon(Icons.volume_off_outlined, size: 15),
+              if (r.unread > 0)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: Semantics(
+                    label: '${r.unread} unread',
+                    child: CircleAvatar(
+                      radius: 10,
+                      child: Text(
+                        '${r.unread}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

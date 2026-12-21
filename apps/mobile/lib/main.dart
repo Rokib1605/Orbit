@@ -136,8 +136,8 @@ class _OrbitAppState extends State<OrbitApp> {
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: usbLab ? 'Adda Alpha' : 'Adda',
-    theme: orbitTheme(Brightness.light),
-    darkTheme: orbitTheme(Brightness.dark),
+    theme: orbitTheme(Brightness.light, accent: prefs.accent),
+    darkTheme: orbitTheme(Brightness.dark, accent: prefs.accent),
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
     builder: (context, child) {
       final mq = MediaQuery.of(context);
@@ -203,6 +203,13 @@ const icons = [
   Icons.bookmarks_outlined,
   Icons.grid_view_rounded,
   Icons.person_outline,
+];
+const selectedIcons = [
+  Icons.forum,
+  Icons.graphic_eq,
+  Icons.bookmarks,
+  Icons.grid_view_rounded,
+  Icons.person,
 ];
 
 class Home extends ConsumerStatefulWidget {
@@ -285,7 +292,7 @@ class _HomeState extends ConsumerState<Home> {
             children: [
               Container(
                 width: double.infinity,
-                color: s.failed ? coral : const Color(0xff192630),
+                color: s.failed ? coral : AddaTokens.of(context).bannerSurface,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 18,
                   vertical: 6,
@@ -298,7 +305,8 @@ class _HomeState extends ConsumerState<Home> {
                       : 'Local preview  ·  Sample friends on this phone',
                   style: TextStyle(
                     fontSize: 12,
-                    color: s.failed ? night : muted,
+                    fontWeight: FontWeight.w600,
+                    color: s.failed ? night : AddaTokens.of(context).onBanner,
                   ),
                 ),
               ),
@@ -362,9 +370,9 @@ class _HomeState extends ConsumerState<Home> {
                 selectedIcon: i == 0 && totalUnread(s) > 0
                     ? Badge(
                         label: Text('${totalUnread(s)}'),
-                        child: Icon(icons[i], color: night),
+                        child: Icon(selectedIcons[i]),
                       )
-                    : Icon(icons[i], color: night),
+                    : Icon(selectedIcons[i]),
                 label: sections[i],
               ),
           ],
@@ -657,11 +665,6 @@ class _HomeState extends ConsumerState<Home> {
                   showCheckmark: false,
                   selected: s.filter == name,
                   label: Text(name),
-                  selectedColor: mint,
-                  labelStyle: TextStyle(
-                    color: s.filter == name ? night : muted,
-                    fontWeight: FontWeight.bold,
-                  ),
                   onSelected: (_) => s.setFilter(name),
                 ),
               ),
@@ -739,7 +742,12 @@ class _HomeState extends ConsumerState<Home> {
     final unread = s.unread(id);
     final selected = s.selectedRoomId == id;
     final row = InboxRow(
-      avatar: portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 52),
+      avatar: r.group
+          ? AddaGroupAvatar(
+              title: s.title(r),
+              memberNames: [for (final u in r.members) s.names[u] ?? u],
+            )
+          : portrait(s.avatar(s.peer(r) ?? r.id), 52),
       data: InboxRowData(
         roomId: id,
         title: s.title(r),
@@ -917,7 +925,11 @@ Widget plan(OrbitStore s) {
             ],
           ),
         ),
-        TextButton(onPressed: s.rsvp, child: Text(joined ? 'Going ✓' : 'Join')),
+        TextButton(
+          style: TextButton.styleFrom(foregroundColor: mint),
+          onPressed: s.rsvp,
+          child: Text(joined ? 'Going ✓' : 'Join'),
+        ),
       ],
     ),
   );

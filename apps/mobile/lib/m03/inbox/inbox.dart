@@ -50,104 +50,114 @@ class InboxRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final d = data;
     final mutedColor = Theme.of(context).colorScheme.onSurfaceVariant;
-    final row = InkWell(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(18),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
-        child: Row(
-          children: [
-            avatar,
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          d.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight: d.unread > 0
-                                ? FontWeight.w800
-                                : FontWeight.w700,
-                            fontSize: 16.5,
-                          ),
-                        ),
-                      ),
-                      if (d.pinned)
-                        const Icon(
-                          Icons.push_pin,
-                          size: 15,
-                          color: OrbitColors.gold,
-                        ),
-                      if (d.muted)
-                        Icon(Icons.volume_off, size: 15, color: mutedColor),
-                      const SizedBox(width: 4),
-                      Text(
-                        d.timeLabel,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: d.unread > 0 && !d.muted
-                              ? OrbitColors.mintDeep
-                              : mutedColor,
-                          fontWeight: d.unread > 0
-                              ? FontWeight.w700
-                              : FontWeight.normal,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          d.isDraft ? 'Draft · ${d.preview}' : d.preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: d.isDraft
-                                ? OrbitColors.gold
-                                : d.unread > 0
-                                ? Theme.of(context).colorScheme.onSurface
-                                : mutedColor,
-                          ),
-                        ),
-                      ),
-                      if (d.deliveryLabel != null)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
+    final row = Semantics(
+      button: true,
+      label:
+          '${d.title}${d.unread > 0 ? ', ${d.unread} unread' : ''}'
+          '${d.pinned ? ', pinned' : ''}${d.muted ? ', muted' : ''}'
+          '${d.isDraft ? ', draft' : ''}',
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
+          child: Row(
+            children: [
+              avatar,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
                           child: Text(
-                            d.deliveryLabel!,
-                            style: TextStyle(fontSize: 11, color: mutedColor),
+                            d.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: d.unread > 0
+                                  ? FontWeight.w800
+                                  : FontWeight.w700,
+                              fontSize: 16.5,
+                            ),
                           ),
                         ),
-                      AnimatedScale(
-                        scale: d.unread > 0 ? 1 : 0,
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutBack,
-                        child: d.unread > 0
-                            ? Badge(
-                                backgroundColor: d.muted
-                                    ? mutedColor
-                                    : OrbitColors.mint,
-                                textColor: OrbitColors.night,
-                                label: Text('${d.unread}'),
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    ],
-                  ),
-                ],
+                        if (d.pinned)
+                          const Icon(
+                            Icons.push_pin,
+                            size: 15,
+                            color: OrbitColors.gold,
+                          ),
+                        if (d.muted)
+                          Icon(Icons.volume_off, size: 15, color: mutedColor),
+                        const SizedBox(width: 4),
+                        Text(
+                          d.timeLabel,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: d.unread > 0 && !d.muted
+                                ? Theme.of(context).colorScheme.primary
+                                : mutedColor,
+                            fontWeight: d.unread > 0
+                                ? FontWeight.w700
+                                : FontWeight.normal,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            d.isDraft ? 'Draft · ${d.preview}' : d.preview,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: d.isDraft
+                                  ? (Theme.of(context).brightness ==
+                                            Brightness.dark
+                                        ? OrbitColors.gold
+                                        : const Color(0xff8a5a00))
+                                  : d.unread > 0
+                                  ? Theme.of(context).colorScheme.onSurface
+                                  : mutedColor,
+                            ),
+                          ),
+                        ),
+                        if (d.deliveryLabel != null)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: Text(
+                              d.deliveryLabel!,
+                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            ),
+                          ),
+                        AnimatedScale(
+                          scale: d.unread > 0 ? 1 : 0,
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutBack,
+                          child: d.unread > 0
+                              ? Badge(
+                                  backgroundColor: d.muted
+                                      ? mutedColor
+                                      : OrbitColors.mint,
+                                  textColor: OrbitColors.night,
+                                  label: Text('${d.unread}'),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

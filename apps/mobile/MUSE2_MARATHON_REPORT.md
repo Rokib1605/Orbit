@@ -193,3 +193,49 @@ distinguished modes.
   chat, MA08 voice messages, MA09 calls, MA10 APK/verification,
   MA11 Phase-3 prototypes — each pushed as its own checkpoint
   with this report updated.
+
+## MA02 — M05 Adda premium UI and branding (reconciled onto MA01c)
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (SHA filled by parent after push).
+  Reconciled from a duplicate-base MA02 patch onto the correct
+  marathon head (MA01c f39c251c); MA01 connected features and
+  tests preserved intact.
+- Baseline (reconstructed marathon head): analyze clean,
+  131 passed / 12 skipped.
+- After: `dart format` on touched files, `flutter analyze`
+  **No issues found**, `flutter test` **162 passed / 16 skipped /
+  0 failed** (131 + 31 new MA02 tests; skips are absent golden
+  PNGs, including 4 MA02 screenshot tests).
+- What changed: configurable design tokens
+  (`lib/m04/design_tokens.dart`) with Mint orbit / Lilac dusk
+  accents persisted via appearance prefs + settings picker;
+  user-visible ORBIT→Adda branding (audit clean; internal
+  identifiers/env names unchanged); dark/light/system themes via
+  `addaTheme` (legacy `orbitTheme` delegates); bubble grouping,
+  sender colours, quote/reaction/meta token colours in preview
+  thread AND connected conversation; `AddaAvatar`/
+  `AddaGroupAvatar` in inbox, connected panel/conversation,
+  members/friends; tab selected icons + unread badge; inbox
+  semantics, pinned/all-chats sections in connected panel;
+  empty/loading/error state panels; Bangla font fallbacks,
+  responsive matrix + accessibility semantics, WCAG AA token
+  pairs (tested). Network Lab panel bounded/scrollable so MA02
+  theme sizing cannot push Lab controls off small screens.
+- Screenshots: `m04_ma02_inbox_dark.png`,
+  `m04_ma02_inbox_light.png`, `m04_ma02_thread_dark.png`,
+  `m04_ma02_thread_light.png` (360x720, goal files; visually
+  inspected — selected-chip contrast fixed after inspection;
+  Bangla tofu is the headless harness font gap, not device).
+- APK / CI: unchanged; no workflow files modified.
+- Backend dependency requirements: none new. Connected
+  conversation grouping is sender-adjacency only (connected
+  message model has no per-message timestamp, so no date
+  separators there); room/member display names still need
+  aliases in inbox summaries (MA01c requirement stands).
+- Known bugs / limitations: branding tokens/assets remain
+  owner-configurable, no final branding approval invented;
+  connected accent follows the app appearance prefs (no separate
+  connected-home theme on this base).
+- Next unfinished work: MA03 account/device, then MA04–MA11 as
+  listed under MA01c.

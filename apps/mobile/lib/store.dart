@@ -730,6 +730,12 @@ class OrbitStore extends ChangeNotifier {
     return list.skip(start).where((m) => m.from != me).length;
   }
 
+  /// Total unread across visible, unmuted, unarchived chats
+  /// (MA02 tab badge). Muted/archived never inflate the badge.
+  int get totalUnread => _rooms
+      .where((r) => canSee(r) && !archived(r.id) && !muted(r.id))
+      .fold(0, (sum, r) => sum + unread(r.id));
+
   void mark(String id) {
     _read['$me:$id'] = messages(id).length;
     _changed();

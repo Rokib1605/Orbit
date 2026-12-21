@@ -151,9 +151,15 @@ class _NetworkRoomState extends State<NetworkRoom> {
           children: [
             const Text('USB test · Fictional messages only'),
             if (!locked)
-              ConnectedInboxPanel(
-                controller: multiRoom,
-                inboxState: labInboxState,
+              // Bounded + scrollable so the panel can never push
+              // the Lab controls off small screens (MA02 themes).
+              Flexible(
+                child: SingleChildScrollView(
+                  child: ConnectedInboxPanel(
+                    controller: multiRoom,
+                    inboxState: labInboxState,
+                  ),
+                ),
               ),
             if (!locked) _presenceStrip(),
             if (!locked && ui.incoming != null) _ring(ui.incoming!),

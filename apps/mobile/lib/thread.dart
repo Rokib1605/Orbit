@@ -600,7 +600,9 @@ class _ThreadState extends ConsumerState<Thread> {
             text: m.text,
             mine: mine,
             senderName: group && !mine ? s.names[m.from] : null,
-            senderColor: tones[s.avatar(m.from)] ?? mint,
+            senderColor: AddaTokens.of(
+              context,
+            ).senderColor(s.names[m.from] ?? m.from),
             timeLabel: timeOf(context, m),
             receipt: switch (receiptFor(
               mine: mine,

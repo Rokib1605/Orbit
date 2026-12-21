@@ -26,9 +26,10 @@ class ProfileHeader extends StatelessWidget {
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(24),
       gradient: LinearGradient(
-        colors: Theme.of(context).brightness == Brightness.dark
-            ? const [Color(0xff2c2844), Color(0xff17352e)]
-            : const [Color(0xffe9e2ff), Color(0xffd8f7e8)],
+        colors: [
+          Theme.of(context).colorScheme.primaryContainer,
+          Theme.of(context).colorScheme.secondaryContainer,
+        ],
       ),
     ),
     child: Row(
@@ -234,6 +235,34 @@ class SettingsScreen extends StatelessWidget {
           selected: {prefs.themeMode},
           onSelectionChanged: (s) =>
               prefs.update(() => prefs.themeMode = s.first),
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'Accent',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Preview variants — final Adda branding is the '
+          "owner's choice.",
+          style: TextStyle(fontSize: 12.5),
+        ),
+        const SizedBox(height: 10),
+        SegmentedButton<AddaAccent>(
+          segments: const [
+            ButtonSegment(
+              value: AddaAccent.mintOrbit,
+              icon: Icon(Icons.eco_outlined),
+              label: Text('Mint orbit'),
+            ),
+            ButtonSegment(
+              value: AddaAccent.lilacDusk,
+              icon: Icon(Icons.nightlight_outlined),
+              label: Text('Lilac dusk'),
+            ),
+          ],
+          selected: {prefs.accent},
+          onSelectionChanged: (s) => prefs.update(() => prefs.accent = s.first),
         ),
         const SizedBox(height: 16),
         Text('Chat text size · ${(prefs.textScale * 100).round()}%'),

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../m04/design_tokens.dart';
 import 'theme.dart';
 
 /// Reply/edit banner above the composer, with cancel.
@@ -15,14 +16,21 @@ class ReplyBar extends StatelessWidget {
     padding: const EdgeInsets.only(left: 12),
     child: Row(
       children: [
-        const Icon(Icons.reply, size: 18, color: M02Colors.lilac),
+        Icon(
+          Icons.reply,
+          size: 18,
+          color: Theme.of(context).colorScheme.secondary,
+        ),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+            style: TextStyle(
+              color: AddaTokens.of(context).bubbleMeta,
+              fontSize: 13,
+            ),
           ),
         ),
         IconButton(
@@ -47,12 +55,15 @@ class SendErrorBar extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(12, 4, 8, 0),
     child: Row(
       children: [
-        const Icon(Icons.error_outline, color: M02Colors.coral, size: 19),
+        const Icon(Icons.error_outline, color: Color(0xffe5484d), size: 19),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
             message,
-            style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+            style: TextStyle(
+              color: AddaTokens.of(context).bubbleMeta,
+              fontSize: 13,
+            ),
           ),
         ),
         TextButton(onPressed: onRetry, child: const Text('Retry')),
@@ -183,8 +194,8 @@ class _OrbitComposerState extends State<OrbitComposer> {
                         style: TextStyle(
                           fontSize: 11,
                           color: runes > maxRunes
-                              ? M02Colors.coral
-                              : M02Colors.muted,
+                              ? const Color(0xffe5484d)
+                              : AddaTokens.of(context).bubbleMeta,
                         ),
                       ),
                     );
@@ -211,6 +222,10 @@ class _OrbitComposerState extends State<OrbitComposer> {
                 child: Semantics(
                   enabled: hasText,
                   child: IconButton.filled(
+                    constraints: const BoxConstraints.tightFor(
+                      width: AddaSpace.touchTarget,
+                      height: AddaSpace.touchTarget,
+                    ),
                     tooltip: editing ? 'Apply edit' : 'Send',
                     style: hasText
                         ? null
