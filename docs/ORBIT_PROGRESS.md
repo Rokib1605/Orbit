@@ -113,3 +113,26 @@ so Flutter analysis, tests and APK build depend on integration CI.
 
 Next unfinished internal checkpoint: A03 authenticated device list,
 rename and revocation, then verified provider/device proof.
+
+### A03 next slice — device lifecycle
+
+Review checkpoint `b563fac0fb696944d104ea8a4c1183b066b0026b` pushed;
+[network CI](https://github.com/Rokib1605/Orbit/actions/runs/50788744342)
+and [browser pilot](https://github.com/Rokib1605/Orbit/actions/runs/50788744440)
+started. Dart formatting/analysis passed in the embedded job.
+
+Implemented internal, authenticated account-scoped device listing, label
+editing and idempotent revocation (migration 007). Tokens cannot select
+another account's devices. Every access and refresh rechecks the current
+device; revocation invalidates every existing family and blocks new
+issuance for that device. Regression covers two sessions on one device,
+an independent account, foreign mutation, invalid label, repeated
+revocation, self-revocation and refresh rejection.
+
+Full local network suite after these changes: 19 passed, 1 Dart scenario
+skipped (no local SDK), 0 failed. PostgreSQL server and Dart checks are
+required on the pushed source. Previous root 55 tests and build passed.
+No provider credentials or real device registration were assumed.
+Next: provider verification and device enrollment proof (simulation
+cannot satisfy that gate); continue isolated A04 client recovery and
+A02 backup/restore preparation while waiting for provider/staging decisions.

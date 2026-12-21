@@ -34,6 +34,9 @@ export function rpc(session) {
     ["poll_vote", [null,(access,p)=>session.polls.vote(access,p)]],
     ["poll_close", [null,(access,p)=>session.polls.close(access,p)]],
     ["poll_get", [null,(access,p)=>session.polls.get(access,p)]],
+    ["devices", [[],access=>session.devices(access)]],
+    ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],
+    ["device_revoke", [["id"],(access,p)=>session.revokeDevice(access,p.id)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   return async (access,request)=>{

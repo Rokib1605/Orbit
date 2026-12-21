@@ -322,7 +322,7 @@ test("upgrade an existing session and direct thread from migration 002", async t
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6]);
+  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7]);
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {

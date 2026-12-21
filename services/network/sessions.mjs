@@ -93,10 +93,58 @@ export function sessions(database, clock = Date.now) {
     });
   }
 
+  // Internal account-scoped device management. An external provider and
+  // device proof must still gate real-user session issuance.
+  async function devices(access) {
+    return database.transaction(async db=>{
+      const principal=await resolve(db,access);
+      const {rows}=await db.query(`SELECT id,label,revoked_at AS "revokedAt"
+        FROM orbit_devices WHERE account_id=$1 ORDER BY id`,[principal.accountId]);
+      return rows.map(row=>({...row,current:row.id===principal.deviceId}));
+    });
+  }
+
+  async function deviceMutation(access,work) {
+    return database.transaction(async db=>{
+      // Serialize device mutations before resolving the acting session, so two
+      // devices cannot deadlock by each trying to revoke the other's device.
+      await db.query("SELECT pg_advisory_xact_lock(246187103)");
+      const principal=await resolve(db,access);
+      return work(db,principal);
+    });
+  }
+
+  async function renameDevice(access,id,label) {
+    if (!uuid(id) || typeof label!=="string" || !label.isWellFormed() ||
+        /[\u0000-\u001f\u007f]/u.test(label) || [...label.trim()].length<1 ||
+        [...label.trim()].length>64) throw new NetworkFailure("invalid_request");
+    return deviceMutation(access,async(db,principal)=>{
+      const result=await one(db,`UPDATE orbit_devices SET label=$3
+        WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL
+        RETURNING id,label`,[id,principal.accountId,label.trim()]);
+      if (!result) throw new NetworkFailure("unavailable");
+      return result;
+    });
+  }
+
+  async function revokeDevice(access,id) {
+    if (!uuid(id)) throw new NetworkFailure("invalid_request");
+    return deviceMutation(access,async(db,principal)=>{
+      // No need to update other session rows: every access and refresh locks
+      // and rechecks the device. This avoids session/device lock inversion.
+      const result=await one(db,`UPDATE orbit_devices
+        SET revoked_at=COALESCE(revoked_at,$3)
+        WHERE id=$1 AND account_id=$2 RETURNING id,revoked_at AS "revokedAt"`,
+        [id,principal.accountId,new Date(clock())]);
+      if (!result) throw new NetworkFailure("unavailable");
+      return result;
+    });
+  }
+
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
   return {
-    issue, rotate, logout,
+    issue, rotate, logout, devices, renameDevice, revokeDevice,
     delivery: delivery(database, resolve),
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),

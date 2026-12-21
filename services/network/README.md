@@ -62,7 +62,7 @@ Without the environment flag the Dart scenario is explicitly skipped. Both netwo
 - Versioned API contracts for Dart/web, live authenticated notifications, Redis fan-out and durable deadline worker.
 - Connected edit/delete UI, attachment lifecycle, push tokens, rate limits, retention, privacy review, backup/restore and deployment rehearsal.
 
-Migrations 001 through 006 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
+Migrations 001 through 007 are additive in an isolated schema. It is not a migration of the fixture database. Keep the existing local lab running on its own database. Snapshot staging before schema upgrades and rehearse restoration before accepting real data.
 
 ## Reviewed takeover extension (synthetic lab only)
 
@@ -104,3 +104,16 @@ Existing events default to message. Legacy experimental polls without a
 recorded revision are retired. Restore from a pre-upgrade snapshot into a
 disposable instance to roll back; older source cannot safely interpret newer
 event kinds. Never migrate production or persist user content before review.
+
+### A03 device-management slice
+
+Migration 007 adds an optional display label to the existing device rows.
+The authenticated v1 operations are `devices { }`, `device_rename {id,label}`
+and `device_revoke {id}`. The acting identity is resolved from the token
+inside the transaction; only devices belonging to that account can be
+listed or mutated. Revocation is irreversible in this prototype, repeat
+revocations return the same timestamp, and all access/refresh families for
+the device become unusable. Self-revocation also ends access. Revoked
+records remain visible to another active device of the same account.
+Provider-backed enrollment, recovery, encryption-device verification,
+protected client storage and authentication UI are not implemented.
