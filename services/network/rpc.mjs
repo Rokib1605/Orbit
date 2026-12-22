@@ -68,6 +68,9 @@ export function rpc(session, flags = featureFlags()) {
     ["call_cancel", [null,(access,p)=>session.calls.cancel(access,p)]],
     ["call_hangup", [null,(access,p)=>session.calls.hangup(access,p)]],
     ["call_state", [null,(access,p)=>session.calls.state(access,p)]],
+    ["call_signal", [null,(access,p)=>session.calls.signal(access,p)]],
+    ["call_signal_poll", [null,(access,p)=>session.calls.signalPoll(access,p)]],
+    ["call_reconnect", [null,(access,p)=>session.calls.reconnect(access,p)]],
     ["availability_set", [null,(access,p)=>session.availability.set(access,p)]],
     ["availability_clear", [[],access=>session.availability.clear(access)]],
     ["availability_friends", [[],access=>session.availability.friends(access)]],
@@ -94,7 +97,7 @@ export function rpc(session, flags = featureFlags()) {
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).
   const limits = new Map(Object.entries({
-    send: 60, typing_set: 30, room_state: 60, call_invite: 5,
+    send: 60, typing_set: 30, room_state: 60, call_invite: 5, call_signal: 120,
     schedule: 20, invite: 10, inbox: 60, sync_all: 20, history: 60,
   }));
   const buckets = new Map();

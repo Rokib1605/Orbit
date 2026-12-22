@@ -96,3 +96,23 @@ Embedded PGlite tests do not prove PostgreSQL compatibility;
 real-PostgreSQL evidence is CI-only. Storage growth is dominated
 by events (≤16 KiB envelope each) and attachment metadata;
 500 registered users is a planning target, not a measured claim.
+
+## Staging entrypoint and image (MB21)
+
+`services/network/server.mjs` is the fail-closed staging
+entrypoint: deployed modes require full validated config, bind
+loopback only behind the Caddy TLS template, refuse lab mode
+unless `ADDA_ALLOW_LAB_SERVER=1`, check readiness before
+listening, run the worker tick, and shut down cleanly on
+SIGTERM/SIGINT. `GET /healthz` is liveness; `GET /readyz`
+reports migration readiness. Migrations run only with explicit
+`ADDA_MIGRATE=1`. Image: `docker build -t adda-network
+services/network` (Node 24 Alpine, non-root, healthcheck, no
+baked secrets). Compose app service is behind the `app` profile
+and loopback-only. Docker was not available on the authoring
+machine, so the image/compose are reviewed templates, not a
+verified run. A modest VPS (2 vCPU / 2–4 GB) is plausible for
+500 registered users, but that is an unmeasured estimate until
+MB20 staging runs on real PostgreSQL exist. Rollback: redeploy
+previous image/commit; migrations are additive; restore the
+pre-deploy dump into a fresh database and cut over.

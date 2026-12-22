@@ -4,7 +4,7 @@
 const FEATURES = {
   b01: ["presence_set", "typing_set", "typing_clear", "room_state"],
   b03: ["call_incoming", "call_invite", "call_accept", "call_decline", "call_cancel",
-    "call_hangup", "call_state"],
+    "call_hangup", "call_state", "call_signal", "call_signal_poll", "call_reconnect"],
   b05: ["availability_set", "availability_clear", "availability_friends",
     "poll_create", "poll_vote", "poll_close", "poll_get", "poll_convert",
     "meetup_create", "meetup_list", "meetup_rsvp", "meetup_cancel"],

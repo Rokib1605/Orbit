@@ -219,6 +219,46 @@ never sees plaintext. Tests run: meetups-next + scheduled + polls
 claim; timezone input is client-side ISO with UTC persistence.
 Reviewer check first: location privacy for non-members.
 
+## MB19 — Voice and video call infrastructure
+
+Status: LOCALLY VERIFIED (signalling); media BLOCKED. Contract
+published at `4b679dee`. `call_signal`/`call_signal_poll`/
+`call_reconnect` ops under flag `b03`: opaque SDP/ICE payloads
+(≤16 KiB, queue ≤200/call, rate-limited), parties only, offer from
+caller / answer from callee, accepted→connecting→connected and
+connected↔reconnecting transitions, busy/timeout/decline/cancel/
+hangup and revocation disconnect from baseline. TURN credential
+minting existed (MB08). Tests run: calls-next + call-service +
+calls — 4 pass, 0 fail. Mocked/blocked: signalling is in-memory
+(single process), no SDP/ICE media, NAT traversal or TURN relay
+tested; TURN provider (Cloudflare TURN starter vs self-hosted
+coturn) is an owner choice. Reviewer check first: party-only
+signal authorization.
+
+## MB20 — Performance and scale
+
+Status: LOCALLY VERIFIED (embedded fixture); capacity BLOCKED on
+real-PostgreSQL staging. Measured synthetic loopback runs
+(2026-12-22): 25 clients/20 s send p50 14.1 ms p95 56.4 p99 82.4,
+0 errors; 50 clients/20 s send p50 418.9 p95 525.9 p99 572.1,
+0 errors, RSS 490→591 MB. The jump is embedded-PGlite
+serialization, recorded in `docs/LOAD_PLAN.md` with the required
+real-PostgreSQL rerun matrix (25/50/100/250/500). No claim that
+inexpensive hosting supports 500 simultaneous users. Reviewer
+check first: that no capacity claim is made from embedded numbers.
+
+## MB21 — Deployment and infrastructure
+
+Status: IMPLEMENTED (templates); staging host BLOCKED (no host,
+no purchase, nothing deployed). Fail-closed `server.mjs`
+entrypoint (loopback behind TLS proxy, readiness gate, worker
+tick, graceful shutdown), `/readyz`, reproducible Dockerfile
+(non-root, healthcheck), compose app profile, env/backup/rollback
+docs in `ADDA_STAGING.md`. Verified locally: syntax checks pass
+and lab mode refuses to start (exit 2). Docker unavailable here,
+so image/compose are not a verified run. Reviewer check first:
+config fail-closed behaviour and loopback-only bind.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -231,9 +271,9 @@ Reviewer check first: location privacy for non-members.
 | MB16 attachments | LOCALLY VERIFIED / storage BLOCKED | grants + digest | |
 | MB17 notifications | LOCALLY VERIFIED / provider BLOCKED | dispatcher + vault note | |
 | MB18 scheduled/meetups | LOCALLY VERIFIED | meetups + caps | |
-| MB19 calls | NOT STARTED | |
-| MB20 performance | NOT STARTED | |
-| MB21 deployment | NOT STARTED | |
+| MB19 calls | LOCALLY VERIFIED / media BLOCKED | signalling only | |
+| MB20 performance | LOCALLY VERIFIED (embedded) / capacity BLOCKED | 25/50 measured | |
+| MB21 deployment | IMPLEMENTED / host BLOCKED | entrypoint + image template | |
 | MB22 security audit | NOT STARTED | |
 
 Progress: backend 86/100 at marathon end; this assignment's

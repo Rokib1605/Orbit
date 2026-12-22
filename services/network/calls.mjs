@@ -62,6 +62,7 @@ const callOne = async (db, sql, params = []) => (await db.query(sql, params)).ro
 
 export function callService(database, resolve, clock = Date.now) {
   const calls = new Map(); // id -> {...call, callerDevice, calleeDevice}
+  const signals = new Map(); // call id -> [{seq,from,kind,payload,at}]
   const view = (call) => ({
     id: call.id, caller: call.caller, callee: call.callee,
     video: call.video, state: call.state, endReason: call.endReason,
@@ -73,7 +74,7 @@ export function callService(database, resolve, clock = Date.now) {
     for (const [id, current] of calls) {
       const call = expireIfRinging(current, now);
       if (call.state === "ended" && now > call.ringDeadline + 300_000) {
-        calls.delete(id); removed++;
+        calls.delete(id); signals.delete(id); removed++;
       } else if (current !== call) calls.set(id, call);
     }
     return removed;
@@ -184,8 +185,55 @@ export function callService(database, resolve, clock = Date.now) {
     }
   }
 
+  // MB19 WebRTC signalling exchange. Opaque SDP/ICE payloads,
+  // parties only, bounded queue. Signalling only: no media, NAT
+  // traversal or TURN relay is exercised or claimed here.
+  const signal = (access, data) => act(access, data, (principal, call) => {
+    callCheck(["offer","answer","ice"].includes(data.kind) &&
+      typeof data.payload === "string" && data.payload.length >= 1 &&
+      data.payload.length <= 16384 && /^[A-Za-z0-9_-]+$/.test(data.payload));
+    callCheck(["accepted","connecting","connected","reconnecting"]
+      .includes(call.state), "unavailable");
+    if (data.kind === "offer")
+      callCheck(principal.accountId === call.caller, "unavailable");
+    if (data.kind === "answer")
+      callCheck(principal.accountId === call.callee, "unavailable");
+    const queue = signals.get(call.id) ?? [];
+    callCheck(queue.length < 200, "rate_limited");
+    const entry = { seq: queue.length + 1, from: principal.accountId,
+      kind: data.kind, payload: data.payload, at: clock() };
+    queue.push(entry);
+    signals.set(call.id, queue);
+    let next = call;
+    if (data.kind === "offer" && call.state === "accepted")
+      next = transition(call, "connecting", { now: clock() });
+    if (data.kind === "answer" && call.state === "connecting")
+      next = transition(call, "connected", { now: clock() });
+    if (next !== call) calls.set(call.id, next);
+    return { seq: entry.seq, state: next.state };
+  });
+
+  const signalPoll = (access, data) => act(access, data, (principal, call) => {
+    const after = data.after ?? 0;
+    callCheck(Number.isInteger(after) && after >= 0);
+    const queue = (signals.get(call.id) ?? [])
+      .filter(s => s.seq > after && s.from !== principal.accountId);
+    return { signals: queue.slice(0, 50),
+      next: queue.at(-1)?.seq ?? after, state: call.state };
+  });
+
+  const reconnect = (access, data) => act(access, data, (principal, call) => {
+    callCheck(["connected","reconnecting"].includes(call.state), "unavailable");
+    const next = transition(call,
+      call.state === "connected" ? "reconnecting" : "connected",
+      { now: clock() });
+    calls.set(call.id, next);
+    return view(next);
+  });
+
   return {
     invite, incoming, accept, state, disconnect, sweep,
     decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
+    signal, signalPoll, reconnect,
   };
 }
