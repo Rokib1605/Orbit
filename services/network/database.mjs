@@ -34,7 +34,7 @@ export function postgres(connectionString, { schema = "public", poolMax = 8 } = 
   };
 }
 
-const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql"];
+const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql"];
 export const schemaVersion = files.length;
 
 export async function migrate(database) {

@@ -172,6 +172,23 @@ real-PostgreSQL instance; backup/restore drill skipped locally
 as at baseline. Reviewer check first: cleanup batch bounds and
 that no live row class is deletable.
 
+## MB16 — Attachment infrastructure
+
+Status: LOCALLY VERIFIED (authorization layer); object-storage
+provider BLOCKED. Contract published at `4b679dee`. Migration 024:
+digest column, expanded kinds (video/audio/document), one-time
+download grants stored hashed and bound to attachment+account+
+device (5-minute expiry). Completion now requires the SHA-256
+digest and must match the reserved digest — metadata alone never
+marks an attachment ready. Pending-reservation cap (50/account)
+added beside the existing quota. Existing synthetic chunked
+transfer (resumable, checksum, range, cancel, sweep) unchanged.
+Tests run: attachments-next + availability-attachments + transfer
+— 6 pass, 0 fail. Mocked/blocked: no object-storage provider, no
+byte-serving endpoint; clients must encrypt before upload once
+CP02 passes and the store must never receive plaintext keys.
+Reviewer check first: grant binding/replay and digest mismatch.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -181,7 +198,7 @@ that no live row class is deletable.
 | MB13 MLS | LOCALLY VERIFIED / library BLOCKED | contract 85b35f05, impl commit below |
 | MB14 sync | LOCALLY VERIFIED | history + semantics | |
 | MB15 database | LOCALLY VERIFIED / real PG CI-only | cleanup + indexes | |
-| MB16 attachments | NOT STARTED | |
+| MB16 attachments | LOCALLY VERIFIED / storage BLOCKED | grants + digest | |
 | MB17 notifications | NOT STARTED | |
 | MB18 scheduled/meetups | NOT STARTED | |
 | MB19 calls | NOT STARTED | |

@@ -10,7 +10,8 @@ const FEATURES = {
   b06: ["schedule", "schedule_reschedule", "schedule_cancel", "schedule_list"],
   b07: ["chat_pref_set", "chat_pref_list", "saved_set", "saved_list"],
   a07: ["attachment_reserve", "attachment_complete", "attachment_list",
-    "attachment_remove", "push_register", "push_unregister"],
+    "attachment_remove", "attachment_grant", "attachment_grant_redeem",
+    "push_register", "push_unregister"],
   // A05 MLS coordination: default OFF until CP02 gates pass.
   a05: ["mls_key_package_register", "mls_key_package_claim",
     "mls_group_create", "mls_commit", "mls_state",
