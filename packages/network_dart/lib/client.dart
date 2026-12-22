@@ -99,11 +99,98 @@ final class NetworkClient {
           as Json;
 
   Future<Json> sync(String room, int after, {int limit = 50}) async {
-    final page =
-        await call('sync', {'room': room, 'after': after, 'limit': limit})
-            as Json;
+    final page = await call('sync', {
+      'room': room,
+      'after': after,
+      'limit': limit,
+    });
+    if (page is! Json) throw const NetworkFailure('bad_response');
+    return _validatePage(page, room, after);
+  }
+
+  Future<Json> inbox({int limit = 20, String? cursor}) async {
+    if (limit < 1 || limit > 50) throw const NetworkFailure('invalid_request');
+    final page = await call('inbox', {'limit': limit, 'cursor': cursor});
+    if (page is! Json ||
+        page['rooms'] is! List ||
+        (page['nextCursor'] != null && page['nextCursor'] is! String)) {
+      throw const NetworkFailure('bad_response');
+    }
+    final rooms = page['rooms'] as List;
+    final seen = <String>{};
+    if (rooms.length > limit) throw const NetworkFailure('bad_response');
+    for (final room in rooms) {
+      if (room is! Json ||
+          room['room'] is! String ||
+          !seen.add(room['room'] as String) ||
+          !const {'direct', 'group'}.contains(room['kind']) ||
+          room['rev'] is! int ||
+          room['rev'] < 1 ||
+          room['seq'] is! int ||
+          room['floor'] is! int ||
+          room['floor'] < 0 ||
+          room['seq'] < room['floor'] ||
+          room['unread'] is! int ||
+          room['unread'] < 0 ||
+          room['members'] is! List ||
+          !(room['members'] as List).every((id) => id is String)) {
+        throw const NetworkFailure('bad_response');
+      }
+    }
+    return page;
+  }
+
+  /// Validate every room before exposing any part of this batch to the UI.
+  Future<Json> syncAll(
+    Map<String, int> cursors, {
+    int? limit,
+    int waitMs = 0,
+  }) async {
+    final requested = Map<String, int>.unmodifiable(cursors);
+    final bound =
+        limit ??
+        (requested.isEmpty ? 50 : (200 ~/ requested.length).clamp(1, 50));
+    if (requested.length > 20 ||
+        bound < 1 ||
+        bound > 100 ||
+        requested.length * bound > 200 ||
+        waitMs < 0 ||
+        waitMs > 25000 ||
+        requested.values.any((n) => n < 0 || n > 2147483647)) {
+      throw const NetworkFailure('invalid_request');
+    }
+    final batch = await call('sync_all', {
+      'cursors': requested,
+      'limit': bound,
+      'waitMs': waitMs,
+    });
+    if (batch is! Json || batch['rooms'] is! Json)
+      throw const NetworkFailure('bad_response');
+    final rooms = batch['rooms'] as Json;
+    if (rooms.length != requested.length)
+      throw const NetworkFailure('bad_response');
+    for (final entry in requested.entries) {
+      final page = rooms[entry.key];
+      if (page is! Json) throw const NetworkFailure('bad_response');
+      if (page['error'] is String && page.length == 1) continue;
+      if (page.containsKey('error') ||
+          page['rev'] is! int ||
+          page['rev'] < 1 ||
+          page['receipts'] is! List)
+        throw const NetworkFailure('bad_response');
+      _validatePage(page, entry.key, entry.value);
+      if ((page['events'] as List).length > bound)
+        throw const NetworkFailure('bad_response');
+    }
+    return batch;
+  }
+
+  Json _validatePage(Json page, String room, int after) {
     final floor = page['floor'], events = page['events'];
-    if (floor is! int || events is! List || page['more'] is! bool) {
+    if (floor is! int ||
+        floor < 0 ||
+        events is! List ||
+        page['more'] is! bool) {
       throw const NetworkFailure('bad_response');
     }
     var cursor = after > floor ? after : floor;

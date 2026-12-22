@@ -31,10 +31,12 @@ Future<void> main() async {
     final invitation = await a.call('invite');
     final friends = await b.call('accept', {'code': invitation['code']});
     check(friends['friends'].contains(fixture['aid']));
-    final room = (await a.call('create', {
-      'room': fixture['room'],
-      'members': [fixture['bid']],
-    }))['room'];
+    final room =
+        (await a.call('create', {
+              'room': fixture['room'],
+              'members': [fixture['bid']],
+            }))['room']
+            as String;
     final same = await b.call('create', {
       'room': fixture['otherRoom'],
       'members': [fixture['aid']],
@@ -48,6 +50,40 @@ Future<void> main() async {
     check(
       duplicate['duplicate'] && sent['event']['id'] == duplicate['event']['id'],
     );
+    final inbox = await b.inbox();
+    check(
+      inbox['rooms'].single['room'] == room &&
+          inbox['rooms'].single['unread'] == 1,
+    );
+    final batch = await b.syncAll({room: 0, fixture['otherRoom'] as String: 0});
+    check(batch['rooms'][room]['events'].single['envelope'] == payload);
+    check(batch['rooms'][fixture['otherRoom']]['error'] == 'unavailable');
+    final malformed = NetworkClient(
+      'fixture',
+      (_, request) async => {
+        'version': 1,
+        'result': {
+          'rooms': {
+            room: {
+              'floor': 0,
+              'rev': 1,
+              'events': [
+                {'seq': 1, 'room': 'different'},
+              ],
+              'receipts': [],
+              'more': false,
+              'next': 1,
+            },
+          },
+        },
+      },
+    );
+    try {
+      await malformed.syncAll({room: 0});
+      throw StateError('Accepted a wrong-room event');
+    } on NetworkFailure catch (e) {
+      check(e.code == 'sync_gap');
+    }
     final received = await b.sync(room, 0);
     check(
       received['next'] == 1 && received['events'][0]['envelope'] == payload,

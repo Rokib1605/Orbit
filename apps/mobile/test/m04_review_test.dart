@@ -94,4 +94,55 @@ void main() {
     await expectLater(pending, throwsA(isA<ConnectedFailure>()));
     expect(controller.rooms, isEmpty);
   });
+
+  for (final loss in ['leave', 'closed', 'unavailable', 'rejoin']) {
+    test(
+      'access change clears room data and stale inbox cannot resurrect it ($loss)',
+      () async {
+        final delayed = Completer<Json>();
+        var started = false;
+        final controller = MultiRoomController(
+          accountId: 'me',
+          rpc: (op, data) async {
+            if (op == 'inbox') {
+              if (started) return delayed.future;
+              return inbox(1);
+            }
+            if (op == 'send')
+              throw const ConnectedFailure('network_unavailable');
+            if (op == 'remove') return {'rev': 2, 'closed': loss == 'closed'};
+            if (op == 'sync_all')
+              return {
+                'rooms': {
+                  'r': loss == 'rejoin'
+                      ? {'rev': 3, 'floor': 1, 'next': 1, 'events': []}
+                      : {'error': 'unavailable'},
+                },
+              };
+            throw StateError('Unexpected operation');
+          },
+        );
+        addTearDown(controller.dispose);
+        await controller.loadInbox();
+        controller.setDraft('r', 'old');
+        await controller.sendMessage('r', 'queued', clientId: 'test');
+        expect(controller.pendingFor('r'), isNotEmpty);
+        started = true;
+        final refresh = controller.loadInbox(refresh: true);
+        if (loss == 'leave') {
+          expect(await controller.leaveRoom('r'), isTrue);
+        } else if (loss == 'closed') {
+          expect(await controller.removeMember('r', 'peer'), isTrue);
+        } else {
+          await controller.syncAll();
+        }
+        delayed.complete(inbox(1));
+        await refresh;
+        expect(controller.room('r'), isNull);
+        expect(controller.pendingFor('r'), isEmpty);
+        expect(controller.draftFor('r'), isEmpty);
+        expect(await controller.sendMessage('r', 'after removal'), isFalse);
+      },
+    );
+  }
 }

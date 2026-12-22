@@ -170,7 +170,7 @@ class FakeServer {
         return {'members': rooms[data['room']]!['members'], 'rev': 2};
       case 'remove':
         (rooms[data['room']]!['members'] as List).remove(data['member']);
-        return {'members': rooms[data['room']]!['members'], 'rev': 2};
+        return {'rev': 3, 'closed': false};
       case 'transfer_owner':
         rooms[data['room']]!['owner'] = data['member'];
         return {
@@ -271,7 +271,8 @@ void main() {
     expect(await c.removeMember('g1', 'arif'), isTrue);
     expect(c.room('g1')!.members, isNot(contains('arif')));
     expect(await c.leaveRoom('g1'), isTrue);
-    expect(c.room('g1')!.members, isNot(contains('me')));
+    expect(c.room('g1'), isNull);
+    expect(c.messagesFor('g1'), isEmpty);
     final ops = server.calls.map((x) => x['op']).toList();
     expect(ops, containsAll(['add_member', 'transfer_owner', 'remove']));
   });

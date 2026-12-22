@@ -183,15 +183,23 @@ class _ConnectedConversationScreenState
       builder: (context, _) {
         final messages = c.messagesFor(room).reversed.toList();
         final summary = c.room(room);
+        if (summary == null) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Conversation')),
+            body: const Center(
+              child: Text('This conversation is unavailable.'),
+            ),
+          );
+        }
         return Scaffold(
           appBar: AppBar(
             title: Row(
               children: [
-                if (summary?.isGroup ?? false)
+                if (summary.isGroup)
                   AddaGroupAvatar(
                     title: roomTitle(c, room),
                     memberNames: [
-                      for (final id in summary!.members) c.aliasFor(id),
+                      for (final id in summary.members) c.aliasFor(id),
                     ],
                     size: 38,
                   )
@@ -208,7 +216,7 @@ class _ConnectedConversationScreenState
               ],
             ),
             actions: [
-              if (summary?.isGroup ?? false)
+              if (summary.isGroup)
                 IconButton(
                   tooltip: 'Group members',
                   icon: const Icon(Icons.groups_outlined),
@@ -323,7 +331,7 @@ class _ConnectedConversationScreenState
                             final m = messages[i];
                             final mine = m.sender == c.accountId;
                             final tokens = AddaTokens.of(context);
-                            final isGroup = summary?.isGroup ?? false;
+                            final isGroup = summary.isGroup;
                             // Reversed list: i-1 is newer, i+1 older.
                             // No per-message timestamp in the
                             // connected model, so grouping is by
@@ -730,6 +738,12 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
       animation: c,
       builder: (context, _) {
         final summary = c.room(widget.room);
+        if (summary == null && !widget.preview) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Group members')),
+            body: const Center(child: Text('This group is unavailable.')),
+          );
+        }
         final members = summary?.members ?? const <String>[];
         final canManage = c.canManageGroup(widget.room);
         return Scaffold(

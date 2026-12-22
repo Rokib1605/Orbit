@@ -14,15 +14,8 @@ import 'storage.dart';
 /// (docs/ADDA_MULTIROOM_API.md @ 6b6f6b32) over the existing RPC v1
 /// envelope: `inbox` pagination and `sync_all` incremental sync.
 ///
-/// Transport: the typed `network_dart` client has no `inbox` /
-/// `sync_all` methods yet and packages/ is Muse 1's ownership, so
-/// this layer calls the client's existing generic
-/// [NetworkClient.call] surface through an injectable [ConnectedRpc].
-/// API NEED (documented for Muse 1): typed
-/// `NetworkClient.inbox(limit, cursor)` and
-/// `NetworkClient.syncAll(cursors, limit, waitMs)` with the same
-/// validation the typed `sync` already performs, plus a typed
-/// connection-state stream so UI does not parse status strings.
+/// Production-shaped lab requests go through NetworkClient.inbox and
+/// NetworkClient.syncAll. Tests can inject a scripted ConnectedRpc.
 ///
 /// Honesty rules: envelopes are opaque synthetic data (base64 is
 /// not encryption); `live` is claimed only after a real RPC
@@ -48,7 +41,21 @@ class ConnectedFailure implements Exception {
 ConnectedRpc rpcFromNetworkClient(NetworkClient client) {
   return (op, data) async {
     try {
-      return await client.call(op, data);
+      switch (op) {
+        case 'inbox':
+          return await client.inbox(
+            limit: data['limit'] as int,
+            cursor: data['cursor'] as String?,
+          );
+        case 'sync_all':
+          return await client.syncAll(
+            (data['cursors'] as Map).cast<String, int>(),
+            limit: data['limit'] as int?,
+            waitMs: data['waitMs'] as int,
+          );
+        default:
+          return await client.call(op, data);
+      }
     } on NetworkFailure catch (e) {
       throw ConnectedFailure(e.code);
     }
@@ -74,7 +81,7 @@ String? decodeEnvelopePreview(Object? envelope) {
 class ConnectedRoomSummary {
   final String room;
   final String kind; // direct | group
-  final String? owner;
+  String? owner;
   int rev;
   int seq;
   int floor;
@@ -183,6 +190,7 @@ class ConnectedRoomSummary {
   };
 
   void updateFrom(ConnectedRoomSummary other) {
+    owner = other.owner;
     rev = other.rev;
     seq = other.seq;
     floor = other.floor;
@@ -319,6 +327,7 @@ class MultiRoomController extends ChangeNotifier {
   ConnectedState _state = ConnectedState.unknown;
   bool _disposed = false;
   int _generation = 0;
+  int _inboxRequest = 0;
   Timer? _foregroundTimer;
 
   /// Diagnostics for tests/UI: events dropped by wrong-room
@@ -647,6 +656,25 @@ class MultiRoomController extends ChangeNotifier {
     }
   }
 
+  // A removed room must disappear from both the UI and the next durable
+  // snapshot. The draft vault also outlives individual controllers.
+  void _forgetRoom(String id) {
+    _inboxRequest++;
+    final a = _a;
+    a.order.remove(id);
+    a.rooms.remove(id);
+    a.cursors.remove(id);
+    a.eventsById.remove(id);
+    a.seqs.remove(id);
+    a.roomErrors.remove(id);
+    a.drafts.remove(id);
+    a.pending.remove(id);
+    a.publicReceipts.remove(id);
+    a.privateReadThrough.remove(id);
+    a.historyWindow.remove(id);
+    DraftVault.set(_accountId, id, '');
+  }
+
   /// Load one `inbox` page. [refresh] restarts pagination (pages
   /// are live, not a frozen snapshot — contract). Rooms are
   /// de-duplicated by id across pages; existing summaries update
@@ -656,14 +684,12 @@ class MultiRoomController extends ChangeNotifier {
     bool refresh = false,
   }) async {
     final a = _a;
-    if (refresh) {
-      a.inboxCursor = null;
-      a.inboxHasMore = false;
-    }
+    final request = ++_inboxRequest;
     final result = await _call('inbox', {
       'limit': limit.clamp(1, 50),
-      'cursor': a.inboxCursor,
+      'cursor': refresh ? null : a.inboxCursor,
     });
+    if (request != _inboxRequest) return rooms;
     if (result is! Json || result['rooms'] is! List) {
       throw const ConnectedFailure('bad_response');
     }
@@ -674,16 +700,35 @@ class MultiRoomController extends ChangeNotifier {
         for (final raw in result['rooms'] as List)
           if (raw is Json && raw['room'] is String) raw['room'] as String,
       };
-      a.order.removeWhere((id) => !fresh.contains(id));
-      a.rooms.removeWhere((id, _) => !fresh.contains(id));
+      for (final id in a.order.toList()) {
+        if (!fresh.contains(id)) {
+          if (result['nextCursor'] == null) {
+            _forgetRoom(id);
+          } else {
+            // A partial page gives no evidence of access loss.
+            a.rooms.remove(id);
+          }
+        }
+      }
+      a.order.clear();
     }
     for (final raw in result['rooms'] as List) {
       if (raw is! Json || raw['room'] is! String) continue;
       final summary = ConnectedRoomSummary.fromJson(raw);
+      final prior = a.rooms[summary.room];
+      if (prior != null &&
+          (summary.rev < prior.rev || summary.seq < prior.seq)) {
+        if (!a.order.contains(summary.room)) a.order.add(summary.room);
+        continue;
+      }
+      if (prior != null && summary.floor > prior.floor) {
+        _forgetRoom(summary.room);
+      }
       final existing = a.rooms[summary.room];
+      a.roomErrors.remove(summary.room);
+      if (!a.order.contains(summary.room)) a.order.add(summary.room);
       if (existing == null) {
         a.rooms[summary.room] = summary;
-        a.order.add(summary.room);
         a.cursors.putIfAbsent(summary.room, () => summary.floor);
       } else {
         existing.updateFrom(summary);
@@ -706,25 +751,25 @@ class MultiRoomController extends ChangeNotifier {
     final error = payload['error'];
     if (error is String) {
       // Per-room errors do not fail the whole call (contract).
+      if (error == 'unavailable') _forgetRoom(roomId);
       a.roomErrors[roomId] = error;
       return false;
     }
     a.roomErrors.remove(roomId);
     final summary = a.rooms[roomId];
-    if (summary != null) {
-      if (payload['rev'] is num) summary.rev = (payload['rev'] as num).toInt();
-      if (payload['floor'] is num) {
-        final floor = (payload['floor'] as num).toInt();
-        if (floor > cursorFor(roomId)) a.cursors[roomId] = floor;
-        if (floor > 0) {
-          a.eventsById[roomId]?.removeWhere(
-            (_, e) => (e['seq'] as int) <= floor,
-          );
-          a.seqs[roomId]?.removeWhere((seq) => seq <= floor);
-        }
-        summary.floor = floor;
-      }
+    if (summary == null) return false;
+    final rev = (payload['rev'] as num?)?.toInt() ?? summary.rev;
+    final floor = (payload['floor'] as num?)?.toInt() ?? summary.floor;
+    if (rev < summary.rev || floor < summary.floor) return false;
+    if (floor > summary.floor) {
+      // A new admission cannot inherit drafts, receipts, history or pending
+      // sends. Obtain a fresh roster before allowing any further writes.
+      _forgetRoom(roomId);
+      a.roomErrors[roomId] = 'roster_changed';
+      return false;
     }
+    summary.rev = rev;
+    if (floor > cursorFor(roomId)) a.cursors[roomId] = floor;
     final events = payload['events'];
     var expected = cursorFor(roomId) + 1;
     if (events is List) {
@@ -904,11 +949,14 @@ class MultiRoomController extends ChangeNotifier {
     Duration baseDelay = const Duration(milliseconds: 250),
     Future<void> Function(Duration)? sleep,
   }) async {
+    final generation = _generation;
     final wait = sleep ?? Future.delayed;
     var delay = baseDelay;
     for (var attempt = 0; attempt < attempts; attempt++) {
       try {
+        if (generation != _generation) return false;
         await syncAll();
+        if (generation != _generation) return false;
         // Verified-live only (sync round-trip succeeded): resume
         // cursors (done by syncAll) and flush the outbox in
         // per-room order. Flush failures do not negate liveness.
@@ -1119,7 +1167,14 @@ class MultiRoomController extends ChangeNotifier {
     Json? pendingItem,
   }) async {
     try {
+      final membership = _a.rooms[room];
+      if (membership == null) return false;
+      final revision = membership.rev;
       final result = await _call(op, data);
+      if (!identical(membership, _a.rooms[room]) ||
+          membership.rev != revision) {
+        return false;
+      }
       final event = result is Json ? result['event'] : null;
       if (event is! Json ||
           event['room'] != room ||
@@ -1159,6 +1214,7 @@ class MultiRoomController extends ChangeNotifier {
     String? replyTo,
     String? clientId,
   }) async {
+    if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
     final id = clientId ?? newClientId();
     final entry = OutboxEntry(
       clientId: id,
@@ -1329,37 +1385,33 @@ class MultiRoomController extends ChangeNotifier {
           if (m is String) m,
       ];
     }
-    if (result['owner'] is String) {
-      // ConnectedRoomSummary.owner is final; replace summary.
-      final next =
-          ConnectedRoomSummary(
-              room: summary.room,
-              kind: summary.kind,
-              owner: result['owner'] as String,
-              rev: (result['rev'] as num?)?.toInt() ?? summary.rev,
-              seq: summary.seq,
-              floor: summary.floor,
-              members: summary.members,
-              unread: summary.unread,
-              pinned: summary.pinned,
-              archived: summary.archived,
-              muteUntil: summary.muteUntil,
-            )
-            ..lastMessageId = summary.lastMessageId
-            ..lastMessageSeq = summary.lastMessageSeq
-            ..lastMessageSender = summary.lastMessageSender
-            ..lastMessageAt = summary.lastMessageAt
-            ..previewText = summary.previewText;
-      _a.rooms[room] = next;
-    } else if (result['rev'] is num) {
-      summary.rev = (result['rev'] as num).toInt();
-    }
+    if (result['owner'] is String) summary.owner = result['owner'] as String;
+    if (result['rev'] is num) summary.rev = (result['rev'] as num).toInt();
   }
 
   Future<bool> _membershipOp(String op, String room, Json data) async {
     try {
       final result = await _call(op, data);
-      _applyMembershipResult(room, result);
+      if (result is! Json || result['rev'] is! int) {
+        throw const ConnectedFailure('bad_response');
+      }
+      if (result['closed'] == true ||
+          (op == 'remove' && data['member'] == _accountId)) {
+        _forgetRoom(room);
+      } else {
+        _inboxRequest++;
+        _applyMembershipResult(room, result);
+        // The remove operation replies with {rev, closed}, unlike
+        // add_member and transfer_owner, which return a full roster.
+        final summary = _a.rooms[room];
+        if (summary != null && op == 'remove') {
+          summary.members = summary.members
+              .where((id) => id != data['member'])
+              .toList();
+          _a.publicReceipts[room]?.remove(data['member']);
+        }
+      }
+      _persistSoon();
       _touch();
       return true;
     } catch (e) {
@@ -1481,9 +1533,9 @@ class MultiRoomController extends ChangeNotifier {
           )
           .toList();
       for (final r in direct) {
-        _a.order.remove(r);
-        _a.rooms.remove(r);
+        _forgetRoom(r);
       }
+      _persistSoon();
       _touch();
       return true;
     } catch (e) {
