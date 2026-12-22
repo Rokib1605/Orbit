@@ -224,3 +224,157 @@ Authentication experience on MB02/MB11/MB12 contracts: welcome/
 register/login/verification states, device enrollment, sessions
 list + logout-all wiring, recovery honesty. No real IdP yet —
 verified state must come from backend, mock stays labelled.
+
+## MA14 — Authentication experience
+
+- Status: LOCALLY VERIFIED (mock/preview + contract wiring;
+  no real IdP). Starting commit: MA13 `91fcf3bd` (pushed).
+  Resulting commit: this commit (parent pushes, records SHA).
+- Backend contracts fetched before auth work from
+  `muse/adda-backend-next` head `9d3f9f218d`:
+  `ADDA_API_CONTRACT.md`, `ADDA_AUTH_ARCHITECTURE.md`,
+  `ADDA_DEVICE_APPROVAL.md`. Followed: OIDC auth-code+PKCE,
+  no real IdP configured (owner gate), identity
+  `(issuer, subject)`, access 10 min / refresh family 24 h
+  rotation + reuse detection, `sessions_list`/`logout_all`
+  exact `{}` data, extended `devices`
+  (`createdAt`/`lastSeenAt`/`keyThumbprint`), signed
+  second-device approval (existing enrollment lab preserved).
+- Implemented:
+  - New `lib/core/auth_session.dart`: `BackendAuthRepository`
+    over MA13 gateway (`sessions_list`, `devices`, `logout`,
+    `logout_all` exact contract shapes, strict parsing),
+    `AuthSessionController` state machine (unknown/restoring/
+    signedOut/previewOnly/authRequired/signedInVerified/
+    sessionExpired/revoked/unavailable). Verified state only
+    after successful backend `sessions_list` with current
+    unexpired session — a local token alone never verifies.
+    Expiry/revocation/auth-required clear credentials +
+    sensitive state. `BackendSessionsPanel` UI wired into
+    Account screen when a real repository is injected.
+  - `device_revoke`/`device_rename` exact-key schema is not
+    published in backend docs; client fails honestly
+    (`unsupported_operation`) instead of inventing a payload.
+    Contracted all-device path is `logout_all`.
+  - Auth flow: welcome language selector (English/বাংলা,
+    full localisation MA26), terms/privacy notice on
+    registration, existing-account + rate-limit + unavailable
+    error states (never merge by email), OTP copy states it is
+    used only if the selected provider supports it (preview
+    code labelled), recovery copy: reviewed ceremony, no
+    email/SMS-only reset, encrypted-history keys not restored.
+  - Mock sign-in remains labelled "Preview sign-in — not
+    verified identity"; verified provider button disabled
+    (not configured); passkey prototype labelled.
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma14_auth_test.dart`
+  19 passed + 1 screenshot skip (golden generated, inspected,
+  not committed: `ma14_welcome.png`); full suite
+  **377 passed / 35 skipped / 0 failed** (358 baseline + 19).
+  Three existing auth widget tests initially failed from
+  welcome/create layout growth; fixed by compacting welcome
+  and using a by-continuing terms notice, then re-verified.
+- Mocked / blocked: no real IdP/credentials (owner decision),
+  no live backend run this checkpoint (transport-injected
+  tests), refresh-token Keystore storage is MA15, passkey/
+  recovery architecture-only, `device_revoke` schema missing,
+  App Links domain unverified.
+- Reviewer check first: `AuthSessionController.restore()`
+  verified-only-from-backend transitions + credential clearing
+  in `lib/core/auth_session.dart` / `test/ma14_auth_test.dart`;
+  then mock-labelling copy in the auth flow.
+
+### MA15 — Secure Android storage
+
+- Status: IMPLEMENTED (locally verified; native Keystore side
+  pending, app lock off by default)
+- Resulting commit: this commit (parent batch-pushes after MA16).
+- Backend contracts fetched before storage work from
+  `muse/adda-backend-next` head `c5a8894ba2`:
+  `ADDA_AUTH_ARCHITECTURE.md`, `SECURITY_AUDIT.md`, `CP02.md`.
+  Followed: P-256 Keystore device key; refresh token only in
+  Keystore-wrapped storage; access 10 min memory-only; refresh
+  family 24 h rotation + reuse detection.
+- Audit: no plaintext refresh/access token in ordinary storage
+  found. Preview store/appearance/onboarding prefs are
+  non-sensitive; Network Lab CI synthetic access token is
+  debug-only, read once and deleted; mock auth stores no
+  passwords. Local inbox/drafts/outbox remain synthetic in
+  ordinary app-private storage, labelled not encrypted.
+- Implemented: new `lib/core/secure_storage.dart` —
+  `SecretVault` (fake labelled not-secure;
+  `KeystoreWrappedSecretVault` stores only wrapped blobs,
+  throws honestly without native side, key-invalidation
+  surfaces, never plaintext fallback),
+  `VaultCredentialProvider` (access memory-only),
+  `SecretGuardBackend` refusing secret-shaped ordinary-storage
+  writes (wired in main + Network Lab), `ExpiringCache` TTL
+  prune + account isolation, `AppLockController` (off by
+  default, background timeout, biometric gate abstraction —
+  platform gate never fakes unlock) + `AppLockScreen`,
+  `SecureCleanup` logout/revocation/device wipe coordination,
+  honest `storageSecuritySummary`. Boundaries + native spec in
+  `MA15_SECURITY_STORAGE.md`.
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma15_storage_test.dart`
+  12 passed; full suite **389 passed / 35 skipped / 0 failed** (377 baseline + 12).
+- Mocked / blocked: native Keystore/BiometricPrompt channels
+  absent (no `android/` shell) — platform implementations
+  fail honestly; local persistence not encrypted at rest until
+  CP02/MLS (MA16); app lock unreviewed and off by default;
+  physical-device Keystore verification pending.
+- Reviewer check first: vault never-plaintext paths +
+  `SecretGuardBackend` refusal in
+  `lib/core/secure_storage.dart` / `test/ma15_storage_test.dart`;
+  then cleanup wipe scope.
+
+### MA16 — MLS and client-side encryption
+
+- Status: IMPLEMENTED (adapter boundaries locally verified;
+  encryption NOT complete, private messaging gated off)
+- Resulting commit: this commit (parent batch-pushes
+  MA14–MA16; SHA recorded by parent after push).
+- Backend contracts fetched before encryption work from
+  `muse/adda-backend-next` head `f1b3a2b65b` (advanced past
+  MB18): `ADDA_MLS_CONTRACT.md`, `ADDA_MLS_COORDINATION.md`,
+  `CP02.md`. Followed: flag `a05` default off/lab only;
+  ciphersuite pinned `0x0001`; opaque blobs 1–65536
+  base64url; key-package register/claim/status (keep ≥5,
+  thumbprint binding, last-resort rotation); group create;
+  commit epoch/replay rules; commit fetch in-order fail-closed
+  on gaps; welcome queue/claim once; revocation suspend +
+  wipe + tombstone; recovery joins current epoch only, prior
+  history never restored; no plaintext fallback.
+- Library evaluation in `MA16_MLS_EVALUATION.md`: OpenMLS
+  primary candidate (MIT, 2026 audit excluding providers),
+  Dart `openmls` only with pinned-source native builds,
+  mls-rs fallback, MLS++ interop only. No dependency added;
+  integration blocked on spike + supply-chain review +
+  test vectors + independent review + two-phone tests.
+- Implemented `lib/core/mls.dart`: `MlsFeatureGate`,
+  `MlsEngine` boundary, `UnavailableMlsEngine` (honest
+  failure), `FakeMlsEngine` (synthetic labelled, tests only),
+  `MlsStateStore` (Keystore-wrapped via MA15 channel, never
+  plaintext; fake labelled), `MlsCoordinator` (contract ops,
+  assertSendAllowed, duplicate/replay rejection, decrypt
+  failure = limited error + sync trigger, trust fingerprint),
+  `MlsEncryptionBadge` (E2EE lock only when reviewed engine +
+  established non-suspended group; synthetic labelled).
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma16_mls_test.dart`
+  16 passed; full suite **405 passed / 35 skipped / 0 failed**
+  (389 baseline + 16).
+- Mocked / blocked: no reviewed MLS library integrated, no
+  real cross-device encryption, no live backend run
+  (transport-injected tests, synthetic blobs); credential
+  issuance beyond thumbprint binding, external-commit policy,
+  interop vectors, independent review, two-phone acceptance
+  all open. Encryption completion criteria NOT met.
+- Reviewer check first: indicator gating + no-plaintext-
+  fallback paths in `lib/core/mls.dart` /
+  `test/ma16_mls_test.dart`; then epoch/gap handling.
+
+### Next: MA17
+
+Inbox and conversation list (brief §10) on existing
+connected inbox; performance scenarios 10/50/100/500.

@@ -9,6 +9,7 @@ import 'package:orbit_network_contract/lab_chat.dart';
 import 'm03/components/design.dart';
 import 'call_screen.dart';
 import 'core/network.dart';
+import 'core/secure_storage.dart';
 import 'm04/connected.dart';
 import 'm04/connected_panel.dart';
 import 'm04/inbox_state.dart';
@@ -79,7 +80,9 @@ class _NetworkRoomState extends State<NetworkRoom> {
           (a, r) async => throw const NetworkFailure('sign_in'),
         ),
     accountId: 'lab-pending',
-    localStore: AccountLocalStore(SharedPreferencesStorageBackend()),
+    localStore: AccountLocalStore(
+      SecretGuardBackend(SharedPreferencesStorageBackend()),
+    ),
   );
   final InboxController labInboxState = InboxController();
 

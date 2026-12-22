@@ -36,6 +36,9 @@ abstract interface class AuthGateway {
 
 enum AuthError {
   invalidCredentials,
+  accountExists,
+  rateLimited,
+  unavailable,
   networkUnavailable,
   expiredOtp,
   wrongOtp,
@@ -56,6 +59,12 @@ class AuthResult {
       switch (error) {
         AuthError.invalidCredentials =>
           'Invalid credentials. Check and try again.',
+        AuthError.accountExists =>
+          'An account already exists for this provider identity. '
+              'Sign in instead — accounts are never merged by email.',
+        AuthError.rateLimited =>
+          'Too many attempts. Wait a moment and try again.',
+        AuthError.unavailable => 'Sign-in is not available in this build yet.',
         AuthError.networkUnavailable =>
           'Network unavailable. Check your connection.',
         AuthError.expiredOtp => 'That code expired. Request a new one.',
@@ -223,6 +232,7 @@ class _AuthFlowState extends State<AuthFlow> {
   int _resendIn = 0;
   Timer? _timer;
   bool _creating = true;
+  String _language = 'English';
 
   @override
   void dispose() {
@@ -366,8 +376,20 @@ class _AuthFlowState extends State<AuthFlow> {
       'Preview sign-in — not verified identity. '
           'Create an account or sign in with the mock adapter.',
       [
-        const OrbitIllustration(OrbitScene.friends, height: 190),
-        const SizedBox(height: 24),
+        const OrbitIllustration(OrbitScene.friends, height: 132),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final lang in const ['English', 'বাংলা'])
+              ChoiceChip(
+                label: Text(lang),
+                selected: _language == lang,
+                onSelected: (_) => setState(() => _language = lang),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
         OrbitButton(
           label: 'Create account',
           onPressed: () => setState(() {
@@ -414,7 +436,7 @@ class _AuthFlowState extends State<AuthFlow> {
     ),
     _Step.create => _shell(
       'Create account',
-      'We will send a verification code to your phone.',
+      'Preview registration. Verified sign-in uses the identity provider (OIDC) once configured; OTP is used only if the selected provider supports it.',
       [
         _field(_email, 'Email', keyboard: TextInputType.emailAddress),
         _field(
@@ -424,6 +446,13 @@ class _AuthFlowState extends State<AuthFlow> {
           prefix: '+880 ',
         ),
         _field(_secret, 'Password', obscure: true),
+        const Text(
+          'By continuing you agree to the Terms and Privacy Policy. '
+          'Synthetic preview data only until verified identity and '
+          'encryption gates pass.',
+          style: TextStyle(fontSize: 12),
+        ),
+        const SizedBox(height: 12),
         OrbitButton(
           label: 'Send verification code',
           loading: _busy,
@@ -524,11 +553,11 @@ class _AuthFlowState extends State<AuthFlow> {
     ),
     _Step.recovery => _shell(
       'Recover account',
-      'Enter your email or phone and we will help you back in.',
+      'Recovery is a reviewed ceremony — there is no email-only or SMS-only reset. Recovering access does not restore encrypted message history keys; a recovered device starts with new encryption leaves and may not see old history.',
       [
         _field(_email, 'Email or phone'),
         OrbitButton(
-          label: 'Send recovery link',
+          label: 'Start recovery (preview)',
           loading: _busy,
           onPressed: () {
             if (_email.text.trim().isEmpty) {

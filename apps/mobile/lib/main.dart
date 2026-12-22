@@ -18,6 +18,7 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'core/secure_storage.dart';
 import 'm04/account.dart';
 import 'm04/advanced_chat.dart';
 import 'm04/calls.dart';
@@ -692,7 +693,9 @@ class _HomeState extends ConsumerState<Home> {
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Storage & offline')),
             body: StorageSettingsScreen(
-              store: AccountLocalStore(SharedPreferencesStorageBackend()),
+              store: AccountLocalStore(
+                SecretGuardBackend(SharedPreferencesStorageBackend()),
+              ),
               accountId: 'preview-${s.me}',
             ),
           ),
