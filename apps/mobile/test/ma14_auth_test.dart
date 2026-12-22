@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -202,20 +203,64 @@ void main() {
       expect(c.phase, AuthSessionPhase.signedOut);
     });
 
-    test('device_revoke schema unpublished -> honest unsupported', () async {
+    test('device_revoke uses verified backend schema', () async {
       final repo = BackendAuthRepository(
+        AddaRpcGateway((op, data) async {
+          expect(op, 'device_revoke');
+          expect(data, {'id': 'dev-2'});
+          return {'id': 'dev-2', 'revokedAt': '2026-12-22T10:00:00Z'};
+        }),
+      );
+      await repo.revokeDevice('dev-2');
+      final malformed = BackendAuthRepository(
         AddaRpcGateway((op, data) async => null),
       );
       await expectLater(
-        repo.revokeDevice('dev-2'),
+        malformed.revokeDevice('dev-2'),
         throwsA(
-          isA<ApiException>().having(
-            (e) => e.kind,
-            'kind',
-            ApiErrorKind.unsupported,
-          ),
+          isA<ApiException>().having((e) => e.code, 'code', 'bad_response'),
         ),
       );
+    });
+
+    test('late restore cannot resurrect a signed-out session', () async {
+      final started = Completer<void>();
+      final answer = Completer<dynamic>();
+      final c = controller((op, data) async {
+        if (op == 'sessions_list') {
+          started.complete();
+          return answer.future;
+        }
+        return {};
+      });
+      final restore = c.restore();
+      await started.future;
+      await c.logout();
+      answer.complete([sessionJson()]);
+      await restore;
+      expect(c.phase, AuthSessionPhase.signedOut);
+      expect(c.sessions, isEmpty);
+      expect(await c.credentials.accessToken(), isNull);
+    });
+
+    test('late device list cannot repopulate revoked state', () async {
+      final started = Completer<void>();
+      final answer = Completer<dynamic>();
+      final c = controller((op, data) async {
+        if (op == 'sessions_list') return [sessionJson()];
+        started.complete();
+        return answer.future;
+      });
+      await c.restore();
+      final refresh = c.refreshDevices();
+      await started.future;
+      await c.handleRevoked();
+      answer.complete([
+        {'id': 'dev-1'},
+      ]);
+      await refresh;
+      expect(c.phase, AuthSessionPhase.revoked);
+      expect(c.devices, isEmpty);
     });
 
     test('handleRevoked clears sessions and credentials', () async {

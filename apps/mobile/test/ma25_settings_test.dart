@@ -40,7 +40,10 @@ void main() {
     );
     expect(auditEntry('deleteAccount').honestLabel, contains('not available'));
     expect(auditEntry('encryption').honestLabel, contains('not active'));
-    expect(auditEntry('language').capability, SettingCapability.workingLocal); // MA26 chrome localised
+    expect(
+      auditEntry('language').capability,
+      SettingCapability.workingLocal,
+    ); // MA26 chrome localised
     expect(
       auditEntry('notifications').honestLabel,
       contains('push delivery not active'),

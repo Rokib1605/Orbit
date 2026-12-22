@@ -17,10 +17,8 @@ import 'network.dart';
 ///   token material. `logout_all` data `{}` exact -> `{ended}`.
 ///   `devices` entries carry `createdAt`, `lastSeenAt` (nullable),
 ///   `keyThumbprint` (nullable).
-/// - `device_revoke`/`device_rename` exist but their exact-key
-///   request schema is not published in docs yet, so this client
-///   does **not invent it**: [BackendAuthRepository.revokeDevice]
-///   fails honestly until Muse 1 publishes the schema.
+/// - `device_revoke` accepts exactly `{id}` (independently verified
+///   against the backend RPC dispatcher).
 ///
 /// A locally stored token alone NEVER means signed in. Verified
 /// state is established only by a successful backend round-trip
@@ -168,12 +166,16 @@ class BackendAuthRepository {
     return ended.toInt();
   }
 
-  /// Remote device revocation. The exact-key request schema for
-  /// `device_revoke` is not published in backend docs yet; this
-  /// fails honestly instead of inventing a payload. Use
-  /// [logoutAll] for the contracted all-device path.
+  /// Remote device revocation. Confirm the server's exact response
+  /// before reporting success; no local-only success state.
   Future<void> revokeDevice(String deviceId) async {
-    throw ApiException.fromCode('unsupported_operation');
+    final result = await gateway.call('device_revoke', {'id': deviceId});
+    if (result is! Map ||
+        result['id'] != deviceId ||
+        result['revokedAt'] is! String ||
+        DateTime.tryParse(result['revokedAt'] as String) == null) {
+      throw ApiException.fromCode('bad_response');
+    }
   }
 }
 
@@ -190,6 +192,7 @@ class AuthSessionController extends ChangeNotifier {
   List<BackendSession> sessions = const [];
   List<BackendDevice> devices = const [];
   String? lastErrorCode;
+  int _generation = 0;
 
   AuthSessionController({
     this.repository,
@@ -217,6 +220,7 @@ class AuthSessionController extends ChangeNotifier {
   };
 
   void markPreviewOnly() {
+    _generation++;
     phase = AuthSessionPhase.previewOnly;
     sessions = const [];
     devices = const [];
@@ -228,9 +232,13 @@ class AuthSessionController extends ChangeNotifier {
   /// yields verified state. No token / no repository = signed out
   /// or preview, never verified.
   Future<void> restore() async {
+    final generation = ++_generation;
     final token = await credentials.accessToken();
+    if (generation != _generation) return;
     if (repository == null || token == null || token.isEmpty) {
       phase = AuthSessionPhase.signedOut;
+      sessions = const [];
+      devices = const [];
       notifyListeners();
       return;
     }
@@ -238,19 +246,30 @@ class AuthSessionController extends ChangeNotifier {
     notifyListeners();
     try {
       final list = await repository!.sessionsList();
+      if (generation != _generation) return;
       final current = list.where((s) => s.current).firstOrNull;
       sessions = list;
       if (current == null) {
         phase = AuthSessionPhase.authRequired;
-      } else if (current.familyExpiredAt(_now())) {
+        sessions = const [];
+        devices = const [];
+      } else if (current.familyExpiredAt(_now()) ||
+          current.accessExpiredAt(_now())) {
         phase = AuthSessionPhase.sessionExpired;
+        sessions = const [];
+        devices = const [];
         await credentials.clear();
+        if (generation != _generation) return;
+        onSensitiveStateCleared?.call();
       } else {
         phase = AuthSessionPhase.signedInVerified;
       }
       lastErrorCode = null;
     } on ApiException catch (e) {
+      if (generation != _generation) return;
       lastErrorCode = e.code;
+      sessions = const [];
+      devices = const [];
       phase = switch (e.kind) {
         ApiErrorKind.sessionRevoked => AuthSessionPhase.revoked,
         ApiErrorKind.authRequired => AuthSessionPhase.authRequired,
@@ -260,19 +279,24 @@ class AuthSessionController extends ChangeNotifier {
           phase == AuthSessionPhase.authRequired) {
         sessions = const [];
         await credentials.clear();
+        if (generation != _generation) return;
         onSensitiveStateCleared?.call();
       }
     }
-    notifyListeners();
+    if (generation == _generation) notifyListeners();
   }
 
   Future<void> refreshDevices() async {
     if (repository == null || !isVerified) return;
-    devices = await repository!.devices();
+    final generation = _generation;
+    final result = await repository!.devices();
+    if (generation != _generation || !isVerified) return;
+    devices = result;
     notifyListeners();
   }
 
   Future<void> logout() async {
+    _generation++;
     try {
       await repository?.logout();
     } on ApiException catch (e) {
@@ -283,6 +307,7 @@ class AuthSessionController extends ChangeNotifier {
 
   /// Returns devices ended, or null when no backend repository.
   Future<int?> logoutAll() async {
+    _generation++;
     int? ended;
     try {
       ended = await repository?.logoutAll();
@@ -297,12 +322,20 @@ class AuthSessionController extends ChangeNotifier {
   Future<void> handleRevoked() => _finishSignOut(AuthSessionPhase.revoked);
 
   Future<void> _finishSignOut(AuthSessionPhase next) async {
+    final generation = ++_generation;
     sessions = const [];
     devices = const [];
     phase = next;
     await credentials.clear();
+    if (generation != _generation) return;
     onSensitiveStateCleared?.call();
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    super.dispose();
   }
 }
 
