@@ -1,4 +1,18 @@
 // Synthetic reminder planning plus a durable worker. OS dispatch is pending.
+import { inQuietHours, dhakaMinutes } from "./availability.mjs";
+
+// MB05: defer a reminder that lands in Asia/Dhaka quiet hours to the
+// end of the quiet window, unless that would pass the meetup start
+// (then keep original time so the reminder is not lost silently).
+export function deferForQuietHours(at, startsAt, quietStart, quietEnd) {
+  if (quietStart == null || quietEnd == null ||
+      !inQuietHours(at, quietStart, quietEnd)) return at;
+  const nowMin = dhakaMinutes(at);
+  let waitMin = quietEnd - nowMin;
+  if (waitMin <= 0) waitMin += 1440;
+  const deferred = at + waitMin * 60000;
+  return deferred < startsAt ? deferred : at;
+}
 const offsets = [30,10];
 const eligible = attendee => attendee?.going === true && attendee?.muted === false &&
   attendee.active !== false && typeof attendee.accountId === "string" && attendee.accountId.length>0;

@@ -91,5 +91,12 @@ export function availabilityService(database, resolve, clock = Date.now) {
     });
   }
 
-  return { set, clear, friends, disconnect: (accountId) => entries.delete(accountId) };
+  function sweep(now = clock()) {
+    let removed = 0;
+    for (const [accountId, entry] of entries)
+      if (entry.expiresAt <= now) { entries.delete(accountId); removed++; }
+    return removed;
+  }
+  return { set, clear, friends, sweep,
+    disconnect: (accountId) => entries.delete(accountId) };
 }

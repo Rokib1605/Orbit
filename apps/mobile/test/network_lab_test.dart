@@ -25,6 +25,20 @@ void main() {
         'rooms' => [
           {'room': 'r', 'kind': 'direct', 'rev': 1},
         ],
+        'inbox' => {
+          'rooms': [
+            {
+              'room': 'r',
+              'kind': 'direct',
+              'rev': 1,
+              'seq': 1,
+              'floor': 0,
+              'members': ['a', 'b'],
+              'unread': 1,
+            },
+          ],
+          'nextCursor': null,
+        },
         'sync' => {
           'rev': 1,
           'floor': 0,
@@ -51,11 +65,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Hello'), findsOneWidget);
     expect(find.byTooltip('Edit sample'), findsNothing);
+    expect(find.textContaining('connected multi-room'), findsOneWidget);
     revoked = true;
     await tester.tap(find.byTooltip('Refresh'));
     await tester.pumpAndSettle();
     expect(find.text('Session ended'), findsOneWidget);
     expect(find.text('Hello'), findsNothing);
+    expect(find.textContaining('connected multi-room'), findsNothing);
     expect(find.text('Send sample'), findsNothing);
   });
 }

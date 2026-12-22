@@ -1,5 +1,6 @@
 // Isolated B05 prototype. Polls retire on roster revision changes until a
 // reviewed per-member history policy exists. No production plaintext polls.
+import { randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 const uuid = v => typeof v === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const check = (v, code = "invalid_request") => {if (!v) throw new NetworkFailure(code);};
@@ -91,5 +92,32 @@ export function polls(database, resolve, clock = Date.now) {
     exact(data,["poll"]);
     return withPoll(credentials,data,false,results);
   }
-  return {create,vote,close,get};
+  // MB07: convert a closed poll's winning option into a meetup.
+  // Creator or room owner only; ties may pick any tied winner;
+  // idempotent per poll.
+  async function convert(credentials,data) {
+    exact(data,["poll","option","startsAt"]);
+    check(Number.isInteger(data.option) && Number.isSafeInteger(data.startsAt) &&
+      data.startsAt > clock() && data.startsAt <= clock() + 90*86400_000);
+    return withPoll(credentials,data,true,async(db,poll,principal,r)=>{
+      check(poll.creator===principal.accountId || r.owner===principal.accountId,"unavailable");
+      check(closed(poll),"unavailable");
+      const res = await results(db,poll);
+      check(data.option>=0 && data.option<poll.options.length);
+      check(res.counts[data.option] === Math.max(...res.counts) &&
+        res.counts[data.option] > 0, "unavailable");
+      const row = await one(db,
+        `INSERT INTO orbit_meetups(id,room_id,poll_id,option_index,starts_at,created_by)
+         VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(poll_id) DO NOTHING RETURNING *`,
+        [randomUUID(),poll.room_id,poll.id,data.option,new Date(data.startsAt),principal.accountId]);
+      const meetup = row ?? await one(db,
+        "SELECT * FROM orbit_meetups WHERE poll_id=$1",[poll.id]);
+      check(meetup.option_index===data.option &&
+        +meetup.starts_at===data.startsAt,"id_conflict");
+      return {id:meetup.id,room:meetup.room_id,poll:poll.id,
+        option:meetup.option_index,startsAt:meetup.starts_at,
+        duplicate:!row};
+    });
+  }
+  return {create,vote,close,get,convert};
 }

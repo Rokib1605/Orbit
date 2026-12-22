@@ -90,8 +90,18 @@ class _NetworkRoomState extends State<NetworkRoom> {
       widget.chat?.close();
       if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
     };
+    multiRoom.addListener(_onMultiRoom);
     ui.addListener(_onUi);
     if (widget.chat != null) _run();
+  }
+
+  void _onMultiRoom() {
+    if (!mounted || !multiRoom.isRevoked || widget.chat?.closed != false)
+      return;
+    widget.chat?.close();
+    ui.stopPolling();
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() {});
   }
 
   void _onUi() {
@@ -102,6 +112,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
   void dispose() {
     ui.removeListener(_onUi);
     ui.dispose();
+    multiRoom.removeListener(_onMultiRoom);
     multiRoom.dispose();
     labInboxState.dispose();
     widget.chat?.close();
@@ -133,7 +144,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
             }
           }
         }
-        await ui.refreshChatPrefs();
+        if (mounted && !chat.closed) await ui.refreshChatPrefs();
       } else if (!chat.closed) {
         await ui.refreshRoomState();
       }

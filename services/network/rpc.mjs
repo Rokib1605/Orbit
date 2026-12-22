@@ -39,6 +39,7 @@ export function rpc(session, flags = featureFlags()) {
     ["poll_vote", [null,(access,p)=>session.polls.vote(access,p)]],
     ["poll_close", [null,(access,p)=>session.polls.close(access,p)]],
     ["poll_get", [null,(access,p)=>session.polls.get(access,p)]],
+    ["poll_convert", [null,(access,p)=>session.polls.convert(access,p)]],
     ["scope", [[],access=>session.scope(access)]],
     ["devices", [[],access=>session.devices(access)]],
     ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],
@@ -71,6 +72,13 @@ export function rpc(session, flags = featureFlags()) {
     ["attachment_remove", [null,(access,p)=>session.attachments.remove(access,p)]],
     ["push_register", [null,(access,p)=>session.pushTokens.register(access,p)]],
     ["push_unregister", [null,(access,p)=>session.pushTokens.unregister(access,p)]],
+    ["mls_key_package_register", [null,(access,p)=>session.mls.registerKeyPackage(access,p)]],
+    ["mls_key_package_claim", [null,(access,p)=>session.mls.claimKeyPackage(access,p)]],
+    ["mls_group_create", [null,(access,p)=>session.mls.createGroup(access,p)]],
+    ["mls_commit", [null,(access,p)=>session.mls.commit(access,p)]],
+    ["mls_state", [null,(access,p)=>session.mls.state(access,p)]],
+    ["mls_welcome_queue", [null,(access,p)=>session.mls.queueWelcome(access,p)]],
+    ["mls_welcome_claim", [[],access=>session.mls.claimWelcomes(access)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).
@@ -93,7 +101,15 @@ export function rpc(session, flags = featureFlags()) {
       if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
     }
   };
-  return async (access,request)=>{
+  // Bounded-cardinality counters: known op + outcome only. Unknown
+  // operation names collapse into one fixed "unknown" counter so
+  // attacker-chosen names cannot grow the map without limit.
+  const counters = new Map();
+  const count = (op, outcome) => {
+    const key = (methods.has(op) ? op : "unknown") + ":" + outcome;
+    counters.set(key, (counters.get(key) ?? 0) + 1);
+  };
+  const handler = async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
       if(request.version!==1) reject("unsupported_version");
@@ -103,12 +119,17 @@ export function rpc(session, flags = featureFlags()) {
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
       rateCheck(access, request.op);
       if(!flags.opEnabled(request.op)) reject("unavailable");
-      return {status:200,body:{version:1,result:await handler(access,request.data)}};
+      const result = await handler(access,request.data);
+      count(request.op, "ok");
+      return {status:200,body:{version:1,result}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
         ? error.code : "internal_error";
+      count(request?.op, code);
       // Do not serialize stack traces, queries, credentials or packet content.
       return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
     }
   };
+  handler.metrics = () => Object.fromEntries(counters);
+  return handler;
 }

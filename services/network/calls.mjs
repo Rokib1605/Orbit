@@ -69,11 +69,14 @@ export function callService(database, resolve, clock = Date.now) {
   // Advance deadlines on all paths, including when neither user polls.
   function sweep() {
     const now = clock();
+    let removed = 0;
     for (const [id, current] of calls) {
       const call = expireIfRinging(current, now);
-      if (call.state === "ended" && now > call.ringDeadline + 300_000) calls.delete(id);
-      else if (current !== call) calls.set(id, call);
+      if (call.state === "ended" && now > call.ringDeadline + 300_000) {
+        calls.delete(id); removed++;
+      } else if (current !== call) calls.set(id, call);
     }
+    return removed;
   }
   const busy = accountId => [...calls.values()].some(c =>
     c.state !== "ended" && (c.caller === accountId || c.callee === accountId));
@@ -182,7 +185,7 @@ export function callService(database, resolve, clock = Date.now) {
   }
 
   return {
-    invite, incoming, accept, state, disconnect,
+    invite, incoming, accept, state, disconnect, sweep,
     decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
   };
 }

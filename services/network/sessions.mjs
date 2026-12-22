@@ -15,6 +15,7 @@ import { pushTokens } from "./push-tokens.mjs";
 import { inbox } from "./inbox.mjs";
 import { reminderWorker } from "./reminders.mjs";
 import { workers } from "./workers.mjs";
+import { mlsService, queueDeviceRevocation } from "./mls.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -68,6 +69,7 @@ export function sessions(database, clock = Date.now) {
   const presenceApi = presenceService(database, resolve, clock);
   const callsApi = callService(database, resolve, clock);
   const availabilityApi = availabilityService(database, resolve, clock);
+  const mlsApi = mlsService(database, resolve, clock);
 
   async function rotate(refresh) {
     if (!valid(refresh)) denied();
@@ -160,6 +162,7 @@ export function sessions(database, clock = Date.now) {
       if (!result) throw new NetworkFailure("unavailable");
       await db.query("DELETE FROM orbit_push_tokens WHERE device_id=$1 AND account_id=$2",
         [id,principal.accountId]);
+      await queueDeviceRevocation(db, principal.accountId, id);
       return {...result, accountId: principal.accountId};
     });
     presenceApi.disconnect(result.accountId, id);
@@ -186,10 +189,12 @@ export function sessions(database, clock = Date.now) {
     chatControls: chatControls(database, resolve, clock),
     calls: callsApi,
     availability: availabilityApi,
+    mls: mlsApi,
     attachments: attachments(database, resolve, clock),
     pushTokens: pushTokens(database, resolve),
     inbox: inbox(database, resolve, deliveryApi),
     reminders: remindersApi,
-    workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi, clock }),
+    workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi,
+      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep], clock }),
   };
 }

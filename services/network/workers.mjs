@@ -6,7 +6,7 @@
 import {MAX_SCHEDULED_ATTEMPTS} from "./scheduled.mjs";
 export {MAX_SCHEDULED_ATTEMPTS};
 
-export function workers({ database, scheduled, reminders, clock = Date.now }) {
+export function workers({ database, scheduled, reminders, sweeps = [], clock = Date.now }) {
   async function sweepExhausted() {
     return database.transaction(async (db) => {
       const { rows } = await db.query(
@@ -26,6 +26,8 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
     if (notify && typeof validateReminder!=="function")
       throw new Error("Reminder dispatch requires current plan and attendee validation");
     const exhausted = await sweepExhausted();
+    let swept = 0;
+    for (const sweep of sweeps) swept += sweep() ?? 0;
     const scheduledResults = credentialsFor
       ? await scheduled.dispatchDue(credentialsFor, clock())
       : [];
@@ -47,8 +49,23 @@ export function workers({ database, scheduled, reminders, clock = Date.now }) {
         }
       }
     }
-    return { exhausted, scheduled: scheduledResults, remindersSent, remindersSkipped };
+    return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped };
   }
 
-  return { runOnce, sweepExhausted };
+  // MB05 worker health: queue depths only, no content.
+  async function health() {
+    return database.transaction(async (db) => {
+      const one = async (sql) =>
+        Number((await db.query(sql)).rows[0].n);
+      return {
+        scheduledPending: await one(
+          "SELECT count(*)::int AS n FROM orbit_scheduled WHERE status='pending'"),
+        scheduledFailed: await one(
+          "SELECT count(*)::int AS n FROM orbit_scheduled WHERE status='failed'"),
+        remindersPending: await one(
+          "SELECT count(*)::int AS n FROM orbit_reminder_jobs WHERE status IN ('pending','claimed')"),
+      };
+    });
+  }
+  return { runOnce, sweepExhausted, health };
 }

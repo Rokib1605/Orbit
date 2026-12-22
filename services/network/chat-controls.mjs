@@ -45,7 +45,8 @@ export function chatControls(database, resolve, clock = Date.now) {
       if (data.muteUntil === null) fields.muteUntil = null;
       else {
         const at = new Date(data.muteUntil);
-        check(Number.isFinite(at.getTime()) && at.getTime() > clock());
+        check(Number.isFinite(at.getTime()) && at.getTime() > clock() &&
+          at.getTime() <= clock() + 366 * 24 * 3600_000);
         fields.muteUntil = at;
       }
     }

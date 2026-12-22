@@ -1,0 +1,16 @@
+# Reverse-proxy / HTTPS template for a future staging host.
+# Replace the hostname; certificates via ACME. Do not deploy publicly
+# until identity, CP02 and owner approval gates pass.
+staging.example.invalid {
+	encode gzip
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy 127.0.0.1:4184
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Cache-Control "no-store"
+		-Server
+	}
+}
