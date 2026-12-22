@@ -5,7 +5,10 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
+import '../core/draft_vault.dart';
 import 'inbox_state.dart';
+
+export '../core/draft_vault.dart' show DraftStore, DraftVault;
 import 'storage.dart';
 
 /// MA01b — connected multi-room layer (Android side).
@@ -253,30 +256,6 @@ class _AccountState {
     aliases.clear();
     historyWindow.clear();
   }
-}
-
-/// In-memory draft vault keyed by account+room, shared across
-/// controller instances within the session so drafts survive
-/// leaving/re-entering a thread and controller recreation.
-/// MA04 persists drafts (synthetic only) through
-/// [AccountLocalStore]; this vault remains the in-session cache.
-/// Cleared per account on revocation/logout.
-class DraftVault {
-  static final Map<String, String> _drafts = {};
-  static String _key(String account, String room) => '$account|$room';
-  static String get(String account, String room) =>
-      _drafts[_key(account, room)] ?? '';
-  static void set(String account, String room, String text) {
-    if (text.isEmpty) {
-      _drafts.remove(_key(account, room));
-    } else {
-      _drafts[_key(account, room)] = text;
-    }
-  }
-
-  static void clearAccount(String account) =>
-      _drafts.removeWhere((k, _) => k.startsWith('$account|'));
-  static void clearAll() => _drafts.clear();
 }
 
 /// Projected connected message (from sync events + pending sends).
