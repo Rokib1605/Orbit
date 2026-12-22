@@ -54,6 +54,13 @@ Each entry now also carries `createdAt`, `lastSeenAt` (nullable,
 timestamp only) and `keyThumbprint` (nullable, for fingerprint
 comparison UI). Existing fields unchanged.
 
+## MLS ops (MB13)
+
+Full contract: `ADDA_MLS_CONTRACT.md` (published before the MB13
+implementation commit). Ops: mls_key_package_register/claim/status,
+mls_group_create, mls_commit, mls_commit_fetch, mls_state,
+mls_welcome_queue/claim. Flag `a05`, default off, lab only.
+
 ## Delivery semantics (MB14, normative)
 
 - `send` accepted (200) means the server durably ordered the event

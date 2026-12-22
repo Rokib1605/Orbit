@@ -66,8 +66,10 @@ remains CI-only (85/85 at `eb7b02c7` per the review).
 Status: LOCALLY VERIFIED (adapter + local tests); external-provider
 test BLOCKED (no provider selection/credentials — owner decision).
 
-Starting commit: `7298565e`. Resulting commit: see git history for
-`feat(auth): logout-all, session list, device activity, OIDC claim hardening`.
+Starting commit: `7298565e`. Resulting commit:
+`889f11999031e1fb46a01ba0af0df50980aebd6b` (pushed and head verified;
+this first commit predates the milestone-prefix rule — every later
+milestone commit starts with its milestone ID).
 
 Summary: existing OIDC/PKCE/device-proof enrollment kept. Added
 `logout_all` and `sessions_list` RPC ops; device list now carries
@@ -112,6 +114,12 @@ baseline (enrollment/devices/mls tests) and stay green.
 Remaining: Android Keystore proof and second-device UX (Muse 2),
 lost-device recovery ceremony review. Private keys never leave
 devices; recovery must not restore history keys (documented).
+
+Reviewer check first (MB11/MB12): logout-all isolation test,
+provider claim re-assertion, and that `OIDC_REDIRECT_URI` is set in
+any deployed-mode environment. Mocked/blocked: fixture OIDC
+provider only; real provider, App Links, passkeys, recovery and
+physical-device Keystore proof are blocked as above.
 
 ## Milestone table (updated per checkpoint)
 
