@@ -518,8 +518,8 @@ distinguished modes.
 
 ## MA07 — B01/B07 Advanced chat features
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
+- Status: complete, pushed.
+- Commit: `02fe8699` on `muse/adda-android-marathon`.
 - Scope: typing tracker with 6s expiry and 1/2/N-typist labels,
   throttled typing sender with "don't send typing" privacy
   toggle (disabling mid-typing clears immediately); presence
@@ -573,3 +573,72 @@ distinguished modes.
   M03 swipe pin/mute (swipe-archive is the MA07 pattern row);
   saved sync transport is a labelled fake until typed ops land.
 - Next unfinished work: MA08 voice messages, then MA09–MA11.
+
+## MA08 — B02 Voice messages
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+  MA07 recorded above as pushed `02fe8699`.
+- Scope: recorder abstraction (start/pause/resume/stop/cancel,
+  amplitude stream, 5:00 max with 30s warning, 1s minimum,
+  Opus/Ogg 32kbps primary + AAC/M4A fallback format spec) with
+  deterministic synthetic fake recorder and honest
+  platform-channel recorder/permission (`adda/voice_recorder`,
+  `adda/mic_permission`) that fail until native side exists;
+  hold-to-record composer microphone (slide-left cancel,
+  slide-up lock, release preview, haptics, semantics) plus
+  accessible tap-to-record sheet — no hold-only functionality;
+  locked recording bar with pause/delete/preview; preview
+  before send with playback, waveform scrub, caption, delete,
+  re-record; voice bubble with waveform seek, duration/
+  position, 1x/1.5x/2x speed, speaker/earpiece route toggle,
+  played state, single-playback-at-a-time; pure-Dart waveform
+  peak-downsampling + deterministic synthetic fixtures +
+  CustomPainter rendering with semantics; mic permission flow
+  (rationale/denied/permanently-denied copy), low-storage gate,
+  interruption recovery (≥1s recovered to preview, shorter
+  discarded), temp-file cleanup on cancel/delete/logout/
+  revocation wipe; upload/download via MA05 attachment queue
+  with new `AttachmentKind.voice` manifest (duration required,
+  audio mime allow-list), stable clientId dedupe, retry/cancel,
+  offline queueing; wired into preview thread and connected
+  conversation composers, replacing the voice-note prototype
+  menu entry.
+- Changed files: `lib/m04/voice.dart` (new),
+  `lib/m04/attachments.dart` (voice kind), `lib/main.dart`
+  (import), `lib/thread.dart` + `lib/m04/connected_conversation.dart`
+  (composer wiring), `test/m04_ma08_voice_test.dart` (new),
+  `MA08_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies (no audio plugin
+  in pubspec — channel abstraction + fakes instead), existing
+  tests untouched.
+- Screenshots: `m04_ma08_recording.png`, `m04_ma08_bubble.png`
+  (360x720, goal files; visually inspected — locked recording
+  bar with waveform/timer/synthetic label readable, bubbles
+  with progress/speed/route clear, no overflow; one truncated
+  synthetic label found and shortened).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **281 passed / 31 skipped / 0 failed** (258 previous
+  + 23 new MA08; +2 screenshot tests skip without goldens).
+  New tests cover recorder state machine, hold/lock/cancel
+  gesture thresholds, max/min duration, permission states,
+  platform honest failure, low storage, interruption recovery,
+  waveform downsample/determinism, playback single/speed/seek/
+  played/route, queue dedupe/retry/download temp cleanup,
+  widget bubble/panel/composer 360dp dark + light.
+- APK / CI: unchanged; marathon pushes do not trigger the
+  path-filtered APK workflows.
+- Backend/platform dependency requirements: native recorder/
+  player/permission channels + audio focus/proximity routing,
+  Muse 1 encrypted resumable media contract over A07 ops
+  (64KiB chunks, stable clientId, stale-roster rejection),
+  played-receipt privacy decision, physical-device checks.
+  Detail in `MA08_INTEGRATION.md`.
+- Known bugs / limitations: recording/playback/transfer are
+  synthetic simulations only — no microphone opened, no audio
+  captured/played, no bytes move, and copy says so at every
+  surface; preview recorder/player/queue are session-local;
+  waveform fixtures are deterministic synthetic data.
+- Next unfinished work: MA09 voice/video calls UI, then
+  MA10–MA11.

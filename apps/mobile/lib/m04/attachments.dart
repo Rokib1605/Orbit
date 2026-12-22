@@ -26,7 +26,7 @@ const syntheticDownloadLabel = 'Synthetic download — no file fetched';
 // Attachment manifest
 // ---------------------------------------------------------------------------
 
-enum AttachmentKind { photo, video, file }
+enum AttachmentKind { photo, video, file, voice }
 
 enum AttachmentEncryptionState {
   /// Current state: no reviewed encryption; synthetic data only.
@@ -75,6 +75,7 @@ class AttachmentManifest {
   static const maxPhotoBytes = 25 * 1024 * 1024;
   static const maxVideoBytes = 200 * 1024 * 1024;
   static const maxFileBytes = 100 * 1024 * 1024;
+  static const maxVoiceBytes = 25 * 1024 * 1024;
 
   static const _photoMimes = {'image/jpeg', 'image/png', 'image/webp'};
   static const _videoMimes = {'video/mp4', 'video/webm'};
@@ -83,17 +84,20 @@ class AttachmentManifest {
     'text/plain',
     'application/zip',
   };
+  static const _voiceMimes = {'audio/ogg', 'audio/mp4', 'audio/mpeg'};
 
   int get maxBytes => switch (kind) {
     AttachmentKind.photo => maxPhotoBytes,
     AttachmentKind.video => maxVideoBytes,
     AttachmentKind.file => maxFileBytes,
+    AttachmentKind.voice => maxVoiceBytes,
   };
 
   Set<String> get _allowedMimes => switch (kind) {
     AttachmentKind.photo => _photoMimes,
     AttachmentKind.video => _videoMimes,
     AttachmentKind.file => _fileMimes,
+    AttachmentKind.voice => _voiceMimes,
   };
 
   /// Validation errors; empty means acceptable. Names must be a
@@ -126,6 +130,10 @@ class AttachmentManifest {
         duration != null &&
         duration! <= Duration.zero) {
       errors.add('Invalid video duration');
+    }
+    if (kind == AttachmentKind.voice &&
+        (duration == null || duration! <= Duration.zero)) {
+      errors.add('Voice note needs a duration');
     }
     final sum = checksumSha256;
     if (sum != null && !RegExp(r'^[0-9a-f]{64}$').hasMatch(sum)) {
@@ -255,6 +263,13 @@ class FakeAttachmentPicker implements AttachmentPicker {
       name: 'adda-sample-notes.pdf',
       mimeType: 'application/pdf',
       sizeBytes: 262144,
+    ),
+    AttachmentKind.voice => const AttachmentManifest(
+      kind: AttachmentKind.voice,
+      name: 'adda-sample-voice.ogg',
+      mimeType: 'audio/ogg',
+      sizeBytes: 49152,
+      duration: Duration(seconds: 12),
     ),
   };
 
@@ -865,6 +880,7 @@ IconData attachmentIcon(AttachmentKind kind) => switch (kind) {
   AttachmentKind.photo => Icons.image_outlined,
   AttachmentKind.video => Icons.videocam_outlined,
   AttachmentKind.file => Icons.insert_drive_file_outlined,
+  AttachmentKind.voice => Icons.mic_none_outlined,
 };
 
 /// Attachment card with transfer state and actions. Open/share
@@ -1129,6 +1145,7 @@ Future<void> showAttachmentFlow(
                 AttachmentKind.photo => 'Photo',
                 AttachmentKind.video => 'Video',
                 AttachmentKind.file => 'File',
+                AttachmentKind.voice => 'Voice note (synthetic)',
               }),
               onTap: () => Navigator.pop(sheet, k),
             ),

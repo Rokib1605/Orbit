@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../m02/message_bubble.dart' show GroupPosition, groupPosition;
 import 'attachments.dart';
+import 'voice.dart';
 import 'connected.dart';
 import 'design_tokens.dart';
 
@@ -226,6 +227,8 @@ class _ConnectedConversationScreenState
                 tooltip: 'More features (prototypes)',
                 onSelected: (v) => v.startsWith('Attachment')
                     ? showAttachmentFlow(context, room: room)
+                    : v.startsWith('Voice note')
+                    ? showVoiceNoteSheet(context, room: room)
                     : _entryPoint(
                         v,
                         'Prototype entry point. This capability is not '
@@ -246,8 +249,8 @@ class _ConnectedConversationScreenState
                     child: Text('Availability & quiet hours'),
                   ),
                   PopupMenuItem(
-                    value: 'Voice note (prototype)',
-                    child: Text('Voice note (prototype)'),
+                    value: 'Voice note (synthetic)',
+                    child: Text('Voice note (synthetic)'),
                   ),
                   PopupMenuItem(
                     value: 'Attachment (synthetic, no upload)',
@@ -645,6 +648,12 @@ class _ConnectedConversationScreenState
                         onPressed: () =>
                             showAttachmentFlow(context, room: room),
                         icon: const Icon(Icons.attach_file),
+                      ),
+                      VoiceComposerButton(
+                        room: room,
+                        controller: previewVoiceRecorder,
+                        player: previewVoicePlayer,
+                        queue: previewAttachmentQueue,
                       ),
                       Expanded(
                         child: TextField(

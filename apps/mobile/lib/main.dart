@@ -25,6 +25,7 @@ import 'm04/inbox.dart';
 import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
 import 'm04/thread_extras.dart';
+import 'm04/voice.dart';
 import 'network_ui.dart';
 import 'store.dart';
 

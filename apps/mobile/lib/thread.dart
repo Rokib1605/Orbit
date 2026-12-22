@@ -911,6 +911,12 @@ class _ThreadState extends ConsumerState<Thread> {
                               showAttachmentFlow(context, room: id),
                           icon: const Icon(Icons.attach_file),
                         ),
+                        VoiceComposerButton(
+                          room: id,
+                          controller: previewVoiceRecorder,
+                          player: previewVoicePlayer,
+                          queue: previewAttachmentQueue,
+                        ),
                         IconButton(
                           tooltip: 'Magic',
                           onPressed: () => sheet(context, 'Magic', [
