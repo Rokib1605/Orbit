@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:orbit_network_contract/client.dart';
 
+import 'm04/scheduled.dart';
+
 String newUuid() {
   final rng = Random.secure();
   final bytes = List.generate(16, (_) => rng.nextInt(256));
@@ -421,8 +423,16 @@ class NetworkUiController extends ChangeNotifier {
     required DateTime sendAt,
     String? reply,
   }) async {
-    if (!sendAt.isAfter(clock())) {
-      error = 'Choose a future time for the scheduled message.';
+    final timeError = validateScheduleTime(sendAt, clock());
+    if (timeError != null) {
+      error = scheduleTimeErrorMessage(timeError);
+      _notify();
+      return false;
+    }
+    if (scheduledJobs.length + scheduledIntents.length >= maxPendingScheduled) {
+      error =
+          'You already have $maxPendingScheduled scheduled '
+          'messages. Cancel one first.';
       _notify();
       return false;
     }
@@ -442,16 +452,125 @@ class NetworkUiController extends ChangeNotifier {
       _notify();
       return true;
     }
+    final intent = ScheduledIntent(
+      clientId: newUuid(),
+      room: room,
+      text: text,
+      sendAtUtc: sendAt.toUtc(),
+      reply: reply,
+    );
     try {
-      final envelope = base64Url.encode(utf8.encode(text)).replaceAll('=', '');
-      await c.schedule(room, newUuid(), envelope, sendAt, reply: reply);
+      await _submitIntent(c, intent);
       error = null;
       await refreshScheduled();
       return true;
     } catch (e) {
-      _setError(e);
+      if (e is NetworkFailure &&
+          (e.code == 'unavailable' || e.code == 'unsupported_operation')) {
+        // Feature gated off: queueing would never succeed.
+        _setError(e);
+        return false;
+      }
+      // Offline: queue the intent on this phone
+      // only. It is NOT scheduled on the server and will not
+      // send while offline; retry reuses the same clientId.
+      scheduledIntents = [...scheduledIntents, intent];
+      error =
+          'Could not reach the server. Queued on this phone '
+          'only — not scheduled yet, and it will not send while '
+          'offline.';
+      _notify();
       return false;
     }
+  }
+
+  Future<void> _submitIntent(NetworkClient c, ScheduledIntent intent) async {
+    intent.attempts++;
+    final envelope = base64Url
+        .encode(utf8.encode(intent.text))
+        .replaceAll('=', '');
+    await c.schedule(
+      intent.room,
+      intent.clientId,
+      envelope,
+      intent.sendAtUtc,
+      reply: intent.reply,
+    );
+  }
+
+  /// Offline-queued schedule intents (this phone only).
+  List<ScheduledIntent> scheduledIntents = [];
+
+  /// Retry queued intents after reconnect. Stale intents
+  /// (time passed while offline) are dropped with an honest
+  /// error instead of firing late silently.
+  Future<void> retryScheduledIntents() async {
+    final c = client;
+    if (c == null || scheduledIntents.isEmpty) return;
+    final remaining = <ScheduledIntent>[];
+    var droppedStale = false;
+    for (final intent in scheduledIntents) {
+      if (intent.isStale(clock())) {
+        droppedStale = true;
+        continue;
+      }
+      try {
+        await _submitIntent(c, intent);
+      } catch (_) {
+        remaining.add(intent);
+      }
+    }
+    scheduledIntents = remaining;
+    if (droppedStale) {
+      error =
+          'A queued scheduled message passed its time while '
+          'offline and was not sent. Please schedule it again.';
+    }
+    await refreshScheduled();
+    _notify();
+  }
+
+  /// Edit a scheduled message. Local-preview jobs edit in
+  /// place; server jobs do not return their text, so editing
+  /// means cancel + schedule again with re-entered text —
+  /// never a silent fake edit.
+  Future<bool> editScheduledJob(
+    String id, {
+    String? text,
+    DateTime? sendAt,
+  }) async {
+    final c = client;
+    if (c != null) {
+      error =
+          'Server scheduled messages cannot be edited in '
+          'place (the server does not return the text). Cancel '
+          'it and schedule a new one.';
+      _notify();
+      return false;
+    }
+    if (sendAt != null) {
+      final timeError = validateScheduleTime(sendAt, clock());
+      if (timeError != null) {
+        error = scheduleTimeErrorMessage(timeError);
+        _notify();
+        return false;
+      }
+    }
+    scheduledJobs = [
+      for (final j in scheduledJobs)
+        j.id == id
+            ? ScheduledJob(
+                id: j.id,
+                room: j.room,
+                sendAt: sendAt ?? j.sendAt,
+                status: j.status,
+                text: text ?? j.text,
+              )
+            : j,
+    ]..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+    error = null;
+    _notify();
+    return true;
   }
 
   Future<void> refreshScheduled() async {
@@ -485,8 +604,16 @@ class NetworkUiController extends ChangeNotifier {
   }
 
   Future<bool> rescheduleJob(String id, DateTime sendAt) async {
-    if (!sendAt.isAfter(clock())) {
-      error = 'Choose a future time for the scheduled message.';
+    final timeError = validateScheduleTime(sendAt, clock());
+    if (timeError != null) {
+      error = scheduleTimeErrorMessage(timeError);
+      _notify();
+      return false;
+    }
+    if (scheduledJobs.length + scheduledIntents.length >= maxPendingScheduled) {
+      error =
+          'You already have $maxPendingScheduled scheduled '
+          'messages. Cancel one first.';
       _notify();
       return false;
     }
@@ -946,7 +1073,8 @@ class ScheduledListScreen extends StatelessWidget {
                   ),
                   subtitle: Text(
                     '${roomNames[job.room] ?? job.room} · '
-                    '${formatWhen(job.sendAt)} · ${job.status}',
+                    '${formatWhen(job.sendAt)} · '
+                    '${scheduledStateLabel(deriveScheduledState(status: job.status, sendAt: job.sendAt, now: DateTime.now(), localPreview: controller.isLocal))}',
                   ),
                   trailing: PopupMenuButton<String>(
                     tooltip: 'Scheduled message actions',

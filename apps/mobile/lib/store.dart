@@ -91,8 +91,24 @@ class OrbitStore extends ChangeNotifier {
   void selectRoom(String? id) {
     if (selectedRoomId == id) return;
     selectedRoomId = id;
+    _metaDirty = true;
+    flush();
     notifyListeners();
   }
+
+  /// MA28: last home tab, persisted for process-death restore.
+  int navTab = 0;
+
+  void setNavTab(int tab) {
+    if (tab < 0 || tab > 4 || navTab == tab) return;
+    navTab = tab;
+    _metaDirty = true;
+    flush();
+  }
+
+  /// MA28 low-memory: shed derived visible-list cache only.
+  /// Drafts/outbox/messages are data and are never shed.
+  void shedDerivedCaches() => _visibleCache.clear();
 
   final DateTime Function() clock;
   final Random _random = Random.secure();
@@ -283,6 +299,7 @@ class OrbitStore extends ChangeNotifier {
     _muteUntil.removeWhere(
       (k, v) => !serverRooms.containsKey(k.split(':').last),
     );
+    _visibleVersion++;
     _reindex();
     notifyListeners();
   }
@@ -299,9 +316,25 @@ class OrbitStore extends ChangeNotifier {
   final Map<String, List<Message>> _byRoom = {};
   final Map<String, Message> _byId = {};
 
+  /// MA27: room id index so room()/messages()/message() are O(1)
+  /// instead of a linear scan per inbox row / thread read.
+  final Map<String, Room> _roomById = {};
+
+  /// MA27: cached visible-message list per room. Thread builds
+  /// read messages(id) several times; without this each read
+  /// copies+filters the whole room. Invalidated by bumping
+  /// [_visibleVersion] on every _changed()/synchronize().
+  int _visibleVersion = 0;
+  final Map<String, (int, String, List<Message>)> _visibleCache = {};
+
   void _reindex() {
     _byRoom.clear();
     _byId.clear();
+    _roomById.clear();
+    _visibleCache.clear();
+    for (final r in _rooms) {
+      _roomById[r.id] = r;
+    }
     for (final m in _messages) {
       (_byRoom[m.room] ??= []).add(m);
       _byId[m.id] = m;
@@ -514,6 +547,17 @@ class OrbitStore extends ChangeNotifier {
     filter = 'All';
     search = '';
     showPreviews = metaData['showPreviews'] != false;
+    // MA28 restore: validate tab range and that the room still
+    // exists; anything else falls back to a calm home state.
+    final storedTab = metaData['navTab'];
+    navTab = storedTab is int && storedTab >= 0 && storedTab <= 4
+        ? storedTab
+        : 0;
+    final storedRoom = metaData['selectedRoom'];
+    selectedRoomId =
+        storedRoom is String && _rooms.any((r) => r.id == storedRoom)
+        ? storedRoom
+        : null;
     _reindex();
     _historyDirty = false;
     _metaDirty = false;
@@ -543,6 +587,8 @@ class OrbitStore extends ChangeNotifier {
     },
     'next': _next,
     'showPreviews': showPreviews,
+    'navTab': navTab,
+    'selectedRoom': selectedRoomId,
   });
 
   /// Combined single-document encoding (back-compat / tests).
@@ -605,6 +651,7 @@ class OrbitStore extends ChangeNotifier {
   }
 
   void _changed({bool history = false}) {
+    _visibleVersion++;
     _metaDirty = true;
     if (history) _historyDirty = true;
     flush();
@@ -657,8 +704,11 @@ class OrbitStore extends ChangeNotifier {
     return other != null && !unavailable(other);
   }
 
-  Room? room(String id) =>
-      _rooms.where((r) => r.id == id && canSee(r)).firstOrNull;
+  Room? room(String id) {
+    final r = _roomById[id];
+    return r != null && canSee(r) ? r : null;
+  }
+
   String title(Room r) => r.group ? r.title : (names[peer(r)] ?? 'Chat');
 
   /// MA18 delete-for-me: hidden only on this account/device; the
@@ -673,11 +723,21 @@ class OrbitStore extends ChangeNotifier {
     _changed();
   }
 
-  List<Message> messages(String id) => room(id) == null
-      ? const []
-      : List.unmodifiable(
-          (_byRoom[id] ?? const <Message>[]).where((m) => !hiddenForMe(m.id)),
-        );
+  List<Message> messages(String id) {
+    if (room(id) == null) return const [];
+    final hit = _visibleCache[id];
+    if (hit != null && hit.$1 == _visibleVersion && hit.$2 == me) {
+      return hit.$3;
+    }
+    final list = List<Message>.unmodifiable(
+      (_byRoom[id] ?? const <Message>[]).where((m) => !hiddenForMe(m.id)),
+    );
+    // Bounded: cache at most the rooms actually opened recently.
+    if (_visibleCache.length >= 32) _visibleCache.clear();
+    _visibleCache[id] = (_visibleVersion, me, list);
+    return list;
+  }
+
   Message? message(String? id) {
     final m = id == null ? null : _byId[id];
     return m != null && room(m.room) != null ? m : null;
@@ -960,7 +1020,9 @@ class OrbitStore extends ChangeNotifier {
     }
     if (incoming(uid)) {
       _flags.remove('request:$uid:$me');
-      _rooms.add(Room(_pair(uid), '', [me, uid]));
+      final created = Room(_pair(uid), '', [me, uid]);
+      _rooms.add(created);
+      _roomById[created.id] = created;
       _changed(history: true);
     } else {
       toggle('request:$me:$uid');
@@ -983,7 +1045,9 @@ class OrbitStore extends ChangeNotifier {
       return null;
     }
     final id = 'g${_next++}';
-    _rooms.add(Room(id, label, [me, ...members]));
+    final created = Room(id, label, [me, ...members]);
+    _rooms.add(created);
+    _roomById[id] = created;
     _changed(history: true);
     return id;
   }

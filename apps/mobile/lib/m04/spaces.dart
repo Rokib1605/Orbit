@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'design_tokens.dart';
+import 'meetups.dart' show MeetupCommunityController, MeetupSafetyPanel;
 import 'storage.dart' show StorageBackend;
 
 /// MA06 — A08/B05 Spaces and meetups (Android side).
@@ -493,6 +494,10 @@ class SpacesController extends ChangeNotifier {
   final List<QueuedSpaceAction> offlineQueue = [];
   final Map<String, ScheduledReminder> reminderRegistry = {};
   QuietHours quietHours = QuietHours();
+  late final MeetupCommunityController community = MeetupCommunityController(
+    me: me,
+    clock: clock,
+  );
   ReminderPrefs reminderPrefs = ReminderPrefs();
   bool loading = false;
   String? error;
@@ -1512,6 +1517,12 @@ class MeetupDetailScreen extends StatelessWidget {
                 'Reminder: ${c.reminderPrefs.label}. '
                 '$bestEffortReminderLabel',
                 style: const TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 14),
+              MeetupSafetyPanel(
+                controller: c.community,
+                meetup: m,
+                nameOf: c.nameOf,
               ),
               const SizedBox(height: 14),
               const Text(

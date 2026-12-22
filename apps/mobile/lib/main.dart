@@ -18,6 +18,11 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'core/diagnostics.dart';
+import 'core/l10n.dart';
+import 'core/lifecycle.dart';
+import 'core/performance.dart';
+import 'core/release.dart';
 import 'core/secure_storage.dart';
 import 'm04/account.dart';
 import 'm04/advanced_chat.dart';
@@ -28,6 +33,7 @@ import 'm04/inbox_projection.dart';
 import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
 import 'm04/media.dart';
+import 'm04/settings.dart';
 import 'm04/notifications.dart';
 import 'm04/message_lifecycle.dart';
 import 'm04/thread_extras.dart';
@@ -42,6 +48,8 @@ const usbLab = bool.fromEnvironment('ORBIT_USB');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  configureImageCacheBounds();
+  installLocalErrorHandlers(LocalOnlyCrashReporter(diagnosticsLog));
   if (usbLab) {
     runApp(const OrbitApp());
     return;
@@ -73,7 +81,12 @@ Future<void> main() async {
   runApp(
     ProviderScope(
       overrides: [storeProvider.overrideWith((_) => store)],
-      child: OrbitApp(prefs: appearance, showIntro: true, onboarded: onboarded),
+      child: OrbitApp(
+        prefs: appearance,
+        showIntro: true,
+        onboarded: onboarded,
+        store: store,
+      ),
     ),
   );
 }
@@ -93,30 +106,57 @@ class OrbitApp extends StatefulWidget {
   final AppearancePrefs? prefs;
   final bool showIntro;
   final bool onboarded;
+
+  /// MA28: when provided, lifecycle transitions flush this
+  /// store and shed its derived caches on memory pressure.
+  final OrbitStore? store;
   const OrbitApp({
     super.key,
     this.prefs,
     this.showIntro = false,
     this.onboarded = true,
+    this.store,
   });
 
   @override
   State<OrbitApp> createState() => _OrbitAppState();
 }
 
-class _OrbitAppState extends State<OrbitApp> {
+class _OrbitAppState extends State<OrbitApp> with WidgetsBindingObserver {
   late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
   // 0 splash, 1 onboarding, 2 auth, 3 home
   late int stage = widget.showIntro && !usbLab ? 0 : 3;
+
+  /// MA28 lifecycle: background flush + memory-pressure shed.
+  /// App lock stays off by default (MA15, unreviewed); the
+  /// coordinator accepts it when a reviewed gate is wired.
+  late final LifecycleCoordinator lifecycle = LifecycleCoordinator(
+    onFlush: () => widget.store?.flush(),
+    onShedCaches: () {
+      PaintingBinding.instance.imageCache.clear();
+      widget.store?.shedDerivedCaches();
+    },
+  );
 
   @override
   void initState() {
     super.initState();
     prefs.addListener(_refresh);
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    lifecycle.handle(state);
+  }
+
+  @override
+  void didHaveMemoryPressure() => lifecycle.handleMemoryPressure();
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    lifecycle.dispose();
     prefs.removeListener(_refresh);
     if (widget.prefs == null) prefs.dispose();
     super.dispose();
@@ -151,16 +191,21 @@ class _OrbitAppState extends State<OrbitApp> {
     theme: orbitTheme(Brightness.light, accent: prefs.accent),
     darkTheme: orbitTheme(Brightness.dark, accent: prefs.accent),
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
+    locale: AppLanguage.fromPreference(prefs.language).locale,
+    supportedLocales: const [Locale('en'), Locale('bn')],
     builder: (context, child) {
       final mq = MediaQuery.of(context);
-      return MediaQuery(
-        data: mq.copyWith(
-          textScaler: TextScaler.linear(
-            mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+      return AddaStringsScope(
+        language: AppLanguage.fromPreference(prefs.language),
+        child: MediaQuery(
+          data: mq.copyWith(
+            textScaler: TextScaler.linear(
+              mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+            ),
+            disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
           ),
-          disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
+          child: child!,
         ),
-        child: child!,
       );
     },
     home: _home(),
@@ -233,7 +278,8 @@ class Home extends ConsumerStatefulWidget {
 }
 
 class _HomeState extends ConsumerState<Home> {
-  int tab = 0;
+  // MA28: restore last tab after process death.
+  late int tab = ref.read(storeProvider).navTab;
   final query = TextEditingController();
   final _inboxPager = InboxPager();
   final momentQuery = TextEditingController();
@@ -256,6 +302,7 @@ class _HomeState extends ConsumerState<Home> {
 
   void go(int i) {
     FocusManager.instance.primaryFocus?.unfocus();
+    ref.read(storeProvider).setNavTab(i);
     setState(() => tab = i);
   }
 
@@ -302,7 +349,7 @@ class _HomeState extends ConsumerState<Home> {
           actions: [
             if (s.connected)
               IconButton(
-                tooltip: 'Sync now',
+                tooltip: context.tr('syncNow'),
                 onPressed: s.phone!.refresh,
                 icon: const Icon(Icons.sync),
               ),
@@ -327,10 +374,10 @@ class _HomeState extends ConsumerState<Home> {
                 ),
                 child: Text(
                   s.failed
-                      ? 'Storage error · Changes may be lost'
+                      ? context.tr('storageError')
                       : s.connected
-                      ? 'USB · ${s.phone!.status} · Fictional data only'
-                      : 'Local preview  ·  Sample friends on this phone',
+                      ? 'USB · ${s.phone!.status} · ${context.tr('fictionalData')}'
+                      : context.tr('localPreview'),
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -363,27 +410,33 @@ class _HomeState extends ConsumerState<Home> {
             ],
           ),
         ),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: tab,
-          onDestinationSelected: go,
-          destinations: [
-            for (int i = 0; i < sections.length; i++)
-              NavigationDestination(
-                icon: i == 0 && totalUnread(s) > 0
-                    ? Badge(
-                        label: Text('${totalUnread(s)}'),
-                        child: Icon(icons[i]),
-                      )
-                    : Icon(icons[i]),
-                selectedIcon: i == 0 && totalUnread(s) > 0
-                    ? Badge(
-                        label: Text('${totalUnread(s)}'),
-                        child: Icon(selectedIcons[i]),
-                      )
-                    : Icon(selectedIcons[i]),
-                label: sections[i],
-              ),
-          ],
+        // MA27: unread badge computed once per build (was 3x).
+        bottomNavigationBar: Builder(
+          builder: (context) {
+            final unreadBadge = totalUnread(s);
+            return NavigationBar(
+              selectedIndex: tab,
+              onDestinationSelected: go,
+              destinations: [
+                for (int i = 0; i < sections.length; i++)
+                  NavigationDestination(
+                    icon: i == 0 && unreadBadge > 0
+                        ? Badge(
+                            label: Text('$unreadBadge'),
+                            child: Icon(icons[i]),
+                          )
+                        : Icon(icons[i]),
+                    selectedIcon: i == 0 && unreadBadge > 0
+                        ? Badge(
+                            label: Text('$unreadBadge'),
+                            child: Icon(selectedIcons[i]),
+                          )
+                        : Icon(selectedIcons[i]),
+                    label: AddaStrings.navLabels(context.appLanguage)[i],
+                  ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -393,7 +446,7 @@ class _HomeState extends ConsumerState<Home> {
     children: [
       Expanded(
         child: Text(
-          sections[i],
+          AddaStrings.navLabels(context.appLanguage)[i],
           style: const TextStyle(
             fontSize: 29,
             fontWeight: FontWeight.w700,
@@ -403,7 +456,7 @@ class _HomeState extends ConsumerState<Home> {
       ),
       if (i == 0)
         IconButton.filled(
-          tooltip: s.connected ? 'New chat' : 'New group',
+          tooltip: s.connected ? context.tr('newChat') : context.tr('newGroup'),
           onPressed: s.connected
               ? widget.startChat
               : () => newGroup(context, s),
@@ -829,6 +882,64 @@ class _HomeState extends ConsumerState<Home> {
             appBar: AppBar(title: const Text('Settings')),
             body: SettingsScreen(
               prefs: prefs,
+              onPrivacy: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => const AdvancedPrivacyScreen(),
+                ),
+              ),
+              onBlocked: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => BlockedUsersScreen(
+                    blockedNames: () => {
+                      for (final id in s.names.keys)
+                        if (s.blocked(id)) id: s.names[id]!,
+                    },
+                    onUnblock: s.block,
+                  ),
+                ),
+              ),
+              onDataControls: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => DataControlsScreen(
+                    localSummary: () => {
+                      'Conversations': s.inbox.length,
+                      'Saved moments': s.bookmarks.length,
+                      'Blocked accounts': s.names.keys.where(s.blocked).length,
+                    },
+                  ),
+                ),
+              ),
+              onHelpAbout: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => HelpAboutScreen(
+                    onDiagnostics: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => DiagnosticsScreen(
+                          snapshotBuilder: () => DiagnosticsSnapshot(
+                            appVersion: addaAppVersion,
+                            generatedAt: DateTime.now(),
+                            connectionState: 'preview',
+                            environment: 'lab',
+                            counts: {
+                              'conversations': s.inbox.length,
+                              'unread': s.totalUnread,
+                              'blockedAccounts': s.names.keys
+                                  .where(s.blocked)
+                                  .length,
+                            },
+                            events: diagnosticsLog.events,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               onAccountDevices: () => Navigator.push(
                 context,
                 MaterialPageRoute<void>(

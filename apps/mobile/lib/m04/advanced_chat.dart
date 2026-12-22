@@ -962,7 +962,9 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
   late final AdvancedChatPrefs _prefs = widget.prefs ?? AdvancedChatPrefs();
   late final GesturePrefs _gestures = widget.gestures ?? GesturePrefs();
   late bool _presence = widget.presenceVisible;
-  LastSeenAudience _audience = LastSeenAudience.everyone;
+  // MA25: hidden by default — was everyone, contradicting the
+  // screen's own promise.
+  LastSeenAudience _audience = LastSeenAudience.nobody;
 
   @override
   Widget build(BuildContext context) {

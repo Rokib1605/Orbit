@@ -744,3 +744,590 @@ Local commit: see git log (parent batch-pushes MA20–MA22).
 Meetups and communities (brief §16): location privacy, no
 continuous location; check backend docs for meetup/community
 contract changes first.
+
+### MA23 — Meetups and Communities
+
+- Status: LOCALLY VERIFIED (batch push MA23–MA25 by parent;
+  MA20–MA22 batch pushed as `e50c5d2b`). Resulting commit:
+  this commit.
+- Contract checked first: `muse/adda-backend-next` head
+  unchanged **3cd1b583** (MB22). MB07 published
+  `poll_convert` (closed poll, winning option, creator/owner,
+  idempotent); no community, location-sharing, report or
+  block payload schema is published — none was invented;
+  safety/community actions are local/synthetic and labelled.
+- Defects found: waitlist never promoted when seats freed;
+  MA06 `.ics` export always embedded the exact place; no
+  host controls (capacity edit, attendee removal, RSVP lock);
+  no report/block; no community visibility/join requests/
+  moderators; reminders bypassed the MA22 decision engine.
+- Implemented: new `lib/m04/meetups.dart` —
+  `visiblePlace` projection (hidden / approximate area /
+  exact only for host + confirmed attendees, blocked viewers
+  see nothing), privacy-aware `buildPrivateIcs`, one-time
+  expiring location share (≤2h, coarse label, deliberately
+  no continuous/stream API — Adda never tracks continuous
+  location), FIFO `Waitlist` promotion on RSVP cancel /
+  capacity increase / attendee removal (blocked skipped),
+  host-only capacity (never below confirmed), remove
+  attendee, RSVP lock; community visibility
+  (private/invite-only/public-preview with name/description/
+  member-count only), deduped join requests, moderator
+  approve/remove (owner irremovable, blocked never admitted);
+  synthetic-labelled report/block (blocked hidden, cannot
+  RSVP/join); reminder decisions routed through MA22
+  `decideNotification` (quiet/mute/permission/content-free,
+  place never in text). `MeetupSafetyPanel` wired into
+  meetup detail (precision chips, RSVP lock, waitlist,
+  report/block). MA06 create/RSVP/polls/calendar preserved.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma23_meetups_test.dart`
+  9 passed (place projection, ics non-leak, one-time expiry,
+  waitlist promotion, host-only/lock, join/moderator/preview,
+  report/block, MA22 reminder decision, panel widget);
+  full suite **495 passed / 37 skipped / 0 failed** (486 + 9).
+- Mocked / blocked: no server moderation/community/location
+  contract (owner/Muse 1); reports/blocks local only;
+  native calendar/alarm channels pending Android shell;
+  physical-device verification MA32.
+- Reviewer check first: `visiblePlace` + `buildPrivateIcs`
+  non-leak and waitlist promotion in `lib/m04/meetups.dart`
+  + `test/ma23_meetups_test.dart`.
+
+### Next: MA24
+
+Scheduled messages/reminders (brief §17): UTC contract,
+local display, passed time ≠ delivered.
+
+### MA24 — Scheduled Messages and Reminders
+
+- Status: LOCALLY VERIFIED (batch push MA23–MA25 by parent).
+  Resulting commit: this commit.
+- Contract checked first: `muse/adda-backend-next` head
+  unchanged **3cd1b583** (MB22). `docs/ADDA_API_CONTRACT.md`
+  lists `schedule/reschedule/cancel/list` (20/min) but
+  publishes no payload schema; existing typed-client shape
+  {room, clientId, envelope, sendAt UTC ISO, reply?} used
+  unchanged, no fields invented. Envelope is base64, not
+  encryption.
+- Defects found: no client cap/horizon (audit P3: server has
+  none either), no minimum lead, passed-time jobs stayed
+  "pending" (implying delivery), no edit path, offline
+  schedule failure lost the intent, no reminder
+  snooze/missed model.
+- Implemented: new `lib/m04/scheduled.dart` — time
+  validation (future, ≥1min lead, ≤1y horizon), 50 pending
+  cap, `ScheduleZone` UTC-storage/local-display conversion
+  (Asia/Dhaka +06:00 tested, negative offsets round-trip;
+  device DST via `DateTime.toLocal`), state derivation where
+  passed time = "awaiting server dispatch, not yet
+  delivered" and only server terminal status confirms
+  dispatch (never recipient delivery), offline
+  `ScheduledIntent` queue (this phone only, will not send
+  while offline, retry reuses clientId, stale intents
+  dropped honestly instead of firing late; gated-off
+  `unavailable` never queued), local edit in place vs server
+  edit honestly refused (cancel + re-schedule, text not
+  returned), reminders (message/meetup/custom) with
+  due/missed/snooze/done routed through MA22
+  `decideNotification` (quiet hours/mute/permission,
+  always content-free). List UI shows honest state labels.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma24_scheduled_test.dart`
+  10 passed (timezone conversion, validation, passed≠delivered,
+  local schedule/edit/cancel, cap, offline stale, reminder
+  states + quiet-hours suppression). First full run had 1
+  failure (existing B06 test: gated-off must surface, not
+  queue) — fixed, assertions unchanged. Full suite
+  **505 passed / 37 skipped / 0 failed** (495 + 10).
+- Mocked / blocked: no published schedule schema or server
+  cap/horizon (Muse 1); no live backend run; native alarm
+  delivery pending Android shell; physical-device
+  offline/reboot verification MA32.
+- Reviewer check first: passed-time/offline honesty in
+  `lib/m04/scheduled.dart` + `retryScheduledIntents` in
+  `lib/network_ui.dart`; then `test/ma24_scheduled_test.dart`.
+
+## MA25 — Settings, Privacy and Account Controls
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  parent batch-pushes MA23-25).
+- Defects found: privacy screen defaulted last-seen to
+  Everyone, contradicting its hidden-by-default promise;
+  Settings Privacy/Blocked rows were dead-end previews despite
+  local capability; no blocked list, data export/delete, or
+  help/about/version; language + notification rows implied
+  working localisation/push.
+- Implemented: new `lib/m04/settings.dart` — `settingsAudit`
+  classifying every control (workingLocal / workingBackend /
+  previewOnly / unavailable) with honest labels audited
+  against MA14-24; `BlockedUsersScreen` wired to the real
+  local block list (device-local label, unblock confirm);
+  `DataControlsScreen` (counts-only local export summary, no
+  message text; delete-account flow states no published
+  operation and deletes nothing, never fake success; local
+  wipe labelled unavailable where unwired, confirm where
+  wired); `HelpAboutScreen` (version 0.1.0+1, preview
+  identity, encryption/push status). Settings rows wired in
+  `main.dart`; language/notification subtitles honest;
+  last-seen default now Nobody. Appearance, previews, quiet
+  hours, storage panel preserved.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma25_settings_test.dart`
+  6 passed (audit completeness/no-overclaim, hidden-by-default,
+  unblock confirm, export/delete honesty, help/about, wired
+  rows). Full suite **511 passed / 37 skipped / 0 failed**
+  (505 + 6).
+- Mocked / blocked: server block list, server data export
+  and account-deletion operation unpublished (owner/Muse 1);
+  verified identity/IdP, push provider, reviewed encryption
+  gates unchanged; physical-device verification MA32.
+- Reviewer check first: `settingsAudit` labels vs rendered
+  screens in `lib/m04/settings.dart` +
+  `test/ma25_settings_test.dart`; then delete-account honesty.
+
+## MA26 — Accessibility and Localisation
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  MA23-25 batch push awaiting rokib approval, parent handles).
+- Audit: language preference existed but no string table (chrome
+  always English); connection indicator already dot+label;
+  IconButtons already tooltip-labelled; text scale + reduced
+  motion already wired in MaterialApp builder.
+- Implemented: new `lib/core/l10n.dart` — `AppLanguage`
+  (English/বাংলা/English+বাংলা from existing preference),
+  complete EN+BN string tables (48 keys: navigation, banner,
+  common actions, settings, status/lifecycle labels),
+  `AddaStringsScope`/`context.tr`, MaterialApp locale en/bn,
+  navigation/banner/tab-header/tooltips localised. Honest
+  scope: app chrome localised, deeper screens still English —
+  profile subtitle + settings audit say so (language now
+  workingLocal, not previewOnly). WCAG contrast helpers +
+  computed AA verification of all token text pairs (both
+  accents × brightness); status descriptors icon+label (never
+  colour-alone); 48dp `MinTouchTarget`.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma26_accessibility_test.dart`
+  7 passed (table completeness/no-copy-paste, preference
+  mapping/fallback, computed contrast AA, Bangla chrome at
+  2x text scale no overflow, RTL no overflow, semantics label
+  + 48dp target, status descriptors). One MA25 finder updated
+  for the new language label + audit capability assertion
+  (language previewOnly→workingLocal). Full suite
+  **518 passed / 37 skipped / 0 failed** (511 + 7).
+- Mocked / blocked: deeper-screen strings still English
+  (incremental); headless Bangla renders tofu (harness font
+  gap — tables/logic tested, not glyphs); TalkBack on a real
+  device pending MA32; no RTL language shipped yet (layout
+  verified RTL-ready only).
+- Reviewer check first: string-table completeness + honest
+  scope labels in `lib/core/l10n.dart`; contrast pairs in
+  `test/ma26_accessibility_test.dart`.
+
+## MA27 Performance
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  MA23-25 batch push still awaiting rokib approval).
+- Measured only, headless `flutter test` on this VM, best of 5,
+  synthetic data — NOT emulator, NOT physical-device FPS or
+  cold-start (MA32). Before -> after:
+  - startup hydration, 10k saved messages: 111.6ms -> 95.1ms
+    (within run noise; no startup claim)
+  - inbox 500 projection (MA17 path): 13.4ms -> 12.5ms
+  - totalUnread badge, 500 rooms: 1.10ms -> 1.15ms (but now
+    computed once per build instead of 3x in main.dart)
+  - thread 1000 messages() repeat read: 0.137ms -> ~0ms
+    (cached visible list, invalidated on mutation)
+  - search 10k messages, 50-hit cap: 9.3ms -> 7.0ms
+  - inbox rows built at 500 conversations: viewport-windowed
+    (<60 ListTiles in test viewport, MA17 sliver preserved)
+- Implemented: room-id index (room()/messages()/message() O(1),
+  was linear scan per row/read); bounded (32-room) cached
+  visible-message lists invalidated by version bump on
+  _changed()/synchronize(); search bounded top-50 newest hits
+  (was collect-all + sort) with per-search sender-name cache;
+  unread badge once per build; new `lib/core/performance.dart`
+  — explicit image-cache bounds (100 entries / 32MiB, applied
+  at startup; no raster images exist yet, guard for real
+  media) + bounded LRU cache for derived data.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma27_performance_test.dart`
+  7 passed (hydration/inbox/thread/search budgets, cache
+  invalidation, LRU bound, image-cache bounds, windowed rows).
+  Full suite **525 passed / 37 skipped / 0 failed** (518 + 7).
+- Mocked / blocked: no emulator/physical measurements, no
+  frame-timing/jank profile, no real media decode; budgets
+  are regression guards with wide headroom, not device claims.
+- Reviewer check first: visible-list cache invalidation in
+  `lib/store.dart` (`_visibleVersion` bumps) + bounded search
+  in `lib/m04/inbox.dart`.
+
+### Next: MA28
+
+Lifecycle (brief §21): background/foreground, process death,
+rotation, low memory, permission changes.
+
+## MA28 Android Lifecycle
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  MA23-25 batch push still awaiting rokib approval).
+- Defects found: MA15 app-lock timeout existed but nothing
+  called onBackground/onForeground (enabling it would never
+  lock); no app-level lifecycle flush (only thread onInactive);
+  no memory-pressure cache shedding; home tab/selected room
+  not persisted, so process death lost navigation context.
+- Implemented: new `lib/core/lifecycle.dart`
+  `LifecycleCoordinator` — inactive flushes; hidden/paused
+  flush once + app-lock background + pause sync; resumed
+  applies lock timeout + resume sync + permission recheck
+  (grant revoked in Settings while backgrounded is noticed;
+  unknown platform state never assumed granted); detached
+  flushes. `handleMemoryPressure` sheds derived caches only
+  (image cache + store visible-list cache), never
+  drafts/outbox/messages. `SyncConstraints` battery/metered
+  honest-unknown default, constrained slows polling x4,
+  never blocks sending. `NavRestore` account-bound validated
+  snapshot (tab range, room exists, 7-day staleness).
+  Store persists navTab + selectedRoom in meta (validated on
+  load); Home restores tab and persists on change; OrbitApp
+  observes lifecycle + memory pressure and flushes/sheds via
+  the store passed from main(). Draft + pending clientId
+  restore across process death verified (MA19 idempotency).
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma28_lifecycle_test.dart`
+  8 passed (background flush-once/pause/lock-timeout,
+  permission revocation noticed + re-grant clears, unknown
+  not granted, memory pressure sheds cache not data,
+  process-death draft/tab/room restore, NavRestore
+  validation, constraints, rotation/resize widget).
+  Full suite **533 passed / 37 skipped / 0 failed** (525 + 8).
+- Mocked / blocked: no Android shell — real permission
+  recheck, battery/metered state, WorkManager/background
+  limits and physical process-death/rotation verification
+  pending MA32; app lock still off by default (unreviewed),
+  coordinator accepts the controller when wired.
+- Reviewer check first: state handling in
+  `lib/core/lifecycle.dart` + `test/ma28_lifecycle_test.dart`;
+  then nav persistence validation in `lib/store.dart`.
+
+### Next: MA29
+
+Diagnostics (brief §22): safe diagnostics, never log
+tokens/keys/plaintext/location.
+
+## MA29 Diagnostics and Support
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  batch pushes still awaiting rokib approval, parent handles).
+- Logging audit: no `print`/`debugPrint`/`developer.log` anywhere
+  in `lib/`; structured exceptions expose codes only
+  (`ApiException(code, kind)`, `ConnectedFailure(code)`,
+  `MlsDecryptFailure(diagnosticCode)`). Defect: no diagnostics
+  surface at all, and the one full push token printed in
+  settings was already masked in MA22.
+- Implemented: new `lib/core/diagnostics.dart`.
+  `DiagnosticsLog` bounded 200-event in-memory ring accepting
+  structured fields only (category/code/correlationId/count —
+  no free text); codes allowlist-sanitized (a token/message
+  passed as a code becomes `redacted_code`), MA13 correlation
+  ids pattern-validated. `DiagnosticsSnapshot` = app version,
+  connection state, environment name, aggregate counts,
+  last-sync age, error-code histogram, events.
+  `redactText` defence-in-depth over the finished export
+  (Bearer, JWT, secret assignments incl. push_token,
+  coordinates, emails, long blobs) so preview == export.
+  `DiagnosticsScreen` wired from Help & about: verbatim
+  preview, copy to clipboard, clear events; send-to-support
+  labelled not available, nothing sent automatically.
+  Crash boundary: `LocalOnlyCrashReporter` (disabled, sends
+  nothing) records error type name only — never message/stack;
+  `installLocalErrorHandlers` in main() defers to previous
+  handlers. Settings audit gains `diagnostics` workingLocal
+  entry with honest label.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma29_diagnostics_test.dart`
+  7 passed (allowlist sanitization, ring bound/clear,
+  seeded-secret redaction proofs for bearer/JWT/tokens/
+  push token/coordinates/email/blob, export codes+counts
+  only, crash type-only, screen preview/copy/honest support,
+  help wiring + audit entry). Full suite
+  **540 passed / 37 skipped / 0 failed** (533 + 7).
+- Mocked / blocked: no crash-reporting backend or support
+  channel (owner decision; stays opt-in + no-plaintext if
+  added); share-sheet sending unavailable without Android
+  shell/plugin — copy only; events in-memory only by design
+  (previous account/session never leaks into an export).
+- Reviewer check first: sanitization + `redactText` patterns
+  in `lib/core/diagnostics.dart` against the seeded secrets
+  in `test/ma29_diagnostics_test.dart`.
+
+### Next: MA30
+
+Testing expansion (brief §23): never delete failing tests.
+
+## MA30 Testing Expansion
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  batch pushes still awaiting rokib approval, parent handles).
+- Added `test/ma30_integration_test.dart` (8 tests) chaining
+  seams instead of repeating unit tests: auth verified ->
+  inbox -> offline queued -> flush accepted (never delivered)
+  -> incoming sync unread -> content-free notification ->
+  diagnostics export without message text/token; revocation
+  chain clears auth credentials + connected rooms/outbox +
+  diagnostics and queued mail is never sent after; account
+  switch isolates inbox/outbox/drafts; error-path matrix
+  (every contract code -> kind, gateway transient vs MA19
+  permanent-send classifications agree, unknown codes fail
+  closed); malformed payloads fail closed at auth + sync;
+  honesty guards (settings audit vs encryption/push/delete/
+  app-lock gates, MLS gate off, scheduled passed-time +
+  reminder quiet hours). One fixture correction during
+  development: sync slice must start at cursor 0 (e1 snapshot)
+  or the gap guard correctly refuses — assertions unchanged.
+- Added `MA30_TEST_INVENTORY.md`: per-milestone coverage map
+  MA12-MA29 + pre-MA12 suites, MA30 chains, known gaps.
+  No test deleted or weakened.
+- Tests actually run: dart format touched file; analyze
+  **No issues found**; new file 8 passed; full suite
+  **548 passed / 37 skipped / 0 failed** (540 + 8).
+- Mocked / blocked: all transports scripted synthetic RPC —
+  no live backend, IdP, MLS library, object store, push
+  provider or TURN in tests; 37 skipped screenshot goldens =
+  headless Bangla/emoji font gap (tofu), not code failures;
+  physical-device coverage pending MA32.
+- Reviewer check first: the end-to-end chain and revocation
+  chain in `test/ma30_integration_test.dart`; then gaps in
+  `MA30_TEST_INVENTORY.md`.
+
+### Next: MA31
+
+APK/release prep (brief §24): per-checkpoint APK if shell/CI
+allows, SHA-256, no release signing without authorization.
+
+## MA31 APK and Release Preparation
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (local commit below;
+  batch pushes still awaiting rokib approval, parent handles).
+  No APK produced; release signing NOT authorized; not Play-ready.
+- Attempted build evidence: no `apps/mobile/android/` shell, no
+  java/gradle/adb, `ANDROID_HOME`/`JAVA_HOME` empty;
+  `flutter build apk --debug` exit 1 "No Android SDK found";
+  `flutter doctor` Android toolchain unable to locate SDK.
+  `.github/workflows/` absent in this snapshot; per
+  PHONE_TESTING.md the APK workflow triggers on
+  `codex/alpha1-android-integration`, not this branch.
+  Workflows/backend untouched.
+- Added `MA31_RELEASE_PREP.md`: debug-APK procedure
+  (`Adda-Android-MA31-debug-<short-commit>.apk` + SHA-256 publish/
+  verify), versioning, signing policy (no keys in repo, verified
+  via git ls-files), manifest/permissions audit spec, R8/ProGuard
+  notes, reproducibility record, store-listing checklist.
+  Compilation is not Play readiness.
+- Added `lib/core/release.dart`: `addaAppVersion` single source
+  (0.1.0+1, test-enforced == pubspec; Help & about + diagnostics
+  now read it), artifact-name/digest validators, signing policy
+  (release unauthorized), `releaseGates` (only analyze+tests
+  ready; APK/signing/production/identity/E2EE/push/call-media/
+  phone/Play blocked), `permissionAudit`,
+  `expectedNativeChannels` (15 adda/* channels must fail honestly
+  until shell implements them).
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma31_release_test.dart`
+  10 passed (version==pubspec, naming/digest strictness, signing
+  unauthorized, Play-not-ready gates, permission audit).
+  Full suite first run 557 passed / 37 skipped / 1 failed
+  (network_ui presence test; passes alone — timing flake under
+  parallel load, unrelated to MA31); re-run full suite
+  **558 passed / 37 skipped / 0 failed** (548 + 10).
+- Mocked / blocked: APK artifact (shell/SDK/CI trigger), release
+  signing (owner authorization + keystore custody), Play listing/
+  data-safety/account-deletion, IdP/push/TURN/MLS gates unchanged.
+- Reviewer check first: `releaseGates` honesty in
+  `lib/core/release.dart` + attempted-build evidence in
+  `MA31_RELEASE_PREP.md`; then permission audit vs manifest when
+  the shell lands.
+
+### Next: MA32
+
+Physical-phone acceptance + final handover: two-phone checklist
+marked pending owner verification unless actually tested.
+
+## MA32 — Physical-phone acceptance + final handover
+
+- Status: IMPLEMENTED + LOCALLY VERIFIED (docs + guard test).
+  Physical-phone acceptance: **PENDING OWNER VERIFICATION**.
+  No physical phone was available in this environment; nothing
+  below is PHYSICAL DEVICE VERIFIED. INDEPENDENT REVIEW REQUIRED
+  (ChatGPT) before integration or release — do not merge yet.
+
+### Branch and commits
+
+- Branch: `muse/adda-android-next` (from integration `7298565e36`).
+  Never merged to main; backend/workflows/packages untouched.
+- Local final commit: this MA32 commit on top of MA31 `272ff62`
+  (exact SHA recorded by parent on push; a commit cannot contain
+  its own SHA).
+- Pushed batch SHAs: MA12 `79e9ee57`, MA13 `91fcf3bd`,
+  MA14–MA16 `870c8fc5`, MA17–MA19 `e7e72cd3`, MA20–MA22 `e50c5d2b`.
+- **MA23–MA32 pending rokib approval push** (local commits:
+  MA23 `eed9876`, MA24 `a22de76`, MA25 `40124c7`, MA26 `b6ec6d8`,
+  MA27 `9d39544`, MA28 `c0126c1`, MA29 `23490a0`, MA30 `330954e`,
+  MA31 `272ff62`, MA32 this commit). Local commits MA12–MA22:
+  `b8b6f48`, `c8ab978`, `0eefcbd`, `d2a9ac6`, `18bd531`,
+  `8124fb3`, `475e3a9`, `4dd6865`, `da8d15c`, `a08bdf5`, `3827771`.
+
+### Milestone status (MA12–MA32)
+
+All 21 milestones implemented + locally verified; none
+integration-verified or physical-device-verified; unreviewed
+features remain off. Incomplete-by-design (gated, labelled):
+MA14 verified identity (no IdP), MA15 native Keystore/biometric
+(no Android shell), MA16 reviewed MLS (adapter only, encryption
+NOT complete), MA20 real media bytes (no object store), MA21 call
+media (signalling only, no WebRTC/TURN), MA22 push delivery (no
+provider), MA31 APK (no shell/SDK/CI trigger on this branch),
+MA32 phone acceptance (pending owner). Per-milestone detail,
+tests actually run, mocked/blocked and reviewer-check-first are
+in each section above.
+
+### Verification totals (actually run)
+
+- Flutter 3.38.9. Final: `flutter analyze` **No issues found**;
+  full `flutter test` **561 passed / 37 skipped / 0 failed**
+  (MA31 baseline 558/37 + 3 MA32 guard tests). Skips = uncommitted
+  screenshot goldens (headless Bangla/emoji font gap).
+- Latest APK: **none**. No `apps/mobile/android/` shell, no
+  Java/Android SDK locally (`flutter build apk` exit 1), APK CI
+  triggers only on `codex/alpha1-android-integration`. Procedure
+  + naming/SHA-256: `MA31_RELEASE_PREP.md`. Release signing not
+  authorized; no keys in repo; compilation is not Play readiness.
+
+### Screenshots (generated, inspected, not committed)
+
+In `~/workspace/goals/adda-android-m04-connected-messaging/files/`:
+`ma14_welcome.png`, `ma17_inbox_hidden_previews.png`,
+`ma18_thread.png`, plus marathon-era `m04_cp1_*`, `m04_cp2_*`,
+`m04_ma01b_*`–`m04_ma11_*` (inbox, thread, sign-in, sessions,
+offline, storage, attachments, notifications, meetup, privacy,
+voice, calls). Bangla/emoji tofu in headless shots is a harness
+font gap, not a code defect.
+
+### Startup / install / backend configuration
+
+- Local: `cd apps/mobile && flutter pub get && flutter analyze
+  && flutter test`. Preview mode needs no backend (synthetic,
+  labelled). Network Lab: lab environment is loopback-only by
+  default; staging requires explicit
+  `--dart-define=ADDA_ENV=staging
+  --dart-define=ADDA_API_URL=https://…`; production additionally
+  requires `ADDA_PRODUCTION_APPROVED=true` (fail-closed, MA13).
+  Backend contracts: `docs/` on `muse/adda-backend-next`
+  (head `3cd1b583` at MA32). RPC v1 `POST /v1/rpc`, Bearer
+  envelope; no WebSocket contract — HTTP RPC + `sync_all`
+  long-poll.
+- Phone install: only via CI APK from the integration branch
+  today (`PHONE_TESTING.md`); verify published SHA-256 before
+  installing, fictional data only.
+
+### Required API / backend changes (owner / Muse 1)
+
+1. `device_revoke`/`device_rename` exact-key schema unpublished
+   (client fails honestly; `logout_all` is the contracted path).
+2. `push_register`/`push_unregister` payload schema unpublished;
+   token vault + provider + CP02 gates before delivery.
+3. Schedule op payload schema + server cap/horizon unpublished.
+4. Object-store/byte endpoint for attachments (reserve/complete/
+   grant metadata exist; bytes have nowhere to go).
+5. Delivered signal in RPC contract (send-accepted exists;
+   `delivered` is modelled, never produced).
+6. Room aliases in connected summaries (Direct/Group labels).
+7. Server block list, data export, account-deletion operations.
+8. Community/location/report payload schemas; group call roster
+   events; `packages/network_dart` `completeAttachment` must send
+   the MB16 digest (out of this Muse's scope).
+9. Real IdP configuration; reviewed MLS library integration +
+   interop vectors; WebRTC/TURN provider decisions.
+
+### Known bugs / limitations
+
+- No live-backend, IdP, MLS, object-store, push or TURN run has
+  ever been executed from this client; transports in tests are
+  scripted synthetic RPC.
+- Local persistence is app-private but **not encrypted at rest**
+  until CP02/reviewed MLS; app lock (off by default) does not
+  encrypt. Native Keystore/biometric/PiP/notification channels
+  absent without Android shell; platform implementations fail
+  honestly, never fake success.
+- Deeper-screen strings still English (chrome localised EN/BN);
+  performance numbers are headless only, not device FPS.
+- One timing-flake failure seen once in MA31 full run
+  (`network_ui` presence; passes alone and on re-run).
+
+### Security limitations
+
+Preview sign-in is not verified identity; synthetic envelope is
+base64, not encryption; no E2EE indicator on synthetic paths;
+private messaging gated until reviewed cross-device encryption +
+membership + revocation tests pass. Diagnostics export contains
+codes/counts only (seeded-secret redaction tested). No plaintext
+secrets in ordinary storage (guard-tested); refresh token only
+via Keystore-wrapped vault boundary. Compromised-device and
+recovery limits documented in `MA15_SECURITY_STORAGE.md`.
+
+### Genuinely working vs prototype
+
+| Genuinely working (locally verified) | Prototype / gated / labelled |
+|---|---|
+| Inbox/thread UI, lifecycle states, offline outbox + recovery, drafts, search, pagination | Verified identity, passkeys, recovery |
+| Contract-shaped RPC client, fail-closed environments, connection states | MLS encryption (adapter + fake only) |
+| Sessions/devices/logout-all wiring, auth state machine | Media/voice bytes, call media, push delivery |
+| Settings/privacy honesty, blocked list (local), diagnostics redaction | Server block/export/delete, communities server side |
+| Bangla chrome, accessibility semantics/contrast, lifecycle restore | App lock biometric, Keystore native side, PiP |
+| Meetup waitlist/host/location-privacy logic, scheduled honesty | APK/Play release, phone acceptance |
+
+### Two-physical-phone acceptance checklist — PENDING OWNER VERIFICATION
+
+Record phone model, Android version, APK SHA-256 per run.
+Fictional accounts/data only. Deny each permission once first.
+
+- [ ] Install CI APK; SHA-256 matches; Adda branding; themes.
+- [ ] Sign-in: preview labelled; verified path honest if IdP set;
+      second-device approval; sessions list; logout-all revokes.
+- [ ] Messaging both phones: send/reply/edit/delete/forward,
+      unread private, group add/remove, lifecycle labels truthful.
+- [ ] Offline: airplane-mode queue, reconnect exactly-once,
+      kill app mid-queue, restart restores draft/outbox/nav.
+- [ ] Media/voice: picker, progress/cancel/retry, viewer,
+      unsafe-file block, voice record/playback (when native).
+- [ ] Calls: incoming/outgoing, camera off until consent, mute/
+      speaker/flip, reconnect, poor-network fallback (media test
+      required before any real-call claim).
+- [ ] Notifications: lock-screen content-free default, quiet
+      hours, mute, deep link never bypasses app lock/auth.
+- [ ] App lock/biometric + Keystore invalidation, backup restore.
+- [ ] TalkBack full pass, large text 2×, Bangla rendering,
+      contrast in sunlight, touch targets.
+- [ ] Process death/rotation/low-memory, permission revocation
+      in Settings while backgrounded, battery/metered behaviour.
+- [ ] Meetup RSVP/waitlist/reminder, scheduled message timing,
+      diagnostics export contains no message text/token.
+
+### Next tasks (ChatGPT review first)
+
+1. Review MA12–MA32 sections + reviewer-check-first items;
+   approve MA23–MA32 batch push, then integration decision.
+2. Owner/Muse 1: publish missing schemas above; configure IdP;
+   object store; push provider; TURN; MLS library spike.
+3. Android shell + CI APK on this branch; then run the phone
+   checklist on two physical devices (five accounts for Alpha).
+4. Only after reviewed encryption + identity + media gates:
+   enable gated features one by one with cross-device tests.
+
+- Tests actually run (MA32): format touched test file; analyze;
+  new `test/ma32_handover_test.dart` 3 guard tests (pending
+  markers, no-APK/gates-blocked, working-vs-prototype + API
+  gaps present); full suite **561 passed / 37 skipped / 0 failed**.
+- Reviewer check first: this handover vs per-milestone sections
+  (status labels, pushed vs local SHAs), then
+  `lib/core/release.dart` gates and `MA31_RELEASE_PREP.md`.
