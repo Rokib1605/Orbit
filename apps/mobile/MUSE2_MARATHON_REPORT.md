@@ -576,9 +576,9 @@ distinguished modes.
 
 ## MA08 — B02 Voice messages
 
-- Status: complete locally, awaiting parent verification/push.
-- Commit: this commit (parent fills pushed SHA next checkpoint).
-  MA07 recorded above as pushed `02fe8699`.
+- Status: complete, pushed.
+- Commit: pushed `3af8c370`. MA07 recorded above as pushed
+  `02fe8699`.
 - Scope: recorder abstraction (start/pause/resume/stop/cancel,
   amplitude stream, 5:00 max with 30s warning, 1s minimum,
   Opus/Ogg 32kbps primary + AAC/M4A fallback format spec) with
@@ -642,3 +642,69 @@ distinguished modes.
   waveform fixtures are deterministic synthetic data.
 - Next unfinished work: MA09 voice/video calls UI, then
   MA10–MA11.
+
+## MA09 — B03/B04 Voice and video calls UI
+
+- Status: complete locally, awaiting parent verification/push.
+- Commit: this commit (parent fills pushed SHA next checkpoint).
+  MA08 recorded above as pushed `3af8c370`.
+- Scope: `CallController` state machine (idle/outgoing ringing/
+  incoming ringing/connecting/connected/reconnecting/ended/
+  failed; declined/busy/timeout/no-answer/cancelled/missed/
+  glare/remote-ended), 45s ring timeout, glare handling
+  (outgoing wins) + duplicate-invite dedupe, outgoing/incoming
+  UI (answer audio / answer video behind explicit camera
+  consent checkbox / decline, block + report-prototype entries),
+  in-call UI (duration, mute, earpiece/speaker/Bluetooth/wired
+  route cycle, hold, keypad + add-participant labelled
+  prototypes, leave vs end-for-all), video layout with remote
+  placeholder (no fake feed) + local PiP labelled camera off/
+  synthetic, camera switch, audio-only fallback on consent
+  refusal / camera-permission denial / poor synthetic quality,
+  group participant grid (max 8, speaking/mute/organizer),
+  mic/camera permission flows, audio-focus abstraction,
+  GSM interruption hold/resume states, reconnect backoff
+  (5 attempts) + resource-release verification, synthetic-stats
+  quality indicator, call history (missed/declined/duration,
+  callback, clear), injectable `CallSignallingTransport`
+  mirroring network_dart calls ops + `CallMediaTransport`
+  boundary (synthetic fake; unavailable transport fails
+  honestly — no unreviewed WebRTC plugin). Existing Network
+  Lab call signalling screens preserved; Live tab gains MA09
+  incoming-video and group-call synthetic demos.
+- Changed files: `lib/m04/calls.dart` (new), `lib/main.dart`
+  (Live-tab wiring), `test/m04_ma09_calls_test.dart` (new),
+  `MA09_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies, existing tests
+  untouched.
+- Screenshots: `m04_ma09_incoming.png`, `m04_ma09_incall.png`,
+  `m04_ma09_group.png` (360x720, goal files; visually
+  inspected — consent gate + disabled answer-video clear,
+  group grid/speaking/camera-off labels readable, no overflow;
+  one PiP-truncated label shortened).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **303 passed / 34 skipped / 0 failed** (281 previous
+  + 22 new MA09; +3 screenshot tests skip without goldens).
+  New tests cover state transitions/timeout/glare/dedupe/busy,
+  consent gate (camera never on without consent), permission
+  denial fallbacks, mute/route/hold/interruption, poor-quality
+  audio-only fallback, reconnect backoff + resource release,
+  group roster cap/speaking/end-for-all, history, widget
+  incoming/in-call/group/history 360dp dark + light.
+- APK / CI: unchanged; marathon pushes do not trigger the
+  path-filtered APK workflows.
+- Backend/platform dependency requirements: reviewed WebRTC
+  dependency decision, Muse 1 SDP/ICE signalling + group
+  roster contract, TURN with short-lived credentials, native
+  manifest/foreground-service/audio-focus/PiP shell, media
+  encryption decision, physical-device matrix. Detail in
+  `MA09_INTEGRATION.md`.
+- Known bugs / limitations: signalling only — no audio/video
+  media, no fake connected state, camera synthetic state only
+  after consent+permission, encryption explicitly not active,
+  quality from synthetic stats, add-participant/keypad
+  prototypes, history device-local, demos session-local.
+  Calling is NOT fully functional until media transport +
+  physical-device tests pass.
+- Next unfinished work: MA10 APK/CI verification, then MA11.

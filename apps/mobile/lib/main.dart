@@ -20,6 +20,7 @@ import 'm03/profile/profile.dart';
 import 'call_screen.dart';
 import 'm04/account.dart';
 import 'm04/advanced_chat.dart';
+import 'm04/calls.dart';
 import 'm04/attachments.dart';
 import 'm04/inbox.dart';
 import 'm04/spaces.dart';
@@ -437,6 +438,50 @@ class _HomeState extends ConsumerState<Home> {
                       ),
                     ),
                   ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.video_call_outlined),
+                  title: const Text('Incoming video call (MA09 demo)'),
+                  subtitle: const Text(
+                    'Answer audio or video — camera off by default, '
+                    'explicit consent required. Signalling only.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final navigator = Navigator.of(context);
+                    final controller = await syntheticIncomingCall();
+                    await navigator.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            IncomingCallExperience(controller: controller),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.groups_outlined),
+                  title: const Text('Group call (MA09 demo)'),
+                  subtitle: const Text(
+                    'Participant grid, mute/speaker/hold controls. '
+                    'Synthetic — no media is flowing.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final navigator = Navigator.of(context);
+                    final controller = await syntheticGroupCall();
+                    await navigator.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            InCallExperience(controller: controller),
+                      ),
+                    );
+                  },
                 ),
               ),
             ],
