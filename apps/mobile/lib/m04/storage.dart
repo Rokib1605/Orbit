@@ -238,6 +238,10 @@ class OutboxEntry {
   OutboxState state;
   final DateTime createdAt;
   DateTime? nextRetryAt;
+
+  /// Last server/transport error code, for honest UI/diagnostics.
+  /// Never contains message content or credentials.
+  String? lastErrorCode;
   OutboxEntry({
     required this.clientId,
     required this.room,
@@ -248,9 +252,15 @@ class OutboxEntry {
     this.state = OutboxState.queued,
     required this.createdAt,
     this.nextRetryAt,
+    this.lastErrorCode,
   });
 
   static const maxAttempts = 5;
+
+  /// MA19 queue bound: a full outbox rejects NEW sends honestly
+  /// (nothing already queued is silently dropped).
+  static const maxOutboxEntries = 200;
+  static const maxBackoff = Duration(seconds: 60);
 
   /// Exponential backoff: 2s, 4s, 8s, 16s, capped at 60s.
   static Duration backoffFor(int attempts) {
@@ -258,25 +268,62 @@ class OutboxEntry {
     return Duration(seconds: seconds.clamp(2, 60));
   }
 
-  bool dueAt(DateTime now) =>
-      state == OutboxState.queued &&
-      (nextRetryAt == null || !nextRetryAt!.isAfter(now));
+  bool dueAt(DateTime now) {
+    if (state != OutboxState.queued) return false;
+    final at = nextRetryAt;
+    if (at == null || !at.isAfter(now)) return true;
+    // Clock-skew guard: no legitimate retry is scheduled further
+    // than [maxBackoff] out, so a far-future timestamp means the
+    // device clock moved backwards — treat as due rather than
+    // stalling the queue for hours/days.
+    return at.isAfter(now.add(maxBackoff));
+  }
 
-  void recordFailure(DateTime now) {
+  /// Clamp a restored retry time into the legitimate window
+  /// (restart after clock change). Returns true if adjusted.
+  bool clampRetryWindow(DateTime now) {
+    final at = nextRetryAt;
+    if (at == null || !at.isAfter(now.add(maxBackoff))) return false;
+    nextRetryAt = now.add(backoffFor(attempts));
+    return true;
+  }
+
+  /// Record a failed attempt. [permanent] server rejections
+  /// (validation/roster/unsupported) fail immediately instead of
+  /// burning automatic retries that cannot succeed; manual retry
+  /// remains available. [minDelay] honours rate-limit windows;
+  /// [jitter] (0..1 fraction of backoff) de-synchronises retries.
+  void recordFailure(
+    DateTime now, {
+    String? code,
+    bool permanent = false,
+    Duration? minDelay,
+    double jitter = 0,
+  }) {
     attempts++;
-    if (attempts >= maxAttempts) {
+    lastErrorCode = code;
+    if (permanent || attempts >= maxAttempts) {
       state = OutboxState.failed;
       nextRetryAt = null;
-    } else {
-      state = OutboxState.queued;
-      nextRetryAt = now.add(backoffFor(attempts));
+      return;
     }
+    state = OutboxState.queued;
+    var delay = backoffFor(attempts);
+    if (minDelay != null && minDelay > delay) delay = minDelay;
+    if (jitter > 0) {
+      delay += Duration(
+        milliseconds: (delay.inMilliseconds * jitter.clamp(0, 1)).round(),
+      );
+    }
+    if (delay > maxBackoff) delay = maxBackoff;
+    nextRetryAt = now.add(delay);
   }
 
   void resetForManualRetry() {
     attempts = 0;
     state = OutboxState.queued;
     nextRetryAt = null;
+    lastErrorCode = null;
   }
 
   Json toJson() => {
@@ -289,6 +336,7 @@ class OutboxEntry {
     'state': state.name,
     'createdAt': createdAt.toIso8601String(),
     'nextRetryAt': nextRetryAt?.toIso8601String(),
+    'lastErrorCode': lastErrorCode,
   };
 
   static OutboxEntry? fromJson(Object? raw) {
@@ -311,6 +359,9 @@ class OutboxEntry {
           DateTime.fromMillisecondsSinceEpoch(0),
       nextRetryAt: raw['nextRetryAt'] is String
           ? DateTime.tryParse(raw['nextRetryAt'] as String)
+          : null,
+      lastErrorCode: raw['lastErrorCode'] is String
+          ? raw['lastErrorCode'] as String
           : null,
     );
   }
@@ -504,7 +555,9 @@ String formatBytes(int bytes) {
 String formatLastSynced(DateTime? at, DateTime now) {
   if (at == null) return 'not synced yet';
   final diff = now.difference(at);
-  if (diff.inSeconds < 60) return 'just now';
+  // Future timestamp = device clock moved backwards; never show
+  // a negative age.
+  if (diff.isNegative || diff.inSeconds < 60) return 'just now';
   if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
   if (diff.inHours < 24) return '${diff.inHours}h ago';
   return '${diff.inDays}d ago';

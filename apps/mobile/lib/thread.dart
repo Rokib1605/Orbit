@@ -209,6 +209,10 @@ class _ThreadState extends ConsumerState<Thread> {
 
   /// M04 CP2 selection mode (message ids) and jump-to-latest state.
   final _selected = <String>{};
+
+  /// MA18: render window over long threads + search-jump highlight.
+  final _window = ThreadWindow();
+  String? _highlight;
   bool _showJump = false;
   int? _countWhenScrolledUp;
   bool get _selecting => _selected.isNotEmpty;
@@ -298,6 +302,150 @@ class _ThreadState extends ConsumerState<Thread> {
         ),
       ),
     );
+  }
+
+  /// MA18 forward: sends a copy to the chosen chat, marked as
+  /// forwarded. Connected mode queues through the durable outbox
+  /// with the target room's current roster revision; a stale rev
+  /// fails honestly instead of claiming delivery.
+  Future<void> _forward(OrbitStore s, Message m) async {
+    final targets = s.inbox.where((r) => r.id != id).toList();
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No other chat to forward to.')),
+      );
+      return;
+    }
+    final target = await showModalBottomSheet<Room>(
+      context: context,
+      useSafeArea: true,
+      builder: (b) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(18, 0, 18, 12),
+                child: Text(
+                  'Forward to…',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              for (final r in targets)
+                ListTile(
+                  leading: portrait(
+                    r.group ? r.id : s.avatar(s.peer(r) ?? r.id),
+                    32,
+                  ),
+                  title: Text(s.title(r)),
+                  onTap: () => Navigator.pop(b, r),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (target == null || !mounted) return;
+    final text = 'Forwarded:\n${m.text}';
+    var ok = false;
+    if (s.connected) {
+      final rev = s.serverRooms[target.id]?['rev'];
+      if (rev is int) {
+        try {
+          await s.phone!.client.enqueue(target.id, rev, text);
+          s.synchronize();
+          ok = true;
+        } catch (_) {
+          ok = false;
+        }
+      }
+    } else {
+      ok = s.send(target.id, text);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? (s.connected
+                    ? 'Forward queued for ${s.title(target)}'
+                    : 'Forwarded to ${s.title(target)} (local preview)')
+              : 'Could not forward. Nothing was sent.',
+        ),
+      ),
+    );
+  }
+
+  /// MA18 in-thread search: results newest first; tapping expands
+  /// the window to the match and highlights it.
+  Future<void> _search(OrbitStore s) async {
+    final all = s.messages(id);
+    final picked = await showModalBottomSheet<Message>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (b) {
+        var query = '';
+        return StatefulBuilder(
+          builder: (b, refresh) {
+            final results = searchMessages(all, query);
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                0,
+                16,
+                16 + MediaQuery.viewInsetsOf(b).bottom,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      hintText: 'Search this chat',
+                      prefixIcon: Icon(Icons.search),
+                    ),
+                    onChanged: (v) => refresh(() => query = v),
+                  ),
+                  if (query.trim().isNotEmpty && results.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text('No matches in this chat.'),
+                    ),
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: results.length,
+                      itemBuilder: (_, i) {
+                        final m = results[i];
+                        return ListTile(
+                          title: Text(
+                            m.text,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(s.names[m.from] ?? ''),
+                          onTap: () => Navigator.pop(b, m),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    final reversed = s.messages(id).reversed.toList();
+    final index = reversed.indexWhere((m) => m.id == picked.id);
+    if (index < 0) return;
+    setState(() {
+      _window.ensureVisible(index);
+      _highlight = picked.id;
+    });
   }
 
   @override
@@ -477,6 +625,15 @@ class _ThreadState extends ConsumerState<Thread> {
         () => s.bookmark(m.id),
       ),
       (Icons.copy, 'Copy', () => _copyMessages(s, [m])),
+      (Icons.forward_outlined, 'Forward…', () => _forward(s, m)),
+      (
+        Icons.visibility_off_outlined,
+        'Delete for me',
+        () {
+          if (reply == m.id || edit == m.id) endMode(s);
+          s.deleteForMe(m.id);
+        },
+      ),
       (
         Icons.check_circle_outline,
         'Select',
@@ -485,24 +642,25 @@ class _ThreadState extends ConsumerState<Thread> {
       if (s.connected && m.from == s.me) ...[
         (
           Icons.edit_outlined,
-          'Edit — not available in connected mode yet',
+          'Edit — not wired in USB lab yet',
           () => ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Editing needs a server edit operation, which the '
-                'connected contract does not have yet.',
+                'The backend edit operation exists, but this USB lab '
+                'client has no edit wrapper yet. Nothing was changed.',
               ),
             ),
           ),
         ),
         (
           Icons.delete_outline,
-          'Delete — not available in connected mode yet',
+          'Delete for everyone — not wired in USB lab yet',
           () => ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Deleting needs a server delete operation, which the '
-                'connected contract does not have yet.',
+                'The backend delete operation exists, but this USB '
+                'lab client has no delete wrapper yet. Use Delete '
+                'for me to hide it on this device.',
               ),
             ),
           ),
@@ -523,11 +681,11 @@ class _ThreadState extends ConsumerState<Thread> {
         ),
         (
           Icons.delete_outline,
-          'Delete',
+          'Delete for everyone',
           () async {
             if (await confirm(
                   context,
-                  'Delete message?',
+                  'Delete for everyone?',
                   'Remove this message for every sample profile?',
                   'Delete',
                 ) &&
@@ -612,7 +770,7 @@ class _ThreadState extends ConsumerState<Thread> {
               null => null,
               final r => ReceiptChip(state: r.state, label: r.label),
             },
-            selected: _selected.contains(m.id),
+            selected: _selected.contains(m.id) || _highlight == m.id,
             onTap: _selecting ? () => _toggleSelected(m.id) : null,
             edited: m.edited,
             quote: m.reply == null
@@ -735,6 +893,11 @@ class _ThreadState extends ConsumerState<Thread> {
                 icon: const Icon(Icons.videocam_outlined),
               ),
             ],
+            IconButton(
+              tooltip: 'Search this chat',
+              onPressed: () => _search(s),
+              icon: const Icon(Icons.search),
+            ),
             if (s.connected)
               IconButton(
                 tooltip: 'Retry sync',
@@ -813,9 +976,38 @@ class _ThreadState extends ConsumerState<Thread> {
                                     0,
                                   ),
                                   itemCount:
-                                      items.length +
+                                      _window.visibleCount(items.length) +
+                                      (_window.hasOlder(items.length) ? 1 : 0) +
                                       (!r.group && items.length < 8 ? 1 : 0),
                                   itemBuilder: (_, i) {
+                                    final visible = _window.visibleCount(
+                                      items.length,
+                                    );
+                                    if (_window.hasOlder(items.length) &&
+                                        i == visible) {
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 8,
+                                        ),
+                                        child: Center(
+                                          child: TextButton.icon(
+                                            onPressed: () => setState(
+                                              () => _window.loadOlder(
+                                                items.length,
+                                              ),
+                                            ),
+                                            icon: const Icon(
+                                              Icons.history,
+                                              size: 18,
+                                            ),
+                                            label: Text(
+                                              'Load older messages '
+                                              '(${items.length - visible} more)',
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    }
                                     if (!r.group && i == items.length) {
                                       final peer = s.peer(r) ?? r.id;
                                       return FriendIntroCard(

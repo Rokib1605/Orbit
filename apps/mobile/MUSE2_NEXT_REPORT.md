@@ -229,7 +229,7 @@ verified state must come from backend, mock stays labelled.
 
 - Status: LOCALLY VERIFIED (mock/preview + contract wiring;
   no real IdP). Starting commit: MA13 `91fcf3bd` (pushed).
-  Resulting commit: this commit (parent pushes, records SHA).
+  Resulting commit: this commit (batch-pushed MA14–MA16 as `870c8fc5`).
 - Backend contracts fetched before auth work from
   `muse/adda-backend-next` head `9d3f9f218d`:
   `ADDA_API_CONTRACT.md`, `ADDA_AUTH_ARCHITECTURE.md`,
@@ -288,7 +288,7 @@ verified state must come from backend, mock stays labelled.
 
 - Status: IMPLEMENTED (locally verified; native Keystore side
   pending, app lock off by default)
-- Resulting commit: this commit (parent batch-pushes after MA16).
+- Resulting commit: this commit (batch-pushed MA14–MA16 as `870c8fc5`).
 - Backend contracts fetched before storage work from
   `muse/adda-backend-next` head `c5a8894ba2`:
   `ADDA_AUTH_ARCHITECTURE.md`, `SECURITY_AUDIT.md`, `CP02.md`.
@@ -332,8 +332,8 @@ verified state must come from backend, mock stays labelled.
 
 - Status: IMPLEMENTED (adapter boundaries locally verified;
   encryption NOT complete, private messaging gated off)
-- Resulting commit: this commit (parent batch-pushes
-  MA14–MA16; SHA recorded by parent after push).
+- Resulting commit: this commit (batch-pushed MA14–MA16 as
+  `870c8fc5`).
 - Backend contracts fetched before encryption work from
   `muse/adda-backend-next` head `f1b3a2b65b` (advanced past
   MB18): `ADDA_MLS_CONTRACT.md`, `ADDA_MLS_COORDINATION.md`,
@@ -378,3 +378,181 @@ verified state must come from backend, mock stays labelled.
 
 Inbox and conversation list (brief §10) on existing
 connected inbox; performance scenarios 10/50/100/500.
+
+## MA17 — Inbox and conversation list
+
+- Status: IMPLEMENTED (locally verified; parent batch-pushes
+  MA17–MA19). Starting commit: MA16 `18bd531` (MA14–MA16
+  batch-pushed as `870c8fc5`). Resulting commit: this commit.
+- Defects found: Chats tab was an eager `ListView` (every row
+  built), store inbox/unread/last-message rescanned all history
+  per room, no pull-to-refresh/pagination on the main inbox,
+  message/draft previews always shown, connected panel mixed
+  archived rooms into All chats with no draft/time/cap.
+- Implemented:
+  - `store.dart`: per-room + id message indexes (rebuilt on
+    load/sync, maintained on send/remove/revise); inbox sort
+    pinned → last activity → room id (stable); persisted
+    `showPreviews` privacy setting (default on).
+  - New `lib/m04/inbox_projection.dart`: single-pass immutable
+    entries, preview/draft masking in one place, `InboxPager`
+    50-row window (grow on scroll/button, reset on
+    account/filter/search change).
+  - Chats tab: `CustomScrollView` + `SliverList.builder`
+    (off-screen rows not built), pull-to-refresh through the
+    MA01b verified-retry path, PageStorage scroll retention,
+    row keys, masked search snippets, Message previews switch
+    in Profile. MA13 connection banner states and private-
+    unread semantics preserved; no presence invented.
+  - Connected panel: Pinned/All chats/Archived sections,
+    draft state (text not shown), last-activity time, 50-row
+    render cap with Show more.
+- Measured (headless, best of 5, synthetic): projection
+  10 chats 0.35ms, 50 → 1.54ms, 100 → 2.26ms, 500 → 7.74ms;
+  500-conversation inbox built **4 rows** in a 360×720
+  viewport (was: all rows). Not device FPS.
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma17_inbox_test.dart`
+  13 passed + 1 screenshot skip (golden generated, inspected,
+  3 existing drag finders updated ListView→CustomScrollView,
+  assertions unchanged;
+  not committed: `ma17_inbox_hidden_previews.png`); full
+  suite **418 passed / 36 skipped / 0 failed**
+  (405 baseline + 13).
+- Mocked / blocked: room aliases still absent from connected
+  summaries (Direct/Group labels, backend dependency);
+  server-side search/pagination beyond `inbox` cursor not in
+  contract; preview data synthetic; physical-device scroll
+  performance pending (MA32).
+- Reviewer check first: preview masking (list + search +
+  draft) and virtualization/pager behaviour in
+  `lib/m04/inbox_projection.dart`, `lib/main.dart`
+  (`_inboxScroll`/`inboxSlivers`), `test/ma17_inbox_test.dart`;
+  then store index maintenance on send/remove/revise.
+
+## MA18 — Direct and group messaging
+
+- Status: LOCALLY VERIFIED (batch push after MA19). Starting
+  commit: MA17 `8124fb3`. Resulting commit: this commit.
+- Contract checked first: `muse/adda-backend-next` head had
+  advanced to `3cd1b583` (MB22 final handover). Read
+  `ADDA_API_CONTRACT.md` + `ADDA_MULTIROOM_API.md`. Followed:
+  MB14 delivery semantics (send-accepted ≠ delivered, idempotent
+  `(sender, clientId)`, per-room `seq` ordering, tombstone
+  deletes, edit-as-event, join floor), public receipts only for
+  read state, private unread never publishes, `history` op
+  schema, typing/heart/edit/delete ops exist in contract.
+- Defects found: connected thread claimed edit/delete had no
+  server operation (false — ops exist; the USB-lab `PhoneInbox`
+  wrapper lacks them); no forward, no delete-for-me, no
+  in-thread search, long threads rendered unbounded window,
+  lifecycle states conflated in strings.
+- Implemented:
+  - New `lib/m04/message_lifecycle.dart`: distinct
+    draft/queued/sending/accepted/delivered/read/failed/
+    deleted/localPreview states, legal-transition table
+    (optimistic → delivered/read impossible), honest labels +
+    semantics ("Accepted by server. Not yet confirmed
+    delivered."), `ThreadWindow` 50-message pager,
+    in-thread search, `GroupPermissions` owner/member
+    reflection, honest group-authz error copy.
+  - Thread: forward sheet (local send; connected queues via
+    durable outbox with target roster rev, stale rev fails
+    honestly, marked "Forwarded:"), delete-for-me (account-
+    scoped hide flag, survives sync cleanup) vs
+    delete-for-everyone, search action with jump + highlight
+    (window expands to match), load-older window with
+    remaining count, corrected connected edit/delete copy.
+  - Group members sheet states owner-only remove/transfer,
+    server-enforced; denial copy from `groupAuthzMessage`.
+  - Existing reply/reaction/edit/copy/select/typing/jump-to-
+    latest/media placeholder preserved; typing stays
+    privacy-gated via network UI, none invented.
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma18_messaging_test.dart`
+  8 passed + 1 screenshot skip (golden generated, inspected,
+  not committed: `ma18_thread.png`); 2 existing finders
+  updated for renamed delete labels, assertions unchanged;
+  full suite **426 passed / 37 skipped / 0 failed**
+  (418 baseline + 8).
+- Mocked / blocked: no delivered signal exists in the RPC
+  contract, so delivered state is modelled but never
+  produced; connected edit/delete-for-everyone need a
+  `PhoneInbox` wrapper (packages/ out of scope) — labelled
+  not-wired, nothing faked; m04 connected path already has
+  edit/delete/history paging; no live backend run.
+- Reviewer check first: lifecycle derivation/transitions in
+  `lib/m04/message_lifecycle.dart` + `test/ma18_messaging_test.dart`;
+  then forward/delete-for-me in `lib/thread.dart`.
+
+## MA19 — Offline synchronisation and recovery
+
+- Status: LOCALLY VERIFIED (batch push MA17–MA19 by parent).
+  Starting commit: MA18 `475e3a9`. Resulting commit: this commit.
+- Contract checked first: `muse/adda-backend-next` head unchanged
+  at `3cd1b583` (MB22 final handover). Followed
+  `docs/ADDA_MULTIROOM_API.md`: sync_all batches ≤20 rooms /
+  ≤200 slots, per-room errors isolated except session failure,
+  send idempotent on `(sender, clientId)`, per-room `seq`
+  ordering, join floor, rate limits (send 60/min, sync_all
+  20/min, `rate_limited` 429). No new offline contract exists.
+- Defects found: unbounded outbox; permanent server rejections
+  burned all automatic retries; `rate_limited` retried on the
+  short backoff; duplicate clientId could create two outbox
+  entries; concurrent flush could submit one entry twice;
+  account switch mid-flush could submit the previous account's
+  queued envelopes under the new account; session failure
+  mid-flush leaked as unhandled error; `cursor_ahead` stalled a
+  room forever; a sync gap stalled a room forever; applied
+  sync batches were only persisted at the end (kill mid-sync
+  replayed everything); far-future `nextRetryAt` after a clock
+  change stalled the queue; duplicated persisted outbox entries
+  restored as two sends; durable-write failures were hidden.
+- Implemented:
+  - `OutboxEntry`: `maxOutboxEntries` 200 queue bound (new sends
+    rejected honestly, queued entries never dropped),
+    `lastErrorCode` persisted, permanent-failure immediate fail,
+    rate-limit minimum delay, jittered exponential backoff
+    capped 60s, clock-skew `dueAt` guard + `clampRetryWindow`
+    on restore; future `lastSyncedAt` never shows negative age.
+  - Controller: failure classification
+    (`permanentSendCodes`; `unavailable` stays transient),
+    in-flight clientId set (concurrent flush/retry submits
+    once), duplicate-pending guard, flush generation guard
+    (stale-account discard), session-failure clean stop,
+    `cursor_ahead` conflict recovery (server authoritative:
+    drop room events, resync from floor, outbox kept,
+    `cursorResetRooms` surfaced), sync-gap fill via contract
+    `sync` op contiguously (hidden events advanced, never
+    invented; still-gapped keeps honest `sync_gap`), per-batch
+    persistence for partial-sync recovery, restore dedupe by
+    clientId, `persistFailed` surfaced.
+  - Honest UI: "Queued — will retry" bubble label (distinct
+    from Sending/failed), panel notices for queue-full,
+    offline-save failure, and cursor-reset resync.
+  - Preserved: durable outbox, per-room order blocking,
+    cursors never past a refused gap, dedupe by id/seq/clientId,
+    account isolation, revocation wipe, retry reuses clientId.
+- Tests actually run: format touched files; analyze
+  **No issues found**; new `test/ma19_offline_test.dart`
+  14 passed (permanent rejection, rate-limit delay, queue-full,
+  duplicate clientId, clock skew, cursor_ahead resync, gap
+  fill, partial-sync persistence, stale-account flush,
+  concurrent flush, ack-lost dedupe, kill/restart restore,
+  revocation mid-flush, persist-failure surfacing); full suite
+  **440 passed / 37 skipped / 0 failed** (426 baseline + 14).
+- Mocked / blocked: no live backend run (scripted synthetic
+  RPC); no WebSocket/push transport in contract (long-poll
+  remains); physical-device kill/background/network-loss
+  verification pending MA32; local persistence still synthetic
+  and not encrypted at rest until CP02/MLS reviewed.
+- Reviewer check first: flush generation/in-flight guards and
+  failure classification in `lib/m04/connected.dart`
+  (`flushOutbox`, `_writeOp`), cursor/gap recovery in
+  `_applyRoomSync`/`syncAll`, then `test/ma19_offline_test.dart`.
+
+### Next: MA20
+
+Media and voice messages (brief §13): never mark uploaded
+before server confirms; encrypted attachments follow the
+reviewed architecture only.

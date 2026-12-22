@@ -14,7 +14,7 @@ import 'storage.dart' show formatLastSynced;
 /// via [MultiRoomController]; Retry is verified (a real round-trip
 /// must succeed) — a refresh that merely completes never clears
 /// the offline state as live.
-class ConnectedInboxPanel extends StatelessWidget {
+class ConnectedInboxPanel extends StatefulWidget {
   final MultiRoomController controller;
   final InboxController inboxState;
   const ConnectedInboxPanel({
@@ -22,6 +22,18 @@ class ConnectedInboxPanel extends StatelessWidget {
     required this.controller,
     required this.inboxState,
   });
+
+  @override
+  State<ConnectedInboxPanel> createState() => _ConnectedInboxPanelState();
+}
+
+class _ConnectedInboxPanelState extends State<ConnectedInboxPanel> {
+  /// MA17: cap rendered rows; grow on demand so a large connected
+  /// inbox does not build every row inside the Lab card.
+  int _visible = 50;
+
+  MultiRoomController get controller => widget.controller;
+  InboxController get inboxState => widget.inboxState;
 
   String get _modeLabel => switch (controller.state) {
     ConnectedState.live => 'Network Lab · connected multi-room (synthetic)',
@@ -100,7 +112,9 @@ class ConnectedInboxPanel extends StatelessWidget {
                   ),
                 ),
               if (controller.queuedCount > 0 ||
-                  controller.failedOutboxCount > 0)
+                  controller.failedOutboxCount > 0 ||
+                  controller.persistFailed ||
+                  controller.cursorResetRooms.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Row(
@@ -119,6 +133,12 @@ class ConnectedInboxPanel extends StatelessWidget {
                               '${controller.queuedCount} queued to send',
                             if (controller.failedOutboxCount > 0)
                               '${controller.failedOutboxCount} failed — open the chat to retry',
+                            if (controller.outboxFull)
+                              'send queue full — new messages cannot queue until these send',
+                            if (controller.persistFailed)
+                              'could not save offline state on this device',
+                            if (controller.cursorResetRooms.isNotEmpty)
+                              'a chat was resynced from the server after a sync conflict',
                           ].join(' · '),
                           style: const TextStyle(fontSize: 12),
                         ),
@@ -157,15 +177,44 @@ class ConnectedInboxPanel extends StatelessWidget {
                   ),
                 )
               else ...[
-                if (rooms.any((r) => r.pinned)) ...[
-                  const InboxSectionHeader('Pinned'),
-                  for (final r in rooms.where((r) => r.pinned))
-                    _roomRow(context, r, now),
-                  const InboxSectionHeader('All chats'),
-                  for (final r in rooms.where((r) => !r.pinned))
-                    _roomRow(context, r, now),
-                ] else
-                  for (final r in rooms) _roomRow(context, r, now),
+                // MA17: pinned / active / archived sections over a
+                // capped window (Show more grows it).
+                Builder(
+                  builder: (context) {
+                    final window = rooms.take(_visible).toList();
+                    final pinned = window
+                        .where((r) => r.pinned && !r.archived)
+                        .toList();
+                    final active = window
+                        .where((r) => !r.pinned && !r.archived)
+                        .toList();
+                    final archived = window.where((r) => r.archived).toList();
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (pinned.isNotEmpty) ...[
+                          const InboxSectionHeader('Pinned'),
+                          for (final r in pinned) _roomRow(context, r, now),
+                          const InboxSectionHeader('All chats'),
+                        ],
+                        for (final r in active) _roomRow(context, r, now),
+                        if (archived.isNotEmpty) ...[
+                          const InboxSectionHeader('Archived'),
+                          for (final r in archived) _roomRow(context, r, now),
+                        ],
+                        if (rooms.length > _visible)
+                          TextButton.icon(
+                            onPressed: () => setState(() => _visible += 50),
+                            icon: const Icon(Icons.expand_more, size: 17),
+                            label: Text(
+                              'Show more rooms '
+                              '(${rooms.length - _visible} more)',
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
               ],
               Wrap(
                 spacing: 8,
@@ -251,7 +300,8 @@ class ConnectedInboxPanel extends StatelessWidget {
       label:
           '${r.isGroup ? 'Group' : 'Direct'}, ${r.unread} unread'
           '${r.pinned ? ', pinned' : ''}${r.archived ? ', archived' : ''}'
-          '${r.mutedAt(now) ? ', muted' : ''}',
+          '${r.mutedAt(now) ? ', muted' : ''}'
+          '${controller.draftFor(r.room).isNotEmpty ? ', draft' : ''}',
       child: InkWell(
         onTap: () => Navigator.push(
           context,
@@ -279,6 +329,9 @@ class ConnectedInboxPanel extends StatelessWidget {
                 child: Text(
                   [
                     r.isGroup ? 'Group' : 'Direct',
+                    // Draft state only — draft text is not shown
+                    // in the list (privacy).
+                    if (controller.draftFor(r.room).isNotEmpty) 'Draft',
                     if (r.previewText != null) r.previewText!,
                     if (r.previewStale) 'Preview refreshing…',
                   ].join(' · '),
@@ -287,6 +340,14 @@ class ConnectedInboxPanel extends StatelessWidget {
                   style: const TextStyle(fontSize: 13),
                 ),
               ),
+              if (r.lastMessageAt != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: Text(
+                    formatInboxTime(r.lastMessageAt!, now),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
               if (r.pinned) const Icon(Icons.push_pin, size: 15),
               if (r.archived) const Icon(Icons.archive_outlined, size: 15),
               if (r.mutedAt(now))

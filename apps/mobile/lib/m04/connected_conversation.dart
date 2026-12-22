@@ -543,6 +543,14 @@ class _ConnectedConversationScreenState
                                                 ),
                                               ),
                                             ),
+                                          if (m.pending && m.queued && m.failed)
+                                            Text(
+                                              'Queued — will retry',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: tokens.bubbleMeta,
+                                              ),
+                                            ),
                                           if (m.pending && !m.failed)
                                             Text(
                                               'Sending…',

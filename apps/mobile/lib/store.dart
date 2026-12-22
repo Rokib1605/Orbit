@@ -275,13 +275,15 @@ class OrbitStore extends ChangeNotifier {
     _draft.removeWhere((k, v) => invalid(k));
     _pending.removeWhere((k, v) => invalid(k));
     _flags.removeWhere(
-      (k) => k.startsWith('save:')
-          ? message(k.split(':').last) == null
+      (k) => k.startsWith('save:') || k.startsWith('hide:')
+          ? _byId[k.split(':').last] == null &&
+                !_messages.any((m) => m.id == k.split(':').last)
           : !serverRooms.containsKey(k.split(':').last),
     );
     _muteUntil.removeWhere(
       (k, v) => !serverRooms.containsKey(k.split(':').last),
     );
+    _reindex();
     notifyListeners();
   }
 
@@ -289,6 +291,33 @@ class OrbitStore extends ChangeNotifier {
   late Map<String, String> names;
   late List<Room> _rooms;
   late List<Message> _messages;
+
+  /// MA17: per-room message index + id index so inbox projection,
+  /// unread and last-message lookups are O(room) not O(all history).
+  /// Rebuilt on load/synchronize, maintained incrementally on
+  /// send/remove/revise.
+  final Map<String, List<Message>> _byRoom = {};
+  final Map<String, Message> _byId = {};
+
+  void _reindex() {
+    _byRoom.clear();
+    _byId.clear();
+    for (final m in _messages) {
+      (_byRoom[m.room] ??= []).add(m);
+      _byId[m.id] = m;
+    }
+  }
+
+  /// MA17 privacy: when false, inbox/search previews hide message
+  /// and draft text (row still shows title/time/unread/draft state).
+  bool showPreviews = true;
+
+  void setShowPreviews(bool value) {
+    if (showPreviews == value) return;
+    showPreviews = value;
+    _changed();
+  }
+
   late Set<String> _flags;
   Map<String, DateTime> _muteUntil = {};
   late Map<String, String> _draft;
@@ -484,6 +513,8 @@ class OrbitStore extends ChangeNotifier {
     _next = storedNext is int && storedNext > maxNext ? storedNext : maxNext;
     filter = 'All';
     search = '';
+    showPreviews = metaData['showPreviews'] != false;
+    _reindex();
     _historyDirty = false;
     _metaDirty = false;
   }
@@ -511,6 +542,7 @@ class OrbitStore extends ChangeNotifier {
       for (final e in _muteUntil.entries) e.key: e.value.millisecondsSinceEpoch,
     },
     'next': _next,
+    'showPreviews': showPreviews,
   });
 
   /// Combined single-document encoding (back-compat / tests).
@@ -628,10 +660,29 @@ class OrbitStore extends ChangeNotifier {
   Room? room(String id) =>
       _rooms.where((r) => r.id == id && canSee(r)).firstOrNull;
   String title(Room r) => r.group ? r.title : (names[peer(r)] ?? 'Chat');
-  List<Message> messages(String id) =>
-      room(id) == null ? [] : _messages.where((m) => m.room == id).toList();
-  Message? message(String? id) =>
-      _messages.where((m) => m.id == id && room(m.room) != null).firstOrNull;
+
+  /// MA18 delete-for-me: hidden only on this account/device; the
+  /// message still exists for everyone else. Distinct from
+  /// delete-for-everyone (tombstone / local remove).
+  bool hiddenForMe(String messageId) => _flags.contains('hide:$me:$messageId');
+
+  void deleteForMe(String messageId) {
+    if (message(messageId) == null) return;
+    _flags.add('hide:$me:$messageId');
+    _flags.remove('save:$me:$messageId');
+    _changed();
+  }
+
+  List<Message> messages(String id) => room(id) == null
+      ? const []
+      : List.unmodifiable(
+          (_byRoom[id] ?? const <Message>[]).where((m) => !hiddenForMe(m.id)),
+        );
+  Message? message(String? id) {
+    final m = id == null ? null : _byId[id];
+    return m != null && room(m.room) != null ? m : null;
+  }
+
   String draft(String id) => _draft['$me:$id'] ?? '';
 
   /// 32 lowercase hex digits from 16 secure random bytes
@@ -724,7 +775,7 @@ class OrbitStore extends ChangeNotifier {
 
   int unread(String id) {
     if (connected) return serverRooms[id]?['unread'] ?? 0;
-    final list = messages(id);
+    final list = _byRoom[id] ?? const <Message>[];
     final raw = _read['$me:$id'] ?? 0;
     final start = raw < 0 ? 0 : (raw > list.length ? list.length : raw);
     return list.skip(start).where((m) => m.from != me).length;
@@ -751,6 +802,18 @@ class OrbitStore extends ChangeNotifier {
 
   List<Room> get inbox {
     final q = search.toLowerCase().trim();
+    bool matches(Room r) {
+      if (q.isEmpty) return true;
+      if (title(r).toLowerCase().contains(q)) return true;
+      for (final m in _byRoom[r.id] ?? const <Message>[]) {
+        if (m.text.toLowerCase().contains(q) ||
+            (names[m.from]?.toLowerCase().contains(q) ?? false)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     final rooms = _rooms
         .where(
           (r) =>
@@ -759,21 +822,27 @@ class OrbitStore extends ChangeNotifier {
               (filter != 'Groups' || r.group) &&
               (filter != 'Direct' || !r.group) &&
               (filter != 'Unread' || unread(r.id) > 0) &&
-              (q.isEmpty ||
-                  title(r).toLowerCase().contains(q) ||
-                  messages(r.id).any(
-                    (m) =>
-                        m.text.toLowerCase().contains(q) ||
-                        (names[m.from]?.toLowerCase().contains(q) ?? false),
-                  )),
+              matches(r),
         )
         .toList();
-    int recent(Room r) => _messages.lastIndexWhere((m) => m.room == r.id);
-    rooms.sort(
-      (a, b) => pinned(a.id) != pinned(b.id)
-          ? (pinned(a.id) ? -1 : 1)
-          : recent(b).compareTo(recent(a)),
-    );
+    // MA17: sort by pinned, then last activity (message time),
+    // then room id — deterministic/stable across rebuilds so the
+    // scroll position and row identity do not jump.
+    DateTime? lastAt(Room r) => _byRoom[r.id]?.lastOrNull?.time;
+    rooms.sort((a, b) {
+      final pa = pinned(a.id), pb = pinned(b.id);
+      if (pa != pb) return pa ? -1 : 1;
+      final ta = lastAt(a), tb = lastAt(b);
+      if (ta != null && tb != null) {
+        final c = tb.compareTo(ta);
+        if (c != 0) return c;
+      } else if (ta != null) {
+        return -1;
+      } else if (tb != null) {
+        return 1;
+      }
+      return a.id.compareTo(b.id);
+    });
     return rooms;
   }
 
@@ -806,17 +875,18 @@ class OrbitStore extends ChangeNotifier {
       }
       return same;
     }
-    _messages.add(
-      Message(
-        'm${_next++}',
-        id,
-        me,
-        trimmed,
-        clock(),
-        reply: reply,
-        clientId: key,
-      ),
+    final sent = Message(
+      'm${_next++}',
+      id,
+      me,
+      trimmed,
+      clock(),
+      reply: reply,
+      clientId: key,
     );
+    _messages.add(sent);
+    (_byRoom[id] ??= []).add(sent);
+    _byId[sent.id] = sent;
     _pending.remove('$me:$id');
     _draft.remove('$me:$id');
     _read['$me:$id'] = messages(id).length;
@@ -832,7 +902,7 @@ class OrbitStore extends ChangeNotifier {
         text.trim().runes.length > maxRunes) {
       return false;
     }
-    _messages[_messages.indexOf(m)] = Message(
+    final revised = Message(
       m.id,
       m.room,
       m.from,
@@ -843,6 +913,13 @@ class OrbitStore extends ChangeNotifier {
       edited: true,
       clientId: m.clientId,
     );
+    _messages[_messages.indexOf(m)] = revised;
+    final roomList = _byRoom[m.room];
+    if (roomList != null) {
+      final i = roomList.indexWhere((x) => x.id == m.id);
+      if (i >= 0) roomList[i] = revised;
+    }
+    _byId[m.id] = revised;
     _changed(history: true);
     return true;
   }
@@ -866,6 +943,8 @@ class OrbitStore extends ChangeNotifier {
     }
     _hearts.remove(id);
     _messages.remove(m);
+    _byRoom[m.room]?.removeWhere((x) => x.id == id);
+    _byId.remove(id);
     _changed(history: true);
   }
 
