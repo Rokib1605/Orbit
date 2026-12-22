@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'design_tokens.dart';
+import 'media.dart';
 import 'storage.dart' show StorageBackend, formatBytes;
 
 /// MA05 — A07 attachments and notifications (Android side).
@@ -785,6 +786,14 @@ List<String> groupNotificationSummaries(
 // Push token lifecycle
 // ---------------------------------------------------------------------------
 
+/// Mask a push token for display; the full token is never
+/// shown in UI or logs.
+String maskPushToken(String? token) {
+  if (token == null || token.isEmpty) return 'Not registered';
+  if (token.length <= 8) return '••••';
+  return '${token.substring(0, 4)}••••${token.substring(token.length - 4)}';
+}
+
 abstract interface class PushTokenRegistry {
   String get label;
   bool get isSynthetic;
@@ -909,105 +918,118 @@ class AttachmentCard extends StatelessWidget {
       label:
           '${t.manifest.kind.name} attachment ${t.manifest.name}, '
           '${t.stateLabel}',
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: tokens.quoteSurface,
-          borderRadius: BorderRadius.circular(AddaRadius.md),
-          border: Border.all(
-            color: Theme.of(
-              context,
-            ).colorScheme.outlineVariant.withValues(alpha: .4),
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(attachmentIcon(t.manifest.kind), size: 28),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        t.manifest.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      Text(
-                        t.manifest.metaLabel,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: tokens.bubbleMeta,
-                        ),
-                      ),
-                    ],
+      child: GestureDetector(
+        onTap: t.state == TransferState.completed
+            ? () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => MediaViewerScreen(
+                    manifest: t.manifest,
+                    stateLabel: t.stateLabel,
                   ),
                 ),
-              ],
+              )
+            : null,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: tokens.quoteSurface,
+            borderRadius: BorderRadius.circular(AddaRadius.md),
+            border: Border.all(
+              color: Theme.of(
+                context,
+              ).colorScheme.outlineVariant.withValues(alpha: .4),
             ),
-            if (t.caption.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(t.caption),
-              ),
-            const SizedBox(height: 8),
-            if (t.state == TransferState.active ||
-                t.state == TransferState.queued)
-              LinearProgressIndicator(
-                value: t.progress == 0 ? null : t.progress,
-              ),
-            const SizedBox(height: 6),
-            Text(t.stateLabel, style: const TextStyle(fontSize: 12.5)),
-            Text(
-              t.direction == TransferDirection.upload
-                  ? syntheticTransferLabel
-                  : syntheticDownloadLabel,
-              style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
-            ),
-            Text(
-              t.manifest.encryptionState.label,
-              style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
-            ),
-            if (queue != null && !t.isTerminal)
-              Wrap(
-                spacing: 4,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  if (t.state == TransferState.failed)
-                    TextButton(
-                      onPressed: () => queue!.retry(t.clientId),
-                      child: const Text('Retry'),
+                  Icon(attachmentIcon(t.manifest.kind), size: 28),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          t.manifest.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          t.manifest.metaLabel,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: tokens.bubbleMeta,
+                          ),
+                        ),
+                      ],
                     ),
-                  if (t.state == TransferState.paused)
-                    TextButton(
-                      onPressed: () => queue!.resume(t.clientId),
-                      child: const Text('Resume'),
-                    )
-                  else if (t.state != TransferState.failed)
-                    TextButton(
-                      onPressed: () => queue!.pause(t.clientId),
-                      child: const Text('Pause'),
-                    ),
-                  TextButton(
-                    onPressed: () => queue!.cancel(t.clientId),
-                    child: const Text('Cancel'),
                   ),
                 ],
               ),
-            if (t.state == TransferState.completed)
-              const Padding(
-                padding: EdgeInsets.only(top: 4),
-                child: Text(
-                  'Open / share unavailable until real media '
-                  'transfer lands.',
-                  style: TextStyle(fontSize: 11.5),
+              if (t.caption.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(t.caption),
                 ),
+              const SizedBox(height: 8),
+              if (t.state == TransferState.active ||
+                  t.state == TransferState.queued)
+                LinearProgressIndicator(
+                  value: t.progress == 0 ? null : t.progress,
+                ),
+              const SizedBox(height: 6),
+              Text(t.stateLabel, style: const TextStyle(fontSize: 12.5)),
+              Text(
+                t.direction == TransferDirection.upload
+                    ? syntheticTransferLabel
+                    : syntheticDownloadLabel,
+                style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
               ),
-          ],
+              Text(
+                t.manifest.encryptionState.label,
+                style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
+              ),
+              if (queue != null && !t.isTerminal)
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    if (t.state == TransferState.failed)
+                      TextButton(
+                        onPressed: () => queue!.retry(t.clientId),
+                        child: const Text('Retry'),
+                      ),
+                    if (t.state == TransferState.paused)
+                      TextButton(
+                        onPressed: () => queue!.resume(t.clientId),
+                        child: const Text('Resume'),
+                      )
+                    else if (t.state != TransferState.failed)
+                      TextButton(
+                        onPressed: () => queue!.pause(t.clientId),
+                        child: const Text('Pause'),
+                      ),
+                    TextButton(
+                      onPressed: () => queue!.cancel(t.clientId),
+                      child: const Text('Cancel'),
+                    ),
+                  ],
+                ),
+              if (t.state == TransferState.completed)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Open / share unavailable until real media '
+                    'transfer lands.',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -1044,7 +1066,12 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
   @override
   Widget build(BuildContext context) {
     final m = widget.picked.manifest;
-    final errors = m.validate();
+    final safety = assessMediaSafety(m);
+    final errors = [
+      ...m.validate(),
+      ...serverContractErrors(m),
+      if (safety.level == MediaSafetyLevel.blocked) ...safety.reasons,
+    ];
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -1071,6 +1098,8 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
               ],
             ),
             const SizedBox(height: 8),
+            if (safety.level == MediaSafetyLevel.warning)
+              for (final reason in safety.reasons) Text('⚠ $reason'),
             Text(m.encryptionState.label),
             const Text(syntheticTransferLabel),
             if (errors.isNotEmpty)
@@ -1383,7 +1412,7 @@ class _NotificationSettingsScreenState
             subtitle: Text(
               _token == null
                   ? widget.tokens.label
-                  : '${widget.tokens.label}\n$_token',
+                  : '${widget.tokens.label}\n${maskPushToken(_token)}',
             ),
             isThreeLine: _token != null,
           ),

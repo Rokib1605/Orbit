@@ -190,12 +190,23 @@ class SettingsScreen extends StatelessWidget {
   /// MA03: opens the account & devices experience when provided;
   /// otherwise the rows stay labelled previews.
   final VoidCallback? onAccountDevices;
+
+  /// MA25: real destinations when provided; otherwise the rows
+  /// stay labelled previews rather than dead-ending silently.
+  final VoidCallback? onPrivacy;
+  final VoidCallback? onBlocked;
+  final VoidCallback? onDataControls;
+  final VoidCallback? onHelpAbout;
   const SettingsScreen({
     super.key,
     required this.prefs,
     this.onLogout,
     this.onPreviewRow,
     this.onAccountDevices,
+    this.onPrivacy,
+    this.onBlocked,
+    this.onDataControls,
+    this.onHelpAbout,
   });
 
   void _preview(BuildContext context, String what) {
@@ -291,7 +302,9 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.notifications_outlined,
           title: 'Notifications',
-          subtitle: prefs.notifications ? 'On (local preference)' : 'Off',
+          subtitle: prefs.notifications
+              ? 'On — local preference; push delivery not active yet'
+              : 'Off',
           trailing: Switch(
             value: prefs.notifications,
             onChanged: (v) => prefs.update(() => prefs.notifications = v),
@@ -300,7 +313,9 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.language,
           title: 'Language',
-          subtitle: prefs.language,
+          subtitle:
+              '${prefs.language} · English/বাংলা app chrome; '
+              'some screens still English',
           onTap: () => showModalBottomSheet<void>(
             context: context,
             builder: (sheet) => Column(
@@ -324,8 +339,10 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.lock_outline,
           title: 'Privacy',
-          subtitle: 'Preview — arrives with accounts',
-          onTap: () => _preview(context, 'Privacy settings'),
+          subtitle: onPrivacy == null
+              ? 'Preview — arrives with accounts'
+              : 'Presence, last seen, typing, read receipts',
+          onTap: onPrivacy ?? () => _preview(context, 'Privacy settings'),
         ),
         SettingsTile(
           icon: Icons.devices_outlined,
@@ -338,8 +355,24 @@ class SettingsScreen extends StatelessWidget {
         SettingsTile(
           icon: Icons.block,
           title: 'Blocked accounts',
-          subtitle: 'Preview',
-          onTap: () => _preview(context, 'Blocked accounts'),
+          subtitle: onBlocked == null ? 'Preview' : 'Blocked on this device',
+          onTap: onBlocked ?? () => _preview(context, 'Blocked accounts'),
+        ),
+        SettingsTile(
+          icon: Icons.folder_outlined,
+          title: 'Your data',
+          subtitle: onDataControls == null
+              ? 'Preview'
+              : 'Export summary · delete account (not available yet)',
+          onTap: onDataControls ?? () => _preview(context, 'Your data'),
+        ),
+        SettingsTile(
+          icon: Icons.help_outline,
+          title: 'Help & about',
+          subtitle: onHelpAbout == null
+              ? 'Preview'
+              : 'Version, identity and encryption status',
+          onTap: onHelpAbout ?? () => _preview(context, 'Help & about'),
         ),
         SettingsTile(
           icon: Icons.manage_accounts_outlined,

@@ -85,7 +85,8 @@ pool bounded by `poolMax` (1–32, default 8), 10 s statement
 timeout, 5 s connection timeout. Retention cleanup
 (`services/network/cleanup.mjs`, run by the worker tick) deletes
 only expired/long-ended operational rows in bounded batches:
-ended sessions + refresh rows after 30 days, expired invites,
+ended or expired session families + refresh rows after 30 days,
+expired/redeemed attachment grants, expired invites,
 expired/consumed key packages, expired/claimed welcomes, push
 tokens unused for 90 days, expired attachments marked `expired`.
 Message events, membership, accounts and devices are never
@@ -100,16 +101,21 @@ by events (≤16 KiB envelope each) and attachment metadata;
 ## Staging entrypoint and image (MB21)
 
 `services/network/server.mjs` is the fail-closed staging
-entrypoint: deployed modes require full validated config, bind
-loopback only behind the Caddy TLS template, refuse lab mode
-unless `ADDA_ALLOW_LAB_SERVER=1`, check readiness before
+entrypoint: production is rejected until real identity and
+E2EE gates pass. Disposable staging requires validated config and
+explicit `ADDA_ALLOW_SYNTHETIC_STAGING=1`; the service binds
+loopback only, refuses lab mode unless `ADDA_ALLOW_LAB_SERVER=1`,
+checks readiness before
 listening, run the worker tick, and shut down cleanly on
 SIGTERM/SIGINT. `GET /healthz` is liveness; `GET /readyz`
 reports migration readiness. Migrations run only with explicit
 `ADDA_MIGRATE=1`. Image: `docker build -t adda-network
 services/network` (Node 24 Alpine, non-root, healthcheck, no
 baked secrets). Compose app service is behind the `app` profile
-and loopback-only. Docker was not available on the authoring
+and loopback-only (Linux host networking; it reaches the
+disposable DB on 127.0.0.1:54329). Apply migrations explicitly
+before starting it. Do not expose the Caddy template publicly.
+Docker was not available on the authoring
 machine, so the image/compose are reviewed templates, not a
 verified run. A modest VPS (2 vCPU / 2–4 GB) is plausible for
 500 registered users, but that is an unmeasured estimate until

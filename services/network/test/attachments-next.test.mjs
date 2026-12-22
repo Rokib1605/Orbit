@@ -28,6 +28,10 @@ test("complete requires matching digest; grant redeems once, bound to device", a
   await assert.rejects(s.attachments.complete(A,
     { id: reserved.id, sha256: "D".repeat(43) }), (e) => e.code === "id_conflict");
   await s.attachments.complete(A, { id: reserved.id, sha256: digest });
+  assert.equal((await s.attachments.complete(A, {id: reserved.id, sha256: digest})).status,
+    "ready");
+  await assert.rejects(s.attachments.reserve(A, {room, blobRef: "blob_next_1",
+    sizeBytes: 2048, kind: "video", sha256: "D".repeat(43)}), e => e.code === "id_conflict");
   const { grant } = await s.attachments.grant(B, { id: reserved.id });
   // Grant is bound to B's account/device; A cannot redeem it.
   await assert.rejects(s.attachments.redeemGrant(A, { grant }),

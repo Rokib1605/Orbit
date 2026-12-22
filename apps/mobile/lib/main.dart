@@ -18,13 +18,24 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'core/diagnostics.dart';
+import 'core/l10n.dart';
+import 'core/lifecycle.dart';
+import 'core/performance.dart';
+import 'core/release.dart';
+import 'core/secure_storage.dart';
 import 'm04/account.dart';
 import 'm04/advanced_chat.dart';
 import 'm04/calls.dart';
 import 'm04/attachments.dart';
 import 'm04/inbox.dart';
+import 'm04/inbox_projection.dart';
 import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
+import 'm04/media.dart';
+import 'm04/settings.dart';
+import 'm04/notifications.dart';
+import 'm04/message_lifecycle.dart';
 import 'm04/thread_extras.dart';
 import 'm04/voice.dart';
 import 'network_ui.dart';
@@ -37,6 +48,8 @@ const usbLab = bool.fromEnvironment('ORBIT_USB');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  configureImageCacheBounds();
+  installLocalErrorHandlers(LocalOnlyCrashReporter(diagnosticsLog));
   if (usbLab) {
     runApp(const OrbitApp());
     return;
@@ -68,7 +81,12 @@ Future<void> main() async {
   runApp(
     ProviderScope(
       overrides: [storeProvider.overrideWith((_) => store)],
-      child: OrbitApp(prefs: appearance, showIntro: true, onboarded: onboarded),
+      child: OrbitApp(
+        prefs: appearance,
+        showIntro: true,
+        onboarded: onboarded,
+        store: store,
+      ),
     ),
   );
 }
@@ -88,30 +106,57 @@ class OrbitApp extends StatefulWidget {
   final AppearancePrefs? prefs;
   final bool showIntro;
   final bool onboarded;
+
+  /// MA28: when provided, lifecycle transitions flush this
+  /// store and shed its derived caches on memory pressure.
+  final OrbitStore? store;
   const OrbitApp({
     super.key,
     this.prefs,
     this.showIntro = false,
     this.onboarded = true,
+    this.store,
   });
 
   @override
   State<OrbitApp> createState() => _OrbitAppState();
 }
 
-class _OrbitAppState extends State<OrbitApp> {
+class _OrbitAppState extends State<OrbitApp> with WidgetsBindingObserver {
   late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
   // 0 splash, 1 onboarding, 2 auth, 3 home
   late int stage = widget.showIntro && !usbLab ? 0 : 3;
+
+  /// MA28 lifecycle: background flush + memory-pressure shed.
+  /// App lock stays off by default (MA15, unreviewed); the
+  /// coordinator accepts it when a reviewed gate is wired.
+  late final LifecycleCoordinator lifecycle = LifecycleCoordinator(
+    onFlush: () => widget.store?.flush(),
+    onShedCaches: () {
+      PaintingBinding.instance.imageCache.clear();
+      widget.store?.shedDerivedCaches();
+    },
+  );
 
   @override
   void initState() {
     super.initState();
     prefs.addListener(_refresh);
+    WidgetsBinding.instance.addObserver(this);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    lifecycle.handle(state);
+  }
+
+  @override
+  void didHaveMemoryPressure() => lifecycle.handleMemoryPressure();
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    lifecycle.dispose();
     prefs.removeListener(_refresh);
     if (widget.prefs == null) prefs.dispose();
     super.dispose();
@@ -146,16 +191,21 @@ class _OrbitAppState extends State<OrbitApp> {
     theme: orbitTheme(Brightness.light, accent: prefs.accent),
     darkTheme: orbitTheme(Brightness.dark, accent: prefs.accent),
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
+    locale: AppLanguage.fromPreference(prefs.language).locale,
+    supportedLocales: const [Locale('en'), Locale('bn')],
     builder: (context, child) {
       final mq = MediaQuery.of(context);
-      return MediaQuery(
-        data: mq.copyWith(
-          textScaler: TextScaler.linear(
-            mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+      return AddaStringsScope(
+        language: AppLanguage.fromPreference(prefs.language),
+        child: MediaQuery(
+          data: mq.copyWith(
+            textScaler: TextScaler.linear(
+              mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+            ),
+            disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
           ),
-          disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
+          child: child!,
         ),
-        child: child!,
       );
     },
     home: _home(),
@@ -228,8 +278,10 @@ class Home extends ConsumerStatefulWidget {
 }
 
 class _HomeState extends ConsumerState<Home> {
-  int tab = 0;
+  // MA28: restore last tab after process death.
+  late int tab = ref.read(storeProvider).navTab;
   final query = TextEditingController();
+  final _inboxPager = InboxPager();
   final momentQuery = TextEditingController();
   String? momentFilter;
   late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
@@ -250,6 +302,7 @@ class _HomeState extends ConsumerState<Home> {
 
   void go(int i) {
     FocusManager.instance.primaryFocus?.unfocus();
+    ref.read(storeProvider).setNavTab(i);
     setState(() => tab = i);
   }
 
@@ -296,7 +349,7 @@ class _HomeState extends ConsumerState<Home> {
           actions: [
             if (s.connected)
               IconButton(
-                tooltip: 'Sync now',
+                tooltip: context.tr('syncNow'),
                 onPressed: s.phone!.refresh,
                 icon: const Icon(Icons.sync),
               ),
@@ -321,10 +374,10 @@ class _HomeState extends ConsumerState<Home> {
                 ),
                 child: Text(
                   s.failed
-                      ? 'Storage error · Changes may be lost'
+                      ? context.tr('storageError')
                       : s.connected
-                      ? 'USB · ${s.phone!.status} · Fictional data only'
-                      : 'Local preview  ·  Sample friends on this phone',
+                      ? 'USB · ${s.phone!.status} · ${context.tr('fictionalData')}'
+                      : context.tr('localPreview'),
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -337,74 +390,137 @@ class _HomeState extends ConsumerState<Home> {
                   index: tab,
                   children: [
                     for (var i = 0; i < sections.length; i++)
-                      ListView(
-                        key: PageStorageKey('tab-$i'),
-                        keyboardDismissBehavior:
-                            ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  sections[i],
-                                  style: const TextStyle(
-                                    fontSize: 29,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: -.9,
-                                  ),
-                                ),
-                              ),
-                              if (i == 0)
-                                IconButton.filled(
-                                  tooltip: s.connected
-                                      ? 'New chat'
-                                      : 'New group',
-                                  onPressed: s.connected
-                                      ? widget.startChat
-                                      : () => newGroup(context, s),
-                                  icon: const Icon(Icons.group_add_outlined),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          ...tabContent(s, i),
-                        ],
-                      ),
+                      if (i == 0)
+                        _inboxScroll(s)
+                      else
+                        ListView(
+                          key: PageStorageKey('tab-$i'),
+                          keyboardDismissBehavior:
+                              ScrollViewKeyboardDismissBehavior.onDrag,
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                          children: [
+                            _tabHeader(s, i),
+                            const SizedBox(height: 12),
+                            ...tabContent(s, i),
+                          ],
+                        ),
                   ],
                 ),
               ),
             ],
           ),
         ),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: tab,
-          onDestinationSelected: go,
-          destinations: [
-            for (int i = 0; i < sections.length; i++)
-              NavigationDestination(
-                icon: i == 0 && totalUnread(s) > 0
-                    ? Badge(
-                        label: Text('${totalUnread(s)}'),
-                        child: Icon(icons[i]),
-                      )
-                    : Icon(icons[i]),
-                selectedIcon: i == 0 && totalUnread(s) > 0
-                    ? Badge(
-                        label: Text('${totalUnread(s)}'),
-                        child: Icon(selectedIcons[i]),
-                      )
-                    : Icon(selectedIcons[i]),
-                label: sections[i],
+        // MA27: unread badge computed once per build (was 3x).
+        bottomNavigationBar: Builder(
+          builder: (context) {
+            final unreadBadge = totalUnread(s);
+            return NavigationBar(
+              selectedIndex: tab,
+              onDestinationSelected: go,
+              destinations: [
+                for (int i = 0; i < sections.length; i++)
+                  NavigationDestination(
+                    icon: i == 0 && unreadBadge > 0
+                        ? Badge(
+                            label: Text('$unreadBadge'),
+                            child: Icon(icons[i]),
+                          )
+                        : Icon(icons[i]),
+                    selectedIcon: i == 0 && unreadBadge > 0
+                        ? Badge(
+                            label: Text('$unreadBadge'),
+                            child: Icon(selectedIcons[i]),
+                          )
+                        : Icon(selectedIcons[i]),
+                    label: AddaStrings.navLabels(context.appLanguage)[i],
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _tabHeader(OrbitStore s, int i) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          AddaStrings.navLabels(context.appLanguage)[i],
+          style: const TextStyle(
+            fontSize: 29,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -.9,
+          ),
+        ),
+      ),
+      if (i == 0)
+        IconButton.filled(
+          tooltip: s.connected ? context.tr('newChat') : context.tr('newGroup'),
+          onPressed: s.connected
+              ? widget.startChat
+              : () => newGroup(context, s),
+          icon: const Icon(Icons.group_add_outlined),
+        ),
+    ],
+  );
+
+  /// MA17: Chats tab is a builder sliver list (off-screen rows are
+  /// not built, even with 500 conversations), pull-to-refresh uses
+  /// the same verified-retry honesty as the banner, and scrolling
+  /// near the end grows the pagination window.
+  Widget _inboxScroll(OrbitStore s) {
+    return RefreshIndicator(
+      onRefresh: () => _refreshInbox(s),
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (n.metrics.extentAfter < 400 && _inboxPager.grow(s.inbox.length)) {
+            setState(() {});
+          }
+          return false;
+        },
+        child: CustomScrollView(
+          key: const PageStorageKey('tab-0'),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  children: [_tabHeader(s, 0), const SizedBox(height: 12)],
+                ),
               ),
+            ),
+            ...inboxSlivers(s),
+            const SliverPadding(padding: EdgeInsets.only(bottom: 24)),
           ],
         ),
       ),
     );
   }
 
+  /// MA01b verified retry shared by banner + pull-to-refresh: a
+  /// refresh that completes without throwing is NOT proof of
+  /// liveness. Connected retry clears offline only when the
+  /// post-refresh status is actually Live; preview retry is a
+  /// labelled local reload only.
+  Future<void> _refreshInbox(OrbitStore s) async {
+    if (!s.connected) {
+      await s.inboxState.retry();
+      return;
+    }
+    await s.inboxState.retryVerified(() async {
+      await s.phone!.refresh();
+      if (s.phone!.closed) return RetryOutcome.revoked;
+      return s.phone!.status == 'Live'
+          ? RetryOutcome.verifiedLive
+          : RetryOutcome.stillOffline;
+    });
+  }
+
   List<Widget> tabContent(OrbitStore s, int i) => switch (i) {
-    0 => inbox(s),
+    0 => const [], // Chats tab: see _inboxScroll/inboxSlivers
     1 =>
       s.connected
           ? [
@@ -691,9 +807,18 @@ class _HomeState extends ConsumerState<Home> {
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Storage & offline')),
-            body: StorageSettingsScreen(
-              store: AccountLocalStore(SharedPreferencesStorageBackend()),
-              accountId: 'preview-${s.me}',
+            body: Column(
+              children: [
+                Expanded(
+                  child: StorageSettingsScreen(
+                    store: AccountLocalStore(
+                      SecretGuardBackend(SharedPreferencesStorageBackend()),
+                    ),
+                    accountId: 'preview-${s.me}',
+                  ),
+                ),
+                MediaStoragePanel(queue: previewAttachmentQueue),
+              ],
             ),
           ),
         ),
@@ -710,6 +835,18 @@ class _HomeState extends ConsumerState<Home> {
         MaterialPageRoute<void>(builder: (_) => const AdvancedPrivacyScreen()),
       ),
     ),
+    SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      secondary: const Icon(Icons.visibility_outlined),
+      title: const Text('Message previews'),
+      subtitle: Text(
+        s.showPreviews
+            ? 'Last message and draft text shown in the chat list'
+            : 'Previews hidden in the chat list and search',
+      ),
+      value: s.showPreviews,
+      onChanged: s.setShowPreviews,
+    ),
     SettingsTile(
       icon: Icons.notifications_outlined,
       title: 'Notifications',
@@ -722,7 +859,7 @@ class _HomeState extends ConsumerState<Home> {
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Notifications')),
             body: NotificationSettingsScreen(
-              prefs: NotificationPrefs(),
+              prefs: sharedNotificationPrefs,
               onQuietHours: () => Navigator.push(
                 context,
                 MaterialPageRoute<void>(
@@ -745,6 +882,64 @@ class _HomeState extends ConsumerState<Home> {
             appBar: AppBar(title: const Text('Settings')),
             body: SettingsScreen(
               prefs: prefs,
+              onPrivacy: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => const AdvancedPrivacyScreen(),
+                ),
+              ),
+              onBlocked: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => BlockedUsersScreen(
+                    blockedNames: () => {
+                      for (final id in s.names.keys)
+                        if (s.blocked(id)) id: s.names[id]!,
+                    },
+                    onUnblock: s.block,
+                  ),
+                ),
+              ),
+              onDataControls: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => DataControlsScreen(
+                    localSummary: () => {
+                      'Conversations': s.inbox.length,
+                      'Saved moments': s.bookmarks.length,
+                      'Blocked accounts': s.names.keys.where(s.blocked).length,
+                    },
+                  ),
+                ),
+              ),
+              onHelpAbout: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => HelpAboutScreen(
+                    onDiagnostics: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => DiagnosticsScreen(
+                          snapshotBuilder: () => DiagnosticsSnapshot(
+                            appVersion: addaAppVersion,
+                            generatedAt: DateTime.now(),
+                            connectionState: 'preview',
+                            environment: 'lab',
+                            counts: {
+                              'conversations': s.inbox.length,
+                              'unread': s.totalUnread,
+                              'blockedAccounts': s.names.keys
+                                  .where(s.blocked)
+                                  .length,
+                            },
+                            events: diagnosticsLog.events,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               onAccountDevices: () => Navigator.push(
                 context,
                 MaterialPageRoute<void>(
@@ -772,10 +967,10 @@ class _HomeState extends ConsumerState<Home> {
     ...profile(s),
   ];
 
-  List<Widget> inbox(OrbitStore s) {
+  /// MA17 inbox slivers: search/filter/banner header, then
+  /// builder lists over the paginated projection window.
+  List<Widget> inboxSlivers(OrbitStore s) {
     final searching = s.search.trim().isNotEmpty;
-    // Connected (USB) status drives the offline banner honestly;
-    // otherwise the M04 controller state (preview/tests) applies.
     final connectedOffline =
         s.connected &&
         !s.phone!.closed &&
@@ -786,28 +981,6 @@ class _HomeState extends ConsumerState<Home> {
         : connectedOffline
         ? InboxLoadState.offline
         : s.inboxState.state;
-    // MA01b verified retry: a refresh that completes without
-    // throwing is NOT proof of liveness (PhoneInbox.refresh
-    // swallows failures into its status). Connected retry only
-    // clears offline when the post-refresh status is actually
-    // Live; a closed session is revoked, anything else stays
-    // offline. Preview retry is a labelled local reload only.
-    Future<void> retry() async {
-      if (!s.connected) {
-        await s.inboxState.retry();
-        return;
-      }
-      await s.inboxState.retryVerified(() async {
-        await s.phone!.refresh();
-        if (s.phone!.closed) return RetryOutcome.revoked;
-        return s.phone!.status == 'Live'
-            ? RetryOutcome.verifiedLive
-            : RetryOutcome.stillOffline;
-      });
-    }
-
-    // While searching, conversation rows are title matches and
-    // message hits get their own section below (M04 CP1).
     final list = searching
         ? s.inbox
               .where(
@@ -821,160 +994,202 @@ class _HomeState extends ConsumerState<Home> {
     final hits = searching
         ? searchLocalMessages(s, s.search)
         : const <MessageSearchHit>[];
-    return [
-      TextField(
-        controller: query,
-        onChanged: s.setSearch,
-        decoration: InputDecoration(
-          hintText: 'Search chats and messages',
-          prefixIcon: const Icon(Icons.search),
-          suffixIcon: s.search.isEmpty
-              ? null
-              : IconButton(
-                  tooltip: 'Clear search',
-                  onPressed: () {
-                    query.clear();
-                    s.setSearch('');
-                  },
-                  icon: const Icon(Icons.close),
-                ),
-        ),
+    final entries = buildInboxEntries(s, list);
+    _inboxPager.syncKey('${s.me}|${s.filter}|${s.search}');
+    final window = _inboxPager.window(entries);
+    final pinned = window.where((e) => e.pinned).toList();
+    final rest = searching ? window : window.where((e) => !e.pinned).toList();
+    const pad = EdgeInsets.symmetric(horizontal: 16);
+    Widget box(Widget child) => SliverPadding(
+      padding: pad,
+      sliver: SliverToBoxAdapter(child: child),
+    );
+    Widget rows(List<InboxEntry> items) => SliverPadding(
+      padding: pad,
+      sliver: SliverList.builder(
+        itemCount: items.length,
+        itemBuilder: (_, i) => roomRow(s, items[i]),
       ),
-      const SizedBox(height: 8),
-      SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
+    );
+    return [
+      box(
+        Column(
           children: [
-            for (final name in [
-              'All',
-              'Groups',
-              'Direct',
-              'Unread',
-              'Archived',
-            ])
-              Padding(
-                padding: const EdgeInsets.only(right: 7),
-                child: ChoiceChip(
-                  showCheckmark: false,
-                  selected: s.filter == name,
-                  label: Text(name),
-                  onSelected: (_) => s.setFilter(name),
-                ),
+            TextField(
+              controller: query,
+              onChanged: s.setSearch,
+              decoration: InputDecoration(
+                hintText: 'Search chats and messages',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: s.search.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear search',
+                        onPressed: () {
+                          query.clear();
+                          s.setSearch('');
+                        },
+                        icon: const Icon(Icons.close),
+                      ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final name in [
+                    'All',
+                    'Groups',
+                    'Direct',
+                    'Unread',
+                    'Archived',
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 7),
+                      child: ChoiceChip(
+                        showCheckmark: false,
+                        selected: s.filter == name,
+                        label: Text(name),
+                        onSelected: (_) => s.setFilter(name),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
+            if (state == InboxLoadState.offline ||
+                state == InboxLoadState.error ||
+                state == InboxLoadState.revoked)
+              InboxStateBanner(
+                state: state,
+                connected: s.connected,
+                onRetry: state == InboxLoadState.revoked
+                    ? null
+                    : () => _refreshInbox(s),
               ),
           ],
         ),
       ),
-      const SizedBox(height: 4),
-      if (state == InboxLoadState.offline ||
-          state == InboxLoadState.error ||
-          state == InboxLoadState.revoked)
-        InboxStateBanner(
-          state: state,
-          connected: s.connected,
-          onRetry: state == InboxLoadState.revoked ? null : retry,
-        ),
       if (state == InboxLoadState.loading)
-        const InboxLoadingList()
+        box(const InboxLoadingList())
       else ...[
         if (s.connected &&
             s.search.isEmpty &&
             s.filter == 'All' &&
             s.plans.isNotEmpty)
-          linkedPlan(context, s, s.plans.values.first),
+          box(linkedPlan(context, s, s.plans.values.first)),
         if (!s.connected && s.search.isEmpty && s.filter == 'All')
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: InkWell(
-              onTap: () => openChat(context, s, 'friday'),
-              child: plan(s),
+          box(
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: InkWell(
+                onTap: () => openChat(context, s, 'friday'),
+                child: plan(s),
+              ),
             ),
           ),
         if (list.isEmpty && hits.isEmpty)
-          OrbitEmptyState(
-            scene: OrbitScene.empty,
-            title: searching ? 'No results' : 'No chats here',
-            hint: searching
-                ? 'Nothing matches \u201c${s.search}\u201d. '
-                      'Try another search.'
-                : s.filter == 'Archived'
-                ? 'Archived chats will live here. Long-press a chat '
-                      'to archive it.'
-                : s.filter == 'Unread'
-                ? 'You are all caught up.'
-                : 'Start a chat or try another filter.',
+          box(
+            OrbitEmptyState(
+              scene: OrbitScene.empty,
+              title: searching ? 'No results' : 'No chats here',
+              hint: searching
+                  ? 'Nothing matches \u201c${s.search}\u201d. '
+                        'Try another search.'
+                  : s.filter == 'Archived'
+                  ? 'Archived chats will live here. Long-press a chat '
+                        'to archive it.'
+                  : s.filter == 'Unread'
+                  ? 'You are all caught up.'
+                  : 'Start a chat or try another filter.',
+            ),
           ),
         if (searching && list.isNotEmpty)
-          const InboxSectionHeader('Conversations'),
-        if (!searching && list.any((r) => s.pinned(r.id))) ...[
-          const InboxSectionHeader('Pinned'),
-          for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
-          const InboxSectionHeader('All chats'),
+          box(const InboxSectionHeader('Conversations')),
+        if (!searching && pinned.isNotEmpty) ...[
+          box(const InboxSectionHeader('Pinned')),
+          rows(pinned),
+          box(const InboxSectionHeader('All chats')),
         ],
-        for (final r in list.where((r) => searching || !s.pinned(r.id)))
-          roomRow(s, r),
-        if (hits.isNotEmpty) ...[
-          const InboxSectionHeader('Messages'),
-          for (final hit in hits)
-            MessageHitRow(
-              roomTitle: s.title(hit.room),
-              senderName: hit.message.from == s.me
-                  ? 'You'
-                  : s.names[hit.message.from] ?? hit.message.from,
-              snippet: hit.message.text,
-              timeLabel: formatInboxTime(hit.message.time, s.clock()),
-              archived: s.archived(hit.room.id),
-              onTap: () => openChat(context, s, hit.room.id),
+        rows(rest),
+        if (_inboxPager.hasMore(entries.length))
+          box(
+            TextButton.icon(
+              onPressed: () => setState(() => _inboxPager.grow(entries.length)),
+              icon: const Icon(Icons.expand_more),
+              label: Text(
+                'Show more chats '
+                '(${entries.length - window.length} more)',
+              ),
             ),
+          ),
+        if (hits.isNotEmpty) ...[
+          box(const InboxSectionHeader('Messages')),
+          SliverPadding(
+            padding: pad,
+            sliver: SliverList.builder(
+              itemCount: hits.length,
+              itemBuilder: (_, i) {
+                final hit = hits[i];
+                return MessageHitRow(
+                  roomTitle: s.title(hit.room),
+                  senderName: hit.message.from == s.me
+                      ? 'You'
+                      : s.names[hit.message.from] ?? hit.message.from,
+                  // MA17 privacy: snippets honour the preview setting.
+                  snippet: s.showPreviews ? hit.message.text : hiddenPreview,
+                  timeLabel: formatInboxTime(hit.message.time, s.clock()),
+                  archived: s.archived(hit.room.id),
+                  onTap: () => openChat(context, s, hit.room.id),
+                );
+              },
+            ),
+          ),
         ],
       ],
     ];
   }
 
-  Widget roomRow(OrbitStore s, Room r) {
-    final id = r.id, m = s.lastMessage(id), draft = s.draft(id);
-    final unread = s.unread(id);
-    final selected = s.selectedRoomId == id;
+  Widget roomRow(OrbitStore s, InboxEntry e) {
+    final r = e.room;
+    final selected = s.selectedRoomId == e.id;
     final row = InboxRow(
+      key: ValueKey('room-${e.id}'),
       avatar: r.group
           ? AddaGroupAvatar(
-              title: s.title(r),
+              title: e.title,
               memberNames: [for (final u in r.members) s.names[u] ?? u],
             )
           : portrait(s.avatar(s.peer(r) ?? r.id), 52),
       data: InboxRowData(
-        roomId: id,
-        title: s.title(r),
-        preview: draft.isNotEmpty
-            ? draft
-            : m == null
-            ? 'Start a conversation'
-            : '${m.from == s.me
-                  ? "You: "
-                  : r.group
-                  ? "${s.names[m.from]}: "
-                  : ""}${m.text}',
-        timeLabel: m == null ? '' : formatInboxTime(m.time, s.clock()),
-        unread: unread,
-        pinned: s.pinned(id),
-        muted: s.muted(id),
-        isDraft: draft.isNotEmpty,
-        deliveryLabel: m == null ? null : s.delivery[m.id],
+        roomId: e.id,
+        title: e.title,
+        preview: e.preview,
+        timeLabel: e.timeLabel,
+        unread: e.unread,
+        pinned: e.pinned,
+        muted: e.muted,
+        isDraft: e.isDraft,
+        deliveryLabel: e.deliveryLabel,
       ),
-      onTap: () => openChat(context, s, id),
+      onTap: () => openChat(context, s, e.id),
       onLongPress: () => roomMenu(context, s, r),
-      onTogglePin: () => s.pin(id),
-      onToggleMute: () =>
-          s.muted(id) ? s.unmute(id) : s.muteFor(id, const Duration(hours: 1)),
+      onTogglePin: () => s.pin(e.id),
+      onToggleMute: () => s.muted(e.id)
+          ? s.unmute(e.id)
+          : s.muteFor(e.id, const Duration(hours: 1)),
     );
     return Semantics(
       container: true,
       selected: selected,
       label:
-          '${s.title(r)}, ${r.group ? 'group chat' : 'direct chat'}'
-          '${unread > 0 ? ', $unread unread' : ''}'
-          '${s.pinned(id) ? ', pinned' : ''}'
-          '${s.muted(id) ? ', muted' : ''}'
-          '${s.archived(id) ? ', archived' : ''}',
+          '${e.title}, ${r.group ? 'group chat' : 'direct chat'}'
+          '${e.unread > 0 ? ', ${e.unread} unread' : ''}'
+          '${e.pinned ? ', pinned' : ''}'
+          '${e.muted ? ', muted' : ''}'
+          '${e.archived ? ', archived' : ''}'
+          '${e.isDraft ? ', draft' : ''}',
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: selected

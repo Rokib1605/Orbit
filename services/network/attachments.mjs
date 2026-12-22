@@ -35,7 +35,8 @@ export function attachments(database, resolve, clock = Date.now) {
       Number.isSafeInteger(data.sizeBytes) &&
       data.sizeBytes > 0 && data.sizeBytes <= 25 * 1024 * 1024 &&
       ["image", "voice", "file", "video", "audio", "document"].includes(data.kind) &&
-      (data.sha256 === undefined || /^[A-Za-z0-9_-]{43}$/.test(data.sha256)));
+      (data.sha256 === undefined || (typeof data.sha256 === "string" &&
+        /^[A-Za-z0-9_-]{43}$/.test(data.sha256))));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // Serialize reservations even across distinct rooms on this account.
@@ -50,8 +51,7 @@ export function attachments(database, resolve, clock = Date.now) {
         check(existing.room_id === data.room &&
           Number(existing.size_bytes) === data.sizeBytes &&
           existing.kind === data.kind &&
-          (data.sha256 === undefined || existing.sha256 === null ||
-            existing.sha256 === data.sha256), "id_conflict");
+          (data.sha256 === undefined || existing.sha256 === data.sha256), "id_conflict");
         check(existing.roster_revision === revision && existing.expires_at > now &&
           ["pending", "ready"].includes(existing.status), "unavailable");
         return { ...view(existing), duplicate: true };
@@ -80,20 +80,26 @@ export function attachments(database, resolve, clock = Date.now) {
   }
 
   async function complete(access, data) {
-    // Completion must prove the uploaded bytes: the SHA-256 digest
-    // (base64url) is required and must match the reserved digest
-    // when one was declared. Metadata alone never marks ready.
+    // Synthetic manifest only: matching client-asserted digests do NOT
+    // prove uploaded bytes. A future provider must independently verify
+    // ciphertext bytes before permitting real-media completion.
     check(data && uuid(data.id) &&
       typeof data.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.sha256));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const pending = await one(db,
-        "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
+        "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
       check(pending.sha256 === null || pending.sha256 === data.sha256,
         "id_conflict");
       const revision = await member(db, principal, pending.room_id);
+      check(pending.expires_at > new Date(clock()) &&
+        pending.roster_revision === revision, "unavailable");
+      if (pending.status === "ready") {
+        check(pending.sha256 === data.sha256, "id_conflict");
+        return view(pending); // retry after a lost completion response
+      }
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'

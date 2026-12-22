@@ -31,18 +31,33 @@ List<MessageSearchHit> searchLocalMessages(
   int limit = 50,
 }) {
   final q = query.toLowerCase().trim();
-  if (q.isEmpty) return const [];
+  if (q.isEmpty || limit <= 0) return const [];
+  // MA27: bounded top-[limit] newest hits instead of collecting
+  // and sorting every match (a common word can match most of a
+  // 10k-message history); sender-name lowercase is cached per
+  // search instead of recomputed per message.
+  final nameCache = <String, bool>{};
+  bool nameMatches(String uid) => nameCache.putIfAbsent(
+    uid,
+    () => store.names[uid]?.toLowerCase().contains(q) ?? false,
+  );
   final hits = <MessageSearchHit>[];
   for (final room in store.visibleRooms) {
     for (final m in store.messages(room.id)) {
-      if (m.text.toLowerCase().contains(q) ||
-          (store.names[m.from]?.toLowerCase().contains(q) ?? false)) {
-        hits.add(MessageSearchHit(room, m));
+      if (!m.text.toLowerCase().contains(q) && !nameMatches(m.from)) {
+        continue;
       }
+      // Insert keeping newest-first order, capped at [limit].
+      var at = hits.length;
+      while (at > 0 && hits[at - 1].message.time.isBefore(m.time)) {
+        at--;
+      }
+      if (at >= limit) continue;
+      hits.insert(at, MessageSearchHit(room, m));
+      if (hits.length > limit) hits.removeLast();
     }
   }
-  hits.sort((a, b) => b.message.time.compareTo(a.message.time));
-  return hits.take(limit).toList();
+  return hits;
 }
 
 /// Total unread across non-archived, non-muted conversations —

@@ -22,7 +22,8 @@ export function databaseCleanup(database, clock = Date.now) {
       counts.sessions = await del(
         `DELETE FROM orbit_sessions WHERE id IN (
            SELECT id FROM orbit_sessions
-           WHERE ended_at IS NOT NULL AND ended_at < $1 LIMIT $2)`,
+           WHERE (ended_at IS NOT NULL AND ended_at < $1)
+              OR (expires_at < $1) LIMIT $2)`,
         [cut(30), batch]);
       counts.invites = await del(
         `DELETE FROM orbit_invites WHERE hash IN (
@@ -44,6 +45,11 @@ export function databaseCleanup(database, clock = Date.now) {
            SELECT device_id,provider FROM orbit_push_tokens
            WHERE updated_at < $1 LIMIT $2)`,
         [cut(90), batch]);
+      counts.attachmentGrants = await del(
+        `DELETE FROM orbit_attachment_grants WHERE grant_hash IN (
+          SELECT grant_hash FROM orbit_attachment_grants
+          WHERE expires_at < $1 OR redeemed_at IS NOT NULL LIMIT $2)`,
+        [new Date(now), batch]);
       counts.attachments = await del(
         `UPDATE orbit_attachments SET status='expired'
          WHERE id IN (SELECT id FROM orbit_attachments

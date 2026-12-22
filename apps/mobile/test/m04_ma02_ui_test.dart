@@ -160,7 +160,7 @@ void main() {
               i < 6 && find.text('Friday Adda').evaluate().isEmpty;
               i++
             ) {
-              await t.drag(find.byType(ListView).first, const Offset(0, -400));
+              await t.drag(find.byType(CustomScrollView).first, const Offset(0, -400));
               await t.pumpAndSettle();
             }
             expect(find.text('Friday Adda'), findsWidgets);

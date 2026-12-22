@@ -52,7 +52,14 @@ also ended. Idempotent in effect (a second call needs a new login).
 ### devices (extended, additive)
 Each entry now also carries `createdAt`, `lastSeenAt` (nullable,
 timestamp only) and `keyThumbprint` (nullable, for fingerprint
-comparison UI). Existing fields unchanged.
+comparison UI). The activity timestamp is an approximate last
+session issuance/refresh, not a real-time online indicator.
+Revoked devices are excluded from active session lists. Existing
+device fields unchanged.
+
+Device operations: `device_rename` data `{id,label}`;
+`device_revoke` data `{id}` (both exact). Revoke requires the
+authenticated device management path; no acting-account field.
 
 ## MLS ops (MB13)
 
@@ -95,7 +102,16 @@ Active members only, join floor enforced, hidden pre-join targets
 redacted exactly as in `sync`. Result `{rev, floor, events
 (newest first), nextBefore (seq cursor or null), more}`.
 
-### MB16 attachment grants
+### MB16 attachment manifest and grants
+`attachment_reserve` data `{room,blobRef,sizeBytes,kind,sha256?}`
+with a 25 MiB cap, SHA-256 base64url (43 characters) when supplied.
+`attachment_complete` data `{id,sha256}` requires matching digest;
+identical retries after completion return the ready manifest.
+Both digests are client assertions in the synthetic manifest
+prototype, not independently verified storage bytes. Real uploads
+and downloads remain blocked pending a reviewed object-store adapter.
+
+
 `attachment_grant` data `{id}`: room member + ready + roster
 revision match required; result `{grant (one-time, 5 min),
 expiresAt}`. Grant is stored hashed, bound to attachment +
@@ -121,6 +137,8 @@ connected/reconnecting calls only; offer from caller, answer from
 callee, ICE from either. Signals are queued per call with
 sequence numbers and expire with the call. `call_signal_poll`
 data `{id, after?}` returns signals addressed to the caller after
-the cursor. `call_reconnect` data `{id}` moves connected →
+the cursor (at most 50; advance through the last returned signal
+only). Signalling, polling and reconnection require the bound call
+device rather than any arbitrary device on a party's account. `call_reconnect` data `{id}` moves connected →
 reconnecting → connected for a party. Signalling only: no media,
 NAT or TURN claim follows from these ops.

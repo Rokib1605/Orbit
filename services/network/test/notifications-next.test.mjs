@@ -47,3 +47,36 @@ test("dedup, mute, expired and retry behaviour", async (t) => {
   assert.equal(retried.attempted, 1);
   assert.equal(n.pendingRetries(), 1); // re-queued with backoff
 });
+
+test("retry is recipient/device scoped and preserves mute", async () => {
+  let now = 1000000;
+  let mute = false;
+  let fail = true;
+  const calls = [];
+  const targets = {a: [{deviceId:"d1",provider:"fcm"},{deviceId:"d2",provider:"fcm"}],
+    b: [{deviceId:"d3",provider:"fcm"}]};
+  const service = notificationDispatcher({
+    clock: () => now,
+    database: {transaction: fn => fn({query: async () =>
+      ({rows: [{mute_until: mute ? new Date(now + 10000) : null}]})})},
+    pushTokens: {targets: async account => targets[account]},
+    provider: {send: async p => {
+      calls.push(p.deviceId);
+      if (p.deviceId === "d2" && fail) throw Error("synthetic failure");
+      return {ok:true};
+    }}
+  });
+  await service.dispatch("a","same","message","room");
+  await service.dispatch("b","same","message","room");
+  assert.deepEqual(calls, ["d1","d2","d3"]);
+  fail = false;
+  now += 61000;
+  assert.equal((await service.runRetries()).attempted, 1);
+  assert.deepEqual(calls, ["d1","d2","d3","d2"]);
+  fail = true;
+  await service.dispatch("a","second","message","room");
+  mute = true;
+  now += 61000;
+  assert.equal((await service.runRetries()).dropped, 1);
+  assert.equal(calls.filter(d => d === "d1").length, 2);
+});

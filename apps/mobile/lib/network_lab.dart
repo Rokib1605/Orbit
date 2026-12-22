@@ -8,6 +8,8 @@ import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
 import 'call_screen.dart';
+import 'core/network.dart';
+import 'core/secure_storage.dart';
 import 'm04/connected.dart';
 import 'm04/connected_panel.dart';
 import 'm04/inbox_state.dart';
@@ -78,7 +80,9 @@ class _NetworkRoomState extends State<NetworkRoom> {
           (a, r) async => throw const NetworkFailure('sign_in'),
         ),
     accountId: 'lab-pending',
-    localStore: AccountLocalStore(SharedPreferencesStorageBackend()),
+    localStore: AccountLocalStore(
+      SecretGuardBackend(SharedPreferencesStorageBackend()),
+    ),
   );
   final InboxController labInboxState = InboxController();
 
@@ -182,10 +186,12 @@ class _NetworkRoomState extends State<NetworkRoom> {
         child: Column(
           children: [
             const Text('USB test · Fictional messages only'),
+            EnvironmentBadge(config: EnvironmentConfig.fromDefines()),
             if (!locked && multiRoom.accountId != 'lab-pending')
               // Bounded + scrollable so the panel can never push
               // the Lab controls off small screens (MA02 themes).
               Flexible(
+                flex: 1,
                 child: SingleChildScrollView(
                   child: ConnectedInboxPanel(
                     controller: multiRoom,
@@ -212,6 +218,10 @@ class _NetworkRoomState extends State<NetworkRoom> {
                       : 'Connection lost. Tap Retry.',
                 ),
               Expanded(
+                // Keep the actual conversation visible on compact screens.
+                // The inbox panel must not consume half of the remaining
+                // space after presence, call and action controls.
+                flex: 3,
                 child: ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(16),

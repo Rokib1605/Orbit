@@ -6,7 +6,9 @@ staging.example.invalid {
 	request_body {
 		max_size 64KB
 	}
-	reverse_proxy 127.0.0.1:4184
+	reverse_proxy 127.0.0.1:4184 {
+		header_up Host 127.0.0.1:4184
+	}
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"

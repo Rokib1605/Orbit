@@ -22,12 +22,12 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
     if (!context.mounted) return;
     try {
       await s.phone!.removeMember(r.id, rev, uid);
-    } catch (_) {
+    } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Could not confirm the change. Check the group again.',
+              groupAuthzMessage(e is DeliveryFailure ? e.code : null),
             ),
           ),
         );
@@ -44,6 +44,17 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
         shrinkWrap: true,
         children: [
           const ListTile(title: Text('Group members', style: bold)),
+          ListTile(
+            dense: true,
+            subtitle: Text(
+              owner == s.me
+                  ? 'You are the owner. Only the owner can remove '
+                        'members or transfer ownership; the server '
+                        'enforces this.'
+                  : 'Only the group owner can remove members or '
+                        'transfer ownership. You can leave at any time.',
+            ),
+          ),
           for (final uid in r.members)
             ListTile(
               leading: portrait(s.avatar(uid)),

@@ -188,7 +188,11 @@ export function callService(database, resolve, clock = Date.now) {
   // MB19 WebRTC signalling exchange. Opaque SDP/ICE payloads,
   // parties only, bounded queue. Signalling only: no media, NAT
   // traversal or TURN relay is exercised or claimed here.
+  const boundDevice = (principal, call) =>
+    principal.deviceId === (principal.accountId === call.caller
+      ? call.callerDevice : call.calleeDevice);
   const signal = (access, data) => act(access, data, (principal, call) => {
+    callCheck(boundDevice(principal, call), "unavailable");
     callCheck(["offer","answer","ice"].includes(data.kind) &&
       typeof data.payload === "string" && data.payload.length >= 1 &&
       data.payload.length <= 16384 && /^[A-Za-z0-9_-]+$/.test(data.payload));
@@ -214,15 +218,17 @@ export function callService(database, resolve, clock = Date.now) {
   });
 
   const signalPoll = (access, data) => act(access, data, (principal, call) => {
+    callCheck(boundDevice(principal, call) && call.state !== "ended", "unavailable");
     const after = data.after ?? 0;
     callCheck(Number.isInteger(after) && after >= 0);
-    const queue = (signals.get(call.id) ?? [])
-      .filter(s => s.seq > after && s.from !== principal.accountId);
-    return { signals: queue.slice(0, 50),
-      next: queue.at(-1)?.seq ?? after, state: call.state };
+    const page = (signals.get(call.id) ?? [])
+      .filter(s => s.seq > after && s.from !== principal.accountId).slice(0, 50);
+    return { signals: page,
+      next: page.at(-1)?.seq ?? after, state: call.state };
   });
 
   const reconnect = (access, data) => act(access, data, (principal, call) => {
+    callCheck(boundDevice(principal, call), "unavailable");
     callCheck(["connected","reconnecting"].includes(call.state), "unavailable");
     const next = transition(call,
       call.state === "connected" ? "reconnecting" : "connected",

@@ -45,6 +45,16 @@ class _ConnectedConversationScreenState
     text: widget.controller.draftFor(widget.room),
   );
   final ScrollController _scroll = ScrollController();
+
+  // MA11: account-scoped media state owned by this screen.
+  // Previously the connected screen shared the preview globals
+  // (queue accountId 'preview'), so synthetic transfers and
+  // voice state could leak across accounts and modes.
+  late final AttachmentQueue _queue = AttachmentQueue(
+    accountId: widget.controller.accountId,
+  );
+  final VoiceRecorderController _recorder = VoiceRecorderController();
+  final VoicePlayerController _player = VoicePlayerController();
   ConnectedMessage? _replyTo;
   ConnectedMessage? _editing;
   String? _notice;
@@ -71,6 +81,9 @@ class _ConnectedConversationScreenState
   void dispose() {
     _composer.dispose();
     _scroll.dispose();
+    _queue.dispose();
+    _recorder.dispose();
+    _player.dispose();
     super.dispose();
   }
 
@@ -234,7 +247,7 @@ class _ConnectedConversationScreenState
               PopupMenuButton<String>(
                 tooltip: 'More features (prototypes)',
                 onSelected: (v) => v.startsWith('Attachment')
-                    ? showAttachmentFlow(context, room: room)
+                    ? showAttachmentFlow(context, room: room, queue: _queue)
                     : v.startsWith('Voice note')
                     ? showVoiceNoteSheet(context, room: room)
                     : _entryPoint(
@@ -530,6 +543,14 @@ class _ConnectedConversationScreenState
                                                 ),
                                               ),
                                             ),
+                                          if (m.pending && m.queued && m.failed)
+                                            Text(
+                                              'Queued — will retry',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: tokens.bubbleMeta,
+                                              ),
+                                            ),
                                           if (m.pending && !m.failed)
                                             Text(
                                               'Sending…',
@@ -615,9 +636,9 @@ class _ConnectedConversationScreenState
                     ),
                   ),
                 AnimatedBuilder(
-                  animation: previewAttachmentQueue,
+                  animation: _queue,
                   builder: (context, _) {
-                    final transfers = previewAttachmentQueue.forRoom(room);
+                    final transfers = _queue.forRoom(room);
                     if (transfers.isEmpty) {
                       return const SizedBox.shrink();
                     }
@@ -628,10 +649,7 @@ class _ConnectedConversationScreenState
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         children: [
                           for (final tr in transfers)
-                            AttachmentCard(
-                              transfer: tr,
-                              queue: previewAttachmentQueue,
-                            ),
+                            AttachmentCard(transfer: tr, queue: _queue),
                         ],
                       ),
                     );
@@ -653,15 +671,18 @@ class _ConnectedConversationScreenState
                     children: [
                       IconButton(
                         tooltip: 'Attach (synthetic)',
-                        onPressed: () =>
-                            showAttachmentFlow(context, room: room),
+                        onPressed: () => showAttachmentFlow(
+                          context,
+                          room: room,
+                          queue: _queue,
+                        ),
                         icon: const Icon(Icons.attach_file),
                       ),
                       VoiceComposerButton(
                         room: room,
-                        controller: previewVoiceRecorder,
-                        player: previewVoicePlayer,
-                        queue: previewAttachmentQueue,
+                        controller: _recorder,
+                        player: _player,
+                        queue: _queue,
                       ),
                       Expanded(
                         child: TextField(

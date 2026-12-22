@@ -56,6 +56,10 @@ test("ciphersuite pin, credential binding, stock and last-resort", async (t) => 
 test("commit blobs stored and fetchable in epoch order by members only", async (t) => {
   const { people, group, s, tokens } = await setup(t);
   await s.mls.createGroup(tokens[0], { room: group });
+  // A room member whose device has not yet joined the MLS roster
+  // must not obtain historical commit blobs.
+  await assert.rejects(s.mls.fetchCommits(tokens[1], {room: group, afterEpoch: -1}),
+    e => e.code === "unavailable");
   await s.mls.commit(tokens[0], { room: group, commitId: uuid(), epoch: 0,
     commit: blob("c0"), add: [{ accountId: people[1].accountId, deviceId: people[1].deviceId }] });
   await s.mls.commit(tokens[1], { room: group, commitId: uuid(), epoch: 1, commit: blob("c1") });
@@ -64,4 +68,12 @@ test("commit blobs stored and fetchable in epoch order by members only", async (
   assert.equal(fetched.next, 1);
   const page = await s.mls.fetchCommits(tokens[1], { room: group, afterEpoch: 0 });
   assert.deepEqual(page.commits.map((c) => c.epochFrom), [1]);
+  await s.mls.commit(tokens[0], {room: group, commitId: uuid(), epoch: 2,
+    commit: blob("c2"), remove: [people[1].deviceId]});
+  await assert.rejects(s.mls.fetchCommits(tokens[1], {room: group, afterEpoch: 1}),
+    e => e.code === "unavailable");
+  await s.mls.commit(tokens[0], {room: group, commitId: uuid(), epoch: 3,
+    commit: blob("c3"), add: [people[1]]});
+  const rejoined = await s.mls.fetchCommits(tokens[1], {room: group, afterEpoch: -1});
+  assert.deepEqual(rejoined.commits.map(c => c.epochFrom), [3]);
 });

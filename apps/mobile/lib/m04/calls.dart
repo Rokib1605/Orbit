@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'call_signalling.dart';
 import 'voice.dart';
+
+export 'call_signalling.dart';
 
 /// MA09 — B03/B04 voice and video call experience (signalling).
 ///
@@ -307,6 +310,39 @@ class PlatformChannelAudioFocusGateway implements AudioFocusGateway {
   }
 }
 
+/// Picture-in-picture / minimise boundary. Platform side needs
+/// the Android shell (supportsPictureInPicture + PiP params);
+/// without it this fails honestly and the call stays full-screen.
+abstract interface class PipGateway {
+  Future<bool> enterPip();
+}
+
+class FakePipGateway implements PipGateway {
+  bool supported;
+  int enterCount = 0;
+  FakePipGateway({this.supported = false});
+  @override
+  Future<bool> enterPip() async {
+    enterCount++;
+    return supported;
+  }
+}
+
+class PlatformChannelPipGateway implements PipGateway {
+  static const _channel = MethodChannel('adda/pip');
+  const PlatformChannelPipGateway();
+  @override
+  Future<bool> enterPip() async {
+    try {
+      return await _channel.invokeMethod<bool>('enter') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+}
+
 enum CallDirection { incoming, outgoing }
 
 class CallHistoryEntry {
@@ -342,11 +378,26 @@ class CallHistoryEntry {
 }
 
 class CallHistoryStore extends ChangeNotifier {
+  static const maxEntries = 100;
   final List<CallHistoryEntry> _entries = [];
+  String? _accountId;
   List<CallHistoryEntry> get entries => List.unmodifiable(_entries);
   int get missedCount => _entries.where((e) => e.missed).length;
+
+  /// History is account-scoped: switching accounts clears it so
+  /// one account never sees another's call history.
+  void setAccount(String? accountId) {
+    if (_accountId == accountId) return;
+    _accountId = accountId;
+    _entries.clear();
+    notifyListeners();
+  }
+
   void add(CallHistoryEntry entry) {
     _entries.insert(0, entry);
+    if (_entries.length > maxEntries) {
+      _entries.removeRange(maxEntries, _entries.length);
+    }
     notifyListeners();
   }
 
@@ -367,6 +418,8 @@ class CallController extends ChangeNotifier {
   final CameraPermissionGateway cameraPermission;
   final AudioFocusGateway audioFocus;
   final CallHistoryStore history;
+  final BackendCallSignallingRepository? signalRepository;
+  final PipGateway pip;
   final DateTime Function() _now;
 
   CallController({
@@ -376,6 +429,8 @@ class CallController extends ChangeNotifier {
     CameraPermissionGateway? cameraPermission,
     AudioFocusGateway? audioFocus,
     CallHistoryStore? history,
+    this.signalRepository,
+    PipGateway? pip,
     DateTime Function()? now,
   }) : signalling = signalling ?? FakeCallSignallingTransport(),
        media = media ?? FakeCallMediaTransport(),
@@ -383,6 +438,7 @@ class CallController extends ChangeNotifier {
        cameraPermission = cameraPermission ?? FakeCameraPermissionGateway(),
        audioFocus = audioFocus ?? FakeAudioFocusGateway(),
        history = history ?? CallHistoryStore(),
+       pip = pip ?? FakePipGateway(),
        _now = now ?? DateTime.now;
 
   CallPhase phase = CallPhase.idle;
@@ -402,6 +458,13 @@ class CallController extends ChangeNotifier {
   int reconnectAttempts = 0;
   String? errorMessage;
   bool resourcesReleased = false;
+  bool minimised = false;
+  int signalCursor = 0;
+  String? signalNote;
+
+  /// Routes actually present; bluetooth/wired only when the
+  /// platform reports them — cycling never fakes a route.
+  Set<AudioRoute> availableRoutes = {AudioRoute.earpiece, AudioRoute.speaker};
   final List<CallParticipant> participants = [];
 
   DateTime? _ringStartedAt;
@@ -552,6 +615,9 @@ class CallController extends ChangeNotifier {
     _connectedAt = null;
     _endedAt = null;
     reconnectAttempts = 0;
+    minimised = false;
+    signalCursor = 0;
+    signalNote = null;
     participants
       ..clear()
       ..add(CallParticipant(id: 'self', name: 'You', isSelf: true))
@@ -571,7 +637,15 @@ class CallController extends ChangeNotifier {
     callId = 'call-${++_seq}-${_now().millisecondsSinceEpoch}';
     _ringStartedAt = _now();
     _set(CallPhase.outgoingRinging);
-    await signalling.invite(callId!, peerId, video: video);
+    try {
+      await signalling.invite(callId!, peerId, video: video);
+    } catch (_) {
+      errorMessage =
+          'Could not reach the signalling server — '
+          'the call was not placed.';
+      await _finish(CallEndReason.failed, CallDirection.outgoing, failed: true);
+      return;
+    }
     if (video) {
       // Consent gate: without it the call proceeds audio-only and
       // the camera never turns on.
@@ -612,6 +686,9 @@ class CallController extends ChangeNotifier {
     _connectedAt = null;
     _endedAt = null;
     reconnectAttempts = 0;
+    minimised = false;
+    signalCursor = 0;
+    signalNote = null;
     participants
       ..clear()
       ..add(CallParticipant(id: 'self', name: 'You', isSelf: true))
@@ -623,6 +700,27 @@ class CallController extends ChangeNotifier {
     _ringStartedAt = _now();
     _set(CallPhase.incomingRinging);
     return true;
+  }
+
+  /// Signalling accepted ≠ media connected: only a started media
+  /// transport may move the call to connected. With no reviewed
+  /// WebRTC transport this fails honestly instead of pretending.
+  Future<bool> _startMedia(CallDirection direction) async {
+    try {
+      await media.start(video: videoRequested);
+      return true;
+    } catch (_) {
+      errorMessage =
+          'No media transport is available in this '
+          'build — signalling connected, but no audio/video can flow.';
+      if (callId != null) {
+        try {
+          await signalling.end(callId!, forAll: false);
+        } catch (_) {}
+      }
+      await _finish(CallEndReason.failed, direction, failed: true);
+      return false;
+    }
   }
 
   Future<void> answer({
@@ -646,7 +744,7 @@ class CallController extends ChangeNotifier {
     final consent = withVideo && cameraConsent;
     await signalling.accept(callId!, cameraConsent: consent);
     await audioFocus.requestFocus();
-    await media.start(video: videoRequested);
+    if (!await _startMedia(CallDirection.incoming)) return;
     if (withVideo) {
       await enableCamera(consent: cameraConsent);
     } else if (videoRequested) {
@@ -685,7 +783,7 @@ class CallController extends ChangeNotifier {
     if (phase != CallPhase.outgoingRinging) return;
     _set(CallPhase.connecting);
     await audioFocus.requestFocus();
-    await media.start(video: videoRequested);
+    if (!await _startMedia(CallDirection.outgoing)) return;
     _connectedAt = _now();
     _set(CallPhase.connected);
   }
@@ -718,8 +816,57 @@ class CallController extends ChangeNotifier {
   }
 
   void setRoute(AudioRoute next) {
+    if (!availableRoutes.contains(next)) return;
     route = next;
     notifyListeners();
+  }
+
+  /// Next actually-available route (earpiece/speaker by default).
+  void cycleRoute() {
+    final routes = AudioRoute.values.where(availableRoutes.contains).toList();
+    if (routes.length < 2) return;
+    setRoute(routes[(routes.indexOf(route) + 1) % routes.length]);
+  }
+
+  /// Minimise to PiP where the platform supports it; honest
+  /// false (stays full-screen) otherwise.
+  Future<bool> minimise() async {
+    if (!isActive) return false;
+    minimised = await pip.enterPip();
+    if (!minimised) {
+      signalNote = 'Picture-in-picture is not available in this build.';
+    }
+    notifyListeners();
+    return minimised;
+  }
+
+  bool get _signalPhaseAllowed =>
+      phase == CallPhase.connecting ||
+      phase == CallPhase.connected ||
+      phase == CallPhase.reconnecting;
+
+  /// MB19 role/phase rules enforced client-side too: offer from
+  /// caller, answer from callee, ICE from either, only while
+  /// accepted/connecting/connected/reconnecting.
+  Future<bool> sendSignal(CallSignalKind kind, List<int> payload) async {
+    final repo = signalRepository;
+    if (repo == null || callId == null || !_signalPhaseAllowed) return false;
+    if (kind == CallSignalKind.offer && _incomingFlag) return false;
+    if (kind == CallSignalKind.answer && !_incomingFlag) return false;
+    await repo.sendSignal(callId!, kind, payload);
+    return true;
+  }
+
+  /// Poll MB19 signals after the cursor; advances only over
+  /// contiguously received sequence numbers.
+  Future<List<CallSignal>> pollSignals() async {
+    final repo = signalRepository;
+    if (repo == null || callId == null || !_signalPhaseAllowed) return [];
+    final signals = await repo.pollSignals(callId!, after: signalCursor);
+    for (final signal in signals) {
+      if (signal.seq == signalCursor + 1) signalCursor = signal.seq;
+    }
+    return signals;
   }
 
   void setHold(bool value) {
@@ -767,9 +914,20 @@ class CallController extends ChangeNotifier {
     _set(CallPhase.reconnecting);
   }
 
-  void networkRestored() {
+  Future<void> networkRestored() async {
     if (phase != CallPhase.reconnecting) return;
+    final repo = signalRepository;
+    if (repo != null && callId != null) {
+      try {
+        await repo.reconnect(callId!);
+      } catch (_) {
+        signalNote = 'Reconnect was not confirmed by the server yet.';
+        notifyListeners();
+        return; // stay reconnecting; tick backoff continues
+      }
+    }
     reconnectAttempts = 0;
+    signalNote = null;
     _set(CallPhase.connected);
   }
 
@@ -1244,10 +1402,7 @@ class _InCallExperienceState extends State<InCallExperience> {
                     AudioRoute.wired => 'Wired',
                   },
                   background: colors.primary,
-                  onPressed: () => c.setRoute(
-                    AudioRoute.values[(c.route.index + 1) %
-                        AudioRoute.values.length],
-                  ),
+                  onPressed: c.cycleRoute,
                 ),
                 _roundCallAction(
                   icon: c.cameraOn
@@ -1270,6 +1425,24 @@ class _InCallExperienceState extends State<InCallExperience> {
                   label: c.onHold ? 'Resume' : 'Hold',
                   background: colors.primary,
                   onPressed: () => c.setHold(!c.onHold),
+                ),
+                _roundCallAction(
+                  icon: Icons.picture_in_picture_alt_outlined,
+                  label: 'Minimise',
+                  background: colors.primary,
+                  onPressed: () async {
+                    final ok = await c.minimise();
+                    if (!ok && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Picture-in-picture is not available '
+                            'in this build',
+                          ),
+                        ),
+                      );
+                    }
+                  },
                 ),
                 _roundCallAction(
                   icon: Icons.dialpad_outlined,

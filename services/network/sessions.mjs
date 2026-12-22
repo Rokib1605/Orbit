@@ -65,11 +65,9 @@ export function sessions(database, clock = Date.now) {
     const at=clock();
     if (!a || +a.access_until<=at || +a.expires_at<=at ||
         !await activeDevice(db,a.account_id,a.device_id)) denied();
-    // Device activity for the trusted-device list, throttled to one
-    // write per minute per device. Timestamp only, no IP/location.
-    await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
-      AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
-      [a.device_id,new Date(at)]);
+    // Authorization holds shared session and device locks. Never upgrade
+    // those device locks to writes on the RPC hot path: concurrent requests
+    // could deadlock in PostgreSQL. Device activity is derived from sessions.
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
@@ -129,7 +127,10 @@ export function sessions(database, clock = Date.now) {
     return database.transaction(async db=>{
       const principal=await resolve(db,access);
       const {rows}=await db.query(`SELECT d.id,d.label,d.revoked_at AS "revokedAt",
-          d.created_at AS "createdAt",d.last_seen_at AS "lastSeenAt",
+          d.created_at AS "createdAt",
+          GREATEST(d.last_seen_at, (SELECT max(GREATEST(s.created_at,
+            s.access_until - interval '10 minutes')) FROM orbit_sessions s
+            WHERE s.device_id=d.id AND s.account_id=d.account_id)) AS "lastSeenAt",
           k.thumbprint AS "keyThumbprint"
         FROM orbit_devices d LEFT JOIN orbit_device_keys k ON k.device_id=d.id
         WHERE d.account_id=$1 ORDER BY d.created_at,d.id`,[principal.accountId]);
@@ -187,17 +188,23 @@ export function sessions(database, clock = Date.now) {
   async function listSessions(access) {
     return database.transaction(async db=>{
       const principal=await resolve(db,access);
-      const {rows}=await db.query(`SELECT id,device_id AS "deviceId",
-          created_at AS "createdAt",access_until AS "accessUntil",
-          expires_at AS "expiresAt" FROM orbit_sessions
-        WHERE account_id=$1 AND ended_at IS NULL AND expires_at>$2
-        ORDER BY created_at,id`,[principal.accountId,new Date(clock())]);
+      const {rows}=await db.query(`SELECT s.id,s.device_id AS "deviceId",
+          s.created_at AS "createdAt",s.access_until AS "accessUntil",
+          s.expires_at AS "expiresAt" FROM orbit_sessions s
+        JOIN orbit_devices d ON d.id=s.device_id AND d.account_id=s.account_id
+        WHERE s.account_id=$1 AND s.ended_at IS NULL AND s.expires_at>$2
+          AND d.revoked_at IS NULL
+        ORDER BY s.created_at,s.id`,[principal.accountId,new Date(clock())]);
       return rows.map(row=>({...row,current:row.id===principal.sessionId}));
     });
   }
   async function logoutAll(access) {
     let principal, deviceIds=[];
     await database.transaction(async db=>{
+      // Acquire the existing enrollment/device-mutation lock before taking
+      // any shared session lock. Concurrent logout-all requests must not
+      // each hold their own session while attempting to end the other's.
+      await db.query("SELECT pg_advisory_xact_lock(246187103)");
       principal=await resolve(db,access);
       const {rows}=await db.query(`UPDATE orbit_sessions
         SET ended_at=$2,access_hash=NULL

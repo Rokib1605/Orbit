@@ -1,0 +1,343 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+
+/// MA29 — diagnostics and support (brief §22).
+///
+/// SAFETY BOUNDARY: diagnostics contain only structured codes,
+/// counts, states and MA13 correlation ids. They NEVER contain
+/// tokens, keys, plaintext messages, exact location, push tokens
+/// or account identifiers. The event API accepts no free text at
+/// all; codes/correlation ids are allowlist-validated, and the
+/// final export passes through [redactText] as defence in depth.
+/// Nothing is sent anywhere automatically: export is
+/// user-initiated, previewed verbatim, and copied by the user.
+/// There is no crash-reporting backend in this build.
+
+enum DiagnosticCategory {
+  network,
+  sync,
+  auth,
+  storage,
+  media,
+  calls,
+  lifecycle,
+  error,
+}
+
+class DiagnosticEvent {
+  const DiagnosticEvent({
+    required this.at,
+    required this.category,
+    required this.code,
+    this.correlationId,
+    this.count,
+  });
+
+  final DateTime at;
+  final DiagnosticCategory category;
+
+  /// Allowlist-validated machine code, e.g. `rate_limited`.
+  final String code;
+
+  /// MA13 local correlation id (`req-<n>-<base36>`), never a token.
+  final String? correlationId;
+
+  /// Optional aggregate count (queue size, rooms, ...).
+  final int? count;
+
+  Map<String, Object?> toJson() => {
+    'at': at.toUtc().toIso8601String(),
+    'category': category.name,
+    'code': code,
+    if (correlationId != null) 'correlationId': correlationId,
+    if (count != null) 'count': count,
+  };
+}
+
+final _codePattern = RegExp(r'^[a-z0-9][a-z0-9_.\-]{0,63}$');
+final _correlationPattern = RegExp(r'^req-\d+-[a-z0-9]{1,16}$');
+
+/// Codes that fail the allowlist are replaced, never passed
+/// through: a caller accidentally passing a token or message as
+/// a "code" must not reach the log.
+String sanitizeDiagnosticCode(String code) =>
+    _codePattern.hasMatch(code) ? code : 'redacted_code';
+
+String? sanitizeCorrelationId(String? id) =>
+    id != null && _correlationPattern.hasMatch(id) ? id : null;
+
+/// Bounded in-memory event ring. Not persisted: diagnostics from
+/// a previous session (or previous account) never leak into a
+/// later export.
+class DiagnosticsLog {
+  DiagnosticsLog({this.capacity = 200, DateTime Function()? now})
+    : _now = now ?? DateTime.now;
+
+  final int capacity;
+  final DateTime Function() _now;
+  final List<DiagnosticEvent> _events = [];
+
+  List<DiagnosticEvent> get events => List.unmodifiable(_events);
+
+  void record(
+    DiagnosticCategory category,
+    String code, {
+    String? correlationId,
+    int? count,
+  }) {
+    _events.add(
+      DiagnosticEvent(
+        at: _now(),
+        category: category,
+        code: sanitizeDiagnosticCode(code),
+        correlationId: sanitizeCorrelationId(correlationId),
+        count: count,
+      ),
+    );
+    if (_events.length > capacity) {
+      _events.removeRange(0, _events.length - capacity);
+    }
+  }
+
+  /// Record a structured API/connected failure by code only.
+  void recordError(String code, {String? correlationId}) =>
+      record(DiagnosticCategory.error, code, correlationId: correlationId);
+
+  void clear() => _events.clear();
+
+  Map<String, int> get codeHistogram {
+    final out = <String, int>{};
+    for (final e in _events) {
+      out[e.code] = (out[e.code] ?? 0) + 1;
+    }
+    return out;
+  }
+}
+
+/// Process-wide log. Account switch / logout must call [clear]
+/// via the same cleanup paths that wipe account state.
+final diagnosticsLog = DiagnosticsLog();
+
+final _bearerPattern = RegExp(
+  r'\bBearer\s+[A-Za-z0-9._\-+/=]+',
+  caseSensitive: false,
+);
+final _jwtPattern = RegExp(
+  r'\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b',
+);
+final _secretAssignment = RegExp(
+  r'\b(access_?token|refresh_?token|push_?token|token|secret|password|'
+  r'private_?key|api_?key|authorization)\b\s*[:=]\s*\S+',
+  caseSensitive: false,
+);
+final _longBlobPattern = RegExp(r'\b[A-Za-z0-9+/_\-]{40,}={0,2}\b');
+final _coordinatePattern = RegExp(r'-?\d{1,3}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}');
+final _emailPattern = RegExp(r'\b[\w.+\-]+@[\w\-]+\.[\w.\-]+\b');
+
+/// Defence-in-depth scrubber for any text that reaches an export.
+/// Structured events should never need it; if a future caller
+/// adds free text, secrets are removed before the user sees the
+/// preview, so what is previewed is exactly what leaves.
+String redactText(String input) => input
+    .replaceAll(_bearerPattern, 'Bearer [redacted]')
+    .replaceAll(_jwtPattern, '[redacted-jwt]')
+    .replaceAllMapped(_secretAssignment, (m) => '${m.group(1)}=[redacted]')
+    .replaceAll(_coordinatePattern, '[redacted-location]')
+    .replaceAll(_emailPattern, '[redacted-email]')
+    .replaceAll(_longBlobPattern, '[redacted-blob]');
+
+/// Immutable, counts-and-states-only snapshot for export.
+class DiagnosticsSnapshot {
+  const DiagnosticsSnapshot({
+    required this.appVersion,
+    required this.generatedAt,
+    required this.connectionState,
+    required this.environment,
+    required this.counts,
+    required this.events,
+    this.lastSyncAgeSeconds,
+  });
+
+  final String appVersion;
+  final DateTime generatedAt;
+
+  /// State name only (e.g. connected/offline/preview).
+  final String connectionState;
+
+  /// Environment name only (lab/staging), never a URL with
+  /// credentials.
+  final String environment;
+
+  /// Aggregate counts: conversations, unread, outbox queued...
+  final Map<String, int> counts;
+  final List<DiagnosticEvent> events;
+  final int? lastSyncAgeSeconds;
+
+  Map<String, Object?> toJson() => {
+    'app': 'Adda',
+    'appVersion': appVersion,
+    'generatedAt': generatedAt.toUtc().toIso8601String(),
+    'connectionState': sanitizeDiagnosticCode(connectionState),
+    'environment': sanitizeDiagnosticCode(environment),
+    if (lastSyncAgeSeconds != null) 'lastSyncAgeSeconds': lastSyncAgeSeconds,
+    'counts': counts,
+    'errorCodes': {
+      for (final e in events)
+        if (e.category == DiagnosticCategory.error)
+          e.code: events
+              .where(
+                (x) =>
+                    x.category == DiagnosticCategory.error && x.code == e.code,
+              )
+              .length,
+    },
+    'events': [for (final e in events) e.toJson()],
+    'contains':
+        'codes, counts and states only — no message text, '
+        'tokens, keys, push tokens or exact location',
+  };
+
+  /// The exact text the user previews and copies. Redaction runs
+  /// over the finished document so preview == export.
+  String exportText() =>
+      redactText(const JsonEncoder.withIndent('  ').convert(toJson()));
+}
+
+/// Crash/error reporting boundary. No backend exists in this
+/// build; the only implementation records the error *type* into
+/// the local ring and sends nothing. A future reviewed provider
+/// must stay opt-in and inherit the same no-plaintext rule.
+abstract interface class CrashReporter {
+  bool get isEnabled;
+  void report(Object error, StackTrace stack);
+}
+
+class LocalOnlyCrashReporter implements CrashReporter {
+  LocalOnlyCrashReporter(this.log);
+
+  final DiagnosticsLog log;
+
+  @override
+  bool get isEnabled => false;
+
+  @override
+  void report(Object error, StackTrace stack) {
+    // Type name only: error messages and stack frames can embed
+    // file paths, identifiers or user content.
+    log.record(
+      DiagnosticCategory.error,
+      'uncaught_${error.runtimeType.toString().toLowerCase()}',
+    );
+  }
+}
+
+/// Install handlers that record error types locally and then
+/// defer to the previous handlers (debug red screen etc. is
+/// unchanged). Nothing leaves the device.
+void installLocalErrorHandlers(CrashReporter reporter) {
+  final previousFlutter = FlutterError.onError;
+  FlutterError.onError = (details) {
+    reporter.report(details.exception, details.stack ?? StackTrace.empty);
+    previousFlutter?.call(details);
+  };
+  final previousPlatform = PlatformDispatcher.instance.onError;
+  PlatformDispatcher.instance.onError = (error, stack) {
+    reporter.report(error, stack);
+    return previousPlatform?.call(error, stack) ?? false;
+  };
+}
+
+/// User-initiated diagnostics: verbatim preview, copy to
+/// clipboard, clear. Share-sheet sending is unavailable in this
+/// build (no Android shell/plugin) and is labelled as such —
+/// nothing is sent automatically.
+class DiagnosticsScreen extends StatefulWidget {
+  const DiagnosticsScreen({super.key, required this.snapshotBuilder});
+
+  final DiagnosticsSnapshot Function() snapshotBuilder;
+
+  @override
+  State<DiagnosticsScreen> createState() => _DiagnosticsScreenState();
+}
+
+class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
+  late String _export;
+
+  @override
+  void initState() {
+    super.initState();
+    _export = widget.snapshotBuilder().exportText();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Diagnostics')),
+    body: ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        const ListTile(
+          leading: Icon(Icons.privacy_tip_outlined),
+          title: Text('Safe to share'),
+          subtitle: Text(
+            'Codes, counts and connection state only. No message '
+            'text, tokens, keys, push tokens or exact location. '
+            'Nothing is sent automatically — you preview the exact '
+            'text below and choose whether to copy it.',
+          ),
+        ),
+        const ListTile(
+          leading: Icon(Icons.bug_report_outlined),
+          title: Text('Crash reporting'),
+          subtitle: Text(
+            'Not active in this preview. Errors are counted on '
+            'this device only; no report leaves the phone.',
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: SelectableText(
+            _export,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+        ),
+        Wrap(
+          spacing: 8,
+          children: [
+            FilledButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: _export));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Diagnostics copied')),
+                  );
+                }
+              },
+              icon: const Icon(Icons.copy_outlined),
+              label: const Text('Copy diagnostics'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => setState(() {
+                diagnosticsLog.clear();
+                _export = widget.snapshotBuilder().exportText();
+              }),
+              icon: const Icon(Icons.delete_outline),
+              label: const Text('Clear events'),
+            ),
+          ],
+        ),
+        const ListTile(
+          leading: Icon(Icons.share_outlined),
+          title: Text('Send to support'),
+          subtitle: Text(
+            'Not available yet — support channels are not open in '
+            'this preview. Copy the text above if a reviewer asks '
+            'for it.',
+          ),
+        ),
+      ],
+    ),
+  );
+}

@@ -24,6 +24,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../m03/auth/auth.dart';
+import '../core/auth_session.dart';
 import 'connected.dart' show DraftVault;
 
 /// Feature flags for unfinished identity features. Defaults keep
@@ -981,6 +982,10 @@ class AccountScreen extends StatefulWidget {
   final VerifiedProviderGateway verifiedProvider;
   final PasskeyGateway passkey;
   final VoidCallback? onSignedOut;
+
+  /// MA14: when a real backend repository is injected, the
+  /// contract sessions/devices panel is shown. Null in preview.
+  final AuthSessionController? backendAuth;
   const AccountScreen({
     super.key,
     this.flags = const AccountFlags(),
@@ -990,6 +995,7 @@ class AccountScreen extends StatefulWidget {
     this.verifiedProvider = const UnconfiguredVerifiedProvider(),
     this.passkey = const UnavailablePasskeyGateway(),
     this.onSignedOut,
+    this.backendAuth,
   });
 
   @override
@@ -1146,6 +1152,10 @@ class _AccountScreenState extends State<AccountScreen> {
               ),
             ),
           ]),
+          if (widget.backendAuth != null)
+            _section('Server sessions and devices', [
+              BackendSessionsPanel(controller: widget.backendAuth!),
+            ]),
           _section('Sessions and devices', [
             if (_sessions.sessions.isEmpty)
               const Text('No active sessions on this account.'),

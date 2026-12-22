@@ -11,6 +11,13 @@ import { sessions } from "./sessions.mjs";
 import { createNetworkServer } from "./http.mjs";
 
 const config = loadConfig(process.env);
+// This entrypoint has no real enrollment or reviewed E2EE. A valid
+// configuration is not authorization to activate production messaging.
+if (config.mode === "production" ||
+    (config.mode === "staging" && process.env.ADDA_ALLOW_SYNTHETIC_STAGING !== "1")) {
+  console.error(logLine("error", "refusing_unapproved_real_server"));
+  process.exit(2);
+}
 if (!config.deployed && process.env.ADDA_ALLOW_LAB_SERVER !== "1") {
   console.error(logLine("error", "refusing_lab_server"));
   process.exit(2);
@@ -30,10 +37,15 @@ const app = createNetworkServer(session, {
 const address = await app.listen();
 console.log(logLine("info", "listening", { count: address.port }));
 
-const tickMs = Math.max(1000, Number(process.env.ADDA_WORKER_TICK_MS ?? 5000));
-const timer = setInterval(() => {
-  session.workers.runOnce({}).catch(() =>
-    console.error(logLine("error", "worker_tick_failed")));
+const rawTick = Number(process.env.ADDA_WORKER_TICK_MS ?? 5000);
+const tickMs = Number.isFinite(rawTick) ? Math.max(1000, rawTick) : 5000;
+let ticking = false;
+const timer = setInterval(async () => {
+  if (ticking) return;
+  ticking = true;
+  try { await session.workers.runOnce({}); }
+  catch { console.error(logLine("error", "worker_tick_failed")); }
+  finally { ticking = false; }
 }, tickMs);
 timer.unref?.();
 

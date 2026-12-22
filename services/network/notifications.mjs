@@ -24,8 +24,8 @@ export function notificationDispatcher({ database, pushTokens, provider,
   clock = Date.now, maxAttempts = 5 } = {}) {
   check(provider && typeof provider.send === "function");
   check(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10);
-  const seen = new Map(); // dedupKey -> expiresAt
-  const retries = []; // {accountId, dedupKey, kind, attempt, nextAt}
+  const seen = new Map(); // account + kind + dedup key -> expiresAt
+  const retries = []; // per-target retry jobs
 
   async function muted(accountId, roomId) {
     if (!roomId || !database) return false;
@@ -37,48 +37,67 @@ export function notificationDispatcher({ database, pushTokens, provider,
     });
   }
 
+  // Keep the retry bound to the individual failed device/provider.
+  // A retry must neither redeliver to successful targets nor bypass a
+  // conversation mute, and the dedup key is scoped to the recipient.
+  const maxPending = 10000;
+  async function attempt(target, job) {
+    try {
+      const result = await provider.send({ deviceId: target.deviceId,
+        provider: target.provider, kind: job.kind, dedupKey: job.dedupKey });
+      if (result?.expired) return "expired";
+      if (result?.ok === true) return "sent";
+      throw new Error("unconfirmed provider response");
+    } catch {
+      return "retry";
+    }
+  }
+
   async function dispatch(accountId, dedupKey, kind, roomId = null) {
     check(typeof accountId === "string" && typeof dedupKey === "string" &&
       dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind));
     const now = clock();
     for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
-    if (seen.has(dedupKey)) return { sent: 0, duplicate: true };
-    seen.set(dedupKey, now + 3600_000);
+    const key = JSON.stringify([accountId, dedupKey, kind]);
+    if (seen.has(key)) return { sent: 0, duplicate: true };
+    check(seen.size < maxPending, "rate_limited");
+    seen.set(key, now + 3600_000);
     if (await muted(accountId, roomId))
       return { sent: 0, muted: true };
     const targets = await pushTokens.targets(accountId);
     let sent = 0, expired = 0;
     for (const target of targets) {
-      try {
-        const result = await provider.send({ deviceId: target.deviceId,
-          provider: target.provider, kind, dedupKey });
-        if (result?.expired) expired++;
-        else sent++;
-      } catch {
-        retries.push({ accountId, dedupKey, kind, attempt: 1,
-          nextAt: now + 60_000 });
-      }
+      const job = { accountId, dedupKey, kind, roomId, target,
+        attempt: 1, nextAt: now + 60_000 };
+      const result = await attempt(target, job);
+      if (result === "expired") expired++;
+      else if (result === "sent") sent++;
+      else if (retries.length < maxPending) retries.push(job);
     }
     return { sent, expired, targets: targets.length };
   }
 
-  // Retry transient failures with bounded exponential backoff.
   async function runRetries() {
     const now = clock();
     let attempted = 0, dropped = 0;
-    for (let i = retries.length - 1; i >= 0; i--) {
-      const job = retries[i];
-      if (job.nextAt > now) continue;
-      retries.splice(i, 1);
-      if (job.attempt >= maxAttempts) { dropped++; continue; }
+    // Remove due jobs synchronously before awaiting provider calls, so
+    // concurrent ticks cannot claim the same jobs.
+    const due = [];
+    for (let i = retries.length - 1; i >= 0; i--)
+      if (retries[i].nextAt <= now) due.push(...retries.splice(i, 1));
+    for (const job of due) {
+      if (job.attempt >= maxAttempts || await muted(job.accountId, job.roomId)) {
+        dropped++; continue;
+      }
+      const targets = await pushTokens.targets(job.accountId);
+      const target = targets.find(t => t.deviceId === job.target.deviceId &&
+        t.provider === job.target.provider);
+      if (!target) { dropped++; continue; }
       attempted++;
-      seen.delete(job.dedupKey);
-      const before = retries.length;
-      await dispatch(job.accountId, job.dedupKey, job.kind);
-      // dispatch re-queues at attempt 1 on failure; restore count.
-      for (let j = before; j < retries.length; j++) {
-        retries[j].attempt = job.attempt + 1;
-        retries[j].nextAt = now + Math.min(3600_000, 60_000 * 2 ** job.attempt);
+      const result = await attempt(target, job);
+      if (result === "retry" && retries.length < maxPending) {
+        retries.push({...job, attempt: job.attempt + 1,
+          nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt)});
       }
     }
     return { attempted, dropped, pending: retries.length };

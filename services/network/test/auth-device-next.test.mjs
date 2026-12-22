@@ -43,6 +43,20 @@ test("logout_all ends every own session, other account untouched", async (t) => 
   // Fresh login on a non-revoked device still works after logout_all.
   const again = await issue(a, d1);
   assert.equal((await call(again.access, req("devices"))).status, 200);
+  const other = await issue(a, d2);
+  // Real-PG CI must exercise concurrent authenticated calls, not
+  // just embedded serialized execution.
+  const parallel = await Promise.all(Array.from({length: 8}, () =>
+    call(again.access, req("devices"))));
+  assert.ok(parallel.every(r => r.status === 200));
+  const endings = await Promise.all([call(again.access, req("logout_all")),
+    call(other.access, req("logout_all"))]);
+  assert.deepEqual(endings.map(r => r.status).sort(), [200, 401]);
+  const last = await issue(a, d1);
+  const revoked = await issue(a, d2);
+  await s.revokeDevice(last.access, d2);
+  assert.ok((await s.listSessions(last.access)).every(x => x.deviceId !== d2));
+  await assert.rejects(s.rotate(revoked.refresh), e => e.code === "sign_in");
 });
 
 test("deployed config requires fixed https OIDC redirect URI", () => {

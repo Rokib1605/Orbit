@@ -1,0 +1,787 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../m04/storage.dart' show StorageBackend;
+import 'network.dart' show RpcTransport;
+
+/// MA16 — MLS (RFC 9420) client-side encryption adapter boundary.
+///
+/// Contract: `docs/ADDA_MLS_CONTRACT.md` +
+/// `docs/ADDA_MLS_COORDINATION.md` on `muse/adda-backend-next`
+/// (fetched at f1b3a2b65b). Coordination boundary only: no
+/// cryptography is implemented server-side, real messaging stays
+/// disabled behind flag `a05` (default off, lab only) until a
+/// reviewed MLS library, authenticated roster, secure local
+/// storage and independent review pass (CP02).
+///
+/// This file invents NO cryptography. It defines the engine,
+/// state-custody and coordination boundaries a reviewed library
+/// (OpenMLS primary candidate; see MA16_MLS_EVALUATION.md) will
+/// plug into, plus an explicitly synthetic fake for tests.
+/// Private keys / epoch secrets / ratchet state never leave the
+/// device and are never stored in ordinary plaintext storage.
+/// There is no unencrypted fallback anywhere in this layer.
+
+/// Pinned MTI ciphersuite (contract): the only suite a client
+/// may advertise or register until a reviewed negotiation policy
+/// exists. Experimental/PQ suites are rejected.
+const int mlsCiphersuiteMti = 0x0001;
+const String mlsCiphersuiteName =
+    'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
+
+/// Contract blob limits: base64url, 1–65536 chars, opaque.
+const int mlsBlobMaxChars = 65536;
+
+bool isValidMlsBlob(String blob) =>
+    blob.isNotEmpty &&
+    blob.length <= mlsBlobMaxChars &&
+    RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(blob);
+
+class MlsUnavailable implements Exception {
+  final String message;
+  const MlsUnavailable(this.message);
+  @override
+  String toString() => 'MlsUnavailable: $message';
+}
+
+/// Decryption failure. [userMessage] is deliberately limited;
+/// [diagnosticCode] is non-sensitive. The ciphertext is never
+/// surfaced as plaintext and there is no fallback decode.
+class MlsDecryptFailure implements Exception {
+  final String diagnosticCode;
+  const MlsDecryptFailure(this.diagnosticCode);
+  String get userMessage =>
+      'This message could not be decrypted on this device.';
+  @override
+  String toString() => 'MlsDecryptFailure($diagnosticCode)';
+}
+
+/// Feature gate mirroring backend flag `a05`: default OFF,
+/// synthetic lab only. Production private messaging additionally
+/// requires a reviewed engine (see [MlsCoordinator]).
+class MlsFeatureGate {
+  final bool enabled;
+  final bool labSynthetic;
+  const MlsFeatureGate({this.enabled = false, this.labSynthetic = false});
+  static const off = MlsFeatureGate();
+  static const lab = MlsFeatureGate(enabled: true, labSynthetic: true);
+
+  void assertEnabled() {
+    if (!enabled) {
+      throw const MlsUnavailable(
+        'MLS is disabled (flag a05 off); private messaging is '
+        'not available in this build',
+      );
+    }
+  }
+}
+
+/// Opaque MLS artefacts produced/consumed by the engine.
+/// Blobs are base64url and opaque to server and UI alike.
+class MlsKeyPackage {
+  final String blob;
+  final bool lastResort;
+  const MlsKeyPackage(this.blob, {this.lastResort = false});
+}
+
+class MlsCommitResult {
+  final String commitBlob;
+  final Map<String, String> welcomesByDevice;
+  const MlsCommitResult(this.commitBlob, {this.welcomesByDevice = const {}});
+}
+
+class MlsGroupState {
+  final String room;
+  final int epoch;
+  final String rosterHash;
+  final bool suspended;
+  final List<String> memberDeviceIds;
+  final int pendingRekeys;
+  const MlsGroupState({
+    required this.room,
+    required this.epoch,
+    required this.rosterHash,
+    required this.suspended,
+    required this.memberDeviceIds,
+    required this.pendingRekeys,
+  });
+}
+
+/// The reviewed-library boundary. A real implementation wraps
+/// OpenMLS (or fallback) via FFI built from pinned source in
+/// Adda CI. [isReviewed] must be true only for that build;
+/// UI encryption indicators key off it.
+abstract interface class MlsEngine {
+  bool get isReviewed;
+  String get label;
+  int get ciphersuite;
+
+  /// Generate/load this device's MLS credential, bound to the
+  /// enrolled P-256 device-key [credentialThumbprint].
+  Future<void> ensureCredential({
+    required String accountId,
+    required String deviceId,
+    required String credentialThumbprint,
+  });
+
+  Future<MlsKeyPackage> createKeyPackage({bool lastResort = false});
+  Future<void> createGroup(String room);
+  Future<MlsCommitResult> addMembers(
+    String room,
+    List<({String accountId, String deviceId, String keyPackage})> members,
+  );
+  Future<MlsCommitResult> removeMembers(String room, List<String> deviceIds);
+  Future<void> processWelcome(String room, String welcomeBlob, int epoch);
+  Future<void> processCommit(String room, String commitBlob, int epochFrom);
+  Future<String> encrypt(String room, String plaintext);
+  Future<String> decrypt(String room, String envelope);
+  Future<void> wipeGroup(String room);
+}
+
+/// Default engine: no library integrated yet. Fails honestly;
+/// never fabricates keys, packages or ciphertext.
+class UnavailableMlsEngine implements MlsEngine {
+  const UnavailableMlsEngine();
+  Never _fail() => throw const MlsUnavailable(
+    'No reviewed MLS library is integrated in this build; '
+    'encryption is not available',
+  );
+  @override
+  bool get isReviewed => false;
+  @override
+  String get label => 'MLS library not integrated';
+  @override
+  int get ciphersuite => mlsCiphersuiteMti;
+  @override
+  Future<void> ensureCredential({
+    required String accountId,
+    required String deviceId,
+    required String credentialThumbprint,
+  }) async => _fail();
+  @override
+  Future<MlsKeyPackage> createKeyPackage({bool lastResort = false}) async =>
+      _fail();
+  @override
+  Future<void> createGroup(String room) async => _fail();
+  @override
+  Future<MlsCommitResult> addMembers(
+    String room,
+    List<({String accountId, String deviceId, String keyPackage})> members,
+  ) async => _fail();
+  @override
+  Future<MlsCommitResult> removeMembers(
+    String room,
+    List<String> deviceIds,
+  ) async => _fail();
+  @override
+  Future<void> processWelcome(String room, String w, int epoch) async =>
+      _fail();
+  @override
+  Future<void> processCommit(String room, String c, int epochFrom) async =>
+      _fail();
+  @override
+  Future<String> encrypt(String room, String plaintext) async => _fail();
+  @override
+  Future<String> decrypt(String room, String envelope) async => _fail();
+  @override
+  Future<void> wipeGroup(String room) async {}
+}
+
+/// SYNTHETIC fake for tests/lab only. Deterministic base64
+/// artefacts — this is NOT encryption and must never be
+/// presented as such ([isReviewed] is false, so indicators and
+/// production sends stay off).
+class FakeMlsEngine implements MlsEngine {
+  int _counter = 0;
+  final Set<String> groups = {};
+  final Map<String, int> epochs = {};
+  bool credentialReady = false;
+
+  @override
+  bool get isReviewed => false;
+  @override
+  String get label => 'Synthetic MLS fake — not encryption';
+  @override
+  int get ciphersuite => mlsCiphersuiteMti;
+
+  String _blob(String kind, String seed) => base64Url
+      .encode(utf8.encode('synthetic-mls:$kind:$seed:${_counter++}'))
+      .replaceAll('=', '');
+
+  @override
+  Future<void> ensureCredential({
+    required String accountId,
+    required String deviceId,
+    required String credentialThumbprint,
+  }) async {
+    if (credentialThumbprint.length != 43) {
+      throw const MlsUnavailable('credential thumbprint must be 43 chars');
+    }
+    credentialReady = true;
+  }
+
+  @override
+  Future<MlsKeyPackage> createKeyPackage({bool lastResort = false}) async =>
+      MlsKeyPackage(_blob('kp', '$lastResort'), lastResort: lastResort);
+
+  @override
+  Future<void> createGroup(String room) async {
+    groups.add(room);
+    epochs[room] = 0;
+  }
+
+  @override
+  Future<MlsCommitResult> addMembers(
+    String room,
+    List<({String accountId, String deviceId, String keyPackage})> members,
+  ) async {
+    for (final m in members) {
+      if (!isValidMlsBlob(m.keyPackage)) {
+        throw const MlsDecryptFailure('invalid_key_package');
+      }
+    }
+    epochs[room] = (epochs[room] ?? 0) + 1;
+    return MlsCommitResult(
+      _blob('commit', room),
+      welcomesByDevice: {
+        for (final m in members) m.deviceId: _blob('welcome', m.deviceId),
+      },
+    );
+  }
+
+  @override
+  Future<MlsCommitResult> removeMembers(
+    String room,
+    List<String> deviceIds,
+  ) async {
+    epochs[room] = (epochs[room] ?? 0) + 1;
+    return MlsCommitResult(_blob('commit', room));
+  }
+
+  @override
+  Future<void> processWelcome(String room, String w, int epoch) async {
+    if (!isValidMlsBlob(w)) {
+      throw const MlsDecryptFailure('invalid_welcome');
+    }
+    groups.add(room);
+    epochs[room] = epoch;
+  }
+
+  @override
+  Future<void> processCommit(String room, String c, int epochFrom) async {
+    if (!isValidMlsBlob(c)) {
+      throw const MlsDecryptFailure('invalid_commit');
+    }
+    epochs[room] = epochFrom + 1;
+  }
+
+  @override
+  Future<String> encrypt(String room, String plaintext) async => base64Url
+      .encode(utf8.encode('synthetic-mls:msg:$room:$plaintext'))
+      .replaceAll('=', '');
+
+  @override
+  Future<String> decrypt(String room, String envelope) async {
+    try {
+      final text = utf8.decode(base64Url.decode(base64Url.normalize(envelope)));
+      final prefix = 'synthetic-mls:msg:$room:';
+      if (!text.startsWith(prefix)) {
+        throw const MlsDecryptFailure('wrong_room_or_corrupt');
+      }
+      return text.substring(prefix.length);
+    } on MlsDecryptFailure {
+      rethrow;
+    } catch (_) {
+      throw const MlsDecryptFailure('malformed_envelope');
+    }
+  }
+
+  @override
+  Future<void> wipeGroup(String room) async {
+    groups.remove(room);
+    epochs.remove(room);
+  }
+}
+
+/// Custody for MLS private state (keys/epoch secrets/ratchet).
+/// Implementations must keep it Keystore-wrapped; ordinary
+/// storage may hold only wrapped blobs. Never plaintext.
+abstract interface class MlsStateStore {
+  bool get isKeystoreBacked;
+  String get label;
+  Future<void> save(String accountId, String room, String state);
+  Future<String?> load(String accountId, String room);
+  Future<void> wipeRoom(String accountId, String room);
+  Future<void> wipeAccount(String accountId);
+}
+
+/// Test/lab fake: in-memory, explicitly not secure.
+class FakeMlsStateStore implements MlsStateStore {
+  final Map<String, String> _states = {};
+  @override
+  bool get isKeystoreBacked => false;
+  @override
+  String get label => 'Fake MLS state store — not secure storage';
+  String _key(String a, String r) => '$a\u0000$r';
+  @override
+  Future<void> save(String a, String r, String s) async =>
+      _states[_key(a, r)] = s;
+  @override
+  Future<String?> load(String a, String r) async => _states[_key(a, r)];
+  @override
+  Future<void> wipeRoom(String a, String r) async => _states.remove(_key(a, r));
+  @override
+  Future<void> wipeAccount(String a) async =>
+      _states.removeWhere((k, _) => k.startsWith('$a\u0000'));
+}
+
+/// Keystore-wrapped state store over the MA15 native channel
+/// (`adda/secure_vault`). Throws honestly when the native side
+/// is absent; never falls back to plaintext.
+class KeystoreMlsStateStore implements MlsStateStore {
+  final StorageBackend blobs;
+  static const _channel = MethodChannel('adda/secure_vault');
+  const KeystoreMlsStateStore(this.blobs);
+  @override
+  bool get isKeystoreBacked => true;
+  @override
+  String get label => 'Android Keystore-wrapped MLS state (native pending)';
+
+  static String _enc(String s) =>
+      base64Url.encode(utf8.encode(s)).replaceAll('=', '');
+  static String blobKey(String a, String r) =>
+      'adda.ma16.mls.${_enc(a)}.${_enc(r)}';
+  static String keyAlias(String a) => 'adda-mls-$a';
+
+  Future<String> _native(String method, Map<String, String> args) async {
+    try {
+      final result = await _channel.invokeMethod<String>(method, args);
+      if (result == null) {
+        throw const MlsUnavailable('native vault returned nothing');
+      }
+      return result;
+    } on MissingPluginException {
+      throw const MlsUnavailable(
+        'Native Keystore vault is not implemented in this build; '
+        'MLS state was NOT stored',
+      );
+    } on PlatformException catch (e) {
+      throw MlsUnavailable(e.message ?? e.code);
+    }
+  }
+
+  @override
+  Future<void> save(String a, String r, String state) async {
+    final wrapped = await _native('wrap', {
+      'alias': keyAlias(a),
+      'plaintext': state,
+    });
+    await blobs.write(blobKey(a, r), wrapped);
+  }
+
+  @override
+  Future<String?> load(String a, String r) async {
+    final wrapped = await blobs.read(blobKey(a, r));
+    if (wrapped == null) return null;
+    return _native('unwrap', {'alias': keyAlias(a), 'wrapped': wrapped});
+  }
+
+  @override
+  Future<void> wipeRoom(String a, String r) => blobs.delete(blobKey(a, r));
+
+  @override
+  Future<void> wipeAccount(String a) async {
+    final prefix = 'adda.ma16.mls.${_enc(a)}.';
+    for (final key in await blobs.keys()) {
+      if (key.startsWith(prefix)) await blobs.delete(key);
+    }
+  }
+}
+
+enum EncryptionIndicator { notEstablished, syntheticOnly, established }
+
+/// Coordinates engine + backend coordination ops per contract.
+/// All server blobs are opaque; the server never sees private
+/// keys, epoch secrets or plaintext.
+class MlsCoordinator {
+  final MlsEngine engine;
+  final MlsStateStore stateStore;
+  final RpcTransport rpc;
+  final MlsFeatureGate gate;
+  final String accountId;
+  final String deviceId;
+  final String credentialThumbprint;
+  final void Function(String room)? onSyncNeeded;
+
+  final Map<String, MlsGroupState> _groups = {};
+  final Set<String> _seenMessageIds = {};
+  final Set<String> _tombstones = {};
+  bool lastResortRotationNeeded = false;
+
+  MlsCoordinator({
+    required this.engine,
+    required this.stateStore,
+    required this.rpc,
+    required this.accountId,
+    required this.deviceId,
+    required this.credentialThumbprint,
+    this.gate = MlsFeatureGate.off,
+    this.onSyncNeeded,
+  });
+
+  MlsGroupState? groupState(String room) => _groups[room];
+  bool isTombstoned(String room) => _tombstones.contains(room);
+
+  /// Indicator is `established` ONLY with a reviewed engine, an
+  /// established non-suspended group epoch and gate on. Synthetic
+  /// paths can never show a lock/E2EE claim.
+  EncryptionIndicator indicatorFor(String room) {
+    final group = _groups[room];
+    if (!gate.enabled || group == null || group.suspended) {
+      return EncryptionIndicator.notEstablished;
+    }
+    if (!engine.isReviewed) return EncryptionIndicator.syntheticOnly;
+    return EncryptionIndicator.established;
+  }
+
+  Future<void> ensureCredential() async {
+    gate.assertEnabled();
+    await engine.ensureCredential(
+      accountId: accountId,
+      deviceId: deviceId,
+      credentialThumbprint: credentialThumbprint,
+    );
+  }
+
+  /// Keep ≥5 unexpired non-last-resort packages stocked
+  /// (contract `replenish` when stock < 5).
+  Future<int> replenishKeyPackages({int targetStock = 5}) async {
+    gate.assertEnabled();
+    final status = await rpc('mls_key_package_status', {});
+    var stock = (status['stock'] as num?)?.toInt() ?? 0;
+    final replenish = status['replenish'] == true;
+    if (!replenish && stock >= targetStock) return stock;
+    while (stock < targetStock) {
+      final pkg = await engine.createKeyPackage();
+      if (!isValidMlsBlob(pkg.blob)) {
+        throw const MlsUnavailable('engine produced invalid key package');
+      }
+      final result = await rpc('mls_key_package_register', {
+        'package': pkg.blob,
+        'ttlMinutes': 43200,
+        'ciphersuite': mlsCiphersuiteMti,
+        'credentialThumbprint': credentialThumbprint,
+      });
+      stock = (result['stock'] as num?)?.toInt() ?? stock + 1;
+    }
+    return stock;
+  }
+
+  Future<({String package, bool lastResort})> claimKeyPackage(
+    String targetDeviceId,
+  ) async {
+    gate.assertEnabled();
+    final result = await rpc('mls_key_package_claim', {
+      'deviceId': targetDeviceId,
+    });
+    final lastResort = result['lastResort'] == true;
+    if (lastResort && targetDeviceId == deviceId) {
+      // Own last-resort package was handed out unconsumed;
+      // rotate as soon as possible (contract).
+      lastResortRotationNeeded = true;
+    }
+    return (package: result['package'] as String, lastResort: lastResort);
+  }
+
+  Future<MlsGroupState> createGroup(String room) async {
+    gate.assertEnabled();
+    await engine.createGroup(room);
+    final result = await rpc('mls_group_create', {'room': room});
+    return _record(room, result, [deviceId]);
+  }
+
+  MlsGroupState _record(
+    String room,
+    Map<dynamic, dynamic> result,
+    List<String> members,
+  ) {
+    final state = MlsGroupState(
+      room: room,
+      epoch: (result['epoch'] as num?)?.toInt() ?? 0,
+      rosterHash: result['rosterHash'] as String? ?? '',
+      suspended: result['suspended'] == true,
+      memberDeviceIds: members,
+      pendingRekeys: (result['pendingRekeys'] as num?)?.toInt() ?? 0,
+    );
+    _groups[room] = state;
+    return state;
+  }
+
+  Future<MlsGroupState> refreshState(String room) async {
+    gate.assertEnabled();
+    final result = await rpc('mls_state', {'room': room});
+    final members = <String>[
+      for (final m in (result['members'] as List? ?? const []))
+        (m as Map)['deviceId'] as String,
+    ];
+    return _record(room, result, members);
+  }
+
+  /// Fail closed while suspended or on epoch mismatch
+  /// (contract `assertSendAllowed`).
+  void assertSendAllowed(String room, int epoch) {
+    gate.assertEnabled();
+    final group = _groups[room];
+    if (group == null) {
+      throw const MlsUnavailable('MLS group not established for this room');
+    }
+    if (group.suspended) {
+      throw const MlsUnavailable(
+        'Group suspended pending rekey; sending is disabled',
+      );
+    }
+    if (group.epoch != epoch) {
+      throw MlsUnavailable(
+        'Epoch mismatch (local $epoch, group ${group.epoch}); sync required',
+      );
+    }
+  }
+
+  Future<MlsGroupState> addMembers(
+    String room,
+    List<({String accountId, String deviceId})> targets,
+  ) async {
+    gate.assertEnabled();
+    final group = _groups[room] ?? await refreshState(room);
+    final claimed =
+        <({String accountId, String deviceId, String keyPackage})>[];
+    for (final t in targets) {
+      final claim = await claimKeyPackage(t.deviceId);
+      claimed.add((
+        accountId: t.accountId,
+        deviceId: t.deviceId,
+        keyPackage: claim.package,
+      ));
+    }
+    final commit = await engine.addMembers(room, claimed);
+    final result = await rpc('mls_commit', {
+      'room': room,
+      'commitId': 'commit-$room-${group.epoch}-$deviceId',
+      'epoch': group.epoch,
+      'commit': commit.commitBlob,
+      'add': [
+        for (final t in targets)
+          {'accountId': t.accountId, 'deviceId': t.deviceId},
+      ],
+    });
+    final next = _record(room, result, [
+      ...group.memberDeviceIds,
+      for (final t in targets) t.deviceId,
+    ]);
+    // Only the committing device queues welcomes, for devices
+    // admitted in this epoch (contract).
+    for (final entry in commit.welcomesByDevice.entries) {
+      await rpc('mls_welcome_queue', {
+        'room': room,
+        'deviceId': entry.key,
+        'epoch': next.epoch,
+        'welcome': entry.value,
+      });
+    }
+    return next;
+  }
+
+  Future<MlsGroupState> removeMembers(
+    String room,
+    List<String> deviceIds,
+  ) async {
+    gate.assertEnabled();
+    final group = _groups[room] ?? await refreshState(room);
+    final commit = await engine.removeMembers(room, deviceIds);
+    final result = await rpc('mls_commit', {
+      'room': room,
+      'commitId': 'commit-$room-${group.epoch}-$deviceId',
+      'epoch': group.epoch,
+      'commit': commit.commitBlob,
+      'remove': deviceIds,
+    });
+    return _record(room, result, [
+      for (final d in group.memberDeviceIds)
+        if (!deviceIds.contains(d)) d,
+    ]);
+  }
+
+  /// Claim + process welcomes addressed to this device.
+  /// Recovery/new devices join at the current epoch only and
+  /// cannot read prior messages (contract).
+  Future<int> claimWelcomes() async {
+    gate.assertEnabled();
+    final result = await rpc('mls_welcome_claim', {});
+    var processed = 0;
+    for (final w in (result['welcomes'] as List? ?? const [])) {
+      final map = w as Map;
+      final room = map['room'] as String;
+      final epoch = (map['epoch'] as num).toInt();
+      await engine.processWelcome(room, map['welcome'] as String, epoch);
+      _tombstones.remove(room);
+      await refreshState(room);
+      processed++;
+    }
+    return processed;
+  }
+
+  /// Offline catch-up: process commits in epoch order, fail
+  /// closed on gaps (contract).
+  Future<int> catchUpCommits(String room) async {
+    gate.assertEnabled();
+    final group = _groups[room] ?? await refreshState(room);
+    var cursor = group.epoch - 1;
+    var processed = 0;
+    while (true) {
+      final result = await rpc('mls_commit_fetch', {
+        'room': room,
+        'afterEpoch': cursor,
+        'limit': 50,
+      });
+      final commits = (result['commits'] as List? ?? const []);
+      if (commits.isEmpty) break;
+      for (final c in commits) {
+        final map = c as Map;
+        final epochFrom = (map['epochFrom'] as num).toInt();
+        if (epochFrom != cursor + 1) {
+          onSyncNeeded?.call(room);
+          throw MlsUnavailable(
+            'Commit gap: expected epoch ${cursor + 1}, got $epochFrom; '
+            'failing closed',
+          );
+        }
+        await engine.processCommit(room, map['commit'] as String, epochFrom);
+        cursor = epochFrom;
+        processed++;
+      }
+      if (commits.length < 50) break;
+    }
+    if (processed > 0) await refreshState(room);
+    return processed;
+  }
+
+  /// Encrypt for sending. Production requires a reviewed
+  /// engine; synthetic lab envelopes are labelled by the
+  /// indicator and never claim encryption.
+  Future<String> encryptMessage(String room, String plaintext) async {
+    final group = _groups[room];
+    if (group == null) {
+      throw const MlsUnavailable('MLS group not established for this room');
+    }
+    assertSendAllowed(room, group.epoch);
+    if (!engine.isReviewed && !gate.labSynthetic) {
+      throw const MlsUnavailable(
+        'Private messaging is disabled until a reviewed MLS '
+        'library is integrated and independently tested',
+      );
+    }
+    return engine.encrypt(room, plaintext);
+  }
+
+  /// Decrypt with duplicate/replay protection. Failures throw
+  /// [MlsDecryptFailure], trigger sync/recovery, and never
+  /// return ciphertext or a plaintext fallback.
+  Future<String> decryptMessage(
+    String room,
+    String messageId,
+    String envelope, {
+    required int epoch,
+  }) async {
+    gate.assertEnabled();
+    final group = _groups[room];
+    if (group == null || _tombstones.contains(room)) {
+      onSyncNeeded?.call(room);
+      throw const MlsDecryptFailure('group_not_established');
+    }
+    if (epoch < group.epoch && _joinedAtEpoch(room) > epoch) {
+      // Joined after this epoch (recovery/new device): prior
+      // history keys are never restored.
+      throw const MlsDecryptFailure('prior_epoch_not_available');
+    }
+    if (_seenMessageIds.contains(messageId)) {
+      throw const MlsDecryptFailure('duplicate_or_replay');
+    }
+    try {
+      final plaintext = await engine.decrypt(room, envelope);
+      if (_seenMessageIds.length >= 10000) _seenMessageIds.clear();
+      _seenMessageIds.add(messageId);
+      return plaintext;
+    } on MlsDecryptFailure {
+      onSyncNeeded?.call(room);
+      rethrow;
+    }
+  }
+
+  final Map<String, int> _joinEpochs = {};
+  int _joinedAtEpoch(String room) => _joinEpochs[room] ?? 0;
+
+  /// Record join epoch after welcome processing/recovery.
+  void noteJoinedAtEpoch(String room, int epoch) => _joinEpochs[room] = epoch;
+
+  /// Device revocation/removal: wipe group secrets, keep only
+  /// tombstone metadata (coordination contract).
+  Future<void> handleRevoked(String room) async {
+    await engine.wipeGroup(room);
+    await stateStore.wipeRoom(accountId, room);
+    _groups.remove(room);
+    _tombstones.add(room);
+  }
+
+  /// Human-comparable device trust fingerprint from the
+  /// enrolled credential thumbprint (grouped, no secrets).
+  static String trustFingerprint(String credentialThumbprint) {
+    final clean = credentialThumbprint.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+    final groups = <String>[];
+    for (var i = 0; i < clean.length; i += 4) {
+      groups.add(clean.substring(i, (i + 4).clamp(0, clean.length)));
+    }
+    return groups.join(' ');
+  }
+
+  static bool fingerprintsMatch(String a, String b) =>
+      a.replaceAll(' ', '') == b.replaceAll(' ', '');
+}
+
+/// Encryption badge: a lock + "End-to-end encrypted" appears
+/// ONLY in the established (reviewed) state.
+class MlsEncryptionBadge extends StatelessWidget {
+  final EncryptionIndicator indicator;
+  const MlsEncryptionBadge({super.key, required this.indicator});
+
+  @override
+  Widget build(BuildContext context) {
+    return switch (indicator) {
+      EncryptionIndicator.established => const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.lock, size: 14),
+          SizedBox(width: 4),
+          Text('End-to-end encrypted'),
+        ],
+      ),
+      EncryptionIndicator.syntheticOnly => const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.science_outlined, size: 14),
+          SizedBox(width: 4),
+          Text('Synthetic — not encrypted'),
+        ],
+      ),
+      EncryptionIndicator.notEstablished => const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.lock_open_outlined, size: 14),
+          SizedBox(width: 4),
+          Text('Encryption not established'),
+        ],
+      ),
+    };
+  }
+}

@@ -5,7 +5,10 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
+import '../core/draft_vault.dart';
 import 'inbox_state.dart';
+
+export '../core/draft_vault.dart' show DraftStore, DraftVault;
 import 'storage.dart';
 
 /// MA01b — connected multi-room layer (Android side).
@@ -255,30 +258,6 @@ class _AccountState {
   }
 }
 
-/// In-memory draft vault keyed by account+room, shared across
-/// controller instances within the session so drafts survive
-/// leaving/re-entering a thread and controller recreation.
-/// MA04 persists drafts (synthetic only) through
-/// [AccountLocalStore]; this vault remains the in-session cache.
-/// Cleared per account on revocation/logout.
-class DraftVault {
-  static final Map<String, String> _drafts = {};
-  static String _key(String account, String room) => '$account|$room';
-  static String get(String account, String room) =>
-      _drafts[_key(account, room)] ?? '';
-  static void set(String account, String room, String text) {
-    if (text.isEmpty) {
-      _drafts.remove(_key(account, room));
-    } else {
-      _drafts[_key(account, room)] = text;
-    }
-  }
-
-  static void clearAccount(String account) =>
-      _drafts.removeWhere((k, _) => k.startsWith('$account|'));
-  static void clearAll() => _drafts.clear();
-}
-
 /// Projected connected message (from sync events + pending sends).
 class ConnectedMessage {
   final String id;
@@ -292,6 +271,11 @@ class ConnectedMessage {
   final Set<String> hearts = {};
   bool pending = false;
   bool failed = false;
+
+  /// MA19: pending AND still in the durable outbox for automatic
+  /// retry (vs exhausted/permanently failed). Honest label:
+  /// "Queued — will retry", never "Sending" or "Sent".
+  bool queued = false;
   ConnectedMessage({
     required this.id,
     required this.seq,
@@ -335,6 +319,20 @@ class MultiRoomController extends ChangeNotifier {
   int droppedWrongRoom = 0;
   int droppedDuplicates = 0;
 
+  /// MA19: clientIds with a send currently in flight, so a
+  /// concurrent flush/manual retry cannot submit the same entry
+  /// twice (server dedupes, but ordering/ack races are avoided).
+  final Set<String> _inFlight = {};
+
+  /// MA19: last durable-write failure, surfaced honestly instead
+  /// of silently claiming offline state is saved.
+  bool persistFailed = false;
+
+  /// MA19: rooms whose local cursor was ahead of the server and
+  /// was reset to the join floor for a clean resync (server is
+  /// authoritative; pending outbox entries are kept).
+  final Set<String> cursorResetRooms = {};
+
   MultiRoomController({
     required ConnectedRpc rpc,
     required String accountId,
@@ -372,6 +370,10 @@ class MultiRoomController extends ChangeNotifier {
       outboxEntries.where((e) => e.state == OutboxState.queued).length;
   int get failedOutboxCount =>
       outboxEntries.where((e) => e.state == OutboxState.failed).length;
+
+  /// MA19 queue-full: new sends are rejected honestly; queued
+  /// entries are never silently dropped to make room.
+  bool get outboxFull => outboxEntries.length >= OutboxEntry.maxOutboxEntries;
 
   PersistedAccountState _snapshot() {
     final a = _a;
@@ -412,7 +414,18 @@ class MultiRoomController extends ChangeNotifier {
     _persistChain = _persistChain.then((_) async {
       try {
         await store.save(account, snapshot);
-      } catch (_) {}
+        if (account == _accountId && persistFailed) {
+          persistFailed = false;
+          _touch();
+        }
+      } catch (_) {
+        // Keep in-memory state; label that durable offline state
+        // may not survive a restart instead of hiding it.
+        if (account == _accountId && !persistFailed) {
+          persistFailed = true;
+          _touch();
+        }
+      }
     });
     return _persistChain;
   }
@@ -449,7 +462,16 @@ class MultiRoomController extends ChangeNotifier {
       a.drafts[e.key] = e.value;
       DraftVault.set(_accountId, e.key, e.value);
     }
+    final seenClientIds = <String>{};
     for (final entry in state.outbox) {
+      // MA19: a duplicated persisted entry (crash mid-write,
+      // older build) must not become two sends; first wins.
+      if (!seenClientIds.add(entry.clientId)) {
+        droppedDuplicates++;
+        continue;
+      }
+      // Clock may have moved while the app was dead.
+      entry.clampRetryWindow(_clock());
       (a.pending[entry.room] ??= []).add({
         'clientId': entry.clientId,
         'text': decodeEnvelopePreview(entry.envelope) ?? '',
@@ -495,6 +517,8 @@ class MultiRoomController extends ChangeNotifier {
     _accounts.remove(account);
     lastSyncedAt = null;
     restoredFromLocal = false;
+    persistFailed = false;
+    cursorResetRooms.clear();
     _setState(ConnectedState.unknown);
     await _wipe(account);
   }
@@ -555,6 +579,8 @@ class MultiRoomController extends ChangeNotifier {
     droppedDuplicates = 0;
     lastSyncedAt = null;
     restoredFromLocal = false;
+    persistFailed = false;
+    cursorResetRooms.clear();
     _state = ConnectedState.unknown;
     _touch();
     // Restore only the new account's namespace; the previous
@@ -602,6 +628,8 @@ class MultiRoomController extends ChangeNotifier {
     _accounts.remove(account);
     lastSyncedAt = null;
     restoredFromLocal = false;
+    persistFailed = false;
+    cursorResetRooms.clear();
     _setState(ConnectedState.revoked);
     // Revocation stops the outbox and wipes the durable
     // namespace (MA04); nothing queued is sent after this.
@@ -752,6 +780,27 @@ class MultiRoomController extends ChangeNotifier {
     if (error is String) {
       // Per-room errors do not fail the whole call (contract).
       if (error == 'unavailable') _forgetRoom(roomId);
+      if (error == 'cursor_ahead') {
+        // MA19 conflict recovery: local cursor is beyond the
+        // server's history (server reset / restored backup).
+        // Server is authoritative — drop local events/seqs for
+        // the room and resync from the join floor next round.
+        // Pending outbox entries keep their clientIds, so a
+        // resend still dedupes server-side.
+        final summary = a.rooms[roomId];
+        a.eventsById.remove(roomId);
+        a.seqs.remove(roomId);
+        a.cursors[roomId] = summary?.floor ?? 0;
+        if (summary != null) {
+          summary.seq = summary.floor;
+          summary.unread = 0;
+          summary.previewStale = true;
+        }
+        cursorResetRooms.add(roomId);
+        a.roomErrors[roomId] = 'cursor_reset';
+        _persistSoon();
+        return true; // resync this room in the next round
+      }
       a.roomErrors[roomId] = error;
       return false;
     }
@@ -931,8 +980,64 @@ class MultiRoomController extends ChangeNotifier {
             }
           }
         }
+        // MA19 partial-sync recovery: persist each applied batch
+        // immediately, so a kill/failure mid-sync resumes from
+        // the advanced cursors instead of replaying everything.
+        _persistSoon();
       }
       if (!anyMore) break;
+    }
+    // MA19 gap recovery: a refused gap (missing seq) would
+    // otherwise stall the room forever. Fetch the missing slice
+    // with the contract `sync` op from the retained cursor and
+    // ingest contiguously; if it still gaps, the honest
+    // `sync_gap` error stays.
+    for (final roomId in roomIds) {
+      if (_a.roomErrors[roomId] != 'sync_gap') continue;
+      try {
+        final result = await _call('sync', {
+          'room': roomId,
+          'after': cursorFor(roomId),
+          'limit': 100,
+        });
+        if (result is Json && result['events'] is List) {
+          final events =
+              [
+                for (final e in result['events'] as List)
+                  if (e is Json) e,
+              ]..sort(
+                (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
+                  (y['seq'] as num?)?.toInt() ?? 0,
+                ),
+              );
+          var expected = cursorFor(roomId) + 1;
+          for (final e in events) {
+            final seq = (e['seq'] as num?)?.toInt();
+            if (seq == null || seq < expected) continue;
+            if (seq > expected) break; // still gapped: stop honestly
+            if (e['kind'] == 'hidden') {
+              // Server-redacted: advance over it, invent nothing.
+              _a.cursors[roomId] = seq;
+              expected = seq + 1;
+            } else if (_ingestEvent(roomId, e)) {
+              expected = seq + 1;
+            } else if (seq == cursorFor(roomId)) {
+              expected = seq + 1; // duplicate already applied
+            }
+          }
+          if (cursorFor(roomId) >= expected - 1 &&
+              events.isNotEmpty &&
+              ((events.last['seq'] as num?)?.toInt() ?? 0) <=
+                  cursorFor(roomId)) {
+            _a.roomErrors.remove(roomId);
+          }
+        }
+      } catch (e) {
+        if (isSessionFailure(e)) rethrow;
+        // Keep sync_gap; next reconnect retries. Gap-fill is
+        // best-effort recovery, never a new failure mode for a
+        // sync that otherwise succeeded.
+      }
     }
     lastSyncedAt = _clock();
     restoredFromLocal = false;
@@ -1074,7 +1179,10 @@ class MultiRoomController extends ChangeNotifier {
             clientId: p['clientId'] as String?,
           )
           ..pending = true
-          ..failed = p['failed'] == true,
+          ..failed = p['failed'] == true
+          ..queued =
+              p['outbox'] is OutboxEntry &&
+              (p['outbox'] as OutboxEntry).state == OutboxState.queued,
       );
     }
     final w = window ?? _a.historyWindow[room];
@@ -1160,12 +1268,31 @@ class MultiRoomController extends ChangeNotifier {
     return true;
   }
 
+  /// MA19: server rejections automatic retry cannot fix.
+  /// `unavailable` is deliberately NOT here: existing transports
+  /// also surface it for offline, and per-room unavailability is
+  /// handled by roster checks.
+  static const permanentSendCodes = {
+    'invalid_request',
+    'bad_reply',
+    'roster_changed',
+    'room_full',
+    'id_conflict',
+    'room_conflict',
+    'unsupported_operation',
+    'unsupported_version',
+  };
+
   Future<bool> _writeOp(
     String op,
     String room,
     Json data, {
     Json? pendingItem,
   }) async {
+    final clientId = data['clientId'] as String?;
+    if (clientId != null && !_inFlight.add(clientId)) {
+      return false; // already submitting this exact message
+    }
     try {
       final membership = _a.rooms[room];
       if (membership == null) return false;
@@ -1196,12 +1323,27 @@ class MultiRoomController extends ChangeNotifier {
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;
         final entry = pendingItem['outbox'];
-        if (entry is OutboxEntry) entry.recordFailure(_clock());
+        if (entry is OutboxEntry) {
+          final code = failureCodeOf(e);
+          entry.recordFailure(
+            _clock(),
+            code: code,
+            permanent: permanentSendCodes.contains(code),
+            // Contract send limit is 60/min: wait out the window
+            // instead of hammering (capped by maxBackoff).
+            minDelay: code == 'rate_limited'
+                ? const Duration(seconds: 30)
+                : null,
+            jitter: Random().nextDouble() * 0.25,
+          );
+        }
         _persistSoon();
       }
       _touch();
       if (isSessionFailure(e)) rethrow;
       return false;
+    } finally {
+      if (clientId != null) _inFlight.remove(clientId);
     }
   }
 
@@ -1216,6 +1358,17 @@ class MultiRoomController extends ChangeNotifier {
   }) async {
     if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
     final id = clientId ?? newClientId();
+    // MA19: same clientId already queued/in flight — never create
+    // a second outbox entry for one message.
+    if ((_a.pending[room] ?? const <Json>[]).any((p) => p['clientId'] == id)) {
+      return false;
+    }
+    // MA19 queue-full: reject the new send honestly (caller shows
+    // the failure); existing queued messages are kept.
+    if (outboxFull) {
+      _touch();
+      return false;
+    }
     final entry = OutboxEntry(
       clientId: id,
       room: room,
@@ -1285,9 +1438,18 @@ class MultiRoomController extends ChangeNotifier {
   /// stay failed for manual retry. Never runs when revoked.
   Future<int> flushOutbox({bool force = false}) async {
     if (isRevoked) return 0;
+    final generation = _generation;
     var sent = 0;
     final blockedRooms = <String>{};
     for (final entry in outboxEntries) {
+      // MA19 stale-account guard: an account switch/revocation
+      // mid-flush must never submit the previous account's queued
+      // envelopes under the new account.
+      if (generation != _generation || isRevoked || _disposed) break;
+      if (_inFlight.contains(entry.clientId)) {
+        blockedRooms.add(entry.room);
+        continue;
+      }
       if (blockedRooms.contains(entry.room)) continue;
       if (!_sameRoster(entry)) {
         blockedRooms.add(entry.room);
@@ -1298,13 +1460,22 @@ class MultiRoomController extends ChangeNotifier {
         continue;
       }
       if (entry.state == OutboxState.failed && !force) continue;
-      final ok = await _writeOp('send', entry.room, {
-        'room': entry.room,
-        'rev': _revFor(entry.room),
-        'clientId': entry.clientId,
-        'envelope': entry.envelope,
-        if (entry.replyTo != null) 'reply': entry.replyTo,
-      }, pendingItem: _pendingItem(entry));
+      bool ok;
+      try {
+        ok = await _writeOp('send', entry.room, {
+          'room': entry.room,
+          'rev': _revFor(entry.room),
+          'clientId': entry.clientId,
+          'envelope': entry.envelope,
+          if (entry.replyTo != null) 'reply': entry.replyTo,
+        }, pendingItem: _pendingItem(entry));
+      } catch (e) {
+        // Session failure mid-flush: revocation already wiped
+        // state; stop cleanly instead of leaking an unhandled
+        // error to fire-and-forget callers.
+        if (isSessionFailure(e)) break;
+        rethrow;
+      }
       if (ok) {
         sent++;
       } else {

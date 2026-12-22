@@ -394,12 +394,20 @@ export function mlsService(database, resolve, clock = Date.now) {
     return database.transaction(async (db) => {
       const p = await resolve(db, access);
       await roomMember(db, p, data.room);
+      // Room membership alone is insufficient: only a current MLS roster
+      // device may fetch commits, and never before its admission transition.
+      await groupState(db, data.room);
+      const member = await one(db,
+        `SELECT added_epoch FROM orbit_mls_members WHERE room_id=$1
+         AND account_id=$2 AND device_id=$3 AND removed_epoch IS NULL`,
+        [data.room, p.accountId, p.deviceId]);
+      check(member, "unavailable");
       const { rows } = await db.query(
         `SELECT id,epoch_from AS "epochFrom",sender_device AS "senderDevice",
            commit,created_at AS "at" FROM orbit_mls_commits
-         WHERE room_id=$1 AND epoch_from>$2 AND commit IS NOT NULL
-         ORDER BY epoch_from LIMIT $3`,
-        [data.room, data.afterEpoch, data.limit ?? 50]);
+         WHERE room_id=$1 AND epoch_from>$2 AND epoch_from >= $4
+           AND commit IS NOT NULL ORDER BY epoch_from LIMIT $3`,
+        [data.room, data.afterEpoch, data.limit ?? 50, Math.max(0, member.added_epoch - 1)]);
       return { commits: rows,
         next: rows.at(-1)?.epochFrom ?? data.afterEpoch };
     });

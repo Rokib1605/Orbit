@@ -97,8 +97,12 @@ Result: `{room, epoch (next), rosterHash, suspended}`.
 
 ### mls_commit_fetch
 Data: `{room, afterEpoch (-1..), limit? (1–50, default 50)}`.
-Room members only. Returns stored opaque commits with
-`epochFrom > afterEpoch`, ordered by epoch, for offline catch-up.
+Current active MLS roster devices only (in addition to room
+membership). Returns stored opaque commits with
+`epochFrom > afterEpoch` and no earlier than the current
+device admission transition, ordered by epoch, for offline catch-up.
+A rejoined device must start from its new Welcome/admission epoch;
+an unadmitted or removed MLS device cannot fetch commits.
 Result: `{commits:[{id, epochFrom, senderDevice, commit, at}],
 next}` where `next` is the last returned `epochFrom` (or the
 input cursor when empty). Clients must process commits in epoch

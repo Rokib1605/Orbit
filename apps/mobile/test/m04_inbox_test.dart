@@ -209,7 +209,7 @@ void main() {
       await t.pumpAndSettle();
       expect(s.archived('film'), isTrue);
       expect(find.text('Movie night'), findsNothing);
-      await t.drag(find.byType(ListView).first, const Offset(0, 600));
+      await t.drag(find.byType(CustomScrollView).first, const Offset(0, 600));
       await t.pumpAndSettle();
       await t.ensureVisible(find.text('Archived'));
       await t.pumpAndSettle();
@@ -351,7 +351,7 @@ void main() {
       final s = OrbitStore(bigSeed, now: () => now);
       addTearDown(s.dispose);
       await pumpApp(t, s);
-      final list = find.byType(ListView).first;
+      final list = find.byType(CustomScrollView).first;
       await t.drag(list, const Offset(0, -420));
       await t.pumpAndSettle();
       final offsetBefore = t
