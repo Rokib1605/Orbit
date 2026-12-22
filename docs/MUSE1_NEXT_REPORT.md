@@ -189,6 +189,20 @@ byte-serving endpoint; clients must encrypt before upload once
 CP02 passes and the store must never receive plaintext keys.
 Reviewer check first: grant binding/replay and digest mismatch.
 
+## MB17 — Notifications
+
+Status: LOCALLY VERIFIED (dispatcher); real provider delivery
+BLOCKED. `notifications.mjs`: content-free wake-up payloads
+(kind + dedup key only), dedup, muted-conversation suppression,
+expired-token accounting, bounded exponential retry. Important
+finding recorded in code: push tokens are stored hashed, which no
+provider can dispatch to — real delivery requires a sealed token
+vault (encrypted at rest, decrypted only in the provider adapter)
+plus owner FCM/APNs credentials. Tests run with a synthetic
+provider (labelled): notifications-next + push-tokens — 2 pass,
+0 fail. Reviewer check first: payload content-freedom and the
+token-vault prerequisite before any provider work.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -199,7 +213,7 @@ Reviewer check first: grant binding/replay and digest mismatch.
 | MB14 sync | LOCALLY VERIFIED | history + semantics | |
 | MB15 database | LOCALLY VERIFIED / real PG CI-only | cleanup + indexes | |
 | MB16 attachments | LOCALLY VERIFIED / storage BLOCKED | grants + digest | |
-| MB17 notifications | NOT STARTED | |
+| MB17 notifications | LOCALLY VERIFIED / provider BLOCKED | dispatcher + vault note | |
 | MB18 scheduled/meetups | NOT STARTED | |
 | MB19 calls | NOT STARTED | |
 | MB20 performance | NOT STARTED | |
