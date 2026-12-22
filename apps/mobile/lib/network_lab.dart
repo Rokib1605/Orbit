@@ -8,6 +8,7 @@ import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
 import 'call_screen.dart';
+import 'core/network.dart';
 import 'm04/connected.dart';
 import 'm04/connected_panel.dart';
 import 'm04/inbox_state.dart';
@@ -182,6 +183,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
         child: Column(
           children: [
             const Text('USB test · Fictional messages only'),
+            EnvironmentBadge(config: EnvironmentConfig.fromDefines()),
             if (!locked && multiRoom.accountId != 'lab-pending')
               // Bounded + scrollable so the panel can never push
               // the Lab controls off small screens (MA02 themes).
