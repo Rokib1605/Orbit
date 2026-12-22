@@ -708,3 +708,44 @@ distinguished modes.
   Calling is NOT fully functional until media transport +
   physical-device tests pass.
 - Next unfinished work: MA10 APK/CI verification, then MA11.
+
+## MA10 — Alpha 1/2 APK and verification
+- Status: complete locally (this commit). MA09 recorded above
+  as pushed `6d0c4bc4`.
+- Environment actuals: Flutter 3.38.9 / Dart 3.10.8; **no Java,
+  Android SDK, Gradle or adb; `apps/mobile/android/` shell
+  absent** — local APK build impossible, no APK/digest claimed.
+  CI reality unchanged: APK workflows trigger only on
+  `codex/alpha1-android-integration`; marathon pushes do not
+  trigger them. Proposed trigger change documented in
+  `MA10_VERIFICATION.md`, not applied (workflows untouched).
+- Changed files: `test/m04_ma10_acceptance_test.dart` (new),
+  `MA10_VERIFICATION.md` (new), `PHONE_TESTING.md` (new),
+  `MUSE2_MARATHON_REPORT.md`. `apps/mobile/**` only, no new
+  dependencies, existing tests untouched, no defects requiring
+  code fixes found.
+- Verification (actual): `dart format` check 58 files 0 changed;
+  `flutter analyze` **No issues found**; `flutter test` full
+  suite **320 passed / 34 skipped / 0 failed** (303 + 17 new
+  MA10; skips = uncommitted goldens). Flaky re-run of
+  connected/storage/calls suites: 51 passed / 5 skipped.
+- New tests: five-account acceptance (Rahim/Karim/Fatima/
+  Nusrat/Arif direct+group, unread, private receipts, block,
+  poll→meetup RSVP, Saved/Moments, voice synthetic, call
+  signalling), weak-network (offline queue→reconnect exactly
+  once, revocation mid-queue clears, slow sync), performance
+  headless (inbox 100 rooms = 14 first-frame builds; thread
+  500 = 18 builds; lazy builders verified), responsive/
+  keyboard sweep 320/360/412dp × 1.0/1.3/2.0 + 300dp inset,
+  ≥48dp primary targets.
+- APK / CI: blocked as above; reproducible build steps +
+  proposed workflow diff + Alpha gate checklist with owners in
+  `MA10_VERIFICATION.md`; physical-phone checklist +
+  bug template in `PHONE_TESTING.md`.
+- Known bugs / limitations: consolidated MA01–MA09 list in
+  `MA10_VERIFICATION.md` (identity, encryption CP02, synthetic
+  media/signalling, no push, backend ops, session-local demo
+  state). Device FPS/startup/memory unmeasured — phone pass
+  required.
+- Next unfinished work: MA11 Phase-3 prototypes, then final
+  marathon summary.
