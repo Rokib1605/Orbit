@@ -23,6 +23,7 @@ import 'm04/advanced_chat.dart';
 import 'm04/calls.dart';
 import 'm04/attachments.dart';
 import 'm04/inbox.dart';
+import 'm04/phase3.dart';
 import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
 import 'm04/thread_extras.dart';
@@ -34,6 +35,10 @@ part 'thread.dart';
 part 'alpha/linked_widgets.dart';
 
 const usbLab = bool.fromEnvironment('ORBIT_USB');
+
+/// MA11 Phase-3 prototypes: OFF by default; dev/preview builds opt in
+/// with --dart-define=ADDA_PHASE3_PREVIEW=true.
+const phase3Preview = bool.fromEnvironment('ADDA_PHASE3_PREVIEW');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -734,6 +739,19 @@ class _HomeState extends ConsumerState<Home> {
         ),
       ),
     ),
+    if (phase3Preview)
+      SettingsTile(
+        icon: Icons.science_outlined,
+        title: 'Phase 3 prototypes',
+        subtitle: 'Prototype hub · synthetic data, backend not available',
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                const Phase3HubScreen(flags: Phase3Flags.allEnabled()),
+          ),
+        ),
+      ),
     SettingsTile(
       icon: Icons.settings_outlined,
       title: 'Settings',

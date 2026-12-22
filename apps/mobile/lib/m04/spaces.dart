@@ -1571,14 +1571,21 @@ class MeetupDetailScreen extends StatelessWidget {
 
 class CreateMeetupScreen extends StatefulWidget {
   final SpacesController controller;
-  const CreateMeetupScreen({super.key, required this.controller});
+  final String? initialTitle;
+  final String? initialPlace;
+  const CreateMeetupScreen({
+    super.key,
+    required this.controller,
+    this.initialTitle,
+    this.initialPlace,
+  });
   @override
   State<CreateMeetupScreen> createState() => _CreateMeetupState();
 }
 
 class _CreateMeetupState extends State<CreateMeetupScreen> {
-  final title = TextEditingController();
-  final place = TextEditingController();
+  late final title = TextEditingController(text: widget.initialTitle);
+  late final place = TextEditingController(text: widget.initialPlace);
   final description = TextEditingController();
   late DateTime whenUtc = widget.controller.clock().add(
     const Duration(days: 1),

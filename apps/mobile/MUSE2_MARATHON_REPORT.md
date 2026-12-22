@@ -749,3 +749,124 @@ distinguished modes.
   required.
 - Next unfinished work: MA11 Phase-3 prototypes, then final
   marathon summary.
+
+## MA11 — Phase 3 unique feature prototypes
+
+- Status: complete locally (this commit, parent pushes final).
+  MA10 recorded above as pushed `160477b7`.
+- Roadmap source: `ADDA_DEVELOPMENT_PLAN.md` Phase 3 table
+  (one-line experience + gates CP07–17/G01–G02/X03). Detailed
+  requirements are not in the plan; prototypes are conservative
+  local/synthetic interpretations, documented in
+  `MA11_INTEGRATION.md`.
+- Scope: `Phase3Flags` — all ten flags default OFF; hub entry only
+  in dev/preview builds (`ADDA_PHASE3_PREVIEW` dart-define); every
+  screen labelled Prototype + backend status. Double Lock (second
+  PIN, mutual opt-in, lockout, biometric step never faked, "not
+  encryption"), Parallel Chat (lanes, per-lane unread, merge-back),
+  Ghost Messages (TTL, countdown, tombstone, screenshot limits
+  copy), Friendship Vault (both-consent removal), Friendship
+  Memory Engine (opt-in, on-this-day/milestones, rule-based, no AI
+  claim), Sound Tables (host queue, no real audio), Parallel
+  Watching (host sync state, no real video), Live Translation
+  (Bangla↔English dictionary, original always visible, inaccuracy
+  label), Bluff Meter (vote/reveal/score, entertainment only),
+  Fair Meet (spread-penalised fairness ranking + explanation,
+  prefill into MA06 meetup creation).
+- Changed files: `lib/m04/phase3.dart` (new), `lib/main.dart`
+  (flag-gated hub entry), `lib/m04/spaces.dart` (meetup prefill
+  params), `test/m04_ma11_phase3_test.dart` (new),
+  `MA11_INTEGRATION.md` (new), `MUSE2_MARATHON_REPORT.md`.
+  `apps/mobile/**` only, no new dependencies, existing tests
+  untouched.
+- Screenshots: `m04_ma11_hub.png`, `m04_ma11_fairmeet.png`,
+  `m04_ma11_translation.png` (360x720, goal files; visually
+  inspected — prototype/backend labels clear, Fair Meet cards
+  readable after layout fix; Bangla tofu is the headless harness
+  font gap).
+- Tests executed (actual): `dart format` on touched files;
+  `flutter analyze` — **No issues found**; `flutter test` full
+  suite — **335 passed / 37 skipped / 0 failed** (320 previous
+  + 15 new MA11; +3 screenshot tests skip without goldens).
+- APK / CI: unchanged from MA10 (no local Java/Android SDK/Gradle,
+  `android/` shell absent, marathon pushes do not trigger the
+  path-filtered APK workflows).
+- Known bugs / limitations: prototypes are local/synthetic only,
+  session-local state, no backend; promotion requires the
+  per-feature backend/consent/rollback work in
+  `MA11_INTEGRATION.md`.
+
+## Final marathon summary (MA01–MA11 complete)
+
+Branch `muse/adda-android-marathon`, `apps/mobile/**` only,
+synthetic/fictional data throughout, preview/USB/Network Lab
+preserved as distinguished modes. Final verification: format
+clean, `flutter analyze` **No issues found**, `flutter test`
+**335 passed / 37 skipped / 0 failed** (skips = uncommitted
+golden screenshots).
+
+| Checkpoint | Pushed SHA | Tests after |
+|---|---|---|
+| M04 CP1 connected inbox | `28b94972` | 87 / 12 |
+| M04 CP2 messaging screen | `4090c601` | 103 / 12 |
+| MA01b verified retry + multi-room | `56c1ddfa` | 122 / 12 |
+| MA01c complete M04 | `f39c251c` | 131 / 12 |
+| MA02 premium UI / Adda branding | `aa0af833` | 162 / 16 |
+| MA03 account & device | `682673a7` | 186 / 19 |
+| MA04 offline storage / outbox | `5861d7af` | 196 / 21 |
+| MA05 attachments & notifications | `ba84b353` | 216 / 23 |
+| MA06 Spaces / meetups | `3a1853ff` | 236 / 26 |
+| MA07 advanced chat / privacy | `02fe8699` | 258 / 29 |
+| MA08 voice messages | `3af8c370` | 281 / 31 |
+| MA09 voice/video calls UI | `6d0c4bc4` | 303 / 34 |
+| MA10 Alpha verification | `160477b7` | 320 / 34 |
+| MA11 Phase-3 prototypes | this commit (pending push) | 335 / 37 |
+
+### Consolidated dependencies (owners)
+
+- **Muse 1 (backend):** typed `inbox`/`syncAll` + room/member
+  aliases, delivered-receipt signal, membership/friends shape
+  confirmation, session/device list+revoke ops, public device-
+  approval transport + candidate-SPKI conveyance, reviewed MLS
+  encryption library (CP02) behind `EnvelopeCodec`, authorized
+  resumable encrypted media + attachment events in `sync_all`,
+  FCM content-free wakeups + token lifecycle, space/meetup/RSVP
+  ops with rev conflicts, chat-control rev contract, saved/star
+  ops, SDP/ICE signalling + TURN short-lived credentials,
+  Phase-3 backends per `MA11_INTEGRATION.md`.
+- **Shell/native owner:** Android shell (`android/` absent in this
+  snapshot) — manifest/App Links/assetlinks, Keystore device
+  proof + secure-keys channels, Photo Picker/SAF + EXIF strip,
+  notification channels, exact-alarm + BOOT_COMPLETED, calendar
+  intent, recorder/player + mic/camera permissions, audio
+  focus/routing/PiP/foreground service, reviewed WebRTC
+  dependency decision.
+- **Owner (rokib):** final brand/accent selection (Mint orbit vs
+  Lilac dusk), verified identity provider, content licensing for
+  Sound Tables/Parallel Watching, fairness/privacy policy calls,
+  physical-phone acceptance (`PHONE_TESTING.md`).
+- **ChatGPT (integration/review):** merge marathon branch into
+  integration, enable APK CI for the branch (proposed trigger
+  diff in `MA10_VERIFICATION.md`), emulator + five-account
+  acceptance on real backend, review honesty labels before any
+  Alpha claim.
+
+### Alpha gates still open
+
+Real sign-in/verified identity, CP02 reviewed encryption, real
+media transport (attachments/voice/calls), push delivery, APK
+build + digest, two-physical-phone + five-account verification.
+Until those pass, builds remain for fictional/synthetic data only.
+No fake privacy, encryption, calling, upload, translation, or
+background-delivery claim exists in the release path; unfinished
+capabilities are feature-flagged or labelled prototype/synthetic
+at every surface.
+
+### Known limitations
+
+Session-local demo state in several preview surfaces; connected
+multi-room UI lives in Network Lab pending typed client + account
+session unification; events capped 200/room locally; no bundled
+Bangla font (system fallback); device FPS/startup/memory
+unmeasured; screenshots are headless goldens (Bangla/emoji tofu
+is a harness font gap, not app rendering).
