@@ -121,13 +121,32 @@ any deployed-mode environment. Mocked/blocked: fixture OIDC
 provider only; real provider, App Links, passkeys, recovery and
 physical-device Keystore proof are blocked as above.
 
+## MB13 — End-to-end encryption and MLS
+
+Status: LOCALLY VERIFIED (delivery-service boundary); library
+integration BLOCKED. Contract published first:
+`docs/ADDA_MLS_CONTRACT.md` at `85b35f05c17b0e8a9a420639777343b65a6a9835`,
+before the implementation commit. Implementation: migration 022
+(commit blob storage, ciphersuite pin `0x0001`, last-resort flag,
+credential thumbprint), `mls_commit_fetch` for offline epoch
+catch-up, `mls_key_package_status` + stock/replenish signal,
+last-resort claim semantics (reusable, flagged, non-last-resort
+preferred), credential-thumbprint binding to the enrolled device
+key. Flag `a05` stays default off and rejected outside lab.
+Tests run: `mls-next.test.mjs` + `mls.test.mjs` + `flags.test.mjs`
+— 12 pass, 0 fail (embedded PGlite, synthetic blobs).
+Mocked/blocked: no MLS library integrated, blobs synthetic, no
+test vectors/interop, Android binding supply chain and two-phone
+tests blocked on Muse 2. Reviewer check first: epoch-race and
+last-resort semantics, credential binding, `a05` off outside lab.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
 |---|---|---|
 | MB11 auth | LOCALLY VERIFIED / external BLOCKED | provider credentials needed |
 | MB12 devices | LOCALLY VERIFIED / device proof BLOCKED | Muse 2 Keystore |
-| MB13 MLS | IN PROGRESS | library integration blocked, DS hardening next |
+| MB13 MLS | LOCALLY VERIFIED / library BLOCKED | contract 85b35f05, impl commit below |
 | MB14 sync | NOT STARTED | |
 | MB15 database | NOT STARTED | |
 | MB16 attachments | NOT STARTED | |
