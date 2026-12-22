@@ -27,6 +27,8 @@ import 'm04/inbox.dart';
 import 'm04/inbox_projection.dart';
 import 'm04/spaces.dart';
 import 'm04/storage.dart' hide Json;
+import 'm04/media.dart';
+import 'm04/notifications.dart';
 import 'm04/message_lifecycle.dart';
 import 'm04/thread_extras.dart';
 import 'm04/voice.dart';
@@ -752,11 +754,18 @@ class _HomeState extends ConsumerState<Home> {
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Storage & offline')),
-            body: StorageSettingsScreen(
-              store: AccountLocalStore(
-                SecretGuardBackend(SharedPreferencesStorageBackend()),
-              ),
-              accountId: 'preview-${s.me}',
+            body: Column(
+              children: [
+                Expanded(
+                  child: StorageSettingsScreen(
+                    store: AccountLocalStore(
+                      SecretGuardBackend(SharedPreferencesStorageBackend()),
+                    ),
+                    accountId: 'preview-${s.me}',
+                  ),
+                ),
+                MediaStoragePanel(queue: previewAttachmentQueue),
+              ],
             ),
           ),
         ),
@@ -797,7 +806,7 @@ class _HomeState extends ConsumerState<Home> {
           builder: (_) => Scaffold(
             appBar: AppBar(title: const Text('Notifications')),
             body: NotificationSettingsScreen(
-              prefs: NotificationPrefs(),
+              prefs: sharedNotificationPrefs,
               onQuietHours: () => Navigator.push(
                 context,
                 MaterialPageRoute<void>(

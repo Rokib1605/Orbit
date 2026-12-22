@@ -551,8 +551,196 @@ connected inbox; performance scenarios 10/50/100/500.
   (`flushOutbox`, `_writeOp`), cursor/gap recovery in
   `_applyRoomSync`/`syncAll`, then `test/ma19_offline_test.dart`.
 
-### Next: MA20
+- Batch push: MA17–MA19 pushed as `e7e72cd3` to
+  `muse/adda-android-next` (parent-verified).
 
-Media and voice messages (brief §13): never mark uploaded
-before server confirms; encrypted attachments follow the
-reviewed architecture only.
+### MA20 — Media, files and voice messages
+
+Status: LOCALLY VERIFIED (synthetic bytes); real media BLOCKED.
+Local commit: see git log (parent batch-pushes MA20–MA22).
+
+- Contract checked first: `muse/adda-backend-next` head
+  unchanged `3cd1b583` (MB22). MB16 attachment contract from
+  `docs/ADDA_API_CONTRACT.md` + `MUSE1_NEXT_REPORT.md`, exact
+  schemas verified against backend `attachments.mjs`:
+  `attachment_reserve` {room, blobRef 8–128, sizeBytes ≤25MiB,
+  kind image|voice|file|video|audio|document, sha256?
+  base64url}, `attachment_complete` {id, sha256} digest
+  required and must match reserved digest, `attachment_list`
+  ready only, `attachment_remove`, one-time 5-minute
+  `attachment_grant`/`attachment_grant_redeem` (metadata only,
+  bound to attachment+account+device). No object-store/byte
+  endpoint exists; quota 200MiB/account, 50 pending cap.
+- Defects found: no client wiring for reserve/complete/grant
+  ops; local video/file limits (200/100MiB) exceed the server
+  25MiB cap with no warning; no unsafe-file assessment
+  (executable/double-extension/spoofed/bidi names passed);
+  no metadata stripping; no media viewer; no cache accounting.
+  `packages/network_dart` `completeAttachment` still sends no
+  digest (MB16 requires it) — out of scope, flagged for owner.
+- Implemented `lib/m04/media.dart`:
+  - `BackendAttachmentRepository` over MA13 gateway, exact
+    payloads, strict parsing, kind mapping (photo→image,
+    pdf→document), hex↔base64url digest conversion, server-cap
+    errors surfaced in preview sheet before queueing.
+  - `MediaUploadSession`: reserve → bytes → complete(digest) →
+    ready ONLY on server `status: ready`; progress/cancel
+    (removes reservation)/retry (reuses reservation); missing
+    digest never completes. `MediaDownloadSession`: grant →
+    redeem → metadata+digest verified against expected
+    manifest → bytes; mismatch not trusted; retry = fresh
+    one-time grant.
+  - `MediaByteTransport`: labelled synthetic + honest
+    unavailable (no object store). Encrypted attachments stay
+    behind reviewed MLS (MA16 gated); no encryption claimed.
+  - `assessMediaSafety`: dangerous/double extensions,
+    extension↔mime spoofing, bidi/control names blocked in
+    preview sheet (send disabled); archives warn.
+  - `stripImageMetadata`: pure-Dart JPEG APP1(EXIF/XMP)+COM
+    and PNG eXIf/tEXt/iTXt/zTXt removal; malformed input
+    unchanged+flagged; digest must be computed after stripping.
+  - `MediaViewerScreen` (honest synthetic placeholder, zoom,
+    safety/encryption labels) wired to completed attachment
+    card tap; `MediaStoragePanel` cache accounting by kind +
+    clear, wired into Storage & offline. Voice record/
+    waveform/speed (MA08) and picker/preview/queue
+    progress-pause-cancel-retry (MA05) preserved.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma20_media_test.dart`
+  21 passed (contract mapping/server cap, digest round-trip,
+  exact reserve payload, pre-call rejection, complete
+  digest/ready gates, grant/redeem, upload ready/retry/
+  missing-digest/cancel/unavailable, download verify/mismatch,
+  safety blocked/warning, JPEG/PNG stripping + malformed,
+  cache summary, viewer/panel/preview-block widgets); full
+  suite **461 passed / 37 skipped / 0 failed** (440 + 21).
+- Mocked / blocked: no object-storage provider or byte
+  endpoint (bytes synthetic/labelled); native picker/recorder/
+  player channels pending (no `android/` shell); byte-level
+  digest computation native-pending (manifest digest supplied
+  by picker layer); metadata stripping JPEG/PNG only;
+  encrypted attachments blocked on reviewed MLS/CP02;
+  physical-device media verification pending MA32.
+- Reviewer check first: ready-only-on-server-confirmation in
+  `MediaUploadSession.run` and digest/metadata verification in
+  `MediaDownloadSession.run` (`lib/m04/media.dart`), then
+  safety blocking in preview sheet.
+
+## MA21 — Audio and Video Calls (brief §14)
+
+Status: IMPLEMENTED / LOCALLY VERIFIED (signalling only).
+Local commit: see git log (parent batch-pushes MA20–MA22).
+
+- Contract checked first: `muse/adda-backend-next` head
+  unchanged **3cd1b583** (MB22); MB19 in
+  `docs/ADDA_API_CONTRACT.md`: `call_signal` {id, kind
+  offer|answer|ice, payload base64url ≤16 KiB}, parties only,
+  accepted/connecting/connected/reconnecting only, offer from
+  caller / answer from callee / ICE either, per-call sequence,
+  expire with call; `call_signal_poll` {id, after?};
+  `call_reconnect` {id}. Signalling only — no media/NAT/TURN
+  claim follows.
+- Defects found: no MB19 client wiring; unavailable media
+  transport threw unhandled in answer/remote-accepted (could
+  strand UI in connecting); signalling invite failure
+  unhandled (ringing forever); route cycling faked
+  bluetooth/wired routes; call history unbounded and not
+  account-isolated; no PiP/minimise boundary.
+- Implemented: new `lib/m04/call_signalling.dart`
+  (`BackendCallSignallingRepository` exact payloads, strict
+  parsing, malformed poll fails closed, poll dedupe/sort,
+  16 KiB payload cap); controller role/phase signal rules,
+  contiguous signal cursor, reconnect only on server
+  confirmation (stays reconnecting otherwise), media-start
+  failure = honest failed state + hangup + history (signalling
+  accepted never shown as media-connected), invite failure
+  honest, route cycling only over platform-reported routes,
+  `PipGateway` (fake + `adda/pip` channel, honest false without
+  Android shell) with Minimise control, history capped at 100
+  and cleared on account switch. MA09 preserved: 1:1/group,
+  incoming/outgoing, mute/speaker/camera flip (consent-gated,
+  camera off by default), poor-network audio-only fallback,
+  reconnect backoff, permissions, history, synthetic labels.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma21_calls_test.dart`
+  12 passed (payload cap, exact ops, poll dedupe/cursor,
+  malformed fail-closed, role/phase rules, reconnect
+  confirmation, unavailable-media honesty, invite failure,
+  camera consent, route honesty, PiP, history bound/isolation,
+  in-call widget); one MA09 route assertion updated for
+  reported-route rule; full suite **473 passed / 37 skipped /
+  0 failed** (461 + 12).
+- Mocked / blocked: **no WebRTC media, no TURN** — reviewed
+  dependency + provider decisions blocked (owner/ChatGPT);
+  no real-call claim until two-device media test (MA32);
+  native PiP/audio-route/permission channels pending Android
+  shell; group media roster events not in contract; call push
+  wakeup pending MA22; physical-device verification MA32.
+- Reviewer check first: media-failure honesty in
+  `_startMedia` and MB19 role/phase/cursor rules in
+  `lib/m04/calls.dart` + `lib/m04/call_signalling.dart`.
+
+## MA22 — Notifications and Deep Links (brief §15)
+
+Status: IMPLEMENTED / LOCALLY VERIFIED (synthetic push only).
+Local commit: see git log (parent batch-pushes MA20–MA22).
+
+- Contract checked first: `muse/adda-backend-next` head
+  unchanged **3cd1b583** (MB22). `docs/ADDA_API_CONTRACT.md`
+  lists `push_register`/`push_unregister` in the op surface
+  but publishes **no payload schema**; Muse 1's report states
+  push tokens are stored hashed, no provider is configured, a
+  token vault is required, and push delivery stays disabled
+  until CP02 identity/MLS gates pass. No payload was invented
+  and no delivery is claimed.
+- Defects found: notification settings printed the full push
+  token in the UI; `main.dart` created a fresh
+  `NotificationPrefs` on every build so settings never stuck;
+  no deep-link parser/router existed; notification routing
+  covered only message type with no app-lock/auth gating;
+  quiet hours/mute/permission/preview rules were scattered.
+- Implemented: new `lib/m04/notifications.dart` —
+  `decideNotification` single decision point for
+  message/call/meetup/reminder (disabled, permission state,
+  per-conversation mute, archived, quiet hours with meetup
+  exception, calls ring through quiet hours but never
+  through disabled/permission/mute; content-free text unless
+  BOTH notification-preview and chat-list-preview opt-ins are
+  on); strict `adda://chat|meetup|call|settings` deep-link
+  parser (foreign schemes rejected — App Links domain
+  unverified, sensitive query keys, userinfo/ports, malformed
+  ids rejected); notification payload parser for all kinds
+  (sensitive keys rejected, never carries message text);
+  `LockSafeRouter` — taps/links never bypass app lock or
+  auth, route held pending bound to its account, 5-minute
+  expiry, wrong-account and logout/revocation drops;
+  `PushRegistrationController` lifecycle (sign-in +
+  permission required, account switch unregisters previous,
+  logout/revocation unregister, rotate, synthetic labelled,
+  platform failure honest). Token masked in settings UI
+  (`maskPushToken`); shared prefs instance wired in main.
+  MA05 permission gateway/fakes and MA06 quiet hours preserved.
+- Tests actually run: dart format touched files; analyze
+  **No issues found**; new `test/ma22_notifications_test.dart`
+  13 passed (content-free default, dual preview opt-in,
+  suppression matrix, quiet-hours/call/meetup rules, deep-link
+  valid/reject, payload kinds, lock-held route executes after
+  unlock, signed-out/wrong-account/expired/logout routing,
+  registration lifecycle + masking, platform honesty,
+  settings widget); full suite **486 passed / 37 skipped / 0 failed** (473 + 13).
+- Mocked / blocked: **no push provider/FCM, no delivery** —
+  synthetic tokens only, labelled; backend `push_register`
+  schema unpublished + token vault/provider/CP02 gates
+  (owner/Muse 1); native notification/permission channels and
+  AndroidManifest deep-link intent filters pending Android
+  shell; App Links domain unverified; physical-device
+  notification/lock-screen verification MA32.
+- Reviewer check first: `LockSafeRouter` pending/flush rules
+  and `decideNotification` suppression order in
+  `lib/m04/notifications.dart` + `test/ma22_notifications_test.dart`.
+
+### Next: MA23
+
+Meetups and communities (brief §16): location privacy, no
+continuous location; check backend docs for meetup/community
+contract changes first.
