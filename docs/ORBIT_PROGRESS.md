@@ -333,3 +333,9 @@ Independent integration smoke before this follow-up: 16 loopback synthetic
 clients, 15 seconds, 220 calls per measured operation, zero errors or
 rate-limit responses (send p95 13.4 ms, sync p95 13.2 ms). Embedded database
 measurements are development evidence, not a production capacity claim.
+
+### 22 December 2026 · Adda MA01–MA10 and MB01–MB10
+
+See the [integration review](ADDA_REVIEW_2026_12_22.md) for source revisions,
+corrected contracts, test evidence and outstanding release gates. The Muse
+reports record the status of each contributor branch before integration.

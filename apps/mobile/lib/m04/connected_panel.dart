@@ -35,6 +35,17 @@ class ConnectedInboxPanel extends StatelessWidget {
       'Network Lab · multi-room not synced yet (synthetic)',
   };
 
+  Future<RetryOutcome> _recover() async {
+    // A liveness probe by itself cannot recover an offline send. Sync
+    // membership and acknowledged echoes before retrying due entries.
+    if (controller.queuedCount == 0) return controller.verifyLive();
+    final live = await controller.reconnect(attempts: 1);
+    if (controller.isRevoked) return RetryOutcome.revoked;
+    return live && controller.isLive
+        ? RetryOutcome.verifiedLive
+        : RetryOutcome.stillOffline;
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -74,7 +85,7 @@ class ConnectedInboxPanel extends StatelessWidget {
                     connected: true,
                     onRetry: inboxState.state == InboxLoadState.revoked
                         ? null
-                        : () => inboxState.retryVerified(controller.verifyLive),
+                        : () => inboxState.retryVerified(_recover),
                   ),
                 ),
               if (!controller.isLive && !controller.isRevoked)
@@ -182,8 +193,16 @@ class ConnectedInboxPanel extends StatelessWidget {
                         ? null
                         : () async {
                             try {
-                              await controller.syncAll();
-                              inboxState.setReady();
+                              final ok = await controller.reconnect(
+                                attempts: 1,
+                              );
+                              if (controller.isRevoked) {
+                                inboxState.setRevoked();
+                              } else if (ok && controller.isLive) {
+                                inboxState.setReady();
+                              } else {
+                                inboxState.setOffline();
+                              }
                             } catch (_) {
                               if (controller.isRevoked) {
                                 inboxState.setRevoked();

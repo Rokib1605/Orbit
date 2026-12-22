@@ -690,4 +690,68 @@ void main() {
     expect(inboxState.state, InboxLoadState.ready);
     expect(inboxState.verifiedLive, isTrue);
   });
+
+  testWidgets('Sync all drains only a due send after the roster check', (
+    t,
+  ) async {
+    var now = DateTime.utc(2026);
+    final fake = FakeRpc();
+    final mc = MultiRoomController(
+      rpc: fake.call,
+      accountId: 'me',
+      clock: () => now,
+    );
+    final inboxState = InboxController();
+    addTearDown(mc.dispose);
+    addTearDown(inboxState.dispose);
+    fake.reply('inbox', {
+      'rooms': [roomJson('r')],
+    });
+    await mc.loadInbox();
+    fake.fail('send', 'network_unavailable');
+    expect(await mc.sendMessage('r', 'queued', clientId: 'stable'), isFalse);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConnectedInboxPanel(controller: mc, inboxState: inboxState),
+        ),
+      ),
+    );
+    for (final elapsed in [0, 120]) {
+      now = now.add(Duration(seconds: elapsed));
+      fake.reply('sync_all', {
+        'rooms': {
+          'r': {
+            'rev': 1,
+            'floor': 0,
+            'events': [],
+            'next': 0,
+            'more': false,
+            'receipts': [],
+          },
+        },
+      });
+      if (elapsed > 0) {
+        fake.reply('send', {
+          'event': {
+            ...event('r', 'ack', 1, sender: 'me', text: 'queued'),
+            'clientId': 'stable',
+          },
+          'duplicate': false,
+        });
+      }
+      await t.tap(find.text('Sync all'));
+      await t.pumpAndSettle();
+      expect(mc.queuedCount, elapsed == 0 ? 1 : 0);
+    }
+    expect(fake.calls.map((e) => e.op), [
+      'inbox',
+      'send',
+      'sync_all',
+      'sync_all',
+      'send',
+    ]);
+    expect(fake.calls.last.data['clientId'], 'stable');
+    expect(mc.messagesFor('r').single.pending, isFalse);
+  });
 }

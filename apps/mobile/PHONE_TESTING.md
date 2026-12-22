@@ -1,9 +1,12 @@
 # Adda — Physical Phone Testing Guide (Alpha)
 
 ## Install
-1. Get the debug APK from ChatGPT/CI once the Android shell +
-   CI trigger land (see MA10_VERIFICATION.md — no APK exists
-   from the marathon branch yet; do not install unknown builds).
+1. Choose a successful run on `codex/alpha1-android-integration` and check its commit.
+   The workflow builds a temporary Android shell in `tool/prepare.sh`. Use the
+   [preview workflow](https://github.com/Rokib1605/Orbit/actions/workflows/alpha-preview.yml)
+   for an ordinary phone walkthrough. The archive still carries the historical
+   ORBIT name. USB rehearsal and Network Lab are separate builds and require
+   their own test sessions. Use fictional data throughout.
 2. Verify the SHA-256 published with the artifact matches the
    downloaded file before installing.
 3. Allow "install unknown apps" for your file manager, install,
@@ -28,9 +31,17 @@
       Retry must not claim "live" when disconnected.
 - [ ] Network Lab: connected multi-room inbox/conversation,
       synthetic labelling, offline banner + Retry behaviour in
-      airplane mode (queued send flushes once on reconnect).
+      the lab. Airplane mode alone may leave the USB tunnel connected.
+      Stop the test transport, queue a fictional message, then restore the
+      transport. Wait for the retry delay and tap **Sync all**. Verify one
+      server acknowledgement and one visible message. Confirm that a queued
+      group message stays unsent if membership changed during the outage.
 
-## Permissions (deny each once, then allow)
+## Future hardware checks
+
+The synthetic build has no real calling, recording or notification provider.
+Record these cases as pending unless the integration actually requests permission.
+When supported, deny each request once before allowing it.
 - [ ] Microphone (voice note): denial shows guidance, no crash;
       recording UI is synthetic-labelled in this build.
 - [ ] Camera (video call): camera OFF by default; enabling
@@ -40,7 +51,10 @@
 - [ ] Exact alarm / reminders: denial handled, reminders are
       best-effort — report, don't expect guarantees.
 
-## Weak network
+## Weak network targets for provisioned builds
+
+Record actual results, including gaps. Automatic background retries and
+offline launch without a provisioned session are unverified.
 - [ ] Airplane mode: send queues, banner shows offline +
       last-synced; reconnect delivers exactly once.
 - [ ] Slow 2G/3G or throttled Wi-Fi: inbox/thread stay usable,
