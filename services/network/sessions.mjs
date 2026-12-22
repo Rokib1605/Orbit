@@ -17,6 +17,7 @@ import { reminderWorker } from "./reminders.mjs";
 import { workers } from "./workers.mjs";
 import { mlsService, queueDeviceRevocation } from "./mls.mjs";
 import { databaseCleanup } from "./cleanup.mjs";
+import { meetups } from "./meetups.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -226,6 +227,7 @@ export function sessions(database, clock = Date.now) {
     delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
+    meetups: meetups(database, resolve, clock),
     scheduled: scheduledApi,
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),

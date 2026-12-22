@@ -1,0 +1,114 @@
+// MB18 meetups: create/list/RSVP/cancel for group rooms.
+// Location privacy: only active room members can read a meetup,
+// so location never leaks to non-members.
+import { randomUUID } from "node:crypto";
+import { NetworkFailure } from "./delivery.mjs";
+
+const uuid = (v) => typeof v === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
+const check = (c, code = "invalid_request") => {
+  if (!c) throw new NetworkFailure(code);
+};
+const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
+const text = (v, max) => v === undefined || v === null ||
+  (typeof v === "string" && v.isWellFormed() &&
+   !/[\u0000-\u001f\u007f]/u.test(v) &&
+   [...v.trim()].length >= 1 && [...v.trim()].length <= max);
+
+export function meetups(database, resolve, clock = Date.now) {
+  async function member(db, principal, room) {
+    check(uuid(room));
+    const row = await one(db,
+      "SELECT kind,owner FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE",
+      [room]);
+    check(row && await one(db,
+      "SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2 AND active",
+      [room, principal.accountId]), "unavailable");
+    return row;
+  }
+  const view = (row) => ({
+    id: row.id, room: row.room_id, title: row.title,
+    location: row.location, startsAt: row.starts_at,
+    createdBy: row.created_by, cancelledAt: row.cancelled_at,
+    going: Number(row.going ?? 0), myRsvp: row.my_rsvp ?? null,
+  });
+
+  async function create(access, data) {
+    check(data && uuid(data.room) && text(data.title, 120) &&
+      text(data.location, 200) &&
+      Object.keys(data).every(k =>
+        ["room","startsAt","title","location"].includes(k)));
+    const startsAt = new Date(data.startsAt);
+    check(Number.isFinite(startsAt.getTime()) &&
+      startsAt.getTime() > clock() &&
+      startsAt.getTime() <= clock() + 366 * 86400_000);
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      const room = await member(db, principal, data.room);
+      check(room.kind === "group", "unavailable");
+      const row = await one(db,
+        `INSERT INTO orbit_meetups(id,room_id,starts_at,created_by,title,location)
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [randomUUID(), data.room, startsAt, principal.accountId,
+         data.title?.trim() ?? null, data.location?.trim() ?? null]);
+      return view(row);
+    });
+  }
+
+  async function list(access, data) {
+    check(data && uuid(data.room));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      await member(db, principal, data.room);
+      const { rows } = await db.query(
+        `SELECT m.*,
+           (SELECT count(*) FROM orbit_meetup_rsvps r
+             WHERE r.meetup_id=m.id AND r.going) AS going,
+           (SELECT going FROM orbit_meetup_rsvps r
+             WHERE r.meetup_id=m.id AND r.account_id=$2) AS my_rsvp
+         FROM orbit_meetups m WHERE m.room_id=$1
+         ORDER BY m.starts_at LIMIT 100`,
+        [data.room, principal.accountId]);
+      return rows.map(view);
+    });
+  }
+
+  async function rsvp(access, data) {
+    check(data && uuid(data.id) && typeof data.going === "boolean");
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      const meetup = await one(db,
+        "SELECT room_id,cancelled_at,starts_at FROM orbit_meetups WHERE id=$1 FOR UPDATE",
+        [data.id]);
+      check(meetup, "unavailable");
+      await member(db, principal, meetup.room_id);
+      check(!meetup.cancelled_at && +meetup.starts_at > clock(), "unavailable");
+      await db.query(
+        `INSERT INTO orbit_meetup_rsvps(meetup_id,account_id,going)
+         VALUES($1,$2,$3) ON CONFLICT(meetup_id,account_id)
+         DO UPDATE SET going=$3,updated_at=clock_timestamp()`,
+        [data.id, principal.accountId, data.going]);
+      return { id: data.id, going: data.going };
+    });
+  }
+
+  async function cancel(access, data) {
+    check(data && uuid(data.id));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      const meetup = await one(db,
+        "SELECT room_id,created_by FROM orbit_meetups WHERE id=$1 FOR UPDATE",
+        [data.id]);
+      check(meetup, "unavailable");
+      const room = await member(db, principal, meetup.room_id);
+      check(meetup.created_by === principal.accountId ||
+        room.owner === principal.accountId, "unavailable");
+      const row = await one(db,
+        `UPDATE orbit_meetups SET cancelled_at=COALESCE(cancelled_at,$2)
+         WHERE id=$1 RETURNING *`, [data.id, new Date(clock())]);
+      return view(row);
+    });
+  }
+
+  return { create, list, rsvp, cancel };
+}

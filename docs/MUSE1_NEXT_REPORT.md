@@ -203,6 +203,22 @@ provider (labelled): notifications-next + push-tokens — 2 pass,
 0 fail. Reviewer check first: payload content-freedom and the
 token-vault prerequisite before any provider work.
 
+## MB18 — Scheduled messages and meetups
+
+Status: LOCALLY VERIFIED. Contract published at `4b679dee`.
+Meetups: migration 025 (standalone meetups, title/location,
+RSVP table), create/list/rsvp/cancel ops under flag `b05`,
+group-only, location member-only, creator/owner cancel, cancelled
+meetups reject RSVPs, 1-year horizon. Scheduled messages: 1-year
+horizon, 100 pending cap per account (idempotent retry exempt),
+bounded list; existing atomic dispatch, restart recovery,
+authorization revalidation at dispatch and bounded retries kept.
+Encrypted scheduled payloads remain opaque envelopes; the backend
+never sees plaintext. Tests run: meetups-next + scheduled + polls
+— 8 pass, 0 fail. Mocked/blocked: no reminder/OS-alarm delivery
+claim; timezone input is client-side ISO with UTC persistence.
+Reviewer check first: location privacy for non-members.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -214,7 +230,7 @@ token-vault prerequisite before any provider work.
 | MB15 database | LOCALLY VERIFIED / real PG CI-only | cleanup + indexes | |
 | MB16 attachments | LOCALLY VERIFIED / storage BLOCKED | grants + digest | |
 | MB17 notifications | LOCALLY VERIFIED / provider BLOCKED | dispatcher + vault note | |
-| MB18 scheduled/meetups | NOT STARTED | |
+| MB18 scheduled/meetups | LOCALLY VERIFIED | meetups + caps | |
 | MB19 calls | NOT STARTED | |
 | MB20 performance | NOT STARTED | |
 | MB21 deployment | NOT STARTED | |
