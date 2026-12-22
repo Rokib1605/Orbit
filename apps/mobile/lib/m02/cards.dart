@@ -100,7 +100,10 @@ class _MeetupCardState extends State<MeetupCard> {
                       w.title,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
                     ),
                     Text(
                       '${w.timeLabel}  ·  ${w.attendees.length} going',
@@ -132,6 +135,7 @@ class _MeetupCardState extends State<MeetupCard> {
                   ),
                 ),
               TextButton(
+                style: TextButton.styleFrom(foregroundColor: M02Colors.mint),
                 onPressed: w.onToggleRsvp,
                 child: Text(w.actionLabel ?? (w.joined ? 'Going ✓' : 'Join')),
               ),
@@ -139,7 +143,10 @@ class _MeetupCardState extends State<MeetupCard> {
                 tooltip: _open ? 'Hide attendees' : 'Show attendees',
                 visualDensity: VisualDensity.compact,
                 onPressed: () => setState(() => _open = !_open),
-                icon: Icon(_open ? Icons.expand_less : Icons.expand_more),
+                icon: Icon(
+                  _open ? Icons.expand_less : Icons.expand_more,
+                  color: Colors.white,
+                ),
               ),
             ],
           ),
@@ -170,6 +177,7 @@ class _MeetupCardState extends State<MeetupCard> {
                                 child: Text(
                                   a.isMe ? '${a.name} (you)' : a.name,
                                   overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white),
                                 ),
                               ),
                               const SizedBox(width: 8),

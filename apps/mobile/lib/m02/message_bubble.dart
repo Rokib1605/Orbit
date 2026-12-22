@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
+import '../m04/design_tokens.dart';
 import 'theme.dart';
 
 /// Position of a message inside a same-sender run, for corner radii
@@ -47,14 +48,15 @@ class QuoteData {
 /// Gestures: long-press opens actions, swipe sideways replies,
 /// double-tap hearts. TalkBack/keyboard users get the same actions
 /// through semantics custom actions and focus + Enter/Space.
-/// No presence, receipts or other invented state is shown.
+/// Receipts are passed in by the caller from real projection state;
+/// no presence or other invented state is shown.
 class MessageBubble extends StatefulWidget {
   final String text;
   final bool mine;
 
   /// Group chats: sender label (shown on first/single of a run).
   final String? senderName;
-  final Color senderColor;
+  final Color? senderColor;
 
   /// Pre-formatted local time label, e.g. "3:58 PM".
   final String timeLabel;
@@ -77,13 +79,22 @@ class MessageBubble extends StatefulWidget {
   final VoidCallback? onActions;
   final VoidCallback? onHeart;
 
+  /// M04 CP2: receipt chip for my messages (sent/read/queued or
+  /// honest local-preview label), shown in the footer.
+  final Widget? receipt;
+
+  /// M04 CP2 selection mode: highlighted with a check badge, tap
+  /// toggles via [onTap] instead of the usual gestures.
+  final bool selected;
+  final VoidCallback? onTap;
+
   const MessageBubble({
     super.key,
     required this.text,
     required this.mine,
     required this.timeLabel,
     this.senderName,
-    this.senderColor = M02Colors.mint,
+    this.senderColor,
     this.edited = false,
     this.quote,
     this.heartCount = 0,
@@ -96,6 +107,9 @@ class MessageBubble extends StatefulWidget {
     this.onReply,
     this.onActions,
     this.onHeart,
+    this.receipt,
+    this.selected = false,
+    this.onTap,
   });
 
   @override
@@ -167,12 +181,21 @@ class _MessageBubbleState extends State<MessageBubble> {
   @override
   Widget build(BuildContext context) {
     final w = widget;
+    final tokens = AddaTokens.of(context);
+    final fg = w.mine ? tokens.onBubbleMine : tokens.onBubbleOther;
     final maxWidth = MediaQuery.sizeOf(context).width * .76;
     final bubble = Container(
       constraints: BoxConstraints(maxWidth: maxWidth),
       decoration: BoxDecoration(
-        color: w.mine ? M02Colors.mine : M02Colors.panel,
+        color: w.mine ? tokens.bubbleMine : tokens.bubbleOther,
         borderRadius: _radius,
+        border: w.selected
+            ? Border.all(color: M02Colors.mint, width: 1.6)
+            : Border.all(
+                color: Theme.of(
+                  context,
+                ).colorScheme.outlineVariant.withValues(alpha: .35),
+              ),
       ),
       padding: const EdgeInsets.fromLTRB(13, 9, 13, 7),
       child: Column(
@@ -185,7 +208,8 @@ class _MessageBubbleState extends State<MessageBubble> {
               child: Text(
                 w.senderName!,
                 style: TextStyle(
-                  color: w.senderColor,
+                  color:
+                      w.senderColor ?? tokens.senderColor(w.senderName ?? ''),
                   fontWeight: FontWeight.w700,
                   fontSize: 13,
                 ),
@@ -194,15 +218,17 @@ class _MessageBubbleState extends State<MessageBubble> {
           if (w.quote != null)
             Container(
               decoration: BoxDecoration(
+                color: tokens.quoteSurface,
+                borderRadius: BorderRadius.circular(AddaRadius.sm),
                 border: Border(
-                  left: BorderSide(color: w.quote!.accent, width: 2),
+                  left: BorderSide(color: w.quote!.accent, width: 3),
                 ),
               ),
               margin: const EdgeInsets.symmetric(vertical: 4),
-              padding: const EdgeInsets.only(left: 8),
+              padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
               child: Text(
                 '${w.quote!.senderName} · ${w.quote!.text}',
-                style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+                style: TextStyle(color: tokens.bubbleMeta, fontSize: 13),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -216,7 +242,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                 child: w.media,
               ),
             ),
-          Text(w.text, style: const TextStyle(fontSize: 16, height: 1.35)),
+          Text(w.text, style: TextStyle(fontSize: 16, height: 1.45, color: fg)),
           const SizedBox(height: 4),
           Wrap(
             spacing: 6,
@@ -229,13 +255,15 @@ class _MessageBubbleState extends State<MessageBubble> {
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: M02Colors.pill,
+                    color: tokens.reactionPill,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
                     '♥ ${w.heartCount}',
                     style: TextStyle(
-                      color: w.heartedByMe ? M02Colors.coral : M02Colors.muted,
+                      color: w.heartedByMe
+                          ? const Color(0xffe5484d)
+                          : tokens.bubbleMeta,
                       fontSize: 12,
                     ),
                   ),
@@ -244,8 +272,9 @@ class _MessageBubbleState extends State<MessageBubble> {
                 const Icon(Icons.bookmark, size: 14, color: M02Colors.gold),
               Text(
                 '${w.edited ? "Edited · " : ""}${w.timeLabel}',
-                style: const TextStyle(fontSize: 11, color: M02Colors.muted),
+                style: TextStyle(fontSize: 11, color: tokens.bubbleMeta),
               ),
+              ?w.receipt,
             ],
           ),
         ],
@@ -255,6 +284,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     final label = '${w.senderName != null ? "${w.senderName}: " : ""}${w.text}';
     final interactive = Semantics(
       label: label,
+      selected: w.selected,
       customSemanticsActions: {
         if (w.onReply != null)
           const CustomSemanticsAction(label: 'Reply'): w.onReply!,
@@ -275,6 +305,7 @@ class _MessageBubbleState extends State<MessageBubble> {
           ),
         },
         child: GestureDetector(
+          onTap: w.onTap,
           onLongPress: () {
             HapticFeedback.selectionClick();
             w.onActions?.call();
@@ -320,7 +351,22 @@ class _MessageBubbleState extends State<MessageBubble> {
                 child: Icon(
                   Icons.reply,
                   size: 20,
-                  color: _armed ? M02Colors.mint : M02Colors.muted,
+                  color: _armed
+                      ? Theme.of(context).colorScheme.primary
+                      : tokens.bubbleMeta,
+                ),
+              ),
+            ),
+          if (w.selected)
+            Positioned.fill(
+              child: Align(
+                alignment: w.mine
+                    ? Alignment.centerLeft
+                    : Alignment.centerRight,
+                child: const Icon(
+                  Icons.check_circle,
+                  size: 20,
+                  color: M02Colors.mint,
                 ),
               ),
             ),
@@ -353,22 +399,7 @@ class DayDivider extends StatelessWidget {
   const DayDivider(this.label, {super.key});
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 10),
-    child: Center(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        decoration: BoxDecoration(
-          color: M02Colors.panel,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Text(
-          label,
-          style: const TextStyle(color: M02Colors.muted, fontSize: 12),
-        ),
-      ),
-    ),
-  );
+  Widget build(BuildContext context) => AddaDateSeparator(label);
 }
 
 /// Gentle fade/slide entrance for the newest message; instant under

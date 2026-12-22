@@ -18,6 +18,15 @@ import 'm03/inbox/inbox.dart';
 import 'm03/onboarding/onboarding.dart';
 import 'm03/profile/profile.dart';
 import 'call_screen.dart';
+import 'm04/account.dart';
+import 'm04/advanced_chat.dart';
+import 'm04/calls.dart';
+import 'm04/attachments.dart';
+import 'm04/inbox.dart';
+import 'm04/spaces.dart';
+import 'm04/storage.dart' hide Json;
+import 'm04/thread_extras.dart';
+import 'm04/voice.dart';
 import 'network_ui.dart';
 import 'store.dart';
 
@@ -134,8 +143,8 @@ class _OrbitAppState extends State<OrbitApp> {
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: usbLab ? 'Adda Alpha' : 'Adda',
-    theme: orbitTheme(Brightness.light),
-    darkTheme: orbitTheme(Brightness.dark),
+    theme: orbitTheme(Brightness.light, accent: prefs.accent),
+    darkTheme: orbitTheme(Brightness.dark, accent: prefs.accent),
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
     builder: (context, child) {
       final mq = MediaQuery.of(context);
@@ -159,6 +168,7 @@ Text line(String text, [TextStyle? style]) =>
     Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
 void openChat(BuildContext c, OrbitStore s, String id) async {
   if (s.room(id) == null) return;
+  s.selectRoom(id);
   FocusManager.instance.primaryFocus?.unfocus();
   if (s.connected) {
     await s.phone!.select(id);
@@ -201,6 +211,13 @@ const icons = [
   Icons.grid_view_rounded,
   Icons.person_outline,
 ];
+const selectedIcons = [
+  Icons.forum,
+  Icons.graphic_eq,
+  Icons.bookmarks,
+  Icons.grid_view_rounded,
+  Icons.person,
+];
 
 class Home extends ConsumerStatefulWidget {
   final VoidCallback? startChat, disconnect;
@@ -216,6 +233,21 @@ class _HomeState extends ConsumerState<Home> {
   final momentQuery = TextEditingController();
   String? momentFilter;
   late final AppearancePrefs prefs = widget.prefs ?? AppearancePrefs();
+  SpacesController? _spaces;
+
+  SpacesController spacesFor(OrbitStore s) {
+    final existing = _spaces;
+    if (existing != null && existing.me == s.me) return existing;
+    final c = SpacesController(
+      me: s.me,
+      names: s.names,
+      backend: SharedPreferencesStorageBackend(),
+    )..seedDemo();
+    c.restoreReminders();
+    _spaces = c;
+    return c;
+  }
+
   void go(int i) {
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() => tab = i);
@@ -282,7 +314,7 @@ class _HomeState extends ConsumerState<Home> {
             children: [
               Container(
                 width: double.infinity,
-                color: s.failed ? coral : const Color(0xff192630),
+                color: s.failed ? coral : AddaTokens.of(context).bannerSurface,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 18,
                   vertical: 6,
@@ -295,7 +327,8 @@ class _HomeState extends ConsumerState<Home> {
                       : 'Local preview  ·  Sample friends on this phone',
                   style: TextStyle(
                     fontSize: 12,
-                    color: s.failed ? night : muted,
+                    fontWeight: FontWeight.w600,
+                    color: s.failed ? night : AddaTokens.of(context).onBanner,
                   ),
                 ),
               ),
@@ -350,8 +383,18 @@ class _HomeState extends ConsumerState<Home> {
           destinations: [
             for (int i = 0; i < sections.length; i++)
               NavigationDestination(
-                icon: Icon(icons[i]),
-                selectedIcon: Icon(icons[i], color: night),
+                icon: i == 0 && totalUnread(s) > 0
+                    ? Badge(
+                        label: Text('${totalUnread(s)}'),
+                        child: Icon(icons[i]),
+                      )
+                    : Icon(icons[i]),
+                selectedIcon: i == 0 && totalUnread(s) > 0
+                    ? Badge(
+                        label: Text('${totalUnread(s)}'),
+                        child: Icon(selectedIcons[i]),
+                      )
+                    : Icon(selectedIcons[i]),
                 label: sections[i],
               ),
           ],
@@ -397,11 +440,62 @@ class _HomeState extends ConsumerState<Home> {
                   ),
                 ),
               ),
+              const SizedBox(height: 12),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.video_call_outlined),
+                  title: const Text('Incoming video call (MA09 demo)'),
+                  subtitle: const Text(
+                    'Answer audio or video — camera off by default, '
+                    'explicit consent required. Signalling only.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final navigator = Navigator.of(context);
+                    final controller = await syntheticIncomingCall();
+                    await navigator.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            IncomingCallExperience(controller: controller),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.groups_outlined),
+                  title: const Text('Group call (MA09 demo)'),
+                  subtitle: const Text(
+                    'Participant grid, mute/speaker/hold controls. '
+                    'Synthetic — no media is flowing.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final navigator = Navigator.of(context);
+                    final controller = await syntheticGroupCall();
+                    await navigator.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            InCallExperience(controller: controller),
+                      ),
+                    );
+                  },
+                ),
+              ),
             ],
     2 => moments(s),
     3 =>
       s.connected
-          ? linkedSpaces(context, s)
+          ? [
+              ...linkedSpaces(context, s),
+              const SizedBox(height: 16),
+              SpacesHome(
+                controller: spacesFor(s),
+                onOpenChat: (room) => openChat(context, s, room),
+              ),
+            ]
           : [
               const InboxSectionHeader('Upcoming plans'),
               MeetupCard(
@@ -432,8 +526,13 @@ class _HomeState extends ConsumerState<Home> {
                 onTap: () => openChat(context, s, 'friday'),
               ),
               const Text(
-                'Sample plan only. No alarms or notifications.',
+                'Sample plan only. Reminders below are best-effort.',
                 style: small,
+              ),
+              const SizedBox(height: 16),
+              SpacesHome(
+                controller: spacesFor(s),
+                onOpenChat: (room) => openChat(context, s, room),
               ),
             ],
     _ =>
@@ -453,6 +552,42 @@ class _HomeState extends ConsumerState<Home> {
         .toList();
     final rooms = {for (final m in s.bookmarks) m.room};
     return [
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.bookmarks_outlined),
+        title: const Text('Saved & Moments'),
+        subtitle: const Text(
+          'Search, filter by person, chat or date, jump to original',
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () {
+          final controller = SavedMomentsController();
+          for (final m in s.bookmarks) {
+            controller.save(
+              SavedItem(
+                id: m.id,
+                room: m.room,
+                roomTitle: s.title(s.room(m.room)!),
+                sender: m.from,
+                senderName: s.names[m.from] ?? m.from,
+                text: m.text,
+                time: m.time,
+                hearted: s.hearts(m.id).isNotEmpty,
+              ),
+            );
+          }
+          Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => SavedMomentsScreen(
+                controller: controller,
+                onJumpToOriginal: (item) => openChat(context, s, item.room),
+              ),
+            ),
+          );
+        },
+      ),
+      const SizedBox(height: 8),
       TextField(
         controller: momentQuery,
         onChanged: (_) => setState(() {}),
@@ -530,6 +665,76 @@ class _HomeState extends ConsumerState<Home> {
       ),
     ),
     SettingsTile(
+      icon: Icons.devices_outlined,
+      title: 'Account & devices',
+      subtitle:
+          'Preview sign-in — not verified identity · sessions, '
+          'signed device approval',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Account & devices')),
+            body: const AccountScreen(),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.storage_outlined,
+      title: 'Storage & offline',
+      subtitle:
+          'Offline data on this device · synthetic only, '
+          'not encrypted yet',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Storage & offline')),
+            body: StorageSettingsScreen(
+              store: AccountLocalStore(SharedPreferencesStorageBackend()),
+              accountId: 'preview-${s.me}',
+            ),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.lock_outline,
+      title: 'Privacy & chat',
+      subtitle:
+          'Online status hidden by default · typing, last seen, '
+          'read receipts, gestures',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(builder: (_) => const AdvancedPrivacyScreen()),
+      ),
+    ),
+    SettingsTile(
+      icon: Icons.notifications_outlined,
+      title: 'Notifications',
+      subtitle:
+          'Content-free by default · synthetic push, '
+          'no delivery yet',
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => Scaffold(
+            appBar: AppBar(title: const Text('Notifications')),
+            body: NotificationSettingsScreen(
+              prefs: NotificationPrefs(),
+              onQuietHours: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => QuietHoursScreen(controller: spacesFor(s)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+    SettingsTile(
       icon: Icons.settings_outlined,
       title: 'Settings',
       subtitle: 'Appearance, language, notifications',
@@ -540,6 +745,15 @@ class _HomeState extends ConsumerState<Home> {
             appBar: AppBar(title: const Text('Settings')),
             body: SettingsScreen(
               prefs: prefs,
+              onAccountDevices: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => Scaffold(
+                    appBar: AppBar(title: const Text('Account & devices')),
+                    body: const AccountScreen(),
+                  ),
+                ),
+              ),
               onLogout: () {
                 Navigator.pop(context);
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -559,7 +773,54 @@ class _HomeState extends ConsumerState<Home> {
   ];
 
   List<Widget> inbox(OrbitStore s) {
-    final list = s.inbox;
+    final searching = s.search.trim().isNotEmpty;
+    // Connected (USB) status drives the offline banner honestly;
+    // otherwise the M04 controller state (preview/tests) applies.
+    final connectedOffline =
+        s.connected &&
+        !s.phone!.closed &&
+        s.phone!.status != 'Live' &&
+        !s.inboxState.isLoading;
+    final state = s.connected && s.phone!.closed
+        ? InboxLoadState.revoked
+        : connectedOffline
+        ? InboxLoadState.offline
+        : s.inboxState.state;
+    // MA01b verified retry: a refresh that completes without
+    // throwing is NOT proof of liveness (PhoneInbox.refresh
+    // swallows failures into its status). Connected retry only
+    // clears offline when the post-refresh status is actually
+    // Live; a closed session is revoked, anything else stays
+    // offline. Preview retry is a labelled local reload only.
+    Future<void> retry() async {
+      if (!s.connected) {
+        await s.inboxState.retry();
+        return;
+      }
+      await s.inboxState.retryVerified(() async {
+        await s.phone!.refresh();
+        if (s.phone!.closed) return RetryOutcome.revoked;
+        return s.phone!.status == 'Live'
+            ? RetryOutcome.verifiedLive
+            : RetryOutcome.stillOffline;
+      });
+    }
+
+    // While searching, conversation rows are title matches and
+    // message hits get their own section below (M04 CP1).
+    final list = searching
+        ? s.inbox
+              .where(
+                (r) => s
+                    .title(r)
+                    .toLowerCase()
+                    .contains(s.search.toLowerCase().trim()),
+              )
+              .toList()
+        : s.inbox;
+    final hits = searching
+        ? searchLocalMessages(s, s.search)
+        : const <MessageSearchHit>[];
     return [
       TextField(
         controller: query,
@@ -597,51 +858,89 @@ class _HomeState extends ConsumerState<Home> {
                   showCheckmark: false,
                   selected: s.filter == name,
                   label: Text(name),
-                  selectedColor: mint,
-                  labelStyle: TextStyle(
-                    color: s.filter == name ? night : muted,
-                    fontWeight: FontWeight.bold,
-                  ),
                   onSelected: (_) => s.setFilter(name),
                 ),
               ),
           ],
         ),
       ),
-      if (s.connected &&
-          s.search.isEmpty &&
-          s.filter == 'All' &&
-          s.plans.isNotEmpty)
-        linkedPlan(context, s, s.plans.values.first),
-      if (!s.connected && s.search.isEmpty && s.filter == 'All')
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: InkWell(
-            onTap: () => openChat(context, s, 'friday'),
-            child: plan(s),
+      const SizedBox(height: 4),
+      if (state == InboxLoadState.offline ||
+          state == InboxLoadState.error ||
+          state == InboxLoadState.revoked)
+        InboxStateBanner(
+          state: state,
+          connected: s.connected,
+          onRetry: state == InboxLoadState.revoked ? null : retry,
+        ),
+      if (state == InboxLoadState.loading)
+        const InboxLoadingList()
+      else ...[
+        if (s.connected &&
+            s.search.isEmpty &&
+            s.filter == 'All' &&
+            s.plans.isNotEmpty)
+          linkedPlan(context, s, s.plans.values.first),
+        if (!s.connected && s.search.isEmpty && s.filter == 'All')
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: InkWell(
+              onTap: () => openChat(context, s, 'friday'),
+              child: plan(s),
+            ),
           ),
-        ),
-      if (list.isEmpty)
-        OrbitEmptyState(
-          scene: OrbitScene.empty,
-          title: s.search.isNotEmpty ? 'No results' : 'No chats here',
-          hint: s.search.isNotEmpty
-              ? 'Nothing matches “${s.search}”. Try another search.'
-              : 'Start a chat or try another filter.',
-        ),
-      if (list.any((r) => s.pinned(r.id))) ...[
-        const InboxSectionHeader('Pinned'),
-        for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
-        const InboxSectionHeader('All chats'),
+        if (list.isEmpty && hits.isEmpty)
+          OrbitEmptyState(
+            scene: OrbitScene.empty,
+            title: searching ? 'No results' : 'No chats here',
+            hint: searching
+                ? 'Nothing matches \u201c${s.search}\u201d. '
+                      'Try another search.'
+                : s.filter == 'Archived'
+                ? 'Archived chats will live here. Long-press a chat '
+                      'to archive it.'
+                : s.filter == 'Unread'
+                ? 'You are all caught up.'
+                : 'Start a chat or try another filter.',
+          ),
+        if (searching && list.isNotEmpty)
+          const InboxSectionHeader('Conversations'),
+        if (!searching && list.any((r) => s.pinned(r.id))) ...[
+          const InboxSectionHeader('Pinned'),
+          for (final r in list.where((r) => s.pinned(r.id))) roomRow(s, r),
+          const InboxSectionHeader('All chats'),
+        ],
+        for (final r in list.where((r) => searching || !s.pinned(r.id)))
+          roomRow(s, r),
+        if (hits.isNotEmpty) ...[
+          const InboxSectionHeader('Messages'),
+          for (final hit in hits)
+            MessageHitRow(
+              roomTitle: s.title(hit.room),
+              senderName: hit.message.from == s.me
+                  ? 'You'
+                  : s.names[hit.message.from] ?? hit.message.from,
+              snippet: hit.message.text,
+              timeLabel: formatInboxTime(hit.message.time, s.clock()),
+              archived: s.archived(hit.room.id),
+              onTap: () => openChat(context, s, hit.room.id),
+            ),
+        ],
       ],
-      for (final r in list.where((r) => !s.pinned(r.id))) roomRow(s, r),
     ];
   }
 
   Widget roomRow(OrbitStore s, Room r) {
-    final id = r.id, m = s.messages(r.id).lastOrNull, draft = s.draft(id);
-    return InboxRow(
-      avatar: portrait(r.group ? r.id : s.avatar(s.peer(r) ?? r.id), 52),
+    final id = r.id, m = s.lastMessage(id), draft = s.draft(id);
+    final unread = s.unread(id);
+    final selected = s.selectedRoomId == id;
+    final row = InboxRow(
+      avatar: r.group
+          ? AddaGroupAvatar(
+              title: s.title(r),
+              memberNames: [for (final u in r.members) s.names[u] ?? u],
+            )
+          : portrait(s.avatar(s.peer(r) ?? r.id), 52),
       data: InboxRowData(
         roomId: id,
         title: s.title(r),
@@ -654,8 +953,8 @@ class _HomeState extends ConsumerState<Home> {
                   : r.group
                   ? "${s.names[m.from]}: "
                   : ""}${m.text}',
-        timeLabel: m == null ? '' : timeOf(context, m),
-        unread: s.unread(id),
+        timeLabel: m == null ? '' : formatInboxTime(m.time, s.clock()),
+        unread: unread,
         pinned: s.pinned(id),
         muted: s.muted(id),
         isDraft: draft.isNotEmpty,
@@ -666,6 +965,25 @@ class _HomeState extends ConsumerState<Home> {
       onTogglePin: () => s.pin(id),
       onToggleMute: () =>
           s.muted(id) ? s.unmute(id) : s.muteFor(id, const Duration(hours: 1)),
+    );
+    return Semantics(
+      container: true,
+      selected: selected,
+      label:
+          '${s.title(r)}, ${r.group ? 'group chat' : 'direct chat'}'
+          '${unread > 0 ? ', $unread unread' : ''}'
+          '${s.pinned(id) ? ', pinned' : ''}'
+          '${s.muted(id) ? ', muted' : ''}'
+          '${s.archived(id) ? ', archived' : ''}',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: selected
+              ? OrbitColors.mint.withValues(alpha: .10)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: row,
+      ),
     );
   }
 
@@ -800,7 +1118,11 @@ Widget plan(OrbitStore s) {
             ],
           ),
         ),
-        TextButton(onPressed: s.rsvp, child: Text(joined ? 'Going ✓' : 'Join')),
+        TextButton(
+          style: TextButton.styleFrom(foregroundColor: mint),
+          onPressed: s.rsvp,
+          child: Text(joined ? 'Going ✓' : 'Join'),
+        ),
       ],
     ),
   );

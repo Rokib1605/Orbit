@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// ORBIT midnight/mint palette shared by M02 conversation widgets.
+/// Adda midnight/mint palette (legacy M02 values) shared by M02 conversation widgets.
 /// Values match the app identity; widgets take data + callbacks only,
 /// so they can move to the live app unchanged.
 abstract final class M02Colors {

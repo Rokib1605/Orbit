@@ -6,6 +6,7 @@ import 'package:orbit_delivery/delivery.dart' show decodeMessage;
 import 'package:orbit_delivery/meetup.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'm04/inbox_state.dart';
 import 'network_ui.dart';
 
 typedef Json = Map<String, dynamic>;
@@ -76,6 +77,23 @@ class OrbitStore extends ChangeNotifier {
   /// labelled as such in the UI; Network Lab owns its own controller
   /// bound to the real typed client.
   final NetworkUiController networkUi = NetworkUiController();
+
+  /// M04 CP1 connected-inbox presentation state (loading / offline /
+  /// error + retry). Changes re-notify store listeners so the inbox
+  /// rebuilds without a separate listenable in the widget tree.
+  final InboxController inboxState = InboxController();
+
+  /// M04 CP1: last opened/selected conversation, retained across
+  /// navigation and rebuilds so the inbox can highlight it and
+  /// restore context after returning from a thread.
+  String? selectedRoomId;
+
+  void selectRoom(String? id) {
+    if (selectedRoomId == id) return;
+    selectedRoomId = id;
+    notifyListeners();
+  }
+
   final DateTime Function() clock;
   final Random _random = Random.secure();
 
@@ -86,6 +104,7 @@ class OrbitStore extends ChangeNotifier {
     this.save,
     DateTime Function()? now,
   }) : clock = now ?? DateTime.now {
+    inboxState.addListener(_inboxStateChanged);
     if (saved == null && savedMeta == null) {
       _load(seed, seeded: true);
     } else {
@@ -117,6 +136,7 @@ class OrbitStore extends ChangeNotifier {
     : seed = '',
       save = null,
       clock = DateTime.now {
+    inboxState.addListener(_inboxStateChanged);
     _phone = link;
     me = link.uid;
     _flags = {};
@@ -163,6 +183,27 @@ class OrbitStore extends ChangeNotifier {
       }
       final title = room['kind'] == 'group' ? link.title(room) : '';
       _rooms.add(Room(id, title, members));
+      // MA01b: map CP03 inbox summary fields into inbox UI state
+      // when present (absent in older projections = local flags).
+      if (room['pinned'] is bool) {
+        room['pinned'] == true
+            ? _flags.add('pin:$me:$id')
+            : _flags.remove('pin:$me:$id');
+      }
+      if (room['archived'] is bool) {
+        room['archived'] == true
+            ? _flags.add('archive:$me:$id')
+            : _flags.remove('archive:$me:$id');
+      }
+      if (room.containsKey('muteUntil')) {
+        final until = room['muteUntil'];
+        final parsed = until is String ? DateTime.tryParse(until) : null;
+        if (parsed != null) {
+          _muteUntil['$me:$id'] = parsed;
+        } else {
+          _muteUntil.remove('$me:$id');
+        }
+      }
       final events = link.history(id);
       final plan = projectMeetup(events, room, now, captions);
       if (plan != null) plans[id] = plan;
@@ -189,10 +230,14 @@ class OrbitStore extends ChangeNotifier {
         if (author == me) {
           final clientId = event['clientId'];
           if (clientId is String) confirmed.add(clientId);
-          final reads = people
-              .where((p) => p['uid'] != me && p['through'] >= event['seq'])
-              .length;
-          delivery[mid] = reads == 0 ? 'Sent' : 'Read by $reads';
+          // MA01b: `people[].through` cannot distinguish PRIVATE
+          // read progress from PUBLIC receipts, so it must not be
+          // shown as "Read by N" (that would publish private
+          // progress). Honest weaker state until the snapshot
+          // exposes public receipts separately (API need); the
+          // multi-room layer derives public counts from sync_all
+          // receipts instead.
+          delivery[mid] = 'Sent';
         }
       }
     }
@@ -511,9 +556,16 @@ class OrbitStore extends ChangeNotifier {
     _saving = false;
   }
 
+  void _inboxStateChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    inboxState.removeListener(_inboxStateChanged);
+    inboxState.dispose();
     networkUi.dispose();
     _tick?.cancel();
     _debounce?.cancel();
@@ -538,6 +590,7 @@ class OrbitStore extends ChangeNotifier {
     me = uid;
     filter = 'All';
     search = '';
+    selectedRoomId = null;
     _changed();
   }
 
@@ -677,10 +730,24 @@ class OrbitStore extends ChangeNotifier {
     return list.skip(start).where((m) => m.from != me).length;
   }
 
+  /// Total unread across visible, unmuted, unarchived chats
+  /// (MA02 tab badge). Muted/archived never inflate the badge.
+  int get totalUnread => _rooms
+      .where((r) => canSee(r) && !archived(r.id) && !muted(r.id))
+      .fold(0, (sum, r) => sum + unread(r.id));
+
   void mark(String id) {
     _read['$me:$id'] = messages(id).length;
     _changed();
   }
+
+  /// All rooms the current profile may see (direct + group),
+  /// ignoring inbox filter/search. Used by M04 local search and
+  /// unread totals.
+  List<Room> get visibleRooms => _rooms.where(canSee).toList();
+
+  /// Latest message in a room, or null for an empty conversation.
+  Message? lastMessage(String id) => messages(id).lastOrNull;
 
   List<Room> get inbox {
     final q = search.toLowerCase().trim();

@@ -11,6 +11,7 @@ abstract final class OrbitPrefs {
   static const reducedMotionKey = 'orbit.m03.reducedMotion';
   static const languageKey = 'orbit.m03.language';
   static const notificationsKey = 'orbit.m03.notifications';
+  static const accentKey = 'adda.ma02.accent'; // mintOrbit|lilacDusk
 
   static Future<bool> onboarded() async =>
       await SharedPreferencesAsync().getBool(onboardedKey) ?? false;
@@ -26,6 +27,10 @@ class AppearancePrefs extends ChangeNotifier {
   String language = 'English';
   bool notifications = true;
 
+  /// Owner-configurable accent variant (MA02); branding approval
+  /// is still pending, so this stays a switchable token.
+  AddaAccent accent = AddaAccent.mintOrbit;
+
   Future<void> load() async {
     final p = SharedPreferencesAsync();
     final theme = await p.getString(OrbitPrefs.themeKey);
@@ -38,6 +43,7 @@ class AppearancePrefs extends ChangeNotifier {
     reducedMotion = await p.getBool(OrbitPrefs.reducedMotionKey);
     language = await p.getString(OrbitPrefs.languageKey) ?? 'English';
     notifications = await p.getBool(OrbitPrefs.notificationsKey) ?? true;
+    accent = AddaAccent.fromName(await p.getString(OrbitPrefs.accentKey));
     notifyListeners();
   }
 
@@ -60,6 +66,7 @@ class AppearancePrefs extends ChangeNotifier {
     }
     await p.setString(OrbitPrefs.languageKey, language);
     await p.setBool(OrbitPrefs.notificationsKey, notifications);
+    await p.setString(OrbitPrefs.accentKey, accent.name);
   }
 
   void update(void Function() change) {

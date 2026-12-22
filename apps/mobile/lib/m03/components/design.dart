@@ -2,7 +2,25 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-/// ORBIT M03 design system: midnight/mint identity, dark + light.
+import '../../m04/design_tokens.dart';
+
+export '../../m04/design_tokens.dart'
+    show
+        AddaAccent,
+        AddaAvatar,
+        AddaDateSeparator,
+        AddaGroupAvatar,
+        AddaIcon,
+        AddaRadius,
+        AddaSpace,
+        AddaStatePanel,
+        AddaTokens,
+        addaContrastRatio,
+        addaTheme;
+
+/// Adda design system (formerly ORBIT): midnight/mint identity,
+/// dark + light. Brand values live in m04/design_tokens.dart so
+/// the owner can re-point them; these are legacy aliases.
 abstract final class OrbitColors {
   static const night = Color(0xff0e151d);
   static const panel = Color(0xff1d2732);
@@ -16,64 +34,17 @@ abstract final class OrbitColors {
   static const mutedLight = Color(0xff5a6b7a);
 }
 
-ThemeData orbitTheme(Brightness brightness) {
-  final dark = brightness == Brightness.dark;
-  final scheme = ColorScheme.fromSeed(
-    seedColor: OrbitColors.mint,
-    brightness: brightness,
-    primary: dark ? OrbitColors.mint : OrbitColors.mintDeep,
-    onPrimary: dark ? OrbitColors.night : Colors.white,
-    secondary: OrbitColors.lilac,
-    surface: dark ? OrbitColors.night : const Color(0xfff4f7f5),
-  );
-  return ThemeData(
-    fontFamilyFallback: const ['Noto Sans Bengali', 'Noto Color Emoji'],
-    useMaterial3: true,
-    brightness: brightness,
-    colorScheme: scheme,
-    scaffoldBackgroundColor: scheme.surface,
-    appBarTheme: AppBarTheme(
-      backgroundColor: scheme.surface,
-      surfaceTintColor: Colors.transparent,
-      elevation: 0,
-    ),
-    navigationBarTheme: NavigationBarThemeData(
-      backgroundColor: dark ? OrbitColors.night : Colors.white,
-      indicatorColor: OrbitColors.mint,
-      height: 72,
-      labelTextStyle: const WidgetStatePropertyAll(TextStyle(fontSize: 12)),
-    ),
-    inputDecorationTheme: InputDecorationTheme(
-      filled: true,
-      fillColor: dark ? OrbitColors.panel : Colors.white,
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(18),
-        borderSide: BorderSide.none,
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(18),
-        borderSide: BorderSide(color: scheme.primary, width: 1.5),
-      ),
-    ),
-    bottomSheetTheme: BottomSheetThemeData(
-      backgroundColor: dark ? OrbitColors.panel : Colors.white,
-      showDragHandle: true,
-    ),
-    textTheme: const TextTheme(
-      headlineMedium: TextStyle(
-        fontWeight: FontWeight.w800,
-        letterSpacing: -.5,
-      ),
-      titleLarge: TextStyle(fontWeight: FontWeight.w700),
-      titleMedium: TextStyle(fontWeight: FontWeight.w700),
-    ),
-  );
-}
+/// Backwards-compatible theme entry point; delegates to the
+/// configurable Adda tokens (MA02).
+ThemeData orbitTheme(
+  Brightness brightness, {
+  AddaAccent accent = AddaAccent.mintOrbit,
+}) => addaTheme(brightness, accent: accent);
 
 bool orbitReducedMotion(BuildContext context, {bool? override}) =>
     override ?? MediaQuery.disableAnimationsOf(context);
 
-/// Animated ORBIT planet logo: ring + orbiting moon. Original art.
+/// Animated Adda planet logo: ring + orbiting moon. Original art.
 class OrbitLogo extends StatelessWidget {
   final double size;
   final double progress; // 0..1 orbit position
@@ -425,11 +396,15 @@ class OrbitEmptyState extends StatelessWidget {
   final OrbitScene scene;
   final String title;
   final String hint;
+  final String? actionLabel;
+  final VoidCallback? onAction;
   const OrbitEmptyState({
     super.key,
     required this.scene,
     required this.title,
     required this.hint,
+    this.actionLabel,
+    this.onAction,
   });
 
   @override
@@ -446,8 +421,13 @@ class OrbitEmptyState extends StatelessWidget {
           textAlign: TextAlign.center,
           style: TextStyle(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
+            height: 1.4,
           ),
         ),
+        if (actionLabel != null && onAction != null) ...[
+          const SizedBox(height: 16),
+          FilledButton(onPressed: onAction, child: Text(actionLabel!)),
+        ],
       ],
     ),
   );
@@ -468,17 +448,20 @@ class OrbitSkeletonRow extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
       ),
     );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Row(
-        children: [
-          CircleAvatar(radius: 26, backgroundColor: color),
-          const SizedBox(width: 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [bar(130, 14), const SizedBox(height: 8), bar(190, 12)],
-          ),
-        ],
+    return Semantics(
+      label: 'Loading conversations',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            CircleAvatar(radius: 26, backgroundColor: color),
+            const SizedBox(width: 12),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [bar(130, 14), const SizedBox(height: 8), bar(190, 12)],
+            ),
+          ],
+        ),
       ),
     );
   }

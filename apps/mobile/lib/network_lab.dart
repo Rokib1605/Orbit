@@ -8,6 +8,10 @@ import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
 import 'call_screen.dart';
+import 'm04/connected.dart';
+import 'm04/connected_panel.dart';
+import 'm04/inbox_state.dart';
+import 'm04/storage.dart';
 import 'network_ui.dart';
 
 /// CI writes one synthetic access token to private app storage via
@@ -64,10 +68,25 @@ class _NetworkRoomState extends State<NetworkRoom> {
     peerLabel: 'Nila',
   );
 
+  /// MA01b connected multi-room layer over the lab client
+  /// (CP03 inbox/sync_all). Account is adopted after discovery;
+  /// state is account-isolated inside the controller.
+  late final MultiRoomController multiRoom = MultiRoomController.fromClient(
+    widget.chat?.client ??
+        NetworkClient(
+          'lab',
+          (a, r) async => throw const NetworkFailure('sign_in'),
+        ),
+    accountId: 'lab-pending',
+    localStore: AccountLocalStore(SharedPreferencesStorageBackend()),
+  );
+  final InboxController labInboxState = InboxController();
+
   @override
   void initState() {
     super.initState();
     ui.onSessionEnded = () {
+      multiRoom.handleRevoked();
       widget.chat?.close();
       if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
     };
@@ -83,6 +102,8 @@ class _NetworkRoomState extends State<NetworkRoom> {
   void dispose() {
     ui.removeListener(_onUi);
     ui.dispose();
+    multiRoom.dispose();
+    labInboxState.dispose();
     widget.chat?.close();
     super.dispose();
   }
@@ -96,13 +117,32 @@ class _NetworkRoomState extends State<NetworkRoom> {
       offline = false;
       if (!chat.closed && ui.room == null) {
         await ui.discoverLab();
+        if (ui.me != null) {
+          await multiRoom.switchAccount(ui.me!);
+          // MA04: restore durable inbox/cursors/outbox for the
+          // discovered account (synthetic lab data only).
+          if (mounted && !chat.closed) {
+            try {
+              await multiRoom.loadInbox(refresh: true);
+            } on ConnectedFailure {
+              if (multiRoom.isRevoked) {
+                chat.close();
+              } else {
+                labInboxState.setOffline();
+              }
+            }
+          }
+        }
         await ui.refreshChatPrefs();
       } else if (!chat.closed) {
         await ui.refreshRoomState();
       }
     } on NetworkFailure {
       offline = true;
-      if (chat.closed) ui.stopPolling();
+      if (chat.closed) {
+        ui.stopPolling();
+        multiRoom.handleRevoked();
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -131,6 +171,17 @@ class _NetworkRoomState extends State<NetworkRoom> {
         child: Column(
           children: [
             const Text('USB test · Fictional messages only'),
+            if (!locked && multiRoom.accountId != 'lab-pending')
+              // Bounded + scrollable so the panel can never push
+              // the Lab controls off small screens (MA02 themes).
+              Flexible(
+                child: SingleChildScrollView(
+                  child: ConnectedInboxPanel(
+                    controller: multiRoom,
+                    inboxState: labInboxState,
+                  ),
+                ),
+              ),
             if (!locked) _presenceStrip(),
             if (!locked && ui.incoming != null) _ring(ui.incoming!),
             if (busy) const LinearProgressIndicator(),
