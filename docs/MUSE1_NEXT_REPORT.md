@@ -259,6 +259,31 @@ and lab mode refuses to start (exit 2). Docker unavailable here,
 so image/compose are not a verified run. Reviewer check first:
 config fail-closed behaviour and loopback-only bind.
 
+## MB22 — Security audit
+
+Status: LOCALLY VERIFIED. Defensive review of owned backend code
+against `SECURITY_AUDIT.md` findings and the new MB11–MB21 surface.
+Confirmed issues fixed with regression tests
+(`security-next.test.mjs`): block required friendship (group
+co-members/strangers could not be blocked) — now any existing
+account, idempotent; unknown-field tolerance on prototype RPC ops
+— exact-field allowlists in `rpc.mjs`; availability quietStart
+without quietEnd silently accepted — pair required; saved-list
+unbounded — LIMIT 200. Earlier audit items verified already fixed
+in integration: rate limiting, read-receipt privacy, saved
+join-floor, availability block filtering + logout clearing, call
+busy race, attachment quota serialization. Secret scan of owned
+backend/docs: no committed secrets found. `npm audit` could not
+run (registry policy denied the audit endpoint) — dependency
+vulnerability status is therefore unverified here, not clean.
+Tests run: security-next + availability-attachments + group —
+5 pass, 0 fail. Remaining risks: in-memory call/presence state
+(single process), hashed push tokens (vault required), fixture
+OIDC only, MLS library unintegrated, no WebSocket transport,
+metadata visibility documented in the MLS contract. Reviewer
+check first: block semantics change and RPC field allowlists
+against the Dart client.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -274,8 +299,46 @@ config fail-closed behaviour and loopback-only bind.
 | MB19 calls | LOCALLY VERIFIED / media BLOCKED | signalling only | |
 | MB20 performance | LOCALLY VERIFIED (embedded) / capacity BLOCKED | 25/50 measured | |
 | MB21 deployment | IMPLEMENTED / host BLOCKED | entrypoint + image template | |
-| MB22 security audit | NOT STARTED | |
+| MB22 security audit | LOCALLY VERIFIED | fixes below, audit endpoint blocked | |
 
 Progress: backend 86/100 at marathon end; this assignment's
 progress is reported per checkpoint in the handover, backend vs
 overall Alpha 1+2 separately. No PRODUCTION READY claim is made.
+
+## Final handover (MB11–MB22)
+
+Branch: `muse/adda-backend-next` (only branch touched; no merge
+to main or integration). Commits: MB11/MB12 `889f1199` (predates
+prefix rule), MB13 contract `85b35f05`, MB13 impl `fed39221`,
+MB14 contract `4b679dee`, MB14 `8c803d6d`, MB15 `51e34f2a`,
+MB16 `fe71778e`, MB17 `9d3f9f21`, MB18 `c5a8894b`,
+MB19+MB20+MB21 batched `f1b3a2b6` (one commit for three
+milestones, per batched-push instruction), MB22 final commit
+below. API contract: `docs/ADDA_API_CONTRACT.md`; MLS contract:
+`docs/ADDA_MLS_CONTRACT.md`. Migrations 021–025 additive, applied
+in order by `migrate()`; rollback by reverting commits and, on
+disposable databases only, dropping new tables/columns. Staging:
+see `docs/ADDA_STAGING.md` (fail-closed entrypoint, image
+template, loopback only, nothing deployed).
+
+Complete test summary: baseline 85 tests, 83 pass, 0 fail,
+2 skipped. Final full network suite (embedded PGlite, this
+machine): **96 tests, 94 pass, 0 fail, 2 skipped** (backup/restore
+needs real PostgreSQL; one gated Dart/delivery scenario), 351 s.
+Per-milestone targeted runs are recorded in each section above;
+no test is claimed that was not run. Real-PostgreSQL, device,
+provider and CI verification are not claimed from local runs.
+
+Progress: **backend 90/100** (from 86), **overall Alpha 1+2
+78/100** (from 75). Remaining gates are external: real IdP
+selection/credentials + App Links, MLS library/Android binding
+supply chain + two-phone tests, Muse 2 Android wiring of new ops,
+object-store/push/TURN providers + push-token vault, staging host
++ real-PostgreSQL load runs, independent review. Known bugs: none
+confirmed open in owned backend tests; in-memory call/presence
+state does not survive restart or scale past one process.
+Recommended next integration: ChatGPT review of this branch,
+then Muse 2 contract adoption (logout_all, sessions_list,
+history, meetups, call_signal), then provider/MLS spikes.
+Recommended next assignment: provisioned two-device sign-in and
+removal test with synthetic content, per the integration review.

@@ -123,6 +123,28 @@ export function rpc(session, flags = featureFlags()) {
     const key = (methods.has(op) ? op : "unknown") + ":" + outcome;
     counters.set(key, (counters.get(key) ?? 0) + 1);
   };
+  // MB22 exact-field allowlists for prototype ops that previously
+  // ignored unknown fields (mass-assignment / drift defence).
+  const allowedFields = new Map(Object.entries({
+    schedule: ["room","clientId","envelope","reply","sendAt"],
+    schedule_reschedule: ["id","sendAt"], schedule_cancel: ["id"],
+    chat_pref_set: ["room","pinned","archived","muteUntil","readReceipts","expectedVersion"],
+    saved_set: ["room","eventId","saved"],
+    call_invite: ["callee","video"],
+    call_accept: ["id","cameraConsent"],
+    call_decline: ["id"], call_cancel: ["id"], call_hangup: ["id"],
+    call_state: ["id"], call_reconnect: ["id"],
+    call_signal: ["id","kind","payload"], call_signal_poll: ["id","after"],
+    availability_set: ["status","ttlMinutes","quietStart","quietEnd"],
+    attachment_reserve: ["room","blobRef","sizeBytes","kind","sha256"],
+    attachment_complete: ["id","sha256"], attachment_list: ["room"],
+    attachment_remove: ["id"], attachment_grant: ["id"],
+    attachment_grant_redeem: ["grant"],
+    push_register: ["provider","token"], push_unregister: ["provider"],
+    meetup_create: ["room","startsAt","title","location"],
+    meetup_list: ["room"], meetup_rsvp: ["id","going"],
+    meetup_cancel: ["id"],
+  }));
   const handler = async (access,request)=>{
     try {
       if(!exact(request,["version","op","data"])) reject("invalid_request");
@@ -131,6 +153,11 @@ export function rpc(session, flags = featureFlags()) {
       if(!method) reject("unsupported_operation");
       const [schema,handler]=method;
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
+      const allowed = allowedFields.get(request.op);
+      if (allowed && !(request.data && typeof request.data === "object" &&
+          !Array.isArray(request.data) &&
+          Object.keys(request.data).every(k => allowed.includes(k))))
+        reject("invalid_request");
       rateCheck(access, request.op);
       if(!flags.opEnabled(request.op)) reject("unavailable");
       const result = await handler(access,request.data);
