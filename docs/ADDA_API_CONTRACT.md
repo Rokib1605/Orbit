@@ -81,3 +81,46 @@ mls_welcome_queue/claim. Flag `a05`, default off, lab only.
 Phase-3 flags default off with no ops. Real messaging, media,
 push delivery and calls stay disabled until CP02 identity/MLS/
 storage gates and owner provider choices pass.
+
+## Planned ops published before implementation (MB14–MB19)
+
+These schemas are published for Muse 2 before the backend commits
+that implement them. Until each milestone commit lands and is
+listed in `MUSE1_NEXT_REPORT.md`, the op returns
+`unsupported_operation`. All remain synthetic/loopback only.
+
+### MB14 history
+Data `{room, before? (seq, exclusive), limit? (1–100, default 50)}`.
+Active members only, join floor enforced, hidden pre-join targets
+redacted exactly as in `sync`. Result `{rev, floor, events
+(newest first), nextBefore (seq cursor or null), more}`.
+
+### MB16 attachment grants
+`attachment_grant` data `{id}`: room member + ready + roster
+revision match required; result `{grant (one-time, 5 min),
+expiresAt}`. Grant is stored hashed, bound to attachment +
+account + device. `attachment_grant_redeem` data `{grant}`:
+consumes it exactly once and returns `{id, room, sizeBytes, kind}`
+metadata only — byte transfer stays with the object-store adapter,
+which must check this authorization before serving bytes. Knowing
+an attachment id alone never grants access.
+
+### MB18 meetups
+`meetup_create` data `{room, startsAt (ISO, future, ≤1 year),
+title? (≤120 chars), location? (≤200 chars, members only)}` —
+group rooms only. `meetup_list` data `{room}` returns meetups
+with RSVP counts and caller's RSVP. `meetup_rsvp` data
+`{id, going (bool)}`. `meetup_cancel` data `{id}` — creator or
+room owner only. Cancelled meetups reject RSVPs. Location is
+never returned to non-members.
+
+### MB19 call signalling
+`call_signal` data `{id, kind: "offer"|"answer"|"ice", payload
+(base64url, ≤16 KiB)}` — call parties only, accepted/connecting/
+connected/reconnecting calls only; offer from caller, answer from
+callee, ICE from either. Signals are queued per call with
+sequence numbers and expire with the call. `call_signal_poll`
+data `{id, after?}` returns signals addressed to the caller after
+the cursor. `call_reconnect` data `{id}` moves connected →
+reconnecting → connected for a party. Signalling only: no media,
+NAT or TURN claim follows from these ops.
