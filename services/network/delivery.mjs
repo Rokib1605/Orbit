@@ -221,5 +221,34 @@ export function delivery(database, resolve = async (_db, principal) => principal
     });
   }
 
-  return { send, edit, delete: deleteMessage, heart, sync, read, remove };
+  // MB14 backward history pagination. Same join-floor redaction as
+  // sync, newest first, cursor is a seq (never a timestamp).
+  async function history(credentials, data) {
+    fields(data, ["room"], ["before", "limit"]);
+    const { room, before = null, limit = 50 } = data;
+    check((before === null || number(before, 1)) && number(limit, 1, 100));
+    return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
+      const { r, member } = await authorize(db, principal, room);
+      const floor = member.joined_after;
+      const upper = before === null ? r.last_seq + 1 : before;
+      check(upper <= r.last_seq + 1, "cursor_ahead");
+      const { rows } = await db.query(`SELECT ${selectEvent},
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.target) AS target_seq,
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.reply) AS reply_seq
+        FROM orbit_events e WHERE room_id=$1 AND seq>$2 AND seq<$3
+        ORDER BY seq DESC LIMIT $4`, [room, floor, upper, limit + 1]);
+      const more = rows.length > limit;
+      const page = rows.slice(0, limit).map(({target_seq, reply_seq, ...event}) => {
+        if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if (reply_seq !== null && reply_seq <= floor) event.reply = null;
+        return event;
+      });
+      return { rev: r.revision, floor, events: page,
+        nextBefore: more ? page.at(-1).seq : null, more };
+    });
+  }
+
+  return { send, edit, delete: deleteMessage, heart, sync, history, read, remove };
 }

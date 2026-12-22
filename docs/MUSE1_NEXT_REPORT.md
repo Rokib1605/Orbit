@@ -140,6 +140,23 @@ test vectors/interop, Android binding supply chain and two-phone
 tests blocked on Muse 2. Reviewer check first: epoch-race and
 last-resort semantics, credential binding, `a05` off outside lab.
 
+## MB14 — Messaging and multi-room synchronization
+
+Status: LOCALLY VERIFIED. Contract published first at `4b679dee`.
+Existing ordered/idempotent delivery, edits/deletes/reactions,
+receipts, typing/presence, inbox and sync_all kept. Added backward
+`history` pagination (seq cursor, join-floor redaction identical to
+sync, rate-limited 60/min) and normative delivery semantics in
+`ADDA_API_CONTRACT.md` (accepted != delivered, idempotency,
+seq ordering, tombstones). Failure cases (retry after acceptance,
+simultaneous sends, reconnect, cursor ahead, duplicate, removal,
+restart) were covered at baseline; new history/idempotency test
+run: 1 pass, 0 fail (embedded PGlite). Mocked/blocked: envelopes
+synthetic, no MLS send path; WebSocket transport does not exist
+(long-poll sync_all is the transport) — a deployed push/WS
+transport is future work, not claimed. Reviewer check first:
+join-floor redaction parity between history and sync.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -147,7 +164,7 @@ last-resort semantics, credential binding, `a05` off outside lab.
 | MB11 auth | LOCALLY VERIFIED / external BLOCKED | provider credentials needed |
 | MB12 devices | LOCALLY VERIFIED / device proof BLOCKED | Muse 2 Keystore |
 | MB13 MLS | LOCALLY VERIFIED / library BLOCKED | contract 85b35f05, impl commit below |
-| MB14 sync | NOT STARTED | |
+| MB14 sync | LOCALLY VERIFIED | history + semantics | |
 | MB15 database | NOT STARTED | |
 | MB16 attachments | NOT STARTED | |
 | MB17 notifications | NOT STARTED | |
