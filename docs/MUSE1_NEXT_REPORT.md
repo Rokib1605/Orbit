@@ -1,0 +1,135 @@
+# Muse 1 — Adda Backend Next Report (MB11–MB22)
+
+Branch: `muse/adda-backend-next`, created 2026-12-22 from reviewed
+integration `codex/alpha1-android-integration` at
+`7298565e36c3f843b1a90cac8abfb1a067eab4b4` (verified live before
+branch creation; branch head read back at the same SHA). Backend,
+security, database and infrastructure only. Muse 2 owns
+`apps/mobile`; no Android files are touched. No merge to main or to
+the integration branch, no force-push, no public deployment, no
+purchases. Real-user functionality stays disabled until the security
+gates in `ADDA_REVIEW_2026_12_22.md` pass. Statuses use only:
+NOT STARTED / IN PROGRESS / IMPLEMENTED / LOCALLY VERIFIED /
+INTEGRATION VERIFIED / BLOCKED / INDEPENDENT REVIEW REQUIRED.
+
+## Baseline audit (2026-12-22, before any change)
+
+Verified remote state: integration head `7298565e` (matches brief),
+marathon branch `muse/adda-backend-marathon` head `329532bb`,
+`muse/adda-backend-next` did not exist, `main` at `30c7815f`.
+No `AGENTS.md` exists in the repository (code search, 0 results);
+`MUSE.md` is the old CP01 Android assignment and does not govern
+backend work. Documents read: `ORBIT_PROGRESS.md`,
+`ADDA_REVIEW_2026_12_22.md`, `ADDA_AUTH_ARCHITECTURE.md`,
+`ADDA_MLS_COORDINATION.md`, `ADDA_STAGING.md`,
+`ADDA_MULTIROOM_API.md`, `ADDA_DEVICE_APPROVAL.md`,
+`ADDA_DEVELOPMENT_PLAN.md`, `ADDA_NEXT_MUSE1_HANDOFF.md`,
+`MUSE1_MARATHON_REPORT.md`, `SECURITY_AUDIT.md`, `ROADMAP.md`,
+`README.md`, `services/network/README.md`.
+
+Already completed (MB01–MB10, integrated and reviewed): OIDC
+authorization-code + PKCE enrollment with P-256 device proof and
+signed second-device approval (fixture provider only); hashed
+opaque sessions, 10-minute access, 24-hour refresh family with
+rotation + reuse kill; device list/rename/revoke with atomic MLS
+rekey queueing; ordered idempotent delivery, edits/deletes/reactions,
+join-floor sync, private read progress, inbox + sync_all; MLS
+coordination boundary (key-package claim-once, epoch commits,
+welcome queue, fail-closed send gate, flag `a05` default off, no
+cryptography); attachment manifest + synthetic chunked transfer;
+push-token registry; scheduled messages with atomic dispatch;
+polls + poll-to-meetup; in-memory call signalling; TURN credential
+minting; workers/sweeps/metrics; fail-closed staging config,
+readiness, backup/restore drill (real PostgreSQL in CI).
+
+Incomplete / synthetic / experimental at baseline: no real identity
+provider; no reviewed MLS library or client crypto; commit blobs
+are hashed but not stored for delivery to other members; push
+tokens are stored hashed, so no provider could ever dispatch to
+them; attachment completion does not verify uploaded bytes;
+call signalling has no SDP/ICE exchange and is in-memory only;
+meetups exist only as poll conversion (no RSVP/cancel/list);
+no logout-all or session listing; no device activity metadata;
+scheduled jobs have no horizon or pending cap; HTTP listener is
+loopback-only with no staging entrypoint; load evidence is an
+8–32 client embedded-PGlite smoke, not capacity proof.
+
+Baseline tests (this machine, embedded PGlite, Node 24):
+`node --test test/*.test.mjs` in `services/network` —
+**85 tests, 83 pass, 0 fail, 2 skipped** (backup/restore needs real
+PostgreSQL; one gated delivery/Dart scenario), 314 s. This matches
+the integration review's local evidence; real-PostgreSQL evidence
+remains CI-only (85/85 at `eb7b02c7` per the review).
+
+## MB11 — Authentication and identity
+
+Status: LOCALLY VERIFIED (adapter + local tests); external-provider
+test BLOCKED (no provider selection/credentials — owner decision).
+
+Starting commit: `7298565e`. Resulting commit: see git history for
+`feat(auth): logout-all, session list, device activity, OIDC claim hardening`.
+
+Summary: existing OIDC/PKCE/device-proof enrollment kept. Added
+`logout_all` and `sessions_list` RPC ops; device list now carries
+`createdAt`, `lastSeenAt` (throttled timestamp-only activity, no
+IP/location) and `keyThumbprint` for fingerprint comparison
+(migration 021). Provider `finish()` re-asserts iss/aud/sub/exp
+binding claims after openid-client verification; email is profile
+data only (verified when present, not required — OTP/passkey
+providers may omit it; identity stays `(iss, sub)`). Deployed
+config now requires a fixed https `OIDC_REDIRECT_URI`. Enrollment
+pending ceremonies are capped per device key (3) as well as
+globally (256). Identity-provider evaluation is recorded in
+`ADDA_AUTH_ARCHITECTURE.md`.
+
+Tests: new `test/auth-device-next.test.mjs` (logout-all isolation,
+session list, activity metadata, redirect config) +
+`config.test.mjs` + `devices.test.mjs` — 8 pass, 0 fail (embedded
+PGlite). Expired/invalid-signature/wrong-issuer/audience, replay,
+impersonation, refresh-reuse and rate-limit cases were already
+covered by enrollment/session-concurrency/http tests at baseline
+and remain green in the baseline run.
+
+Remaining: real provider integration test, App Links domain,
+passkey implementation, recovery ceremony — all BLOCKED on owner
+provider selection/credentials and Muse 2 Android work.
+Security: no weakening; account identity never derives from email
+or client-supplied IDs. Deployment: `OIDC_REDIRECT_URI` is now a
+required deployed-mode variable.
+
+## MB12 — Device identity and multi-device security
+
+Status: LOCALLY VERIFIED (backend); physical-device proof BLOCKED.
+
+Same commit as MB11. Trusted-device listing now shows creation,
+last-seen and key thumbprint; logout from individual devices
+(existing revoke) and all devices (new) are both enforced in the
+same transaction boundary as session resolution, so HTTP RPC,
+refresh and worker dispatch all recheck revocation. Unregistered,
+revoked, invalid-proof, cross-account, revocation-during-session,
+concurrent-enrollment and MLS-removal scenarios were covered at
+baseline (enrollment/devices/mls tests) and stay green.
+Remaining: Android Keystore proof and second-device UX (Muse 2),
+lost-device recovery ceremony review. Private keys never leave
+devices; recovery must not restore history keys (documented).
+
+## Milestone table (updated per checkpoint)
+
+| ID | Status | Notes |
+|---|---|---|
+| MB11 auth | LOCALLY VERIFIED / external BLOCKED | provider credentials needed |
+| MB12 devices | LOCALLY VERIFIED / device proof BLOCKED | Muse 2 Keystore |
+| MB13 MLS | IN PROGRESS | library integration blocked, DS hardening next |
+| MB14 sync | NOT STARTED | |
+| MB15 database | NOT STARTED | |
+| MB16 attachments | NOT STARTED | |
+| MB17 notifications | NOT STARTED | |
+| MB18 scheduled/meetups | NOT STARTED | |
+| MB19 calls | NOT STARTED | |
+| MB20 performance | NOT STARTED | |
+| MB21 deployment | NOT STARTED | |
+| MB22 security audit | NOT STARTED | |
+
+Progress: backend 86/100 at marathon end; this assignment's
+progress is reported per checkpoint in the handover, backend vs
+overall Alpha 1+2 separately. No PRODUCTION READY claim is made.

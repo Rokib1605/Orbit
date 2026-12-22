@@ -60,6 +60,9 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       requireProof(key.asymmetricKeyType==="ec" && key.asymmetricKeyDetails.namedCurve==="prime256v1" &&
         key.export({type:"spki",format:"der"}).toString("base64url")===spki);
       const thumbprint=await calculateJwkThumbprint(key.export({format:"jwk"}));
+      // One device key cannot monopolise the pending-ceremony table.
+      requireProof([...pending.values()]
+        .filter(i=>i.thumbprint===thumbprint).length<3);
       const {url,proof}=await identity.begin(trusted.href,sample);
       const handle=random();
       const challenge="ORBIT-device-v1."+random()+"."+thumbprint+"."+proof.state;

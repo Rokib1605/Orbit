@@ -80,6 +80,8 @@ export function rpc(session, flags = featureFlags()) {
     ["mls_welcome_queue", [null,(access,p)=>session.mls.queueWelcome(access,p)]],
     ["mls_welcome_claim", [[],access=>session.mls.claimWelcomes(access)]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
+    ["logout_all", [[],access=>session.logoutAll(access)]],
+    ["sessions_list", [[],access=>session.listSessions(access)]],
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).
   const limits = new Map(Object.entries({

@@ -1,0 +1,76 @@
+# Adda backend API contract (authoritative, Muse 1 → Muse 2)
+
+Single authoritative contract for backend APIs. Additive changes
+only unless a breaking change is recorded here with migration
+notes. All ops use the existing envelope: `POST /v1/rpc` with
+`Authorization: Bearer <access>` and body
+`{"version":1,"op":"<op>","data":{...}}`. Responses:
+`{"version":1,"result":...}` or `{"version":1,"error":{"code":"..."}}`.
+Error codes: `invalid_request` 400, `bad_reply` 400, `sign_in` 401,
+`unavailable` 403, `invite_unavailable`/`roster_changed`/
+`cursor_ahead`/`id_conflict`/`room_conflict`/`room_full` 409,
+`invite_limit`/`rate_limited` 429, `unsupported_version`/
+`unsupported_operation` 400, `internal_error` 500. The acting
+account/device is always derived from the access token; no op
+accepts an acting-account field. Envelopes are opaque base64url;
+base64 is not encryption. Synthetic/loopback only until CP02
+gates pass; feature-gated ops return `unavailable` when off.
+
+Existing op surface (unchanged): friends, invite, accept, block,
+unblock, rooms, inbox, sync_all, create, send, edit, delete,
+heart, sync, read, remove, add_member, transfer_owner,
+poll_create/vote/close/get/convert, scope, devices, device_rename,
+device_revoke, presence_set, typing_set/clear, room_state,
+schedule/reschedule/cancel/list, chat_pref_set/list,
+saved_set/list, call_incoming/invite/accept/decline/cancel/
+hangup/state, availability_set/clear/friends,
+attachment_reserve/complete/list/remove, push_register/unregister,
+mls_* (flag `a05`, default off), logout. See
+`ADDA_MULTIROOM_API.md` for inbox/sync_all schemas and
+`ADDA_DEVICE_APPROVAL.md` for enrollment. Rate limits per session:
+send 60/min, typing_set 30/min, room_state 60/min, call_invite
+5/min, schedule 20/min, invite 10/min, inbox 60/min, sync_all
+20/min (`rate_limited` 429).
+
+## New in MB11/MB12 (2026-12-22)
+
+### sessions_list
+Auth: access token. Request data: `{}` (exact).
+Response result: array of own active sessions:
+`[{"id":"<uuid>","deviceId":"<uuid>","createdAt":"<iso>",
+"accessUntil":"<iso>","expiresAt":"<iso>","current":true}]`.
+No token material. Idempotent read. No pagination (bounded by
+24-hour family lifetime).
+
+### logout_all
+Auth: access token. Request data: `{}` (exact).
+Ends every session on every device of the token's account,
+deletes push-token registrations, disconnects presence/calls.
+Response result: `{"ended":<device count>}`. The calling token is
+also ended. Idempotent in effect (a second call needs a new login).
+
+### devices (extended, additive)
+Each entry now also carries `createdAt`, `lastSeenAt` (nullable,
+timestamp only) and `keyThumbprint` (nullable, for fingerprint
+comparison UI). Existing fields unchanged.
+
+## Delivery semantics (MB14, normative)
+
+- `send` accepted (200) means the server durably ordered the event
+  in the room sequence. It is **not** recipient delivery.
+- Delivered/read state comes only from sync receipts and read
+  cursors. Read receipts respect the read-receipts preference;
+  private unread clearing never publishes progress.
+- Client submission is idempotent on `(sender, clientId)`;
+  identical retry returns `duplicate:true`, conflicting reuse
+  returns `id_conflict`.
+- Ordering is the per-room integer `seq`, never timestamps.
+- Deleted messages are tombstone events; edits are new events
+  targeting the original. Pre-join history is hidden by join floor.
+
+## Feature gates
+
+`a05` MLS ops default off and are rejected outside lab mode.
+Phase-3 flags default off with no ops. Real messaging, media,
+push delivery and calls stay disabled until CP02 identity/MLS/
+storage gates and owner provider choices pass.
