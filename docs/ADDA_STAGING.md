@@ -75,3 +75,24 @@ RPC metrics counters (`handler.metrics()`, bounded cardinality), worker
 tick results (`exhausted/swept/scheduled/remindersSent`), readiness
 probe, DB connection count, error-rate alert on `internal_error`.
 No content-bearing telemetry.
+
+## Database reliability (MB15)
+
+Migrations are numbered SQL files applied atomically under an
+advisory lock in order; never edit an applied migration, add a
+compensating one. Required env: `DATABASE_URL` (deployed modes),
+pool bounded by `poolMax` (1–32, default 8), 10 s statement
+timeout, 5 s connection timeout. Retention cleanup
+(`services/network/cleanup.mjs`, run by the worker tick) deletes
+only expired/long-ended operational rows in bounded batches:
+ended sessions + refresh rows after 30 days, expired invites,
+expired/consumed key packages, expired/claimed welcomes, push
+tokens unused for 90 days, expired attachments marked `expired`.
+Message events, membership, accounts and devices are never
+deleted by cleanup. Backup: `pg_dump -Fc`; restore into a fresh
+database, verify migration version + readiness, then cut over
+(drill in `test/backup-restore.test.mjs`, real PostgreSQL only).
+Embedded PGlite tests do not prove PostgreSQL compatibility;
+real-PostgreSQL evidence is CI-only. Storage growth is dominated
+by events (≤16 KiB envelope each) and attachment metadata;
+500 registered users is a planning target, not a measured claim.

@@ -16,6 +16,7 @@ import { inbox } from "./inbox.mjs";
 import { reminderWorker } from "./reminders.mjs";
 import { workers } from "./workers.mjs";
 import { mlsService, queueDeviceRevocation } from "./mls.mjs";
+import { databaseCleanup } from "./cleanup.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -236,6 +237,7 @@ export function sessions(database, clock = Date.now) {
     inbox: inbox(database, resolve, deliveryApi),
     reminders: remindersApi,
     workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi,
-      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep], clock }),
+      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep],
+      cleanup: databaseCleanup(database, clock), clock }),
   };
 }

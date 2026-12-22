@@ -1,0 +1,56 @@
+// MB15 retention cleanup. Deletes only expired or long-ended
+// operational rows in bounded batches. Message events, membership,
+// accounts and devices are never deleted here. Each statement is
+// idempotent and safe to run from multiple workers.
+const DAY = 86400_000;
+export function databaseCleanup(database, clock = Date.now) {
+  async function runOnce({ batch = 500 } = {}) {
+    if (!Number.isInteger(batch) || batch < 1 || batch > 5000)
+      throw new Error("invalid batch");
+    const now = clock();
+    const cut = (days) => new Date(now - days * DAY);
+    return database.transaction(async (db) => {
+      const del = async (sql, params) =>
+        (await db.query(sql, params)).rowCount ?? 0;
+      const counts = {};
+      counts.refresh = await del(
+        `DELETE FROM orbit_refresh WHERE hash IN (
+           SELECT r.hash FROM orbit_refresh r
+           JOIN orbit_sessions s ON s.id=r.session_id
+           WHERE s.ended_at IS NOT NULL AND s.ended_at < $1 LIMIT $2)`,
+        [cut(30), batch]);
+      counts.sessions = await del(
+        `DELETE FROM orbit_sessions WHERE id IN (
+           SELECT id FROM orbit_sessions
+           WHERE ended_at IS NOT NULL AND ended_at < $1 LIMIT $2)`,
+        [cut(30), batch]);
+      counts.invites = await del(
+        `DELETE FROM orbit_invites WHERE hash IN (
+           SELECT hash FROM orbit_invites WHERE expires_at < $1 LIMIT $2)`,
+        [new Date(now), batch]);
+      counts.keyPackages = await del(
+        `DELETE FROM orbit_mls_key_packages WHERE id IN (
+           SELECT id FROM orbit_mls_key_packages
+           WHERE expires_at < $1 OR (consumed_at IS NOT NULL AND consumed_at < $2)
+           LIMIT $3)`,
+        [new Date(now), cut(7), batch]);
+      counts.welcomes = await del(
+        `DELETE FROM orbit_mls_welcomes WHERE id IN (
+           SELECT id FROM orbit_mls_welcomes
+           WHERE expires_at < $1 OR claimed_at IS NOT NULL LIMIT $2)`,
+        [new Date(now), batch]);
+      counts.pushTokens = await del(
+        `DELETE FROM orbit_push_tokens WHERE (device_id,provider) IN (
+           SELECT device_id,provider FROM orbit_push_tokens
+           WHERE updated_at < $1 LIMIT $2)`,
+        [cut(90), batch]);
+      counts.attachments = await del(
+        `UPDATE orbit_attachments SET status='expired'
+         WHERE id IN (SELECT id FROM orbit_attachments
+           WHERE status IN ('pending','ready') AND expires_at < $1 LIMIT $2)`,
+        [new Date(now), batch]);
+      return counts;
+    });
+  }
+  return { runOnce };
+}

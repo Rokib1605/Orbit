@@ -157,6 +157,21 @@ synthetic, no MLS send path; WebSocket transport does not exist
 transport is future work, not claimed. Reviewer check first:
 join-floor redaction parity between history and sync.
 
+## MB15 — Database reliability
+
+Status: LOCALLY VERIFIED (embedded); real-PostgreSQL verification
+remains CI-only and is not claimed from local runs. Migration 023
+retention indexes, bounded pool configuration, and
+`cleanup.mjs` retention sweeps wired into the worker tick
+(expired invites/key packages/welcomes, 30-day ended sessions,
+90-day stale push tokens, expired attachments; never events or
+membership). Migration/backup/restore/rollback documented in
+`ADDA_STAGING.md`. Tests run: `cleanup-next.test.mjs` +
+`workers.test.mjs` — 2 pass, 0 fail. Mocked/blocked: no local
+real-PostgreSQL instance; backup/restore drill skipped locally
+as at baseline. Reviewer check first: cleanup batch bounds and
+that no live row class is deletable.
+
 ## Milestone table (updated per checkpoint)
 
 | ID | Status | Notes |
@@ -165,7 +180,7 @@ join-floor redaction parity between history and sync.
 | MB12 devices | LOCALLY VERIFIED / device proof BLOCKED | Muse 2 Keystore |
 | MB13 MLS | LOCALLY VERIFIED / library BLOCKED | contract 85b35f05, impl commit below |
 | MB14 sync | LOCALLY VERIFIED | history + semantics | |
-| MB15 database | NOT STARTED | |
+| MB15 database | LOCALLY VERIFIED / real PG CI-only | cleanup + indexes | |
 | MB16 attachments | NOT STARTED | |
 | MB17 notifications | NOT STARTED | |
 | MB18 scheduled/meetups | NOT STARTED | |

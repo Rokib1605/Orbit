@@ -6,7 +6,7 @@
 import {MAX_SCHEDULED_ATTEMPTS} from "./scheduled.mjs";
 export {MAX_SCHEDULED_ATTEMPTS};
 
-export function workers({ database, scheduled, reminders, sweeps = [], clock = Date.now }) {
+export function workers({ database, scheduled, reminders, sweeps = [], cleanup = null, clock = Date.now }) {
   async function sweepExhausted() {
     return database.transaction(async (db) => {
       const { rows } = await db.query(
@@ -49,7 +49,8 @@ export function workers({ database, scheduled, reminders, sweeps = [], clock = D
         }
       }
     }
-    return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped };
+    const cleaned = cleanup ? await cleanup.runOnce() : null;
+    return { exhausted, swept, scheduled: scheduledResults, remindersSent, remindersSkipped, cleaned };
   }
 
   // MB05 worker health: queue depths only, no content.
