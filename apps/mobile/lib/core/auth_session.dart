@@ -17,8 +17,10 @@ import 'network.dart';
 ///   token material. `logout_all` data `{}` exact -> `{ended}`.
 ///   `devices` entries carry `createdAt`, `lastSeenAt` (nullable),
 ///   `keyThumbprint` (nullable).
-/// - `device_revoke` accepts exactly `{id}` (independently verified
-///   against the backend RPC dispatcher).
+/// - `device_revoke` accepts exactly `{id}` and `device_rename`
+///   exactly `{id, label}` (PR #7 contract); no acting-account
+///   field is ever sent. `lastSeenAt` is approximate session
+///   issuance/refresh time, not a real-time online indicator.
 ///
 /// A locally stored token alone NEVER means signed in. Verified
 /// state is established only by a successful backend round-trip
@@ -164,6 +166,30 @@ class BackendAuthRepository {
     final ended = result is Map ? result['ended'] : null;
     if (ended is! num) throw ApiException.fromCode('bad_response');
     return ended.toInt();
+  }
+
+  /// Rename a device. Exact contract data `{id, label}`; the
+  /// label is trimmed, 1–64 code points, no control characters.
+  /// The backend returns exactly `{id, label}` (the stored row);
+  /// anything else is a bad response, never local-only success.
+  Future<void> renameDevice(String deviceId, String label) async {
+    final trimmed = label.trim();
+    if (deviceId.isEmpty ||
+        trimmed.isEmpty ||
+        trimmed.runes.length > 64 ||
+        trimmed.runes.any((r) => r < 0x20 || r == 0x7f)) {
+      throw ApiException.fromCode('invalid_request');
+    }
+    final result = await gateway.call('device_rename', {
+      'id': deviceId,
+      'label': trimmed,
+    });
+    if (result is! Map ||
+        result.length != 2 ||
+        result['id'] != deviceId ||
+        result['label'] != trimmed) {
+      throw ApiException.fromCode('bad_response');
+    }
   }
 
   /// Remote device revocation. Confirm the server's exact response

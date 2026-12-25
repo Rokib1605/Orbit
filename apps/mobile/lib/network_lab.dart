@@ -189,9 +189,13 @@ class _NetworkRoomState extends State<NetworkRoom> {
             EnvironmentBadge(config: EnvironmentConfig.fromDefines()),
             if (!locked && multiRoom.accountId != 'lab-pending')
               // Bounded + scrollable so the panel can never push
-              // the Lab controls off small screens (MA02 themes).
-              Flexible(
-                flex: 1,
+              // the conversation or Lab controls off small screens.
+              // A flex share is not enough on compact heights: the
+              // presence strip below is tall, so the remaining flex
+              // space can shrink the message list until the newest
+              // message is clipped and not hit-testable.
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 140),
                 child: SingleChildScrollView(
                   child: ConnectedInboxPanel(
                     controller: multiRoom,
@@ -199,7 +203,11 @@ class _NetworkRoomState extends State<NetworkRoom> {
                   ),
                 ),
               ),
-            if (!locked) _presenceStrip(),
+            if (!locked)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 168),
+                child: SingleChildScrollView(child: _presenceStrip()),
+              ),
             if (!locked && ui.incoming != null) _ring(ui.incoming!),
             if (busy) const LinearProgressIndicator(),
             if (chat == null || chat.closed)
@@ -218,10 +226,8 @@ class _NetworkRoomState extends State<NetworkRoom> {
                       : 'Connection lost. Tap Retry.',
                 ),
               Expanded(
-                // Keep the actual conversation visible on compact screens.
-                // The inbox panel must not consume half of the remaining
-                // space after presence, call and action controls.
-                flex: 3,
+                // The conversation gets all remaining height; the
+                // inbox and presence panels above are height-bounded.
                 child: ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(16),

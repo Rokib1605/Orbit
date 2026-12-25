@@ -223,6 +223,32 @@ void main() {
       );
     });
 
+    test('device_rename uses exact {id,label} schema', () async {
+      final repo = BackendAuthRepository(
+        AddaRpcGateway((op, data) async {
+          expect(op, 'device_rename');
+          expect(data, {'id': 'dev-2', 'label': 'Pixel'});
+          return {'id': 'dev-2', 'label': 'Pixel'};
+        }),
+      );
+      await repo.renameDevice('dev-2', '  Pixel  ');
+      await expectLater(
+        repo.renameDevice('dev-2', '   '),
+        throwsA(
+          isA<ApiException>().having((e) => e.code, 'code', 'invalid_request'),
+        ),
+      );
+      final contradictory = BackendAuthRepository(
+        AddaRpcGateway((op, data) async => {'id': 'other', 'label': 'Pixel'}),
+      );
+      await expectLater(
+        contradictory.renameDevice('dev-2', 'Pixel'),
+        throwsA(
+          isA<ApiException>().having((e) => e.code, 'code', 'bad_response'),
+        ),
+      );
+    });
+
     test('late restore cannot resurrect a signed-out session', () async {
       final started = Completer<void>();
       final answer = Completer<dynamic>();
