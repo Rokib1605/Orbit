@@ -98,12 +98,21 @@ export function attachments(database, resolve, clock = Date.now) {
       typeof data.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.sha256));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // Lock the row so a concurrent duplicate complete() cannot
+      // race the pending->ready transition; completion is
+      // idempotent for the same pre-committed digest (client retry
+      // after a lost response must not fail), while a different
+      // digest is always id_conflict, even once ready.
       const pending = await one(db,
-        "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
+        "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
       check(pending.sha256 === data.sha256, "id_conflict");
       const revision = await member(db, principal, pending.room_id);
+      check(pending.expires_at > new Date(clock()) &&
+        pending.roster_revision === revision, "unavailable");
+      if (pending.status === "ready") return view(pending);
+      check(pending.status === "pending", "unavailable");
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'

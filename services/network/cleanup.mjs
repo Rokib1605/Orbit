@@ -19,10 +19,15 @@ export function databaseCleanup(database, clock = Date.now) {
            JOIN orbit_sessions s ON s.id=r.session_id
            WHERE s.ended_at IS NOT NULL AND s.ended_at < $1 LIMIT $2)`,
         [cut(30), batch]);
+      // Sessions are reaped when long-ended OR past their family
+      // expiry (an expired-but-never-ended session is dead state;
+      // its orbit_refresh rows cascade via ON DELETE CASCADE, so
+      // the refresh clause above only needs the ended case).
       counts.sessions = await del(
         `DELETE FROM orbit_sessions WHERE id IN (
            SELECT id FROM orbit_sessions
-           WHERE ended_at IS NOT NULL AND ended_at < $1 LIMIT $2)`,
+           WHERE (ended_at IS NOT NULL AND ended_at < $1)
+              OR expires_at < $1 LIMIT $2)`,
         [cut(30), batch]);
       counts.invites = await del(
         `DELETE FROM orbit_invites WHERE hash IN (

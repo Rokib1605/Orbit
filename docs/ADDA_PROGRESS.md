@@ -305,3 +305,26 @@ answers published in ADDA_API_CONTRACT.md. Progress unchanged:
 overall 78, backend 90, Android ~80, integration ~65,
 security/E2EE ~55, deployment ~40 — headline moves only with
 CI green + APK + integration verified.
+
+CI second-failure fix (2026-12-26): exact b6af4c5e tree had 4
+deterministic failures (stricter d9d1973 tests kept, impls
+overwritten by REV merges). Fixed: attachments complete()
+idempotent same-digest under row lock (digest mismatch still
+id_conflict); cleanup reaps expired-family sessions (refresh
+rows cascade); notification retries per-target device only with
+mute recheck (no re-fan-out to succeeded devices); calls
+device-binding via REV-04 C-F5 sync. REV-04 backend + these
+fixes synced to codex in one push (workflows, Dart client,
+apps/mobile untouched). Exact codex-result tree local:
+real PostgreSQL 17.5 124 tests 122 pass/0 fail/2 skipped
+(backup-restore CI container + Dart absent locally);
+embedded PGlite identical 122/0/2. CI green NOT yet read back
+(no Actions readback via MCP) — progress headline unchanged
+78/100 until server+embedded green + APK artifact verified.
+Emulator harness: tests/alpha-avd.sh hardened (KVM evidence,
+license accept, bounded adb probes, package-service readiness,
+APK presence check, boot-timeout log dump); workflow-side
+timeout/log-upload changes still need owner patch (App 403).
+Next: CI readback on new codex head -> REV-05 rebase onto
+backend-next (keep expired-session cleanup semantics) ->
+cifix MA38-46 (@2c0d835b) merge -> integration-next sync.
