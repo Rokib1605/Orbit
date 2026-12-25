@@ -220,3 +220,46 @@ test("B-F7 notification dedup is per account; mute does not burn key", async () 
   assert.equal((await d.dispatch("a", "evt-1", "message", room)).duplicate, true);
   assert.deepEqual(sentTo.sort(), ["dev-a", "dev-b"]);
 });
+
+test("CI regression: graph advisory locks key on account uuids, never the db client", async (t) => {
+  // relationships.transaction() calls accounts(db,uid); uid-only
+  // lambdas bound uid to the client object. PGlite coerced it and
+  // locked a constant wrong key; real pg threw "Converting
+  // circular structure to JSON" in lockAccounts (PR #7 server CI,
+  // workers.test create). Capture lock params so embedded catches it.
+  const raw = await testDatabase(t);
+  const lockParams = [];
+  const db = {
+    transaction: (work) => raw.transaction(async (c) => work({
+      query: (sql, params) => {
+        if (typeof sql === "string" && sql.includes("246187102"))
+          lockParams.push(params?.[0]);
+        return c.query(sql, params);
+      },
+    })),
+    close: () => raw.close(),
+  };
+  const a = uuid(), b = uuid(), da = uuid(), dbId = uuid();
+  await raw.transaction(async (c) => {
+    for (const [id, device] of [[a, da], [b, dbId]]) {
+      await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)", [id, id]);
+      await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)", [device, id]);
+    }
+  });
+  const s = sessions(db);
+  const ta = (await s.issue({ issuer: "test", subject: a, deviceId: da })).access;
+  const tb = (await s.issue({ issuer: "test", subject: b, deviceId: dbId })).access;
+  const stage = async (fn, expected) => {
+    lockParams.length = 0;
+    const result = await fn();
+    assert.deepEqual([...lockParams].sort(), [...expected].sort());
+    assert.ok(lockParams.every((v) => typeof v === "string"));
+    return result;
+  };
+  const { code } = await stage(() => s.relationships.invite(ta), [a]);
+  await stage(() => s.relationships.accept(tb, code), [a, b]);
+  await stage(
+    () => s.relationships.create(ta, { room: uuid(), members: [b] }), [a, b]);
+  await stage(() => s.relationships.block(ta, b), [a, b]);
+  await stage(() => s.relationships.unblock(ta, b), [a, b]);
+});
