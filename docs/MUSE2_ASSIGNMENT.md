@@ -17,14 +17,18 @@ docs/ADDA_API_CONTRACT.md, docs/ADDA_MLS_CONTRACT.md, ROADMAP.md.
 Contracts are authoritative; report mismatches, don't invent workarounds.
 
 BASE / BRANCH
-- Your current branch muse/android-b01-b06-ui live head is 3e1c8138
-  (verified 2026-12-25). Its ancestry is main + content snapshot.
-- Muse 1 is creating muse/adda-integration from integration 7298565e
-  + backend muse/adda-backend-next @3cd1b583, and will integrate your
-  Android content there (cherry-pick if ancestry blocks a merge).
-- Cut your next branch from muse/adda-integration once Muse 1 confirms
-  it exists; until then continue on muse/android-b01-b06-ui and say so
-  in your report. Never edit services/network/** or backend docs
+- Exact base: draft PR #7 head codex/adda-mb11-ma32-review @1cfd0ff9
+  (combines backend MB11-MB22 @3cd1b583 + your Android MA12-MA32
+  muse/adda-android-next @a46bc831, with review fixes). Not a46bc831
+  alone, not muse/adda-integration @d50df0bc (behind, superseded).
+- muse/adda-integration-next was created from 1cfd0ff9 + COOP docs;
+  cut/continue next Android work from PR #7 head / integration-next.
+- Current assignments: MA33 CI root-cause/Android fix (preview + both
+  build checks failing at 1cfd0ff9, emulator skipped, backend checks
+  passing, no APK), MA34 meetup RPC wiring (still synthetic/local),
+  MA35 history backward pagination (still sync-widening), MA36
+  contract-shape verification + attachment_grant/push_register/
+  schedule adapter audit. Never edit services/network/** or backend docs
   except your own report. Never merge to main. No force-push.
 - Commit per milestone, message starts with milestone ID (A-UI-01,
   A-UI-02, ...), batched pushes every ~3 milestones + end to reduce

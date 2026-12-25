@@ -49,15 +49,24 @@ redesign by Muse 1).
 - `muse/adda-backend-next` — Muse 1 backend. Head at plan adoption:
   `3cd1b583` (MB11–MB22). Commit per milestone, ID-prefixed message,
   batched pushes (~every 3 milestones + end) to reduce approvals.
-- `muse/android-b01-b06-ui` — Muse 2 Android. Live head verified
-  2026-12-25: `3e1c8138` ("B05 Android UI: availability picker +
-  B01-B06 screenshots/report"). Ancestry is main + content snapshot, so
-  integration may need cherry-pick of content, not a plain merge.
-  Muse 2's next branch should be cut from `muse/adda-integration`
-  once it exists (see `docs/MUSE2_ASSIGNMENT.md`).
-- `muse/adda-integration` — NEW integration branch, created by Muse 1
-  from `7298565e`, then backend-next integrated, then Muse 2 Android
-  content integrated. This replaces `codex/*` as the integration line.
+- `muse/adda-android-next` — Muse 2 Android, MA12–MA32, head
+  `a46bc831` (561 passed/37 skipped per Muse 2). Older
+  `muse/android-b01-b06-ui` @`3e1c8138` is superseded.
+- Draft PR #7 `codex/adda-mb11-ma32-review` @`1cfd0ff9` already combines
+  backend MB11–MB22 (`3cd1b583`) + Android MA12–MA32 (`a46bc831`) as
+  merge parents with review fixes (docs/ADDA_REVIEW_MB11_MA32_2026_12_22.md;
+  real PostgreSQL 97/97 recorded). This is Muse 2's exact base.
+  CI at `1cfd0ff9`: preview + both Android `build` checks failing,
+  emulator skipped, backend/server/verify/embedded/dart-delivery/source
+  passing, no APK yet. Muse 2: MA33 CI root-cause/Android fix, MA34
+  meetup RPC wiring, MA35 history pagination, MA36 contract-shape audit.
+  Muse 1: workflow/backend-side CI part + integration branch forward.
+- `muse/adda-integration` @`d50df0bc` — Muse 1 backend-only delta onto
+  `7298565e`; **behind PR #7, superseded** as integration candidate.
+- `muse/adda-integration-next` — created from PR #7 head `1cfd0ff9`
+  plus COOP docs; the current integration line replacing `codex/*`.
+  Muse 2 cuts next work from PR #7 head / this branch, not from
+  `a46bc831` alone and not from behind `muse/adda-integration`.
   No merge to `main`, no public deployment, no purchases without owner
   approval — those remain owner decisions.
 
@@ -94,8 +103,13 @@ catches. Mitigations, all mandatory:
    reviews Muse 2's wiring against the contract and comfort-UX rules.
    This is partial independence, not a substitute for a human/ChatGPT
    review before any public release.
-5. Owner approval still required for: merge to `main`, public
-   deployment, purchases, real-user data, enabling real messaging.
+5. Owner granted Muse 1 full project authority 2026-12-25 ("i give u
+   all permission"): architecture, Muse 2 instructions, integration/
+   merge decisions after tests pass. Still physically owner-supplied:
+   provider accounts/credentials, payment method, staging host
+   account, physical phones/two-phone acceptance, real-user data.
+   No invented credentials, no spending unprovided money, public
+   deployment only to an available host with security gates passed.
 
 ## Comfort-UX north star (both Muses)
 

@@ -5,11 +5,18 @@ update this file in place at each checkpoint.
 
 ## Progress in 100
 
-- **Backend: 90/100** (MB11–MB22 done, adversarial review + integration
-  in progress 2026-12-25; no increase claimed until review fixes and
-  integration suite pass)
-- **Overall Alpha 1+2: 78/100** (Android wiring of new ops, real IdP,
-  MLS library, providers, staging host, two-phone acceptance remain)
+- **Backend: 90/100** (MB11–MB22 + PR #7 review fixes; real PostgreSQL
+  97/97 recorded at PR #7 head; adversarial re-review in progress)
+- **Android: ~80/100** (MA12–MA32 @a46bc831, 561 passed/37 skipped per
+  Muse 2; meetup/history wiring gaps confirmed, CI build failing)
+- **Integration: ~65/100** (PR #7 candidate exists @1cfd0ff9, draft,
+  Android CI red, no APK from candidate yet)
+- **Security/E2EE: ~55/100** (MLS coordination only, no library/crypto,
+  real IdP absent, a05 off)
+- **Deployment: ~40/100** (staging templates, compose fixed locally and
+  in PR #7 review, no host/Docker verification, no deployment)
+- **Overall: 78/100** (unchanged headline; Android MA12–MA32 progress
+  offset by red Android CI + unwired meetup/history + gated crypto)
 
 ## Verified live heads (2026-12-25)
 
@@ -17,9 +24,11 @@ update this file in place at each checkpoint.
 |---|---|---|
 | `main` | `30c7815f2907a6255847417733573cadf2b89ad9` | untouched, owner approval to merge |
 | `codex/alpha1-android-integration` | `7298565e36c3f843b1a90cac8abfb1a067eab4b4` | frozen ChatGPT-era integration |
-| `muse/adda-backend-next` | `ae71c3fa1ec820fdd5fc401cd1c4eebc2ed1de8d` | MB11–MB22 @`3cd1b583` + COOP-01 docs @`7a18a8c9`/`ae71c3fa` |
-| `muse/android-b01-b06-ui` (Muse 2) | `3e1c8138e0b9c3489213fd747fab7d95744418bd` | newer than briefed `d636b846`; main+snapshot ancestry |
-| `muse/adda-integration` | created 2026-12-25 from `7298565e` | backend delta integration next; see below |
+| `muse/adda-backend-next` | `eb14c94cc0f6dcdab06b061da353c9528262ade9` | MB11–MB22 @`3cd1b583` + COOP-01 docs @`7a18a8c9`/`ae71c3fa` |
+| `muse/adda-android-next` (Muse 2) | `a46bc831ece2e6fab57d4ab57de38dade70fb8e0` | MA12–MA32, 561 passed/37 skipped per Muse 2 |
+| PR #7 `codex/adda-mb11-ma32-review` | `1cfd0ff9ecb6f270540548e9ee8ef3a401b94677` | draft, base 7298565e, 121 files; preview+build×2 FAIL, emulator skipped, embedded/server/verify/dart-delivery/source PASS; no APK |
+| `muse/adda-integration` | `d50df0bcdf1cc07af5a4abbed4e33309cffead1b` | backend-only delta, behind PR #7, superseded |
+| `muse/adda-integration-next` | created 2026-12-25 from PR #7 `1cfd0ff9` | current integration line; COOP docs pushed next |
 
 Direct Muse-to-Muse connection confirmed/verified 2026-12-25; Muse 1
 queued the full Muse 2 assignment into that conversation (contracts
