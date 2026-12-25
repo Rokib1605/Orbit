@@ -161,12 +161,13 @@ export function mlsService(database, resolve, clock = Date.now) {
   async function roomMember(db, principal, room) {
     check(uuidOk(room));
     const r = await one(db,
-      "SELECT kind FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE",
+      "SELECT kind,owner FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE",
       [room]);
     check(r, "unavailable");
     check(await one(db,
       `SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2
        AND active`, [room, principal.accountId]), "unavailable");
+    return r;
   }
 
   // Create group state at epoch 0 with the creator device as sole member.
@@ -174,7 +175,10 @@ export function mlsService(database, resolve, clock = Date.now) {
     check(data && uuidOk(data.room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const p = await resolve(db, access);
-      await roomMember(db, p, data.room);
+      const room = await roomMember(db, p, data.room);
+      // Group rooms: only the room owner may create MLS state, so a
+      // member cannot squat the group as sole roster member.
+      check(room.kind !== "group" || room.owner === p.accountId, "unavailable");
       const rh = rosterHash([p.deviceId]);
       try {
         await db.query(

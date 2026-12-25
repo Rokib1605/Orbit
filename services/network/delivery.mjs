@@ -86,6 +86,16 @@ export function delivery(database, resolve = async (_db, principal) => principal
       const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
+      // Fail closed while an MLS group for this room is suspended
+      // (e.g. device revoked, rekey pending): no new message/edit
+      // envelopes until the rekey commit clears suspension. Deletes
+      // and reactions remain allowed. Rooms without MLS state are
+      // unaffected (lab/synthetic path; CP02 gate still applies).
+      if (kind === "message" || kind === "edit") {
+        const mls = await one(db,
+          "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1", [room]);
+        check(!mls?.suspended, "unavailable");
+      }
       const key = [principal.accountId, clientId];
       const prior = () => one(db, `SELECT ${selectEvent} FROM orbit_events
         WHERE sender=$1 AND client_id=$2`, key);

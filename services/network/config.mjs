@@ -51,6 +51,10 @@ export function loadConfig(env = process.env) {
   const flags = env.ADDA_FLAGS ?? "";
   if (deployed && featureFlags(flags, "lab").enabled("a05"))
     errors.push("a05 (MLS) must stay off until CP02 gates pass");
+  if (mode === "production" &&
+      ["b01","b03","b05","b06","b07","a07"].some(f =>
+        flags.split(",").some(part => part.replace(/\s/g, "") === f + ":on")))
+    errors.push("prototype features must stay off in production until promoted");
 
   const logLevel = env.ADDA_LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(logLevel))
