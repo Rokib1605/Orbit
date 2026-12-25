@@ -135,15 +135,21 @@ void main() {
           'grant': grant,
           'expiresAt': '2026-12-22T10:05:00Z',
         },
+        // MA36/REV-02 redeem shape: no status, carries blobRef.
         'attachment_grant_redeem': (_) => {
-          ...view('ready'),
+          'id': 'att-1',
+          'room': 'room-1',
+          'sizeBytes': 1024,
+          'kind': 'image',
+          'blobRef': 'blob-ref-123',
           'sha256': digestBase64Url(hexDigest),
         },
       });
       final repo = BackendAttachmentRepository(AddaRpcGateway(rpc.call));
       final g = await repo.grant('att-1');
       final att = await repo.redeem(g.grant);
-      expect(att.isReady, isTrue);
+      expect(att.blobRef, 'blob-ref-123');
+      expect(att.sizeBytes, 1024);
       expect(rpc.calls.map((c) => c.$1), [
         'attachment_grant',
         'attachment_grant_redeem',
@@ -200,7 +206,7 @@ void main() {
       expect(rpc.calls.where((c) => c.$1 == 'attachment_reserve').length, 1);
     });
 
-    test('missing digest never completes', () async {
+    test('missing digest never reserves (no orphan, MA36)', () async {
       final rpc = ScriptedRpc({'attachment_reserve': (_) => view('pending')});
       final session = MediaUploadSession(
         repository: BackendAttachmentRepository(AddaRpcGateway(rpc.call)),
@@ -211,7 +217,27 @@ void main() {
       );
       await session.run();
       expect(session.state, MediaUploadState.failed);
-      expect(rpc.calls.map((c) => c.$1), ['attachment_reserve']);
+      // Digest is required before reserve: zero RPCs, no orphan.
+      expect(rpc.calls, isEmpty);
+      expect(session.error, contains('nothing was reserved'));
+    });
+
+    test('quota error surfaced honestly (MA36/REV-02)', () async {
+      final rpc = ScriptedRpc({
+        'attachment_reserve': (_) =>
+            throw ApiException.fromCode('quota_exceeded'),
+      });
+      final session = MediaUploadSession(
+        repository: BackendAttachmentRepository(AddaRpcGateway(rpc.call)),
+        transport: SyntheticByteTransport(),
+        room: 'room-1',
+        blobRef: 'blob-ref-123',
+        manifest: manifest(),
+      );
+      await session.run();
+      expect(session.state, MediaUploadState.failed);
+      expect(session.error, contains('Storage quota exceeded'));
+      expect(session.isReady, isFalse);
     });
 
     test('cancel removes reservation', () async {
@@ -253,7 +279,11 @@ void main() {
       final rpc = ScriptedRpc({
         'attachment_grant': (_) => {'grant': 'a' * 43},
         'attachment_grant_redeem': (_) => {
-          ...view('ready'),
+          'id': 'att-1',
+          'room': 'room-1',
+          'sizeBytes': 1024,
+          'kind': 'image',
+          'blobRef': 'blob-ref-123',
           'sha256': digestBase64Url(hexDigest),
         },
       });
@@ -271,7 +301,11 @@ void main() {
       final rpc = ScriptedRpc({
         'attachment_grant': (_) => {'grant': 'a' * 43},
         'attachment_grant_redeem': (_) => {
-          ...view('ready'),
+          'id': 'att-1',
+          'room': 'room-1',
+          'sizeBytes': 1024,
+          'kind': 'image',
+          'blobRef': 'blob-ref-123',
           'sha256': digestBase64Url('0' * 64),
         },
       });

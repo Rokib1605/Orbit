@@ -177,7 +177,9 @@ class BackendAuthRepository {
     if (deviceId.isEmpty ||
         trimmed.isEmpty ||
         trimmed.runes.length > 64 ||
-        trimmed.runes.any((r) => r < 0x20 || r == 0x7f)) {
+        trimmed.runes.any(
+          (r) => r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f),
+        )) {
       throw ApiException.fromCode('invalid_request');
     }
     final result = await gateway.call('device_rename', {
@@ -321,6 +323,25 @@ class AuthSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// MA36 panel actions: rename/revoke go to the server first;
+  /// the device list is refreshed from the server afterwards.
+  /// Failures propagate and leave the list untouched.
+  Future<void> renameDevice(String deviceId, String label) async {
+    if (repository == null || !isVerified) {
+      throw ApiException.fromCode('unsupported_operation');
+    }
+    await repository!.renameDevice(deviceId, label);
+    await refreshDevices();
+  }
+
+  Future<void> revokeDevice(String deviceId) async {
+    if (repository == null || !isVerified) {
+      throw ApiException.fromCode('unsupported_operation');
+    }
+    await repository!.revokeDevice(deviceId);
+    await refreshDevices();
+  }
+
   Future<void> logout() async {
     _generation++;
     try {
@@ -394,6 +415,38 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
     }
   }
 
+  Future<void> _rename(BackendDevice d) async {
+    final controller = TextEditingController(text: d.label ?? '');
+    final label = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Rename device'),
+        content: TextField(
+          key: const Key('ma36-rename-field'),
+          controller: controller,
+          maxLength: 64,
+          decoration: const InputDecoration(labelText: 'Device label'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text),
+            child: const Text('Rename'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (label == null || !mounted) return;
+    await _run(() async {
+      await widget.controller.renameDevice(d.id, label);
+      _message = 'Device renamed.';
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -438,6 +491,27 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                     'last seen ${d.lastSeenAt!.toIso8601String()}',
                   if (d.shortThumbprint != null) 'key ${d.shortThumbprint}',
                 ].join(' · '),
+              ),
+              trailing: Wrap(
+                spacing: 4,
+                children: [
+                  OutlinedButton(
+                    key: Key('ma36-rename-${d.id}'),
+                    onPressed: _busy ? null : () => _rename(d),
+                    child: const Text('Rename'),
+                  ),
+                  if (!d.current)
+                    OutlinedButton(
+                      key: Key('ma36-revoke-${d.id}'),
+                      onPressed: _busy
+                          ? null
+                          : () => _run(() async {
+                              await c.revokeDevice(d.id);
+                              _message = 'Device revoked.';
+                            }),
+                      child: const Text('Revoke'),
+                    ),
+                ],
               ),
             ),
           if (_message != null) ...[const SizedBox(height: 8), Text(_message!)],

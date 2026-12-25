@@ -32,8 +32,13 @@ void main() {
         validateScheduleTime(now.add(const Duration(seconds: 30)), now),
         ScheduleTimeError.tooSoon,
       );
+      // REV-01 cap is 366 days: 366 allowed, 367 rejected.
       expect(
         validateScheduleTime(now.add(const Duration(days: 366)), now),
+        isNull,
+      );
+      expect(
+        validateScheduleTime(now.add(const Duration(days: 367)), now),
         ScheduleTimeError.tooFar,
       );
       expect(

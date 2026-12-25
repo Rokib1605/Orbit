@@ -120,6 +120,29 @@ class EnvironmentConfig {
   });
 }
 
+/// MA36 central prototype-flag resolver. Every unreviewed /
+/// prototype feature (backend meetups, backend history, MLS
+/// `a05`, device-approval lab) resolves through here keyed off
+/// [EnvironmentConfig]: lab/staging are opt-in (default off),
+/// production is FORCED OFF regardless of what any flag
+/// constructor requested. Flag ids `b05`/`b07`/`a07` do not
+/// exist in this tree (checked MA36); if Muse 1 adds them they
+/// must resolve through this same gate.
+class PrototypeFlagResolver {
+  final EnvironmentConfig config;
+  const PrototypeFlagResolver(this.config);
+
+  bool resolve(bool requested) =>
+      requested && config.environment != AddaEnvironment.production;
+
+  bool resolveIn(AddaEnvironment environment, bool requested) =>
+      requested && environment != AddaEnvironment.production;
+}
+
+/// Convenience for flag classes that carry their environment.
+bool prototypeEnabled(AddaEnvironment environment, bool requested) =>
+    requested && environment != AddaEnvironment.production;
+
 enum ApiErrorKind {
   authRequired,
   sessionRevoked,
@@ -243,6 +266,7 @@ const idempotentOps = <String>{
   'inbox',
   'sync_all',
   'sync',
+  'history',
   'devices',
   'sessions_list',
   'chat_pref_list',
@@ -333,9 +357,17 @@ class AddaRpcGateway {
         }
         final retry = canRetry && apiError.isTransient && attempt < maxAttempts;
         if (!retry) throw apiError;
-        final backoff = Duration(
-          milliseconds: (250 << (attempt - 1)) + _random.nextInt(150),
-        );
+        // REV-02: a 429 (rate_limited) backs off in seconds,
+        // not milliseconds — session refresh / idempotent reads
+        // must not hammer a rate-limited backend.
+        final backoff = apiError.kind == ApiErrorKind.rateLimited
+            ? Duration(
+                seconds: (5 << (attempt - 1)).clamp(5, 30),
+                milliseconds: _random.nextInt(500),
+              )
+            : Duration(
+                milliseconds: (250 << (attempt - 1)) + _random.nextInt(150),
+              );
         await _sleep(backoff);
         if (generation != _generation) {
           throw ApiException.fromCode(

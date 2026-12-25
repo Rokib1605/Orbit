@@ -269,6 +269,32 @@ void main() {
       expect(await c.credentials.accessToken(), isNull);
     });
 
+    test('device_rename MA36 extra: C1 controls, astral 64, '
+        'extra-field response rejected', () async {
+      var calls = 0;
+      final repo = BackendAuthRepository(
+        AddaRpcGateway((op, d) async {
+          calls++;
+          return {'id': 'dev-2', 'label': d['label']};
+        }),
+      );
+      await expectLater(
+        repo.renameDevice('dev-2', 'a\u0085b'),
+        throwsA(isA<ApiException>()),
+      );
+      expect(calls, 0);
+      await repo.renameDevice('dev-2', '😀' * 64);
+      final extra = BackendAuthRepository(
+        AddaRpcGateway(
+          (op, d) async => {'id': 'dev-2', 'label': 'Pixel', 'x': 1},
+        ),
+      );
+      await expectLater(
+        extra.renameDevice('dev-2', 'Pixel'),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
     test('late device list cannot repopulate revoked state', () async {
       final started = Completer<void>();
       final answer = Completer<dynamic>();

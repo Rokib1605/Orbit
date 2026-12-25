@@ -171,7 +171,7 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
   final day = await showDatePicker(
     context: context,
     firstDate: DateTime(now.year, now.month, now.day),
-    lastDate: DateTime(now.year, now.month, now.day + 365),
+    lastDate: DateTime(now.year, now.month, now.day + 366),
     helpText: 'Meetup date · Dhaka',
   );
   if (day == null || !context.mounted) return;

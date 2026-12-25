@@ -124,14 +124,44 @@ void main() {
       expect(await caller.sendSignal(CallSignalKind.ice, [1]), isTrue);
       final polled = await caller.pollSignals();
       expect(polled.map((s) => s.seq), [1, 3]);
-      // Cursor advances only contiguously (gap at 2).
-      expect(caller.signalCursor, 1);
+      // MA36: cursor advances through the last returned signal
+      // (gap at 2 = seq not addressed to this device; waiting
+      // for contiguity would stall polling forever).
+      expect(caller.signalCursor, 3);
 
       final callee = CallController(signalRepository: repo(ops));
       await callee.receiveIncoming(id: 'c9', callerName: 'Peer');
       await callee.answer();
       expect(await callee.sendSignal(CallSignalKind.offer, [1]), isFalse);
       expect(await callee.sendSignal(CallSignalKind.answer, [1]), isTrue);
+    });
+
+    test('poll caps at 50, cursor stops there for re-poll (MA36)', () async {
+      final c = CallController(
+        signalRepository: BackendCallSignallingRepository(
+          AddaRpcGateway((op, data) async {
+            final after = (data['after'] as int?) ?? 0;
+            return {
+              'signals': [
+                for (var seq = after + 1; seq <= 60; seq++)
+                  {
+                    'seq': seq,
+                    'kind': 'ice',
+                    'payload': encodeCallSignalPayload([seq]),
+                  },
+              ],
+            };
+          }),
+        ),
+      );
+      await c.startOutgoing(peerId: 'p', name: 'Peer');
+      await c.remoteAccepted();
+      final first = await c.pollSignals();
+      expect(first.length, 50);
+      expect(c.signalCursor, 50);
+      final rest = await c.pollSignals();
+      expect(rest.map((s) => s.seq), [for (var i = 51; i <= 60; i++) i]);
+      expect(c.signalCursor, 60);
     });
 
     test('reconnect requires server confirmation', () async {

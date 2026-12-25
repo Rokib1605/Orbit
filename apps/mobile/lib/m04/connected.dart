@@ -6,7 +6,20 @@ import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
 import '../core/draft_vault.dart';
+import '../core/network.dart' show AddaRpcGateway;
+import 'history_backend.dart';
 import 'inbox_state.dart';
+
+export 'history_backend.dart'
+    show
+        BackendHistoryRepository,
+        HistoryBackendFlags,
+        HistoryBackendUnavailable,
+        HistoryPage,
+        backendHistoryLabel,
+        historyExhaustedLabel,
+        historyLoadFailedLabel,
+        localHistoryLabel;
 
 export '../core/draft_vault.dart' show DraftStore, DraftVault;
 import 'storage.dart';
@@ -238,6 +251,14 @@ class _AccountState {
   final Map<String, String> aliases = {};
   final Map<String, int> historyWindow = {};
 
+  /// A-UI-02 MB14 backward-paging state, per room: next
+  /// exclusive `before` cursor, rooms whose history walk is
+  /// exhausted (more=false / join floor reached), and the
+  /// last honest load error for retry labelling.
+  final Map<String, int> historyNextBefore = {};
+  final Set<String> historyExhausted = {};
+  final Map<String, String> historyErrors = {};
+
   void clearSensitive() {
     order.clear();
     rooms.clear();
@@ -255,6 +276,9 @@ class _AccountState {
     blockedIds.clear();
     aliases.clear();
     historyWindow.clear();
+    historyNextBefore.clear();
+    historyExhausted.clear();
+    historyErrors.clear();
   }
 }
 
@@ -268,6 +292,10 @@ class ConnectedMessage {
   final String? clientId;
   bool edited = false;
   bool deleted = false;
+
+  /// REV-02: server-redacted (`hidden`) event rendered as a
+  /// placeholder only — original content is never resurrected.
+  bool redacted = false;
   final Set<String> hearts = {};
   bool pending = false;
   bool failed = false;
@@ -302,6 +330,13 @@ String encodeEnvelope(String text) =>
 class MultiRoomController extends ChangeNotifier {
   final ConnectedRpc _rpc;
 
+  /// A-UI-02: MB14 backend history paging, default off. When
+  /// on, older-message loading walks `history` pages by
+  /// `nextBefore` cursor; when off, the existing local-window
+  /// behaviour over already-synced events is kept and labelled.
+  final HistoryBackendFlags historyFlags;
+  final BackendHistoryRepository? _historyRepository;
+
   /// MA04 durable local store (synthetic data only until CP02
   /// encryption lands). Null = in-memory only (preview/tests).
   final AccountLocalStore? localStore;
@@ -318,6 +353,14 @@ class MultiRoomController extends ChangeNotifier {
   /// protection and duplicates suppressed, current account only.
   int droppedWrongRoom = 0;
   int droppedDuplicates = 0;
+
+  /// MA36: raw server error code of the last failed send/edit/
+  /// delete/heart, for honest UI surfacing. No suspended-MLS
+  /// error code exists in this tree's contract surface, so the
+  /// raw code is shown rather than an invented meaning; the
+  /// draft/outbox entry is kept (bounded auto-retry, then
+  /// manual) — see MUSE2_NEXT_REPORT MA36 contract questions.
+  String? lastWriteErrorCode;
 
   /// MA19: clientIds with a send currently in flight, so a
   /// concurrent flush/manual retry cannot submit the same entry
@@ -338,9 +381,21 @@ class MultiRoomController extends ChangeNotifier {
     required String accountId,
     this.localStore,
     DateTime Function()? clock,
+    this.historyFlags = const HistoryBackendFlags(),
+    BackendHistoryRepository? historyRepository,
   }) : _rpc = rpc,
        _accountId = accountId,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now,
+       _historyRepository = historyRepository;
+
+  bool get backendHistoryEnabled => historyFlags.effectiveBackendHistory;
+
+  /// Repository over the MA13 gateway; the transport goes
+  /// through [_call] so session/revocation/generation rules
+  /// apply exactly as for sync. Tests may inject their own.
+  BackendHistoryRepository get _history =>
+      _historyRepository ??
+      BackendHistoryRepository(AddaRpcGateway((op, data) => _call(op, data)));
 
   factory MultiRoomController.fromClient(
     NetworkClient client, {
@@ -700,6 +755,9 @@ class MultiRoomController extends ChangeNotifier {
     a.publicReceipts.remove(id);
     a.privateReadThrough.remove(id);
     a.historyWindow.remove(id);
+    a.historyNextBefore.remove(id);
+    a.historyExhausted.remove(id);
+    a.historyErrors.remove(id);
     DraftVault.set(_accountId, id, '');
   }
 
@@ -843,6 +901,7 @@ class MultiRoomController extends ChangeNotifier {
         // A server-redacted event has only a sequence and room.
         // Advance over it without manufacturing a message or exposing history.
         if (seq == expected && event['kind'] == 'hidden') {
+          _ingestEvent(roomId, event, advanceCursor: false);
           expected++;
           continue;
         }
@@ -1016,7 +1075,8 @@ class MultiRoomController extends ChangeNotifier {
             if (seq == null || seq < expected) continue;
             if (seq > expected) break; // still gapped: stop honestly
             if (e['kind'] == 'hidden') {
-              // Server-redacted: advance over it, invent nothing.
+              // Server-redacted: placeholder only, invent nothing.
+              _ingestEvent(roomId, e, advanceCursor: false);
               _a.cursors[roomId] = seq;
               expected = seq + 1;
             } else if (_ingestEvent(roomId, e)) {
@@ -1137,7 +1197,15 @@ class MultiRoomController extends ChangeNotifier {
     final byId = <String, ConnectedMessage>{};
     for (final e in eventsFor(room)) {
       final kind = e['kind'];
-      if (kind == 'message') {
+      if (kind == 'hidden') {
+        final seq = (e['seq'] as num?)?.toInt() ?? 0;
+        byId['hidden:$seq'] = ConnectedMessage(
+          id: 'hidden:$seq',
+          seq: seq,
+          sender: '',
+          text: 'Message unavailable (redacted)',
+        )..redacted = true;
+      } else if (kind == 'message') {
         final id = e['id'] as String;
         byId[id] = ConnectedMessage(
           id: id,
@@ -1190,46 +1258,172 @@ class MultiRoomController extends ChangeNotifier {
     return list;
   }
 
-  bool hasOlderMessages(String room) {
+  bool _hasLocalOlder(String room) {
     final w = _a.historyWindow[room];
     if (w == null) return false;
     return messagesFor(room, window: 1 << 30).length > w;
   }
 
-  /// History pagination: widen the visible window by [pageSize]
-  /// and, when the window reaches beyond loaded events, fetch the
-  /// next older slice with the existing `sync` op (forward from
-  /// the room floor, de-duplicated by id/seq). Returns whether
-  /// older messages may still exist. Scroll retention is the
-  /// caller's (reverse list) responsibility.
+  /// Older messages may exist locally beyond the visible
+  /// window, or (A-UI-02 flag on) on the server beyond the
+  /// oldest loaded seq, until the history walk is exhausted
+  /// at the join floor / `more=false`.
+  bool hasOlderMessages(String room) {
+    if (_hasLocalOlder(room)) return true;
+    if (!backendHistoryEnabled) return false;
+    final a = _a;
+    if (a.historyExhausted.contains(room)) return false;
+    if (a.historyNextBefore.containsKey(room)) return true;
+    final summary = a.rooms[room];
+    if (summary == null) return false;
+    final loaded = eventsFor(room);
+    if (loaded.isEmpty) return summary.seq > summary.floor;
+    final firstSeq = (loaded.first['seq'] as num?)?.toInt();
+    return firstSeq != null && firstSeq > summary.floor + 1;
+  }
+
+  String? historyError(String room) => _a.historyErrors[room];
+
+  /// Honest label for how older messages load in this build.
+  String historyStatusLabel(String room) {
+    if (!backendHistoryEnabled) return localHistoryLabel;
+    if (_a.historyErrors.containsKey(room)) {
+      return historyLoadFailedLabel;
+    }
+    if (_a.historyExhausted.contains(room) && !_hasLocalOlder(room)) {
+      return historyExhaustedLabel;
+    }
+    return backendHistoryLabel;
+  }
+
+  /// History pagination: widen the visible window by [pageSize].
+  ///
+  /// Flag off (default): existing behaviour — widen over
+  /// already-synced events and, when the window reaches beyond
+  /// loaded events, fetch the next older slice with the
+  /// existing `sync` op (forward from the room floor,
+  /// de-duplicated by id/seq).
+  ///
+  /// Flag on (A-UI-02): when no older messages are loaded
+  /// locally, fetch one MB14 `history` page first — cursor is
+  /// the previous page's `nextBefore` (initially the oldest
+  /// loaded seq) — ingest it oldest-first through the same
+  /// sync-event path (dedupe by id, seq and (sender,
+  /// clientId); pending/outbox entries are never dropped),
+  /// stop at the join floor or `more=false`, and only then
+  /// widen the window. A failed fetch changes nothing (no
+  /// widening, no cursor move) and surfaces [historyError]
+  /// for retry. Returns whether older messages may still
+  /// exist. Scroll retention is the caller's responsibility.
   Future<bool> loadOlderMessages(String room, {int pageSize = 20}) async {
     final a = _a;
+    if (backendHistoryEnabled && !_hasLocalOlder(room)) {
+      final fetched = await _loadOlderFromHistory(room, pageSize: pageSize);
+      if (!fetched) {
+        _touch();
+        return hasOlderMessages(room);
+      }
+    }
     final current = a.historyWindow[room] ?? pageSize;
     a.historyWindow[room] = current + pageSize;
-    final loaded = eventsFor(room);
-    final summary = a.rooms[room];
-    final firstSeq = loaded.isEmpty
-        ? null
-        : (loaded.first['seq'] as num?)?.toInt();
-    if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
-      try {
-        final result = await _call('sync', {
-          'room': room,
-          'after': summary.floor,
-          'limit': (firstSeq - summary.floor - 1).clamp(1, 100),
-        });
-        if (result is Json && result['events'] is List) {
-          for (final e in result['events'] as List) {
-            if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+    if (!backendHistoryEnabled) {
+      final loaded = eventsFor(room);
+      final summary = a.rooms[room];
+      final firstSeq = loaded.isEmpty
+          ? null
+          : (loaded.first['seq'] as num?)?.toInt();
+      if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
+        try {
+          final result = await _call('sync', {
+            'room': room,
+            'after': summary.floor,
+            'limit': (firstSeq - summary.floor - 1).clamp(1, 100),
+          });
+          if (result is Json && result['events'] is List) {
+            for (final e in result['events'] as List) {
+              if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+            }
           }
+        } on ConnectedFailure catch (e) {
+          if (e.isSession) rethrow;
+          a.roomErrors[room] = e.code;
         }
-      } on ConnectedFailure catch (e) {
-        if (e.isSession) rethrow;
-        a.roomErrors[room] = e.code;
       }
     }
     _touch();
     return hasOlderMessages(room);
+  }
+
+  /// One MB14 history page. Returns false when nothing was
+  /// fetched (exhausted, at floor, or failure) so the caller
+  /// does not widen the window over a failed/empty fetch.
+  Future<bool> _loadOlderFromHistory(
+    String room, {
+    required int pageSize,
+  }) async {
+    final a = _a;
+    final summary = a.rooms[room];
+    if (summary == null || a.historyExhausted.contains(room)) {
+      return false;
+    }
+    final loaded = eventsFor(room);
+    final firstSeq = loaded.isEmpty
+        ? null
+        : (loaded.first['seq'] as num?)?.toInt();
+    final before = a.historyNextBefore[room] ?? firstSeq;
+    if (before != null && before <= summary.floor + 1) {
+      a.historyExhausted.add(room);
+      return false;
+    }
+    final HistoryPage page;
+    try {
+      page = await _history.fetch(room, before: before, limit: pageSize);
+    } catch (e) {
+      if (isSessionFailure(e)) rethrow;
+      if (failureCodeOf(e) == 'cursor_ahead') {
+        // REV-02: our cursor is ahead of the server (reset /
+        // restored backup). Stop paging entirely — never loop
+        // or auto-retry the same cursor — and surface it.
+        a.historyExhausted.add(room);
+        a.historyNextBefore.remove(room);
+        a.historyErrors[room] =
+            'History cursor is ahead of the server '
+            '(cursor_ahead) — paging stopped. Reconnect to '
+            'resync; nothing was changed.';
+        return false;
+      }
+      // Failure honesty: cursor, window, events and pending
+      // are untouched; the error is surfaced for retry.
+      a.historyErrors[room] = e.toString();
+      return false;
+    }
+    if (!identical(_a, a) || !identical(a.rooms[room], summary)) {
+      return false; // account/room changed mid-fetch: discard
+    }
+    if (page.floor > summary.floor) {
+      // Join floor moved under us (new admission): paging
+      // across it could expose pre-join history. Stop and
+      // let inbox/sync re-establish the roster, as sync does.
+      a.historyErrors[room] = 'roster_changed';
+      a.roomErrors[room] = 'roster_changed';
+      return false;
+    }
+    a.historyErrors.remove(room);
+    // Ingest oldest-first; dedupe by id/seq/(sender, clientId)
+    // inside _ingestEvent. Redacted `hidden` events carry no
+    // id and manufacture nothing, but the cursor still moves
+    // past them via nextBefore below.
+    for (final event in page.events.reversed) {
+      _ingestEvent(room, event, advanceCursor: false);
+    }
+    if (page.exhausted) {
+      a.historyExhausted.add(room);
+      a.historyNextBefore.remove(room);
+    } else {
+      a.historyNextBefore[room] = page.nextBefore!;
+    }
+    _persistSoon();
+    return page.events.isNotEmpty;
   }
 
   void setHistoryWindow(String room, int window) {
@@ -1247,9 +1441,13 @@ class MultiRoomController extends ChangeNotifier {
       droppedWrongRoom++;
       return false;
     }
-    final id = event['id'];
     final seq = (event['seq'] as num?)?.toInt();
-    if (id is! String || seq == null) return false;
+    if (seq == null) return false;
+    // REV-02: redacted hidden events are stored as placeholders
+    // (seq only, no content) so the thread renders the redaction
+    // honestly and paging/dedupe treat the seq as present.
+    final id = event['kind'] == 'hidden' ? 'hidden:$seq' : event['id'];
+    if (id is! String) return false;
     final byId = a.eventsById.putIfAbsent(room, () => {});
     final seqs = a.seqs.putIfAbsent(room, () => {});
     if (event['sender'] == _accountId && event['clientId'] is String) {
@@ -1258,6 +1456,20 @@ class MultiRoomController extends ChangeNotifier {
     if (byId.containsKey(id) || seqs.contains(seq)) {
       droppedDuplicates++;
       return false;
+    }
+    // MB14 idempotency key: the same (sender, clientId) under
+    // a different id/seq is the same submission, never a
+    // second bubble.
+    final sender = event['sender'];
+    final clientId = event['clientId'];
+    if (sender is String && clientId is String) {
+      final duplicate = byId.values.any(
+        (e) => e['sender'] == sender && e['clientId'] == clientId,
+      );
+      if (duplicate) {
+        droppedDuplicates++;
+        return false;
+      }
     }
     byId[id] = Map<String, dynamic>.from(event);
     seqs.add(seq);
@@ -1313,6 +1525,7 @@ class MultiRoomController extends ChangeNotifier {
         throw const ConnectedFailure('bad_ack');
       }
       _ingestEvent(room, event);
+      lastWriteErrorCode = null;
       if (pendingItem != null) {
         removePending(room, pendingItem['clientId'] as String);
       }
@@ -1320,6 +1533,7 @@ class MultiRoomController extends ChangeNotifier {
       _touch();
       return true;
     } catch (e) {
+      lastWriteErrorCode = failureCodeOf(e) ?? 'unknown_error';
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;
         final entry = pendingItem['outbox'];
