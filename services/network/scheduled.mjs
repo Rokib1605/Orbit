@@ -129,7 +129,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
   const reschedule = (access, data) => mutate(access, data, async (db, row) => {
     scheduledCheck(["pending", "sending"].includes(row.status), "unavailable");
     const sendAt = new Date(data.sendAt);
-    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock());
+    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock() &&
+      sendAt.getTime() <= clock() + 366 * 86400_000);
     return scheduledView(await scheduledOne(db,
       `UPDATE orbit_scheduled SET send_at=$2,status='pending',
          claim_id=NULL,claimed_at=NULL WHERE id=$1 RETURNING *`,

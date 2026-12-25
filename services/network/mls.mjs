@@ -161,12 +161,13 @@ export function mlsService(database, resolve, clock = Date.now) {
   async function roomMember(db, principal, room) {
     check(uuidOk(room));
     const r = await one(db,
-      "SELECT kind FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE",
+      "SELECT kind,owner FROM orbit_rooms WHERE id=$1 AND NOT closed FOR SHARE",
       [room]);
     check(r, "unavailable");
     check(await one(db,
       `SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2
        AND active`, [room, principal.accountId]), "unavailable");
+    return r;
   }
 
   // Create group state at epoch 0 with the creator device as sole member.
@@ -174,7 +175,10 @@ export function mlsService(database, resolve, clock = Date.now) {
     check(data && uuidOk(data.room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const p = await resolve(db, access);
-      await roomMember(db, p, data.room);
+      const room = await roomMember(db, p, data.room);
+      // Group rooms: only the room owner may create MLS state, so a
+      // member cannot squat the group as sole roster member.
+      check(room.kind !== "group" || room.owner === p.accountId, "unavailable");
       const rh = rosterHash([p.deviceId]);
       try {
         await db.query(
@@ -394,12 +398,20 @@ export function mlsService(database, resolve, clock = Date.now) {
     return database.transaction(async (db) => {
       const p = await resolve(db, access);
       await roomMember(db, p, data.room);
+      // Room membership alone is insufficient: only a current MLS roster
+      // device may fetch commits, and never before its admission transition.
+      await groupState(db, data.room);
+      const member = await one(db,
+        `SELECT added_epoch FROM orbit_mls_members WHERE room_id=$1
+         AND account_id=$2 AND device_id=$3 AND removed_epoch IS NULL`,
+        [data.room, p.accountId, p.deviceId]);
+      check(member, "unavailable");
       const { rows } = await db.query(
         `SELECT id,epoch_from AS "epochFrom",sender_device AS "senderDevice",
            commit,created_at AS "at" FROM orbit_mls_commits
-         WHERE room_id=$1 AND epoch_from>$2 AND commit IS NOT NULL
-         ORDER BY epoch_from LIMIT $3`,
-        [data.room, data.afterEpoch, data.limit ?? 50]);
+         WHERE room_id=$1 AND epoch_from>$2 AND epoch_from >= $4
+           AND commit IS NOT NULL ORDER BY epoch_from LIMIT $3`,
+        [data.room, data.afterEpoch, data.limit ?? 50, Math.max(0, member.added_epoch - 1)]);
       return { commits: rows,
         next: rows.at(-1)?.epochFrom ?? data.afterEpoch };
     });

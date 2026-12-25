@@ -101,3 +101,31 @@ history pagination, meetups, notification prefs, call SDP/ICE
 signalling states, MLS key-package UI behind `a05` off; comfort UX
 rules in the assignment; APK via CI + SHA only if built; report
 SHA/tests-run/blocked/contract-mismatches per milestone.
+
+## REV-01 adversarial fixes (2026-12-25, after checkpoint above)
+
+Adversarial review verdict: not promotable beyond lab/synthetic.
+Cross-checked against PR #7 review fixes (already fixed there:
+notification per-recipient dedup/mute, call cursor+device binding,
+attachment digest/idempotent completion, cleanup grants/sessions,
+MLS commit-fetch roster floor, compose nesting). Fixed in REV-01 on
+top of PR #7 tree: H1 prototype flags default-off in staging,
+forced-off in production, config rejects prototype-on in production;
+H2 send/edit fail closed while room MLS group suspended; H3 rate
+limits expanded (edit/delete/heart/sync/accept/friends/rooms/create/
+add_member/device_revoke/presence/chat_pref/meetup/poll/mls claim+
+register+commit/attachment grant+reserve/call poll+state+incoming)
+and keyed by resolved account+device (rotation cannot reset), no
+unexpired-bucket eviction; L1 exact-field allowlists for mls_commit/
+welcome_queue/group_create/state/claim/fetch; M1 group-room MLS
+create owner-only; M5 scheduled reschedule 366-day horizon; M6
+meetup list upcoming/non-cancelled only + strict ISO startsAt.
+Tests run: adversarial-rev01+flags+config+meetups-next+security-next
+11 pass/0 fail; mls-next+mls+delivery+scheduled+history-next
+24 pass/0 fail/1 skipped (embedded PGlite, local snapshot with PR7
+versions of edited files). Full suite not rerun after REV-01 yet.
+Still open from review: H2 plaintext fields (polls/meetups) promotion
+blocker, H3 refresh-per-IP behind proxy, M1 roster client-asserted/
+claim drain/stock cap, M3 call retention/queue quotas, M4 grant cap/
+download path, M5 scheduled dispatch adapter unwired, M7 global
+locks, M8 welcome claim grace, L2-L6 misc. Next: REV-02 batch.

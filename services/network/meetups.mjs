@@ -38,6 +38,8 @@ export function meetups(database, resolve, clock = Date.now) {
       text(data.location, 200) &&
       Object.keys(data).every(k =>
         ["room","startsAt","title","location"].includes(k)));
+    check(typeof data.startsAt === "string" &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(data.startsAt));
     const startsAt = new Date(data.startsAt);
     check(Number.isFinite(startsAt.getTime()) &&
       startsAt.getTime() > clock() &&
@@ -67,8 +69,9 @@ export function meetups(database, resolve, clock = Date.now) {
            (SELECT going FROM orbit_meetup_rsvps r
              WHERE r.meetup_id=m.id AND r.account_id=$2) AS my_rsvp
          FROM orbit_meetups m WHERE m.room_id=$1
+           AND m.cancelled_at IS NULL AND m.starts_at > $3
          ORDER BY m.starts_at LIMIT 100`,
-        [data.room, principal.accountId]);
+        [data.room, principal.accountId, new Date(clock())]);
       return rows.map(view);
     });
   }

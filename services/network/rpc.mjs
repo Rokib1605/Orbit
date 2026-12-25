@@ -97,22 +97,41 @@ export function rpc(session, flags = featureFlags()) {
   ]);
   // Per-session token buckets for abuse-prone ops (prototype limits).
   const limits = new Map(Object.entries({
-    send: 60, typing_set: 30, room_state: 60, call_invite: 5, call_signal: 120,
-    schedule: 20, invite: 10, inbox: 60, sync_all: 20, history: 60,
+    send: 60, edit: 60, delete: 60, heart: 120, typing_set: 30, room_state: 60,
+    call_invite: 5, call_signal: 120, call_signal_poll: 240, call_state: 120,
+    call_incoming: 60, schedule: 20, invite: 10, accept: 20, inbox: 60,
+    sync_all: 20, sync: 60, history: 60, friends: 60, rooms: 60, create: 10,
+    add_member: 20, device_revoke: 10, presence_set: 60, chat_pref_set: 60,
+    meetup_create: 10, poll_create: 10, poll_vote: 60,
+    mls_key_package_claim: 20, mls_key_package_register: 20, mls_commit: 20,
+    attachment_grant: 30, attachment_grant_redeem: 30, attachment_reserve: 30,
   }));
   const buckets = new Map();
-  const rateCheck = (access, op) => {
+  // Key buckets by resolved account+device so refresh-token rotation
+  // cannot reset limits; unauthenticated garbage falls back to a
+  // token-hash bucket (handler still returns the auth error).
+  const rateCheck = async (access, op) => {
     const limit = limits.get(op);
     if (!limit || typeof access !== "string") return;
-    const key = op + ":" + createHash("sha256").update(access).digest("hex");
+    let identity = "tok:" + createHash("sha256").update(access).digest("hex");
+    try {
+      const principal = await session.scope(access);
+      if (principal?.accountId && principal?.deviceId)
+        identity = principal.accountId + ":" + principal.deviceId;
+    } catch { /* auth failure is reported by the handler */ }
+    const key = op + ":" + identity;
     const now = Date.now();
     const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
     if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
     if (++bucket.count > limit) reject("rate_limited");
+    const isNew = !buckets.has(key);
     buckets.set(key, bucket);
     if (buckets.size > 10000) {
       for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
-      if (buckets.size > 10000) buckets.delete(buckets.keys().next().value);
+      // Never evict an unexpired bucket: flooding distinct identities
+      // must not reset an existing bucket. New identities beyond the
+      // cap are rate-limited until windows expire.
+      if (buckets.size > 10000 && isNew) { buckets.delete(key); reject("rate_limited"); }
     }
   };
   // Bounded-cardinality counters: known op + outcome only. Unknown
@@ -144,6 +163,11 @@ export function rpc(session, flags = featureFlags()) {
     meetup_create: ["room","startsAt","title","location"],
     meetup_list: ["room"], meetup_rsvp: ["id","going"],
     meetup_cancel: ["id"],
+    mls_commit: ["room","commitId","epoch","commit","add","remove"],
+    mls_welcome_queue: ["room","deviceId","epoch","welcome"],
+    mls_group_create: ["room"], mls_state: ["room"],
+    mls_key_package_claim: ["deviceId"],
+    mls_commit_fetch: ["room","afterEpoch","limit"],
   }));
   const handler = async (access,request)=>{
     try {
@@ -158,7 +182,7 @@ export function rpc(session, flags = featureFlags()) {
           !Array.isArray(request.data) &&
           Object.keys(request.data).every(k => allowed.includes(k))))
         reject("invalid_request");
-      rateCheck(access, request.op);
+      await rateCheck(access, request.op);
       if(!flags.opEnabled(request.op)) reject("unavailable");
       const result = await handler(access,request.data);
       count(request.op, "ok");
