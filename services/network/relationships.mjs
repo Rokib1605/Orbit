@@ -66,9 +66,12 @@ export function relationships(database, resolve, clock=Date.now) {
   function block(access,target) {
     check(uuid(target));
     return transaction(access,async(db,uid)=>{
-      check(target!==uid && await friend(db,uid,target),"unavailable");
+      // MB22: blocking must not require friendship (group co-members
+      // and strangers can be blocked). Target must exist.
+      check(target!==uid && await one(db,
+        "SELECT id FROM orbit_accounts WHERE id=$1",[target]),"unavailable");
       await db.query("DELETE FROM orbit_friends WHERE a=$1 AND b=$2",pair(uid,target));
-      await db.query("INSERT INTO orbit_blocks(actor,target) VALUES($1,$2)",[uid,target]);
+      await db.query("INSERT INTO orbit_blocks(actor,target) VALUES($1,$2) ON CONFLICT DO NOTHING",[uid,target]);
       await invalidate(db,uid,target);
       // Retire the old thread. Row lock conflicts with concurrent sends,
       // so any later delivery observes the closed state. Group rooms survive.

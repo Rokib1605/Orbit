@@ -56,26 +56,63 @@ export async function queueDeviceRevocation(db, accountId, deviceId) {
 
 export function mlsService(database, resolve, clock = Date.now) {
   async function registerKeyPackage(access, data) {
+    // Ciphersuite is pinned to the RFC 9420 MTI suite 0x0001; other
+    // suites (including experimental PQ suites) are rejected until a
+    // reviewed library and negotiation policy exist.
     check(data && blobOk(data.package) &&
       Number.isInteger(data.ttlMinutes) &&
       data.ttlMinutes >= 5 && data.ttlMinutes <= 30 * 24 * 60 &&
-      Object.keys(data).length === 2);
+      (data.ciphersuite === undefined || data.ciphersuite === 1) &&
+      (data.lastResort === undefined || typeof data.lastResort === "boolean") &&
+      (data.credentialThumbprint === undefined ||
+        /^[A-Za-z0-9_-]{43}$/.test(data.credentialThumbprint)) &&
+      Object.keys(data).every(k => ["package","ttlMinutes","ciphersuite",
+        "lastResort","credentialThumbprint"].includes(k)));
     return database.transaction(async (db) => {
       const p = await resolve(db, access);
+      if (data.credentialThumbprint !== undefined) {
+        // Credential binding: the package must claim the same device
+        // key thumbprint enrolled for this device, never another's.
+        const key = await one(db,
+          "SELECT thumbprint FROM orbit_device_keys WHERE device_id=$1",
+          [p.deviceId]);
+        check(key && key.thumbprint === data.credentialThumbprint,
+          "unavailable");
+      }
       const id = randomUUID();
       const expiresAt = new Date(clock() + data.ttlMinutes * 60000);
       try {
         await db.query(
           `INSERT INTO orbit_mls_key_packages
-             (id,account_id,device_id,package_hash,package,expires_at)
-           VALUES($1,$2,$3,$4,$5,$6)`,
+             (id,account_id,device_id,package_hash,package,expires_at,
+              ciphersuite,last_resort,credential_thumbprint)
+           VALUES($1,$2,$3,$4,$5,$6,1,$7,$8)`,
           [id, p.accountId, p.deviceId, hash(data.package), data.package,
-            expiresAt]);
+            expiresAt, data.lastResort ?? false,
+            data.credentialThumbprint ?? null]);
       } catch (e) {
         if (e.code === "23505") check(false, "id_conflict");
         throw e;
       }
-      return { id, expiresAt };
+      const stock = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_mls_key_packages
+         WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
+           AND NOT last_resort`, [p.deviceId, new Date(clock())]);
+      return { id, expiresAt, stock: stock.n, replenish: stock.n < 5 };
+    });
+  }
+
+  async function keyPackageStatus(access) {
+    return database.transaction(async (db) => {
+      const p = await resolve(db, access);
+      const row = await one(db,
+        `SELECT count(*) FILTER (WHERE NOT last_resort)::int AS stock,
+           count(*) FILTER (WHERE last_resort)::int AS "lastResort",
+           min(expires_at) AS "nextExpiry"
+         FROM orbit_mls_key_packages WHERE device_id=$1
+           AND consumed_at IS NULL AND expires_at>$2`,
+        [p.deviceId, new Date(clock())]);
+      return { ...row, replenish: row.stock < 5 };
     });
   }
 
@@ -96,16 +133,28 @@ export function mlsService(database, resolve, clock = Date.now) {
            AND NOT r.closed ORDER BY r.id LIMIT 1 FOR SHARE OF r, a, b`,
           [p.accountId, target.account_id]), "unavailable");
       }
+      const now = new Date(clock());
       const row = await one(db,
         `UPDATE orbit_mls_key_packages SET consumed_at=$2
          WHERE id=(SELECT id FROM orbit_mls_key_packages
                    WHERE device_id=$1 AND consumed_at IS NULL
-                     AND expires_at>$2 ORDER BY created_at LIMIT 1
+                     AND expires_at>$2 AND NOT last_resort
+                   ORDER BY created_at LIMIT 1
                    FOR UPDATE SKIP LOCKED)
          RETURNING id,package,expires_at`,
-        [data.deviceId, new Date(clock())]);
-      check(row, "unavailable");
-      return { id: row.id, package: row.package, expiresAt: row.expires_at };
+        [data.deviceId, now]);
+      if (row) return { id: row.id, package: row.package,
+        expiresAt: row.expires_at, lastResort: false };
+      // Last-resort packages are reusable by design (RFC 9420) but
+      // flagged so the client rotates them as soon as possible.
+      const last = await one(db,
+        `SELECT id,package,expires_at FROM orbit_mls_key_packages
+         WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
+           AND last_resort ORDER BY created_at LIMIT 1`,
+        [data.deviceId, now]);
+      check(last, "unavailable");
+      return { id: last.id, package: last.package,
+        expiresAt: last.expires_at, lastResort: true };
     });
   }
 
@@ -182,10 +231,10 @@ export function mlsService(database, resolve, clock = Date.now) {
       try {
         await db.query(
           `INSERT INTO orbit_mls_commits
-             (id,room_id,epoch_from,sender_device,commit_hash)
-           VALUES($1,$2,$3,$4,$5)`,
+             (id,room_id,epoch_from,sender_device,commit_hash,commit)
+           VALUES($1,$2,$3,$4,$5,$6)`,
           [data.commitId, data.room, data.epoch, p.deviceId,
-            hash(data.commit)]);
+            hash(data.commit), data.commit]);
       } catch (e) {
         // Replay (same commit id) or concurrent commit for this epoch.
         if (e.code === "23505") check(false, "id_conflict");
@@ -333,6 +382,30 @@ export function mlsService(database, resolve, clock = Date.now) {
     });
   }
 
-  return { registerKeyPackage, claimKeyPackage, createGroup, commit,
+  // Offline members fetch the exact opaque commits that advanced
+  // each epoch after their cursor. Room members only; blobs are
+  // client ciphertext, never plaintext.
+  async function fetchCommits(access, data) {
+    check(data && uuidOk(data.room) &&
+      Number.isInteger(data.afterEpoch) && data.afterEpoch >= -1 &&
+      (data.limit === undefined ||
+        (Number.isInteger(data.limit) && data.limit >= 1 && data.limit <= 50)) &&
+      Object.keys(data).every(k => ["room","afterEpoch","limit"].includes(k)));
+    return database.transaction(async (db) => {
+      const p = await resolve(db, access);
+      await roomMember(db, p, data.room);
+      const { rows } = await db.query(
+        `SELECT id,epoch_from AS "epochFrom",sender_device AS "senderDevice",
+           commit,created_at AS "at" FROM orbit_mls_commits
+         WHERE room_id=$1 AND epoch_from>$2 AND commit IS NOT NULL
+         ORDER BY epoch_from LIMIT $3`,
+        [data.room, data.afterEpoch, data.limit ?? 50]);
+      return { commits: rows,
+        next: rows.at(-1)?.epochFrom ?? data.afterEpoch };
+    });
+  }
+
+  return { registerKeyPackage, claimKeyPackage, keyPackageStatus,
+    createGroup, commit, fetchCommits,
     assertSendAllowed, state, queueWelcome, claimWelcomes };
 }

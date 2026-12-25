@@ -42,6 +42,10 @@ export function loadConfig(env = process.env) {
       errors.push("OIDC_ISSUER must be an https URL outside lab mode");
     if (!oidc.clientId) errors.push("OIDC_CLIENT_ID is required outside lab mode");
     if (!oidc.hasSecret) errors.push("OIDC_CLIENT_SECRET is required outside lab mode");
+    const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
+    if (redirect?.protocol !== "https:" || redirect.username ||
+        redirect.password || redirect.search || redirect.hash)
+      errors.push("OIDC_REDIRECT_URI must be a fixed https URL outside lab mode");
   }
 
   const flags = env.ADDA_FLAGS ?? "";

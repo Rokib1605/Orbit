@@ -40,7 +40,7 @@ async function readJson(req) {
 function bearer(req) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? "")?.[1];
 }
-export function createNetworkServer(session, {host = "127.0.0.1", port = 0} = {}) {
+export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null} = {}) {
   if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
   const dispatch = rpc(session);
   // Refresh-endpoint throttle: 30/min per remote address (loopback lab;
@@ -62,6 +62,11 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0} = {}
         return fail(res, 403, "unavailable");
       if (req.method === "GET" && req.url === "/healthz")
         return send(res, 200, {version: 1, ok: true});
+      if (req.method === "GET" && req.url === "/readyz") {
+        const r = readiness ? await readiness() : {ready: false};
+        return send(res, r.ready ? 200 : 503,
+          {version: 1, ready: Boolean(r.ready)});
+      }
       if (req.url !== "/v1/rpc" && req.url !== "/v1/session/refresh")
         return fail(res, 404, "not_found");
       if (req.method !== "POST") return fail(res, 405, "method_not_allowed");

@@ -4,17 +4,20 @@
 const FEATURES = {
   b01: ["presence_set", "typing_set", "typing_clear", "room_state"],
   b03: ["call_incoming", "call_invite", "call_accept", "call_decline", "call_cancel",
-    "call_hangup", "call_state"],
+    "call_hangup", "call_state", "call_signal", "call_signal_poll", "call_reconnect"],
   b05: ["availability_set", "availability_clear", "availability_friends",
-    "poll_create", "poll_vote", "poll_close", "poll_get", "poll_convert"],
+    "poll_create", "poll_vote", "poll_close", "poll_get", "poll_convert",
+    "meetup_create", "meetup_list", "meetup_rsvp", "meetup_cancel"],
   b06: ["schedule", "schedule_reschedule", "schedule_cancel", "schedule_list"],
   b07: ["chat_pref_set", "chat_pref_list", "saved_set", "saved_list"],
   a07: ["attachment_reserve", "attachment_complete", "attachment_list",
-    "attachment_remove", "push_register", "push_unregister"],
+    "attachment_remove", "attachment_grant", "attachment_grant_redeem",
+    "push_register", "push_unregister"],
   // A05 MLS coordination: default OFF until CP02 gates pass.
   a05: ["mls_key_package_register", "mls_key_package_claim",
     "mls_group_create", "mls_commit", "mls_state",
-    "mls_welcome_queue", "mls_welcome_claim"],
+    "mls_welcome_queue", "mls_welcome_claim", "mls_key_package_status",
+    "mls_commit_fetch"],
   // Phase 3 foundations (MB10): registered, default OFF, no ops yet.
   // Prerequisites (identity + CP02 encryption) must pass first.
   p3_double_lock: [], p3_parallel_chat: [], p3_ghost: [],

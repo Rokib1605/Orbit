@@ -15,5 +15,25 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  # App service is opt-in (profile) and loopback-only. Build first:
+  # docker build -t adda-network services/network
+  app:
+    profiles: ["app"]
+    image: adda-network
+    environment:
+      ADDA_MODE: staging
+      ADDA_ALLOW_LOCAL_DB: "1"
+      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@db:5432/adda_staging
+      OIDC_ISSUER: https://id.example.invalid
+      OIDC_CLIENT_ID: fixture
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
+      OIDC_REDIRECT_URI: https://client.example.invalid/callback
+      PORT: "4184"
+    ports: ["127.0.0.1:4184:4184"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 512m
 volumes:
   adda-staging-db:

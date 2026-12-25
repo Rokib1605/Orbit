@@ -1,7 +1,7 @@
 // A07 attachment manifest prototype (isolated, metadata only).
 // Quota per account, expiry, room-membership authorization, opaque
 // blob refs. No content transfer or encryption in this module.
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 
 const uuid = (v) =>
@@ -34,7 +34,8 @@ export function attachments(database, resolve, clock = Date.now) {
       /^[A-Za-z0-9_-]{8,128}$/.test(data.blobRef) &&
       Number.isSafeInteger(data.sizeBytes) &&
       data.sizeBytes > 0 && data.sizeBytes <= 25 * 1024 * 1024 &&
-      ["image", "voice", "file"].includes(data.kind));
+      ["image", "voice", "file", "video", "audio", "document"].includes(data.kind) &&
+      (data.sha256 === undefined || /^[A-Za-z0-9_-]{43}$/.test(data.sha256)));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // Serialize reservations even across distinct rooms on this account.
@@ -48,7 +49,9 @@ export function attachments(database, resolve, clock = Date.now) {
       if (existing) {
         check(existing.room_id === data.room &&
           Number(existing.size_bytes) === data.sizeBytes &&
-          existing.kind === data.kind, "id_conflict");
+          existing.kind === data.kind &&
+          (data.sha256 === undefined || existing.sha256 === null ||
+            existing.sha256 === data.sha256), "id_conflict");
         check(existing.roster_revision === revision && existing.expires_at > now &&
           ["pending", "ready"].includes(existing.status), "unavailable");
         return { ...view(existing), duplicate: true };
@@ -60,31 +63,42 @@ export function attachments(database, resolve, clock = Date.now) {
         [principal.accountId, now]);
       check(Number(usage.total) + data.sizeBytes <= ATTACHMENT_QUOTA_BYTES,
         "unavailable");
+      const pending = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_attachments
+         WHERE account_id=$1 AND status='pending' AND expires_at>$2`,
+        [principal.accountId, now]);
+      check(pending.n < 50, "rate_limited");
       const row = await one(db,
         `INSERT INTO orbit_attachments(id,account_id,room_id,blob_ref,
-           size_bytes,kind,expires_at,roster_revision)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+           size_bytes,kind,expires_at,roster_revision,sha256)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [randomUUID(), principal.accountId, data.room, data.blobRef,
          data.sizeBytes, data.kind,
-         new Date(+now + 30 * 24 * 3600_000), revision]);
+         new Date(+now + 30 * 24 * 3600_000), revision, data.sha256 ?? null]);
       return { ...view(row), duplicate: false };
     });
   }
 
   async function complete(access, data) {
-    check(data && uuid(data.id));
+    // Completion must prove the uploaded bytes: the SHA-256 digest
+    // (base64url) is required and must match the reserved digest
+    // when one was declared. Metadata alone never marks ready.
+    check(data && uuid(data.id) &&
+      typeof data.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.sha256));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const pending = await one(db,
-        "SELECT room_id FROM orbit_attachments WHERE id=$1 AND account_id=$2",
+        "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
+      check(pending.sha256 === null || pending.sha256 === data.sha256,
+        "id_conflict");
       const revision = await member(db, principal, pending.room_id);
       const row = await one(db,
-        `UPDATE orbit_attachments SET status='ready'
+        `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'
            AND expires_at > $3 AND roster_revision=$4 RETURNING *`,
-        [data.id, principal.accountId, new Date(clock()), revision]);
+        [data.id, principal.accountId, new Date(clock()), revision, data.sha256]);
       check(row, "unavailable");
       return view(row);
     });
@@ -117,5 +131,49 @@ export function attachments(database, resolve, clock = Date.now) {
     });
   }
 
-  return { reserve, complete, list, remove };
+  async function grant(access, data) {
+    check(data && uuid(data.id));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      const row = await one(db,
+        "SELECT room_id,roster_revision FROM orbit_attachments WHERE id=$1 AND status='ready' AND expires_at>$2",
+        [data.id, new Date(clock())]);
+      check(row, "unavailable");
+      const revision = await member(db, principal, row.room_id);
+      check(revision === row.roster_revision, "unavailable");
+      const token = randomBytes(32).toString("base64url");
+      const expiresAt = new Date(clock() + 5 * 60000);
+      await db.query(
+        `INSERT INTO orbit_attachment_grants(grant_hash,attachment_id,account_id,device_id,expires_at)
+         VALUES($1,$2,$3,$4,$5)`,
+        [createHash("sha256").update(token).digest("base64url"),
+         data.id, principal.accountId, principal.deviceId, expiresAt]);
+      return { grant: token, expiresAt };
+    });
+  }
+
+  async function redeemGrant(access, data) {
+    check(data && typeof data.grant === "string" &&
+      /^[A-Za-z0-9_-]{43}$/.test(data.grant));
+    return database.transaction(async (db) => {
+      const principal = await resolve(db, access);
+      const row = await one(db,
+        `UPDATE orbit_attachment_grants SET redeemed_at=$2
+         WHERE grant_hash=$1 AND account_id=$3 AND device_id=$4
+           AND redeemed_at IS NULL AND expires_at>$2
+         RETURNING attachment_id`,
+        [createHash("sha256").update(data.grant).digest("base64url"),
+         new Date(clock()), principal.accountId, principal.deviceId]);
+      check(row, "unavailable");
+      const att = await one(db,
+        `SELECT * FROM orbit_attachments WHERE id=$1 AND status='ready'
+           AND expires_at>$2`, [row.attachment_id, new Date(clock())]);
+      check(att, "unavailable");
+      const revision = await member(db, principal, att.room_id);
+      check(revision === att.roster_revision, "unavailable");
+      return { ...view(att), sha256: att.sha256 };
+    });
+  }
+
+  return { reserve, complete, list, remove, grant, redeemGrant };
 }

@@ -44,10 +44,25 @@ export async function provider(fixture, env = process.env) {
         idTokenExpected: true,
       });
       const claims = result.claims();
+      // openid-client verifies signature, issuer, audience, expiry and
+      // nonce. Re-assert the identity-binding claims here so a library
+      // or provider change cannot silently weaken account identity:
+      // identity is (iss, sub) only, never email.
+      const aud = Array.isArray(claims?.aud) ? claims.aud : [claims?.aud];
       check(
-        claims?.email_verified === true &&
-          typeof claims.email === "string" &&
-          claims.email.length > 0,
+        claims?.iss === issuer &&
+          aud.includes(id) &&
+          typeof claims.sub === "string" &&
+          claims.sub.length >= 1 && claims.sub.length <= 255 &&
+          Number.isFinite(claims.exp) && claims.exp * 1000 > Date.now(),
+      );
+      // Email is profile data, not identity. OTP/passkey providers may
+      // not supply it; when present it must be verified before use.
+      check(
+        claims.email === undefined ||
+          (claims.email_verified === true &&
+            typeof claims.email === "string" &&
+            claims.email.length > 0 && claims.email.length <= 320),
       );
       return {
         issuer: claims.iss,

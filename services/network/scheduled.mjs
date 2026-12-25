@@ -78,9 +78,20 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       scheduledUuidOk(data.clientId) && scheduledEnvelopeOk(data.envelope) &&
       (data.reply === undefined || data.reply === null || scheduledUuidOk(data.reply)));
     const sendAt = new Date(data.sendAt);
-    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock());
+    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock() &&
+      sendAt.getTime() <= clock() + 366 * 86400_000);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      const pending = await scheduledOne(db,
+        `SELECT count(*)::int AS n FROM orbit_scheduled
+         WHERE account_id=$1 AND status IN ('pending','sending')`,
+        [principal.accountId]);
+      if (pending.n >= 100) {
+        const existing = await scheduledOne(db,
+          "SELECT id FROM orbit_scheduled WHERE account_id=$1 AND client_id=$2",
+          [principal.accountId, data.clientId]);
+        scheduledCheck(existing, "rate_limited");
+      }
       const rev = await memberRoom(db, principal, data.room);
       const row = await scheduledOne(db,
         `INSERT INTO orbit_scheduled(id,account_id,device_id,room_id,revision,
@@ -135,7 +146,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
-        "SELECT * FROM orbit_scheduled WHERE account_id=$1 ORDER BY send_at",
+        "SELECT * FROM orbit_scheduled WHERE account_id=$1 ORDER BY send_at LIMIT 100",
         [principal.accountId]);
       return rows.map(scheduledView);
     });

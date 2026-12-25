@@ -16,6 +16,8 @@ import { inbox } from "./inbox.mjs";
 import { reminderWorker } from "./reminders.mjs";
 import { workers } from "./workers.mjs";
 import { mlsService, queueDeviceRevocation } from "./mls.mjs";
+import { databaseCleanup } from "./cleanup.mjs";
+import { meetups } from "./meetups.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -63,6 +65,11 @@ export function sessions(database, clock = Date.now) {
     const at=clock();
     if (!a || +a.access_until<=at || +a.expires_at<=at ||
         !await activeDevice(db,a.account_id,a.device_id)) denied();
+    // Device activity for the trusted-device list, throttled to one
+    // write per minute per device. Timestamp only, no IP/location.
+    await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
+      AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
+      [a.device_id,new Date(at)]);
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
@@ -121,8 +128,11 @@ export function sessions(database, clock = Date.now) {
   async function devices(access) {
     return database.transaction(async db=>{
       const principal=await resolve(db,access);
-      const {rows}=await db.query(`SELECT id,label,revoked_at AS "revokedAt"
-        FROM orbit_devices WHERE account_id=$1 ORDER BY id`,[principal.accountId]);
+      const {rows}=await db.query(`SELECT d.id,d.label,d.revoked_at AS "revokedAt",
+          d.created_at AS "createdAt",d.last_seen_at AS "lastSeenAt",
+          k.thumbprint AS "keyThumbprint"
+        FROM orbit_devices d LEFT JOIN orbit_device_keys k ON k.device_id=d.id
+        WHERE d.account_id=$1 ORDER BY d.created_at,d.id`,[principal.accountId]);
       return rows.map(row=>({...row,current:row.id===principal.deviceId}));
     });
   }
@@ -172,18 +182,52 @@ export function sessions(database, clock = Date.now) {
     return view;
   }
 
+  // MB11: list own active sessions (no token material) and log out
+  // every device. Account is derived from the access token only.
+  async function listSessions(access) {
+    return database.transaction(async db=>{
+      const principal=await resolve(db,access);
+      const {rows}=await db.query(`SELECT id,device_id AS "deviceId",
+          created_at AS "createdAt",access_until AS "accessUntil",
+          expires_at AS "expiresAt" FROM orbit_sessions
+        WHERE account_id=$1 AND ended_at IS NULL AND expires_at>$2
+        ORDER BY created_at,id`,[principal.accountId,new Date(clock())]);
+      return rows.map(row=>({...row,current:row.id===principal.sessionId}));
+    });
+  }
+  async function logoutAll(access) {
+    let principal, deviceIds=[];
+    await database.transaction(async db=>{
+      principal=await resolve(db,access);
+      const {rows}=await db.query(`UPDATE orbit_sessions
+        SET ended_at=$2,access_hash=NULL
+        WHERE account_id=$1 AND ended_at IS NULL RETURNING device_id`,
+        [principal.accountId,new Date(clock())]);
+      deviceIds=[...new Set(rows.map(r=>r.device_id))];
+      await db.query("DELETE FROM orbit_push_tokens WHERE account_id=$1",
+        [principal.accountId]);
+    });
+    for (const deviceId of deviceIds) {
+      presenceApi.disconnect(principal.accountId, deviceId);
+      callsApi.disconnect(principal.accountId, deviceId);
+    }
+    availabilityApi.disconnect(principal.accountId);
+    return {ended:deviceIds.length};
+  }
+
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
   const deliveryApi = delivery(database, resolve);
   const scheduledApi = scheduledQueue(database, resolve, clock);
   const remindersApi = reminderWorker(database, clock);
   return {
-    issue, rotate, logout, devices, renameDevice, revokeDevice,
+    issue, rotate, logout, logoutAll, listSessions, devices, renameDevice, revokeDevice,
     // Stable across token rotation. Never sufficient for authentication.
     scope: access => database.transaction(db=>resolve(db,access)),
     delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
+    meetups: meetups(database, resolve, clock),
     scheduled: scheduledApi,
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
@@ -195,6 +239,7 @@ export function sessions(database, clock = Date.now) {
     inbox: inbox(database, resolve, deliveryApi),
     reminders: remindersApi,
     workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi,
-      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep], clock }),
+      sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep],
+      cleanup: databaseCleanup(database, clock), clock }),
   };
 }

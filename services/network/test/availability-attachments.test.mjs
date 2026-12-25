@@ -59,7 +59,7 @@ test("availability friends-only with expiry; attachments quota+auth", async (t) 
     room: group, blobRef: "blob_ref_999", sizeBytes: 10, kind: "file",
   }), (e) => e.code === "unavailable");
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
-  await s.attachments.complete(ta, { id: reserved.id });
+  await s.attachments.complete(ta, { id: reserved.id, sha256: "A".repeat(43) });
   assert.equal((await s.attachments.list(tb, { room: group })).length, 1);
   await s.attachments.remove(ta, { id: reserved.id });
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
@@ -73,14 +73,14 @@ test("availability friends-only with expiry; attachments quota+auth", async (t) 
   assert.equal(last.filter(r => r.status === "fulfilled").length, 1);
   assert.equal(last.find(r => r.status === "rejected").reason.code, "unavailable");
   assert.equal((await upload(0)).duplicate, true);
-  await s.attachments.complete(ta, { id: uploads[0].id });
+  await s.attachments.complete(ta, { id: uploads[0].id, sha256: "A".repeat(43) });
   await db.transaction(c => c.query("UPDATE orbit_rooms SET revision=revision+1 WHERE id=$1", [group]));
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
-  await assert.rejects(s.attachments.complete(ta, { id: uploads[1].id }), { code: "unavailable" });
+  await assert.rejects(s.attachments.complete(ta, { id: uploads[1].id, sha256: "A".repeat(43) }), { code: "unavailable" });
   now += 31 * 86400000;
   ta = await issue(a);
   const fresh = await upload(9);
   await db.transaction(c => c.query(
     "UPDATE orbit_members SET active=false WHERE account_id=$1 AND room_id=$2", [a.accountId, group]));
-  await assert.rejects(s.attachments.complete(ta, { id: fresh.id }), { code: "unavailable" });
+  await assert.rejects(s.attachments.complete(ta, { id: fresh.id, sha256: "A".repeat(43) }), { code: "unavailable" });
 });
