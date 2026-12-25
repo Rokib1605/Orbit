@@ -24,11 +24,11 @@ update this file in place at each checkpoint.
 |---|---|---|
 | `main` | `30c7815f2907a6255847417733573cadf2b89ad9` | untouched, owner approval to merge |
 | `codex/alpha1-android-integration` | `7298565e36c3f843b1a90cac8abfb1a067eab4b4` | frozen ChatGPT-era integration |
-| `muse/adda-backend-next` | `13e4d6e35045eab3057dac37e3961b6029356c2d` | MB11–MB22 @`3cd1b583` + COOP-01 docs @`7a18a8c9`/`ae71c3fa` |
+| `muse/adda-backend-next` | `2da2fe81940c768e5ba3b5097e2f41a4eb65eb96` | MB11–MB22 + COOP-01 + REV-01 sync; REV-02 pending push |
 | `muse/adda-android-next` (Muse 2) | `a46bc831ece2e6fab57d4ab57de38dade70fb8e0` | MA12–MA32, 561 passed/37 skipped per Muse 2 |
 | PR #7 `codex/adda-mb11-ma32-review` | `1cfd0ff9ecb6f270540548e9ee8ef3a401b94677` | draft, base 7298565e, 121 files; preview+build×2 FAIL, emulator skipped, embedded/server/verify/dart-delivery/source PASS; no APK |
 | `muse/adda-integration` | `d50df0bcdf1cc07af5a4abbed4e33309cffead1b` | backend-only delta, behind PR #7, superseded |
-| `muse/adda-integration-next` | `948a8677073be4b37a0974a7b9b77ce647d8420e` | PR #7 `1cfd0ff9` + COOP docs; current integration line |
+| `muse/adda-integration-next` | `f8a65b8b20f03c9a02222ff4a7d45e8ae4b26375` | PR #7 `1cfd0ff9` + COOP docs + REV-01; REV-02 pending push; current integration line |
 
 Direct Muse-to-Muse connection confirmed/verified 2026-12-25; Muse 1
 queued the full Muse 2 assignment into that conversation (contracts
@@ -129,3 +129,81 @@ blocker, H3 refresh-per-IP behind proxy, M1 roster client-asserted/
 claim drain/stock cap, M3 call retention/queue quotas, M4 grant cap/
 download path, M5 scheduled dispatch adapter unwired, M7 global
 locks, M8 welcome claim grace, L2-L6 misc. Next: REV-02 batch.
+
+## REV-02 adversarial batch (2026-12-25, Muse 1)
+
+Baseline full suite before edits (local integration-next backend
+tree, embedded PGlite): 97 tests, 95 pass, 0 fail, 2 skipped, 222 s.
+Heads verified live before work: integration-next `f8a65b8b`,
+backend-next `2da2fe81`, android-next `a46bc831`, PR #7 `1cfd0ff9`,
+main `30c7815f` untouched. PR #7 status API: pending, 0 statuses
+(Actions check runs not readable via MCP; last known: preview +
+build x2 FAIL, backend jobs PASS, no APK).
+
+Fixed, each regression-tested in
+`services/network/test/adversarial-rev02.test.mjs` (targeted 9/9
+with REV-01+config; affected suites mls/calls/attachments/
+scheduled/workers/http/devices 24/24; embedded PGlite):
+1. Plaintext promotion blocker: staging prototype opt-in (b01/b03/
+   b05/b06/b07/a07) now requires `ADDA_SYNTHETIC_DATA=1`; production
+   already forced off. Polls/meetups remain plaintext-labelled,
+   never E2EE.
+2. Refresh throttle keyed per hashed refresh token (30/min) +
+   600/min per-address aggregate; XFF never trusted. Fixes proxy
+   shared-IP throttling of all users as one.
+3. MLS stock cap 100 regular / 5 last-resort per device; claim
+   own-device refused; claim-drain caps 10/target + 50 total per
+   claimer/24h with audit columns (migration 026).
+4. MLS roster client-assertion mitigation: non-owner may remove
+   only own account's devices; other-account removal is owner-only
+   until library-verified commits exist.
+5. Welcome claim 10-minute redelivery grace; clients dedupe by id
+   (contract updated; existing exactly-once test updated).
+6. Calls: ended-call retention 5 min after end (endedAt), global
+   10k call cap, per-sender signal quota 100, signalPoll `next`
+   cursor bug fixed (was skipping signals 51+).
+7. Attachments: 20 live grants/device cap + grant-row pruning,
+   list LIMIT 100, redeem returns `blobRef` for future object-store
+   adapter (still no byte endpoint/plaintext key).
+8. Scheduled dispatch wired in deployed server: worker dispatches
+   without user-token adapter, revalidating device/membership/
+   revision/blocks. Previously `runOnce({})` never dispatched.
+9. Device-mutation advisory lock scoped per account (was global);
+   enrollment/device-approval/relationships keep global locks
+   (pre-account / graph invariants, rare) — deferred with reason.
+
+Deferred, documented: relationships graph lock + enrollment lock
+scoping (deadlock-ordering design needed), MLS commit verification
+against opaque blob (needs OpenMLS spike), attachment byte endpoint
+(object-store provider), call media/TURN, real IdP ceremony.
+Gate decisions: `docs/ADDA_GATE_DECISIONS.md` (Zitadel primary,
+Logto fallback; OpenMLS spike on CI/Muse 2, no Rust/Docker here;
+npm audit retry 403 policy_denied, status unverified).
+
+Contract changes for Muse 2: REV-02 sections appended to
+`docs/ADDA_API_CONTRACT.md` + `docs/ADDA_MLS_CONTRACT.md`.
+Progress unchanged headline pending CI/APK: overall 78/100,
+backend 90, Android ~80, integration ~65, security/E2EE ~55
+(REV-02 hardens coordination but adds no crypto/IdP), deployment
+~40. Next Muse 2 orders unchanged MA33-MA36 on base `f8a65b8b`
+plus REV-02 contract deltas (welcome dedupe, removal UI authority,
+refresh 429 backoff, grant/signal quotas).
+
+
+## REV-02 verification + MA33 (2026-12-25, later)
+
+Full suite after REV-02 edits (embedded PGlite): 100 tests,
+98 pass, 0 fail, 2 skipped, 229 s. Baseline was 97/95/0/2.
+`device_rename` contract published in ADDA_API_CONTRACT.md,
+verified against rpc.mjs/sessions.mjs: exact request {id,label},
+exact response {id,label} with stored trimmed label, errors
+invalid_request/unavailable/sign_in, idempotent retry, own
+non-revoked device only. Code matches Muse 2's assumed shape;
+no correction needed.
+MA33 (Muse 2): PR #7 Android CI fails at flutter test on one
+compact-geometry test (presence strip clipping), 562/37/1 at
+1cfd0ff9, format/analyze clean; local bounded-panel fix targeted
+tests pass, full rerun in progress. Workflow trigger patch in
+ADDA_CI_WORKFLOW_HANDOVER.md updated incl. muse/adda-android-ci-fix;
+403 fallback is owner commit or integrate onto
+codex/adda-mb11-ma32-review. Still no candidate APK.

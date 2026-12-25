@@ -171,7 +171,23 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
           if (!job) return;
           let outcome;
           try {
-            const principal = await resolve(db, await credentialsFor({ ...job }));
+            // REV-02: credentialsFor is optional. The deployed server
+            // has no user access token to supply, which previously
+            // left scheduled dispatch unwired there. Without it the
+            // worker acts as the job's own account/device after
+            // revalidating that the device is not revoked; delivery
+            // send still rechecks membership, revision and blocks.
+            let principal;
+            if (credentialsFor) {
+              principal = await resolve(db, await credentialsFor({ ...job }));
+            } else {
+              const device = await scheduledOne(db,
+                `SELECT account_id FROM orbit_devices
+                 WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL`,
+                [job.device_id, job.account_id]);
+              scheduledCheck(device, "unavailable");
+              principal = { accountId: job.account_id, deviceId: job.device_id };
+            }
             scheduledCheck(principal.accountId === job.account_id &&
               principal.deviceId === job.device_id, "unavailable");
             // Reuse the normal send checks and room lock. Append and completion

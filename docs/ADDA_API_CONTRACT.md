@@ -52,14 +52,7 @@ also ended. Idempotent in effect (a second call needs a new login).
 ### devices (extended, additive)
 Each entry now also carries `createdAt`, `lastSeenAt` (nullable,
 timestamp only) and `keyThumbprint` (nullable, for fingerprint
-comparison UI). The activity timestamp is an approximate last
-session issuance/refresh, not a real-time online indicator.
-Revoked devices are excluded from active session lists. Existing
-device fields unchanged.
-
-Device operations: `device_rename` data `{id,label}`;
-`device_revoke` data `{id}` (both exact). Revoke requires the
-authenticated device management path; no acting-account field.
+comparison UI). Existing fields unchanged.
 
 ## MLS ops (MB13)
 
@@ -102,16 +95,7 @@ Active members only, join floor enforced, hidden pre-join targets
 redacted exactly as in `sync`. Result `{rev, floor, events
 (newest first), nextBefore (seq cursor or null), more}`.
 
-### MB16 attachment manifest and grants
-`attachment_reserve` data `{room,blobRef,sizeBytes,kind,sha256?}`
-with a 25 MiB cap, SHA-256 base64url (43 characters) when supplied.
-`attachment_complete` data `{id,sha256}` requires matching digest;
-identical retries after completion return the ready manifest.
-Both digests are client assertions in the synthetic manifest
-prototype, not independently verified storage bytes. Real uploads
-and downloads remain blocked pending a reviewed object-store adapter.
-
-
+### MB16 attachment grants
 `attachment_grant` data `{id}`: room member + ready + roster
 revision match required; result `{grant (one-time, 5 min),
 expiresAt}`. Grant is stored hashed, bound to attachment +
@@ -137,8 +121,55 @@ connected/reconnecting calls only; offer from caller, answer from
 callee, ICE from either. Signals are queued per call with
 sequence numbers and expire with the call. `call_signal_poll`
 data `{id, after?}` returns signals addressed to the caller after
-the cursor (at most 50; advance through the last returned signal
-only). Signalling, polling and reconnection require the bound call
-device rather than any arbitrary device on a party's account. `call_reconnect` data `{id}` moves connected →
+the cursor. `call_reconnect` data `{id}` moves connected →
 reconnecting → connected for a party. Signalling only: no media,
 NAT or TURN claim follows from these ops.
+
+## REV-02 changes (2026-12-25, Muse 1 project head)
+
+Contract-visible changes Muse 2 must build on; no op renamed/removed:
+
+- **Plaintext gate:** polls/meetups (`b05`) and call signalling (`b03`)
+  carry server-readable fields. Production: forced off (config rejects
+  opt-in). Staging: prototype opt-in now requires
+  `ADDA_SYNTHETIC_DATA=1` acknowledgement or the process refuses to
+  start. Android must keep these labelled preview/synthetic until an
+  encrypted design replaces them; never present as E2EE.
+- **Refresh throttle:** `POST /v1/session/refresh` is limited
+  30/min per refresh token (hashed server-side) plus 600/min per
+  source address aggregate. Behind the proxy all clients share an
+  address, so clients must handle `429 rate_limited` with backoff
+  and must not retry-loop refresh.
+- **Call signals:** per-sender quota 100 signals per call (200 total);
+  `call_signal_poll` `next` is the last returned seq (page size 50) —
+  poll with `after=next` until fewer than 50 return. Ended calls are
+  retained 5 minutes for idempotent hang-up/state, then swept.
+- **Attachment grants:** max 20 live unredeemed grants per device
+  (`rate_limited` beyond). `attachment_grant_redeem` now also returns
+  `blobRef` (opaque ciphertext reference for the future object-store
+  adapter). Still no byte endpoint, no plaintext key.
+- **Scheduled dispatch:** server worker now dispatches due jobs
+  without a user token adapter, revalidating device-not-revoked,
+  membership, revision and blocks at dispatch. Client contract
+  unchanged; a job whose device was revoked fails `unavailable`.
+
+### device_rename (verified against backend code 2026-12-25, MA33)
+
+Request data, exact fields only (extra/missing fields rejected):
+`{"id":"<device uuid>","label":"<string>"}`.
+Auth: bearer access token; account derived from token only, no
+account field accepted. The device must belong to the token's
+account and not be revoked; another account's device, a revoked
+device and an unknown id are indistinguishable: `unavailable`
+(HTTP 403), no existence leak. Expired/revoked session: `sign_in`
+(401). Label rules: well-formed Unicode, no control characters,
+1–64 code points after trimming; violations are `invalid_request`
+(400), as is a non-uuid `id`.
+Response result, exact shape: `{"id":"<device uuid>","label":"<stored label>"}`.
+The returned label is the stored, trimmed label — clients must
+validate strictly as exactly these two fields and display the
+returned label, not the untrimmed input.
+Idempotency: repeating the same rename returns the same
+`{id,label}` with no side effects; renaming to a new label simply
+overwrites. Safe to retry after a network failure. No feature flag
+gate; available wherever `devices` is.

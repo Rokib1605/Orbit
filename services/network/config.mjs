@@ -51,10 +51,16 @@ export function loadConfig(env = process.env) {
   const flags = env.ADDA_FLAGS ?? "";
   if (deployed && featureFlags(flags, "lab").enabled("a05"))
     errors.push("a05 (MLS) must stay off until CP02 gates pass");
-  if (mode === "production" &&
-      ["b01","b03","b05","b06","b07","a07"].some(f =>
-        flags.split(",").some(part => part.replace(/\s/g, "") === f + ":on")))
+  const prototypeOn = ["b01","b03","b05","b06","b07","a07"].some(f =>
+    flags.split(",").some(part => part.replace(/\s/g, "") === f + ":on"));
+  if (mode === "production" && prototypeOn)
     errors.push("prototype features must stay off in production until promoted");
+  // REV-02 plaintext promotion blocker: polls/meetups (b05) and call
+  // signalling (b03) carry server-readable fields. Staging opt-in is
+  // synthetic-data only and must be acknowledged explicitly, so a
+  // staging host can never silently accumulate real plaintext.
+  if (mode === "staging" && prototypeOn && env.ADDA_SYNTHETIC_DATA !== "1")
+    errors.push("prototype features in staging require ADDA_SYNTHETIC_DATA=1 (synthetic data only; polls/meetups are plaintext)");
 
   const logLevel = env.ADDA_LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(logLevel))

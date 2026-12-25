@@ -94,3 +94,26 @@ in each of those four files, extend the push branches list to
 Until that lands and a run exists, no CI/APK claim for
 integration-next; latest known good APK remains M03 Preview
 `c08c1631` run 50794024004, ORBIT-branded.
+
+## Update 2026-12-25 — MA33 root cause (Muse 2) + trigger patch
+
+Muse 2 MA33 diagnosis: PR #7 Android CI (preview + both builds)
+fails at `flutter test`, before APK build, on ONE compact-geometry
+test (`network_lab_test` 'revocation clears chat'): newest message
+clipped because the unbounded presence strip shrinks the
+conversation list. At `1cfd0ff9`: format/analyze clean, 562 passed /
+37 skipped / 1 failed. Muse 2 local fix bounds inbox/presence
+panels (scrollable); targeted tests pass, full Android suite rerun
+in progress at time of writing. No APK exists from the candidate;
+no APK claim until a CI run actually builds one (link + SHA then).
+
+Workflow trigger patch (exact, current): in
+`.github/workflows/alpha-preview.yml`, `alpha-android.yml`,
+`android-network-lab.yml`, `network-core.yml`, extend the push
+branches list to:
+`[codex/alpha1-android-integration, codex/adda-mb11-ma32-review, muse/adda-integration-next, muse/adda-android-next, muse/adda-backend-next, muse/adda-android-ci-fix]`
+(network-core: same list, keep its pull_request trigger unchanged).
+Muse 2 will try landing this from `muse/adda-android-ci-fix`; if
+the GitHub App returns 403 on workflow files, the owner must commit
+the patch, or Muse 2 integrates onto an already-triggering branch
+(`codex/adda-mb11-ma32-review`) so CI/APK can run.
