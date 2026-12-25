@@ -23,8 +23,9 @@ const send=(res,status,value)=>{
 const fail=(res,status,code)=>send(res,status,{version:1,error:{code}});
 
 export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.1",port=0}={}) {
-  if (fixture!==true || !["127.0.0.1","::1"].includes(host))
-    throw new Error("Enrollment lab requires an explicit synthetic loopback fixture");
+  if (fixture!==true || !["127.0.0.1","::1"].includes(host) ||
+      ["staging","production"].includes(process.env.ADDA_MODE))
+    throw new Error("Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes");
   const auth=await enrollment(database,{fixture:true});
   const ops=new Map([
     ["begin",{fields:{spki,sample:v=>profiles.has(v)},fn:(_,d)=>auth.begin(d.spki,d.sample)}],

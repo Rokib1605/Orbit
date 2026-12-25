@@ -274,3 +274,106 @@ Flags `b05`/`b07`/`a07`: lab default on (synthetic), staging
 default off (synthetic-ack opt-in), production forced off.
 Android must hide or label these preview when flags are off and
 must not promise notification delivery from registration alone.
+
+## REV-03 changes (2026-12-25, Muse 1 project head)
+
+No request/response shapes changed. Behaviour clients must handle:
+- **Call stale-state expiry:** `accepted`/`connecting`/
+  `reconnecting` calls end (`state:"ended"`, `endReason:"timeout"`)
+  after 120 s in that state; `connected` calls end after 4 h.
+  Ringing timeout unchanged (45 s). Android: treat timeout-ended
+  like hangup, clear busy UI, offer re-call; send offer promptly
+  after accept.
+- **Offer/answer cap:** max 4 `offer` and 4 `answer` signals per
+  call (renegotiation unsupported); beyond returns `rate_limited`.
+  ICE quota unchanged (100/sender, 200/call).
+- Attachment grant cap (20 live/device) is now race-safe; error
+  unchanged (`rate_limited`). No byte endpoint yet: redeem still
+  returns manifest + `blobRef` only, no plaintext key.
+- Push: synthetic transport only in lab; `push_register` still
+  does not mean delivery. Wake-up-only payload rule unchanged.
+
+## REV-03 independent-review changes (2026-12-25, Muse 1)
+
+- **X1 core gate:** content ops (`send/edit/delete/heart/sync/
+  sync_all/history/inbox/read/create/add_member/remove/
+  transfer_owner/rooms`) run only in lab, or staging with
+  `ADDA_SYNTHETIC_DATA=1`; production hard-off (`unavailable`)
+  until MLS+IdP gates pass. Android must label core messaging
+  preview/synthetic outside lab and never promise E2EE yet.
+  Account ops (`friends/invite/accept/block/unblock/scope/devices/
+  device_rename/device_revoke/logout/logout_all/sessions_list`)
+  are not content-gated. Unknown ops/features fail closed.
+- **A3 last device:** `device_revoke` of the last active device
+  returns `last_device` (409). Android: explain a second device or
+  recovery is required; do not retry-loop.
+- **B2 trio leave:** group dropping to 2 members stays open;
+  `remove` returns `closed:false`, history/sync keep working.
+  Close only below 2 members.
+- **B-F1 replay:** retrying a send with the same `clientId` after
+  a roster change returns `{duplicate:true}` with the original
+  event (either rev). Clients must reuse `clientId` on retry.
+- **C3 attachment digest:** `attachment_reserve` now REQUIRES
+  `sha256` (base64url, immutable); `attachment_complete` must match
+  it exactly (`id_conflict` otherwise).
+- Rate limits now cover read/remove/poll/meetup/schedule/chat-pref
+  and account ops; unauthenticated garbage shares one bucket and
+  cannot lock out fresh identities (B3). Refresh garbage cannot
+  exhaust legitimate refresh capacity below the global ceiling (A1).
+- Registration is closed by default outside lab
+  (`ADDA_REGISTRATION=closed|open|allowlist`, owner-chosen);
+  non-allowlisted new identities get generic `sign_in`.
+
+## MA34–MA36 contract answers (2026-12-26, Muse 1, verified vs code)
+
+- **Meetup view exact shape** (create/list/cancel): `{id, room,
+  title, location, startsAt, createdBy, cancelledAt, going,
+  myRsvp}` where `going` is a NUMBER (count of going RSVPs),
+  `myRsvp` is `true|false|null`, `cancelledAt` is ISO timestamp or
+  null (there is no `cancelled` bool, no `goingCount`, no
+  `creator`). Cancel response is this view with `going:0,
+  myRsvp:null` (counts not joined). `meetup_rsvp` data exactly
+  `{id, going:bool}`, result exactly `{id, going}`.
+  MA37 client fix required: parser must read `createdBy`,
+  `cancelledAt != null`, `going` as count; never parse `going`
+  as bool (throws when `myRsvp` is null).
+- **Welcome claim shape:** `mls_welcome_claim` result is a BARE
+  ARRAY `[{id, room, epoch, welcome}]`, not `{welcomes:[...]}`.
+  Dedupe by welcome `id` (contract), not only (room,epoch,blob).
+- **Push:** `push_register` data `{provider:"fcm"|"apns"|"webpush",
+  token}` (16–512 chars) → `{provider, registered:true}`;
+  `push_unregister` data `{provider}` → `{provider,
+  registered:false}`. Token stored hashed; NO dispatch exists;
+  payloads wake-up only when a provider lands. Flag `a07`.
+- **Flag mapping client↔backend:** backendMeetups=`b05`,
+  attachments/push=`a07`, chat prefs=`b07`, presence=`b01`,
+  calls=`b03`, schedule=`b06`, MLS=`a05` (lab only), history/core
+  content=`core` (X1: lab on, staging synthetic-ack only,
+  production hard-off). Backend `ADDA_FLAGS` strict
+  `name:on|off`; unknown/malformed is a startup error. Client
+  resolver stricter (default off) is acceptable; production must
+  force off regardless.
+- **Attachment quota codes:** reserve over 200 MiB account quota →
+  `unavailable`; >50 pending → `rate_limited`; grant cap →
+  `rate_limited`. There is no `*quota*` code. Redeem `sha256` is
+  now ALWAYS present (C3 reserve requires digest). No byte-fetch
+  endpoint yet; `blobRef` alone grants nothing.
+- **MLS-suspended send/edit:** error `unavailable`, retryable
+  after rekey commit clears suspension; bounded auto-retry +
+  manual retry with composer/outbox preserved is correct. Applies
+  only to rooms with an MLS group; non-MLS rooms are lab/synthetic
+  core-gated per X1.
+- **device_revoke last device:** `last_device` (409) when revoking
+  the last active device; handle with explanation, no retry loop.
+- **Keystore PoP answers:** no production `device_key_register`/
+  challenge/verify ops yet — binding happens only in the
+  device-approval/enrollment ceremony. `keyThumbprint` is the
+  RFC 7638 JWK thumbprint (SHA-256, base64url) of the P-256 key,
+  NOT SHA-256 of SPKI — client must not compute/compare the SPKI
+  hash. Existing challenge formats are domain-separated
+  (`ORBIT-device-v1.…`, `ADDA-device-claim-v1.…`,
+  `ADDA-device-approve/deny-v1.…`), single-use, 5-min expiry.
+  Step-up proof for revoke/logout_all/MLS-register and key
+  rotation/attestation need a future contract + review; attestation
+  is out of scope for v1 and `isHardwareBacked` is self-asserted,
+  never proof. Do not invent PoP ops client-side.

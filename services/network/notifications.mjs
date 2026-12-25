@@ -41,11 +41,16 @@ export function notificationDispatcher({ database, pushTokens, provider,
     check(typeof accountId === "string" && typeof dedupKey === "string" &&
       dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind));
     const now = clock();
+    // B-F7: dedup is per account+kind (key=event id fanned out to
+    // all members must notify each), and a muted dispatch must not
+    // burn the dedup key for after unmute.
+    const seenKey = accountId + ":" + kind + ":" + dedupKey;
     for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
-    if (seen.has(dedupKey)) return { sent: 0, duplicate: true };
-    seen.set(dedupKey, now + 3600_000);
+    if (seen.size > 10000) seen.delete(seen.keys().next().value);
+    if (seen.has(seenKey)) return { sent: 0, duplicate: true };
     if (await muted(accountId, roomId))
       return { sent: 0, muted: true };
+    seen.set(seenKey, now + 3600_000);
     const targets = await pushTokens.targets(accountId);
     let sent = 0, expired = 0;
     for (const target of targets) {
@@ -55,8 +60,9 @@ export function notificationDispatcher({ database, pushTokens, provider,
         if (result?.expired) expired++;
         else sent++;
       } catch {
-        retries.push({ accountId, dedupKey, kind, attempt: 1,
-          nextAt: now + 60_000 });
+        if (retries.length < 1000)
+          retries.push({ accountId, dedupKey, kind, roomId, attempt: 1,
+            nextAt: now + 60_000 });
       }
     }
     return { sent, expired, targets: targets.length };
@@ -72,9 +78,9 @@ export function notificationDispatcher({ database, pushTokens, provider,
       retries.splice(i, 1);
       if (job.attempt >= maxAttempts) { dropped++; continue; }
       attempted++;
-      seen.delete(job.dedupKey);
+      seen.delete(job.accountId + ":" + job.kind + ":" + job.dedupKey);
       const before = retries.length;
-      await dispatch(job.accountId, job.dedupKey, job.kind);
+      await dispatch(job.accountId, job.dedupKey, job.kind, job.roomId ?? null);
       // dispatch re-queues at attempt 1 on failure; restore count.
       for (let j = before; j < retries.length; j++) {
         retries[j].attempt = job.attempt + 1;
@@ -86,4 +92,33 @@ export function notificationDispatcher({ database, pushTokens, provider,
 
   return { dispatch, runRetries,
     pendingRetries: () => retries.length };
+}
+
+// REV-03 synthetic push transport for lab/synthetic staging tests.
+// Implements the provider boundary above with no FCM/APNs/WebPush
+// credentials and no network. It accepts wake-up fields ONLY: any
+// content-bearing field (title/body/sender/data/...) is refused, so
+// tests prove the no-private-preview rule by construction. The log
+// is bounded; expiredDevices simulates provider token expiry.
+export function syntheticPushProvider({ expiredDevices = [],
+  maxLog = 1000 } = {}) {
+  const expired = new Set(expiredDevices);
+  const log = [];
+  return {
+    synthetic: true,
+    log,
+    async send(message = {}) {
+      const keys = Object.keys(message).sort();
+      check(JSON.stringify(keys) ===
+        JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
+        typeof message.deviceId === "string" && message.deviceId.length > 0 &&
+        ["fcm", "apns", "webpush"].includes(message.provider) &&
+        KINDS.includes(message.kind) &&
+        typeof message.dedupKey === "string" &&
+        message.dedupKey.length >= 1 && message.dedupKey.length <= 128);
+      log.push({ ...message });
+      if (log.length > maxLog) log.splice(0, log.length - maxLog);
+      return expired.has(message.deviceId) ? { expired: true } : { ok: true };
+    },
+  };
 }

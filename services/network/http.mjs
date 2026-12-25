@@ -44,14 +44,17 @@ function bearer(req) {
 export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null} = {}) {
   if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
   const dispatch = rpc(session);
-  // Refresh-endpoint throttle (REV-02): keyed primarily by a hash of
-  // the presented refresh token (30/min per token), because behind
-  // the TLS reverse proxy every client shares the proxy's loopback
-  // address and a per-IP-only limit would throttle all users as one.
-  // A generous per-address aggregate (600/min) still bounds a single
-  // source spraying distinct tokens. Token material is never stored:
-  // only its SHA-256. A deployed edge must also enforce distributed
-  // limits; X-Forwarded-For is never trusted here.
+  // Refresh-endpoint throttle (REV-02, hardened REV-03 review A1):
+  // keyed primarily by a hash of the presented refresh token
+  // (30/min per token), because behind the TLS reverse proxy every
+  // client shares the proxy's loopback address. The old 600/min
+  // per-address aggregate counted unauthenticated garbage, so
+  // 10 req/s of junk refreshes exhausted it and 429'd every real
+  // refresh pilot-wide. Now the aggregate is a high global ceiling
+  // (6000/min, ~100/s) that only bounds CPU/DB load; garbage below
+  // that cannot consume a legitimate token's capacity. Per-client
+  // limiting belongs at the trusted edge (real client IP); XFF is
+  // never trusted here. Token material is never stored, only SHA-256.
   const refreshBuckets = new Map();
   const bucketAllowed = (key, limit) => {
     const now = Date.now();
@@ -64,9 +67,16 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     return ++b.count <= limit;
   };
   const refreshAllowed = (addr, token) =>
-    bucketAllowed("ip:" + addr, 600) &&
-    bucketAllowed("tok:" + createHash("sha256").update(token).digest("base64url"), 30);
+    bucketAllowed("tok:" + createHash("sha256").update(token).digest("base64url"), 30) &&
+    bucketAllowed("global", 6000);
+  let inflight = 0;
+  let readyCache = { at: 0, ready: false };
   const server = createServer(async (req, res) => {
+    // A9: bound concurrent work so slow-drip/flood cannot queue
+    // unboundedly behind the DB pool; excess gets a fast 503.
+    if (inflight >= 256) return fail(res, 503, "rate_limited");
+    inflight++;
+    res.on("close", () => { inflight--; });
     try {
       const address = server.address();
       const expectedHost = `${host === "::1" ? "[::1]" : host}:${address.port}`;
@@ -76,9 +86,13 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       if (req.method === "GET" && req.url === "/healthz")
         return send(res, 200, {version: 1, ok: true});
       if (req.method === "GET" && req.url === "/readyz") {
-        const r = readiness ? await readiness() : {ready: false};
-        return send(res, r.ready ? 200 : 503,
-          {version: 1, ready: Boolean(r.ready)});
+        // Cached 5s: unauthenticated readiness must not hit DB per hit.
+        if (Date.now() - readyCache.at > 5000) {
+          const r = readiness ? await readiness() : {ready: false};
+          readyCache = { at: Date.now(), ready: Boolean(r.ready) };
+        }
+        return send(res, readyCache.ready ? 200 : 503,
+          {version: 1, ready: readyCache.ready});
       }
       if (req.url !== "/v1/rpc" && req.url !== "/v1/session/refresh")
         return fail(res, 404, "not_found");

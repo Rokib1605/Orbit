@@ -144,8 +144,10 @@ export function sessions(database, clock = Date.now) {
       // account's key, then re-resolve so a session revoked while
       // waiting cannot act. Same-account device mutations still
       // serialize (no cross-device revoke deadlock); other accounts
-      // proceed in parallel. Enrollment/device-approval keep the
-      // global key: they run before an account is known and are rare.
+      // proceed in parallel. REV-03: enrollment/device-approval use
+      // scoped identity/thumbprint locks and take this same
+      // account-device lock in claim/review/decide; see
+      // docs/ADDA_LOCK_ORDERING.md for the global order.
       const first=await resolve(db,access);
       await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
         [first.accountId]);
@@ -170,6 +172,23 @@ export function sessions(database, clock = Date.now) {
   async function revokeDevice(access,id) {
     if (!uuid(id)) throw new NetworkFailure("invalid_request");
     const result = await deviceMutation(access,async(db,principal)=>{
+      // A3 (REV-03 review): never revoke the last active device.
+      // Re-entry requires an existing active device, so token-only
+      // revoke-all (or a user mistake) irreversibly bricked the
+      // account. Account-device lock serializes this count check.
+      // Already-revoked devices stay idempotently revocable.
+      // Recovery ceremony remains an owner/pilot gate; until it
+      // exists this guard is the fail-safe.
+      const target=await one(db,
+        "SELECT revoked_at FROM orbit_devices WHERE id=$1 AND account_id=$2",
+        [id,principal.accountId]);
+      if (!target) throw new NetworkFailure("unavailable");
+      if (!target.revoked_at) {
+        const {n}=await one(db,
+          `SELECT count(*)::int AS n FROM orbit_devices
+           WHERE account_id=$1 AND revoked_at IS NULL`,[principal.accountId]);
+        if (n<=1) throw new NetworkFailure("last_device");
+      }
       // No need to update other session rows: every access and refresh locks
       // and rechecks the device. This avoids session/device lock inversion.
       const result=await one(db,`UPDATE orbit_devices

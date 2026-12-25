@@ -37,7 +37,11 @@ test("parallel rotation with same refresh: at most one succeeds", async (t) => {
 });
 
 test("revoked device cannot rotate or resolve", async (t) => {
-  const { person, s, pair } = await setup(t);
+  const { db, person, s, pair } = await setup(t);
+  await db.transaction(async (c) => { // A3: not last device
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [uuid(), person.accountId]);
+  });
   await s.revokeDevice(pair.access, person.deviceId);
   await assert.rejects(s.rotate(pair.refresh), (e) => e.code === "sign_in");
   await assert.rejects(s.devices(pair.access), (e) => e.code === "sign_in");

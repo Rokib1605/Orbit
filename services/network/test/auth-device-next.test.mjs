@@ -47,9 +47,9 @@ test("logout_all ends every own session, other account untouched", async (t) => 
 
 test("deployed config requires fixed https OIDC redirect URI", () => {
   const base = { ADDA_MODE: "production",
-    DATABASE_URL: "postgres://u:p@db.example.invalid/adda",
+    DATABASE_URL: "postgres://u:p@db.example.invalid/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.example.invalid", OIDC_CLIENT_ID: "x",
-    OIDC_CLIENT_SECRET: "fixture-secret" };
+    OIDC_CLIENT_SECRET: "x".repeat(32) };
   assert.throws(() => loadConfig(base), /OIDC_REDIRECT_URI/);
   assert.throws(() => loadConfig({ ...base,
     OIDC_REDIRECT_URI: "http://app.example.invalid/cb" }), /OIDC_REDIRECT_URI/);

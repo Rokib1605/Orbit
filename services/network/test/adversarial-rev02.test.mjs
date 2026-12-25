@@ -14,9 +14,9 @@ import { createNetworkServer } from "../http.mjs";
 const blob = (n) => Buffer.from("synthetic-" + n).toString("base64url");
 const deployed = (flags, extra = {}) => ({
   ADDA_MODE: "staging", ADDA_FLAGS: flags,
-  DATABASE_URL: "postgres://adda@db.example.com/adda",
+  DATABASE_URL: "postgres://adda@db.example.com/adda?sslmode=verify-full",
   OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "adda",
-  OIDC_CLIENT_SECRET: "s",
+  OIDC_CLIENT_SECRET: "x".repeat(32),
   OIDC_REDIRECT_URI: "https://app.example.com/callback", ...extra,
 });
 
@@ -81,8 +81,13 @@ test("REV-02 MLS, calls, attachments, scheduled guards", async (t) => {
          VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '1 day')`,
         [uuid(), b.accountId, b.deviceId, "h" + i, blob("kp" + i)]);
   });
+  await db.transaction(async (conn) => {
+    await conn.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",
+      [b.deviceId, "T".repeat(43)]);
+  });
   await assert.rejects(
-    s.mls.registerKeyPackage(tb, { package: blob("extra"), ttlMinutes: 60 }),
+    s.mls.registerKeyPackage(tb, { package: blob("extra"), ttlMinutes: 60,
+      credentialThumbprint: "T".repeat(43) }),
     (e) => e.code === "rate_limited");
   // Claim own device is refused; claim-drain cap after 10 audited claims.
   await assert.rejects(s.mls.claimKeyPackage(tb, { deviceId: b.deviceId }),

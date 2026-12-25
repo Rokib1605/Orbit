@@ -45,18 +45,18 @@ test("availability friends-only with expiry; attachments quota+auth", async (t) 
 
   ta = await issue(a); tb = await issue(b); to = await issue(outsider);
   const reserved = await s.attachments.reserve(ta, {
-    room: group, blobRef: "blob_ref_123", sizeBytes: 1024, kind: "voice",
+    room: group, blobRef: "blob_ref_123", sizeBytes: 1024, kind: "voice", sha256: "A".repeat(43),
   });
   assert.equal(reserved.status, "pending");
   const dup = await s.attachments.reserve(ta, {
-    room: group, blobRef: "blob_ref_123", sizeBytes: 1024, kind: "voice",
+    room: group, blobRef: "blob_ref_123", sizeBytes: 1024, kind: "voice", sha256: "A".repeat(43),
   });
   assert.equal(dup.duplicate, true);
   await assert.rejects(s.attachments.reserve(ta, {
-    room: group, blobRef: "blob_ref_123", sizeBytes: 2048, kind: "voice",
+    room: group, blobRef: "blob_ref_123", sizeBytes: 2048, kind: "voice", sha256: "A".repeat(43),
   }), (e) => e.code === "id_conflict");
   await assert.rejects(s.attachments.reserve(to, {
-    room: group, blobRef: "blob_ref_999", sizeBytes: 10, kind: "file",
+    room: group, blobRef: "blob_ref_999", sizeBytes: 10, kind: "file", sha256: "A".repeat(43),
   }), (e) => e.code === "unavailable");
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
   await s.attachments.complete(ta, { id: reserved.id, sha256: "A".repeat(43) });
@@ -65,7 +65,7 @@ test("availability friends-only with expiry; attachments quota+auth", async (t) 
   assert.deepEqual(await s.attachments.list(tb, { room: group }), []);
 
   const upload = i => s.attachments.reserve(ta, {
-    room: group, blobRef: "quota_ref_" + i, sizeBytes: 25 * 1024 * 1024, kind: "file",
+    room: group, blobRef: "quota_ref_" + i, sizeBytes: 25 * 1024 * 1024, kind: "file", sha256: "A".repeat(43),
   });
   const uploads = [];
   for (let i=0; i<7; i++) uploads.push(await upload(i));

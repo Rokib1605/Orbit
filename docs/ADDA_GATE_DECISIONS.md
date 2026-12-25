@@ -33,3 +33,14 @@ still required where marked. Nothing here is deployed or purchased.
 - `npm audit` retry 2026-12-25: registry policy 403
   (`policy_denied`); dependency vulnerability status remains
   UNVERIFIED, not clean. CI workflow handover includes audit step.
+
+## REV-03 review verdicts adopted (2026-12-25)
+- No real-content pilot until X1 core gate (now in code) + real
+  IdP ceremony + MLS library/CP02. Production core ops hard-off.
+- Registration closed by default outside lab (A4); owner chooses
+  open/allowlist explicitly. Last-device revoke refused until a
+  recovery ceremony exists (A3) — recovery design is a pilot gate.
+- Attachment byte endpoint still gated on C3 remainder (server-
+  namespaced refs, signed-URL redeem, verified size) + object
+  store provider. Push dispatch still gated on C4 sealed token
+  vault + provider credentials; hashed tokens cannot dispatch.

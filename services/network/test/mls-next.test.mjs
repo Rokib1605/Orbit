@@ -41,7 +41,7 @@ test("ciphersuite pin, credential binding, stock and last-resort", async (t) => 
     { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: thumb });
   assert.equal(reg.stock, 1); assert.equal(reg.replenish, true);
   await s.mls.registerKeyPackage(tokens[1],
-    { package: blob("last"), ttlMinutes: 60, lastResort: true });
+    { package: blob("last"), ttlMinutes: 60, lastResort: true, credentialThumbprint: thumb });
   const status = await s.mls.keyPackageStatus(tokens[1]);
   assert.deepEqual([status.stock, status.lastResort], [1, 1]);
   const first = await s.mls.claimKeyPackage(tokens[0], { deviceId: people[1].deviceId });
