@@ -19,10 +19,15 @@ export function databaseCleanup(database, clock = Date.now) {
            JOIN orbit_sessions s ON s.id=r.session_id
            WHERE s.ended_at IS NOT NULL AND s.ended_at < $1 LIMIT $2)`,
         [cut(30), batch]);
+      // Sessions are reaped when long-ended OR past their family
+      // expiry (an expired-but-never-ended session is dead state;
+      // its orbit_refresh rows cascade via ON DELETE CASCADE, so
+      // the refresh clause above only needs the ended case).
       counts.sessions = await del(
         `DELETE FROM orbit_sessions WHERE id IN (
            SELECT id FROM orbit_sessions
-           WHERE ended_at IS NOT NULL AND ended_at < $1 LIMIT $2)`,
+           WHERE (ended_at IS NOT NULL AND ended_at < $1)
+              OR expires_at < $1 LIMIT $2)`,
         [cut(30), batch]);
       counts.invites = await del(
         `DELETE FROM orbit_invites WHERE hash IN (
@@ -62,6 +67,17 @@ export function databaseCleanup(database, clock = Date.now) {
            SELECT device_id,provider FROM orbit_push_tokens
            WHERE updated_at < $1 LIMIT $2)`,
         [cut(90), batch]);
+      // REV-04 A12/B-F6 retention: security audit hashes 180 days;
+      // settled scheduled jobs (envelope already nulled) 30 days.
+      counts.audit = await del(
+        `DELETE FROM orbit_security_audit WHERE id IN (
+           SELECT id FROM orbit_security_audit WHERE at < $1 LIMIT $2)`,
+        [cut(180), batch]);
+      counts.scheduledSettled = await del(
+        `DELETE FROM orbit_scheduled WHERE id IN (
+           SELECT id FROM orbit_scheduled
+           WHERE settled_at IS NOT NULL AND settled_at < $1 LIMIT $2)`,
+        [cut(30), batch]);
       counts.attachments = await del(
         `UPDATE orbit_attachments SET status='expired'
          WHERE id IN (SELECT id FROM orbit_attachments

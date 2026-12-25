@@ -70,6 +70,15 @@ export function attachments(database, resolve, clock = Date.now) {
          WHERE account_id=$1 AND status='pending' AND expires_at>$2`,
         [principal.accountId, now]);
       check(pending.n < 50, "rate_limited");
+      // C-F10: ready-count cap per account so completing many tiny
+      // attachments cannot flood storage/listings unboundedly
+      // (byte quota alone is declared-size based until the byte
+      // endpoint verifies actual bytes).
+      const ready = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_attachments
+         WHERE account_id=$1 AND status='ready' AND expires_at>$2`,
+        [principal.accountId, now]);
+      check(ready.n < 500, "rate_limited");
       const row = await one(db,
         `INSERT INTO orbit_attachments(id,account_id,room_id,blob_ref,
            size_bytes,kind,expires_at,roster_revision,sha256)
@@ -89,12 +98,21 @@ export function attachments(database, resolve, clock = Date.now) {
       typeof data.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.sha256));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // Lock the row so a concurrent duplicate complete() cannot
+      // race the pending->ready transition; completion is
+      // idempotent for the same pre-committed digest (client retry
+      // after a lost response must not fail), while a different
+      // digest is always id_conflict, even once ready.
       const pending = await one(db,
-        "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
+        "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
       check(pending.sha256 === data.sha256, "id_conflict");
       const revision = await member(db, principal, pending.room_id);
+      check(pending.expires_at > new Date(clock()) &&
+        pending.roster_revision === revision, "unavailable");
+      if (pending.status === "ready") return view(pending);
+      check(pending.status === "pending", "unavailable");
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'
@@ -106,15 +124,21 @@ export function attachments(database, resolve, clock = Date.now) {
   }
 
   async function list(access, data) {
-    check(data && uuid(data.room));
+    check(data && uuid(data.room) &&
+      (data.afterId === undefined || uuid(data.afterId)) &&
+      Object.keys(data).every(k => ["room","afterId"].includes(k)));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const revision = await member(db, principal, data.room);
+      // C-F10: cursor pagination by (created_at,id); afterId is
+      // the last id of the previous page. Oldest-first order kept.
       const { rows } = await db.query(
         `SELECT * FROM orbit_attachments WHERE room_id=$1
            AND status='ready' AND expires_at > $2 AND roster_revision=$3
-         ORDER BY created_at LIMIT 100`,
-        [data.room, new Date(clock()), revision]);
+           AND ($4::uuid IS NULL OR (created_at,id) >
+             (SELECT created_at,id FROM orbit_attachments WHERE id=$4))
+         ORDER BY created_at,id LIMIT 100`,
+        [data.room, new Date(clock()), revision, data.afterId ?? null]);
       return rows.map(view);
     });
   }

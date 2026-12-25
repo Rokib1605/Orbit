@@ -377,3 +377,64 @@ No request/response shapes changed. Behaviour clients must handle:
   rotation/attestation need a future contract + review; attestation
   is out of scope for v1 and `isHardwareBacked` is self-asserted,
   never proof. Do not invent PoP ops client-side.
+
+## Bounds, timeouts, dedupe, retention (verified vs code 2026-12-26)
+
+Published for Muse 2 MA44+ parser bounds. Every value below is
+enforced server-side today; out-of-bound input is
+`invalid_request` (400) unless a more specific code is named.
+Clients must still bound their own parsers and never trust a
+server value outside these ranges.
+
+- **inbox:** `limit` 1–50, default 20; cursor opaque. Rate
+  60/min/session.
+- **sync_all:** per-room `limit` 1–100 (default 50), at most 20
+  rooms per call, `rooms × limit ≤ 200`; `waitMs` 0–25000
+  (long-poll, server re-checks every 2 s, max 2 concurrent polls
+  per account, excess `rate_limited`). Client HTTP timeout for
+  sync_all must exceed `waitMs` plus margin. Rate 20/min.
+- **sync:** `limit` 1–100, default 50; `after` seq cursor.
+- **history:** `limit` 1–100, default 50; `before` exclusive seq
+  cursor. **Event kind allowlist (complete):** `message`, `edit`,
+  `delete`, `heart`, `unheart`, plus the redaction stub
+  `{room,seq,rev,kind:"hidden"}` (pre-join target, compacted
+  payload, or blocked-sender heart). The database CHECK constraint
+  admits no other stored kind; clients must render `hidden` as a
+  stub and defensively skip any unknown kind rather than crash.
+- **Dedupe:** send/edit/delete/heart `clientId` is unique per
+  sender forever (DB unique constraint, no expiry window). Exact
+  replay returns `duplicate:true` with the original event, even
+  after a roster change; same clientId with different
+  room/envelope/reply/kind/target is `id_conflict`; a replay
+  claiming a future roster revision is `roster_changed`.
+  Scheduled jobs: `clientId` unique per account, same
+  duplicate/`id_conflict` rule (settled jobs have envelope nulled;
+  duplicate detection still applies). MLS welcomes dedupe by
+  welcome `id`.
+- **Timeouts/expiry:** access token 10 min; session family 24 h;
+  invite code 10 min; call ringing 45 s; device-approval/enrollment
+  challenges 5 min single-use. No server op blocks longer than
+  sync_all's 25 s `waitMs` bound.
+- **Push-token hash retention:** only the SHA-256 (base64url) hash
+  of the token is stored, never the token. Provider enum
+  `fcm|apns|webpush`, token 16–512 chars. One hash belongs to one
+  device: re-registering the same token elsewhere moves it.
+  Hashes are deleted on `push_unregister`, logout, and device
+  revoke, and by retention cleanup after 90 days without
+  re-registration (`updated_at`). No dispatch/provider exists yet;
+  payloads will be wake-up only.
+- **Receipts/presence privacy (REV-04):** in a shared group, a
+  blocked pair's read receipts and heart/unheart events are not
+  served to the other party (hearts arrive as `hidden` stubs).
+- **REV-04 additive shapes:** `meetup_create` accepts optional
+  `clientId` (idempotent create; meetups retire on roster
+  revision change); poll results add `myVote`, retained polls may
+  return `question:null, options:[]`; MLS `state()` returns the
+  full roster only to a current roster device (others get empty
+  members, zero pending rekeys) and DM epoch-0 reset may return
+  `reset:true`; calls bind to the accepting device and signal
+  queues are deleted at call end; `attachment_list` accepts
+  `afterId` cursor; TURN usernames are opaque, TTL ≤600 s;
+  reminder job IDs are hashed; live session families capped at 5
+  per device (issuing a sixth ends the oldest). Polls/meetups/
+  scheduled remain plaintext-labelled surfaces, never E2EE.

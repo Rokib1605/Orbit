@@ -25,7 +25,10 @@ export function notificationDispatcher({ database, pushTokens, provider,
   check(provider && typeof provider.send === "function");
   check(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10);
   const seen = new Map(); // dedupKey -> expiresAt
-  const retries = []; // {accountId, dedupKey, kind, attempt, nextAt}
+  // Retries are per-target: only the device whose send threw is
+  // retried, never the whole account fan-out (a succeeded device
+  // must not be re-notified because a sibling device failed).
+  const retries = []; // {accountId, deviceId, provider, kind, dedupKey, roomId, attempt, nextAt}
 
   async function muted(accountId, roomId) {
     if (!roomId || !database) return false;
@@ -61,14 +64,18 @@ export function notificationDispatcher({ database, pushTokens, provider,
         else sent++;
       } catch {
         if (retries.length < 1000)
-          retries.push({ accountId, dedupKey, kind, roomId, attempt: 1,
-            nextAt: now + 60_000 });
+          retries.push({ accountId, deviceId: target.deviceId,
+            provider: target.provider, kind, dedupKey, roomId,
+            attempt: 1, nextAt: now + 60_000 });
       }
     }
     return { sent, expired, targets: targets.length };
   }
 
   // Retry transient failures with bounded exponential backoff.
+  // Each job targets exactly one device; the dedup key stays
+  // burned from the original dispatch (B-F7), so a retry can
+  // never fan out again or double-notify a succeeded device.
   async function runRetries() {
     const now = clock();
     let attempted = 0, dropped = 0;
@@ -77,14 +84,20 @@ export function notificationDispatcher({ database, pushTokens, provider,
       if (job.nextAt > now) continue;
       retries.splice(i, 1);
       if (job.attempt >= maxAttempts) { dropped++; continue; }
+      // Mute is rechecked at retry time: a room muted since the
+      // original dispatch drops the retry unsent.
+      if (await muted(job.accountId, job.roomId ?? null)) {
+        dropped++; continue;
+      }
       attempted++;
-      seen.delete(job.accountId + ":" + job.kind + ":" + job.dedupKey);
-      const before = retries.length;
-      await dispatch(job.accountId, job.dedupKey, job.kind, job.roomId ?? null);
-      // dispatch re-queues at attempt 1 on failure; restore count.
-      for (let j = before; j < retries.length; j++) {
-        retries[j].attempt = job.attempt + 1;
-        retries[j].nextAt = now + Math.min(3600_000, 60_000 * 2 ** job.attempt);
+      try {
+        await provider.send({ deviceId: job.deviceId,
+          provider: job.provider, kind: job.kind,
+          dedupKey: job.dedupKey });
+      } catch {
+        if (retries.length < 1000)
+          retries.push({ ...job, attempt: job.attempt + 1,
+            nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
       }
     }
     return { attempted, dropped, pending: retries.length };

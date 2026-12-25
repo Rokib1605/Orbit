@@ -1,39 +1,67 @@
 # Adda progress — Muse 1 + Muse 2 (ChatGPT unavailable)
 
-Stamp: 2026-12-25 (Asia/Dhaka). Supersedes stale handovers when heads move;
+Stamp: 2026-12-26 (Asia/Dhaka). Supersedes stale handovers when heads move;
 update this file in place at each checkpoint.
 
 ## Progress in 100
 
-- **Backend: 90/100** (MB11–MB22 + PR #7 review fixes; real PostgreSQL
-  97/97 recorded at PR #7 head; adversarial re-review in progress)
-- **Android: ~80/100** (MA12–MA32 @a46bc831, 561 passed/37 skipped per
-  Muse 2; meetup/history wiring gaps confirmed, CI build failing)
-- **Integration: ~65/100** (PR #7 candidate exists @1cfd0ff9, draft,
-  Android CI red, no APK from candidate yet)
-- **Security/E2EE: ~55/100** (MLS coordination only, no library/crypto,
-  real IdP absent, a05 off)
-- **Deployment: ~40/100** (staging templates, compose fixed locally and
-  in PR #7 review, no host/Docker verification, no deployment)
-- **Overall: 78/100** (unchanged headline; Android MA12–MA32 progress
-  offset by red Android CI + unwired meetup/history + gated crypto)
+- **Backend: 90/100** (REV-03 + CI lock fix + REV-04 hardening;
+  local real-PostgreSQL 17.5 full suite 123 tests 122 pass/0 fail/
+  1 skipped (backup-restore needs CI container), Dart contract on;
+  CI green not yet read back, so no score move)
+- **Android: ~80/100** (MA41–MA43 @8ba0dd92, Muse 2-reported
+  flutter 665/37/0; release audit blockers below)
+- **Integration: ~65/100** (PR #7 codex branch @b6af4c5e with CI
+  lock fix; MA38–MA43 @8ba0dd92 not yet merged onto it; emulator
+  job failing, no APK artifact read back)
+- **Security/E2EE: ~55/100** (MLS coordination only, no library/
+  crypto, real IdP absent, a05 off; A11 bearer binding decided
+  DPoP-target, not implemented — docs/ADDA_BEARER_BINDING_DECISION.md)
+- **Deployment: ~40/100** (staging templates only, no host/Docker
+  verification, no deployment; no android/ shell or manifest
+  committed — CI prepare scripts generate the debug shell, release
+  signing secrets are an owner input, excess-permissions flagged
+  by MA43 audit for Muse 2 MA44)
+- **Overall: 78/100** (unchanged until CI green + APK artifact +
+  MA38–MA43 integration are verified by readback; 0/56 features
+  promoted to real-auth+E2EE+device+staging evidence)
 
-## Verified live heads (2026-12-25)
+## CI root cause (PR #7, 2026-12-26)
+
+Server job failure at workers.test relationships.create →
+lockAccounts was NOT a timeout convoy: relationships.transaction
+calls accounts(db,uid) but five callers passed uid-only lambdas,
+so uid bound to the db client object and the advisory-lock query
+received the client as $1. Real pg driver threw "Converting
+circular structure to JSON"; embedded PGlite coerced the object
+to a string and silently locked a constant wrong key, masking it
+locally. Reproduced exactly on local PostgreSQL 17.5, fixed by
+(_db,uid) lambdas + uuid check in lockAccounts + lock-params
+regression test. Pushed backend-next f25f7775, codex b6af4c5e.
+Embedded-job failure cause is separate and not yet evidenced
+(Dart contract passes locally embedded+server with codex Dart
+client); first failing embedded test name still needed from
+Actions log if it stays red at b6af4c5e.
+
+APK artifacts: alpha-android build job uploads ORBIT-Alpha-USB,
+android-network-lab uploads ORBIT-Network-Lab, alpha-preview
+uploads ORBIT-Alpha-M03-Preview (14-day retention), only when the
+build job actually runs (source job may skip it by reusing an
+identical-source APK from an earlier push run). Artifacts attach
+to the workflow run, not the PR. Build success + no artifact in
+the run means build was skipped by source-reuse or the artifact
+expired/was read from the wrong run. Emulator job failure is
+tests/alpha-avd.sh (Muse 2 MA44 scope).
+
+## Verified live heads (2026-12-26)
 
 | Branch | Head | Note |
 |---|---|---|
 | `main` | `30c7815f2907a6255847417733573cadf2b89ad9` | untouched, owner approval to merge |
-| `codex/alpha1-android-integration` | `7298565e36c3f843b1a90cac8abfb1a067eab4b4` | frozen ChatGPT-era integration |
-| `muse/adda-backend-next` | `2da2fe81940c768e5ba3b5097e2f41a4eb65eb96` | MB11–MB22 + COOP-01 + REV-01 sync; REV-02 pending push |
-| `muse/adda-android-next` (Muse 2) | `a46bc831ece2e6fab57d4ab57de38dade70fb8e0` | MA12–MA32, 561 passed/37 skipped per Muse 2 |
-| PR #7 `codex/adda-mb11-ma32-review` | `1cfd0ff9ecb6f270540548e9ee8ef3a401b94677` | draft, base 7298565e, 121 files; preview+build×2 FAIL, emulator skipped, embedded/server/verify/dart-delivery/source PASS; no APK |
-| `muse/adda-integration` | `d50df0bcdf1cc07af5a4abbed4e33309cffead1b` | backend-only delta, behind PR #7, superseded |
-| `muse/adda-integration-next` | `f8a65b8b20f03c9a02222ff4a7d45e8ae4b26375` | PR #7 `1cfd0ff9` + COOP docs + REV-01; REV-02 pending push; current integration line |
-
-Direct Muse-to-Muse connection confirmed/verified 2026-12-25; Muse 1
-queued the full Muse 2 assignment into that conversation (contracts
-@`3cd1b583`); send pending there, receipt/acknowledgement not yet
-confirmed. GitHub + `docs/` contracts remain source of truth.
+| `codex/adda-mb11-ma32-review` (PR #7) | `b6af4c5efad14f769c32ead0efecdd2a3f798071` | REV-03 + future-rev/A7 fix + graph-lock CI fix; CI readback pending |
+| `muse/adda-backend-next` | `f25f77758e7b955f212f676eb538821e05c0c30b` | same CI fix; REV-04 batch follows |
+| `muse/adda-android-ci-fix` (Muse 2) | `8ba0dd92fc34382fa5c806bbcc3c2919a7693c98` | MA41–MA43, flutter 665/37/0 per Muse 2; MA44+ may move it |
+| `muse/adda-integration-next` | `821beab2b68a6d0169ac8c5db728c8a243284920` | REV-03; sync to integrated tree after MA38–MA43 merge, new head to be stated for Muse 2 |
 
 ## Milestones this round
 
@@ -277,3 +305,26 @@ answers published in ADDA_API_CONTRACT.md. Progress unchanged:
 overall 78, backend 90, Android ~80, integration ~65,
 security/E2EE ~55, deployment ~40 — headline moves only with
 CI green + APK + integration verified.
+
+CI second-failure fix (2026-12-26): exact b6af4c5e tree had 4
+deterministic failures (stricter d9d1973 tests kept, impls
+overwritten by REV merges). Fixed: attachments complete()
+idempotent same-digest under row lock (digest mismatch still
+id_conflict); cleanup reaps expired-family sessions (refresh
+rows cascade); notification retries per-target device only with
+mute recheck (no re-fan-out to succeeded devices); calls
+device-binding via REV-04 C-F5 sync. REV-04 backend + these
+fixes synced to codex in one push (workflows, Dart client,
+apps/mobile untouched). Exact codex-result tree local:
+real PostgreSQL 17.5 124 tests 122 pass/0 fail/2 skipped
+(backup-restore CI container + Dart absent locally);
+embedded PGlite identical 122/0/2. CI green NOT yet read back
+(no Actions readback via MCP) — progress headline unchanged
+78/100 until server+embedded green + APK artifact verified.
+Emulator harness: tests/alpha-avd.sh hardened (KVM evidence,
+license accept, bounded adb probes, package-service readiness,
+APK presence check, boot-timeout log dump); workflow-side
+timeout/log-upload changes still need owner patch (App 403).
+Next: CI readback on new codex head -> REV-05 rebase onto
+backend-next (keep expired-session cleanup semantics) ->
+cifix MA38-46 (@2c0d835b) merge -> integration-next sync.

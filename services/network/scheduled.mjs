@@ -68,10 +68,11 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       "SELECT revision FROM orbit_rooms WHERE id=$1 AND NOT closed", [room]);
     scheduledCheck(r, "unavailable");
     const member = await scheduledOne(db,
-      "SELECT 1 FROM orbit_members WHERE room_id=$1 AND account_id=$2 AND active",
+      `SELECT joined_after FROM orbit_members
+       WHERE room_id=$1 AND account_id=$2 AND active`,
       [room, principal.accountId]);
     scheduledCheck(member, "unavailable");
-    return r.revision;
+    return { revision: r.revision, floor: member.joined_after };
   }
   async function schedule(access, data) {
     scheduledCheck(data && scheduledUuidOk(data.room) &&
@@ -82,6 +83,11 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       sendAt.getTime() <= clock() + 366 * 86400_000);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // B-F6: serialize the pending-cap count per account so
+      // concurrent schedules cannot both pass below the cap.
+      await db.query(
+        "SELECT pg_advisory_xact_lock(246187107, hashtext($1))",
+        [principal.accountId]);
       const pending = await scheduledOne(db,
         `SELECT count(*)::int AS n FROM orbit_scheduled
          WHERE account_id=$1 AND status IN ('pending','sending')`,
@@ -92,7 +98,33 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
           [principal.accountId, data.clientId]);
         scheduledCheck(existing, "rate_limited");
       }
-      const rev = await memberRoom(db, principal, data.room);
+      const { revision: rev, floor } =
+        await memberRoom(db, principal, data.room);
+      // Idempotent retry / conflict detection precedes reply
+      // validation: a conflicting reuse of clientId is id_conflict
+      // even if its (different) reply target is also invalid, and a
+      // settled job's envelope is nulled (B-F6) so equality on it
+      // only applies while the job is still pending/sending.
+      const prior = await scheduledOne(db,
+        "SELECT * FROM orbit_scheduled WHERE account_id=$1 AND client_id=$2",
+        [principal.accountId, data.clientId]);
+      if (prior) {
+        scheduledCheck(prior.room_id === data.room &&
+          (prior.envelope === null || prior.envelope === data.envelope) &&
+          (prior.reply ?? null) === (data.reply ?? null) &&
+          prior.device_id === principal.deviceId &&
+          new Date(prior.send_at).getTime() === sendAt.getTime(),
+          "id_conflict");
+        return { ...scheduledView(prior), duplicate: true };
+      }
+      // B-F6: validate the reply target now, not at dispatch.
+      if (data.reply != null)
+        scheduledCheck(await scheduledOne(db,
+          `SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2
+             AND seq>$3 AND kind='message'
+             AND NOT EXISTS (SELECT 1 FROM orbit_events d
+               WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')`,
+          [data.room, data.reply, floor]), "bad_reply");
       const row = await scheduledOne(db,
         `INSERT INTO orbit_scheduled(id,account_id,device_id,room_id,revision,
            client_id,envelope,reply,send_at)
@@ -123,11 +155,16 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
         "SELECT * FROM orbit_scheduled WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [data.id, principal.accountId]);
       scheduledCheck(row, "unavailable");
-      return work(db, row);
+      return work(db, row, principal);
     });
   }
-  const reschedule = (access, data) => mutate(access, data, async (db, row) => {
+  const reschedule = (access, data) => mutate(access, data, async (db, row, principal) => {
     scheduledCheck(["pending", "sending"].includes(row.status), "unavailable");
+    // B-F6: reschedule revalidates membership and roster revision;
+    // a job for a changed roster must be reviewed, not silently
+    // moved. (Dispatch rechecks again.)
+    const { revision } = await memberRoom(db, principal, row.room_id);
+    scheduledCheck(revision === row.revision, "roster_changed");
     const sendAt = new Date(data.sendAt);
     scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock() &&
       sendAt.getTime() <= clock() + 366 * 86400_000);
@@ -139,7 +176,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
   const cancel = (access, data) => mutate(access, data, async (db, row) => {
     if (!["pending", "sending"].includes(row.status)) return scheduledView(row);
     return scheduledView(await scheduledOne(db,
-      `UPDATE orbit_scheduled SET status='cancelled',
+      `UPDATE orbit_scheduled SET status='cancelled',envelope=NULL,
+         settled_at=clock_timestamp(),
          claim_id=NULL,claimed_at=NULL WHERE id=$1 RETURNING *`,
       [row.id]));
   });
@@ -147,7 +185,9 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
-        "SELECT * FROM orbit_scheduled WHERE account_id=$1 ORDER BY send_at LIMIT 100",
+        `SELECT * FROM orbit_scheduled WHERE account_id=$1
+         ORDER BY (status IN ('pending','sending')) DESC, send_at DESC
+         LIMIT 100`,
         [principal.accountId]);
       return rows.map(scheduledView);
     });
@@ -190,8 +230,48 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
             }
             scheduledCheck(principal.accountId === job.account_id &&
               principal.deviceId === job.device_id, "unavailable");
+            // B-F6: an MLS-suspended room defers the job (retryable)
+            // instead of terminally failing it; the rekey commit
+            // clears suspension and a later tick sends.
+            const mls = await scheduledOne(db,
+              "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1",
+              [job.room_id]);
+            if (mls?.suspended) {
+              outcome = { id, status: "pending", failure: "mls_suspended" };
+              await db.query(
+                `UPDATE orbit_scheduled SET attempts=attempts+1,
+                   status=CASE WHEN attempts+1 >= $2 THEN 'failed'
+                               ELSE 'pending' END,
+                   failure=CASE WHEN attempts+1 >= $2
+                                THEN 'retry_exhausted'
+                                ELSE 'mls_suspended' END,
+                   envelope=CASE WHEN attempts+1 >= $2 THEN NULL
+                                 ELSE envelope END,
+                   settled_at=CASE WHEN attempts+1 >= $2
+                                   THEN clock_timestamp() ELSE settled_at END,
+                   claim_id=NULL,claimed_at=NULL WHERE id=$1`,
+                [id, MAX_SCHEDULED_ATTEMPTS]);
+              return outcome;
+            }
             // Reuse the normal send checks and room lock. Append and completion
             // must commit together even if the process dies between statements.
+            if (job.envelope === null) {
+              // Settled job re-dispatched for inflight recovery:
+              // the envelope was dropped on settle (B-F6), so
+              // duplicate detection is by sender+clientId event.
+              const priorEvent = await scheduledOne(db,
+                `SELECT id FROM orbit_events
+                 WHERE sender=$1 AND client_id=$2 AND room_id=$3`,
+                [job.account_id, job.client_id, job.room_id]);
+              scheduledCheck(priorEvent, "invalid_request");
+              outcome = { id, status: "sent", duplicate: true };
+              await db.query(
+                `UPDATE orbit_scheduled SET attempts=attempts+1,
+                   status='sent',failure=NULL,
+                   settled_at=clock_timestamp(),
+                   claim_id=NULL,claimed_at=NULL WHERE id=$1`, [id]);
+              return outcome;
+            }
             const writer = delivery({ transaction: work => work(db) });
             const sent = await writer.send(principal, {
               room: job.room_id, rev: job.revision, clientId: job.client_id,
@@ -204,9 +284,12 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
                   "sign_in","invalid_request"].includes(error.code)) throw error;
             outcome = { id, status: "failed", failure: error.code };
           }
+          // B-F6: settled jobs (sent/failed) drop the envelope;
+          // metadata stays for the owner list until retention.
           await db.query(
             `UPDATE orbit_scheduled SET attempts=attempts+1,status=$2,
-               failure=$3,claim_id=NULL,claimed_at=NULL WHERE id=$1`,
+               failure=$3,envelope=NULL,settled_at=clock_timestamp(),
+               claim_id=NULL,claimed_at=NULL WHERE id=$1`,
             [id, outcome.status, outcome.failure ?? null]);
           return outcome;
         });
@@ -221,6 +304,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
             `UPDATE orbit_scheduled SET attempts=attempts+1,
                status=CASE WHEN attempts+1 >= $4 THEN 'failed' ELSE 'pending' END,
                failure=CASE WHEN attempts+1 >= $4 THEN 'retry_exhausted' ELSE 'internal_error' END,
+               envelope=CASE WHEN attempts+1 >= $4 THEN NULL ELSE envelope END,
+               settled_at=CASE WHEN attempts+1 >= $4 THEN clock_timestamp() ELSE settled_at END,
                claim_id=NULL,claimed_at=NULL WHERE id=$1 AND attempts=$2 AND send_at=$3
                AND status IN ('pending','sending') RETURNING status,failure`,
             [id,attempts,send_at,MAX_SCHEDULED_ATTEMPTS]));

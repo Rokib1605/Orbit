@@ -17,7 +17,8 @@ export const CHUNK_BYTES = 256 * 1024;
 // Bind a handle to the account resolved by the service, never a request
 // field. Only the service receives the global cleanup capability.
 export function memoryObjectStore({clock = Date.now, maxObjects = 128,
-  maxBytes = 64 * 1024 * 1024} = {}) {
+  maxBytes = 64 * 1024 * 1024, maxObjectsPerOwner = 16,
+  maxBytesPerOwner = 16 * 1024 * 1024} = {}) {
   check(Number.isSafeInteger(maxObjects) && maxObjects > 0 &&
     Number.isSafeInteger(maxBytes) && maxBytes > 0);
   const objects = new Map();
@@ -45,13 +46,20 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
       begin({ sizeBytes, ttlMs = 3600_000 }) {
         check(Number.isSafeInteger(sizeBytes) && sizeBytes > 0 &&
           sizeBytes <= MAX_OBJECT_BYTES, "unavailable");
-        check(Number.isSafeInteger(ttlMs) && ttlMs > 0 && ttlMs <= 86400_000);
+        // C-F7: incomplete uploads expire within 1h; per-owner
+        // object/byte quotas stop one owner reserving the whole
+        // shared store by beginning uploads and sending nothing.
+        check(Number.isSafeInteger(ttlMs) && ttlMs > 0 && ttlMs <= 3600_000);
         sweep();
+        const mine = [...objects.values()].filter(o => o.owner === owner);
+        const myBytes = mine.reduce((n, o) => n + o.sizeBytes, 0);
+        check(mine.length < maxObjectsPerOwner &&
+          sizeBytes <= maxBytesPerOwner - myBytes, "rate_limited");
         check(objects.size < maxObjects && sizeBytes <= maxBytes - reserved, "rate_limited");
         const id = randomUUID();
         const total = Math.ceil(sizeBytes / CHUNK_BYTES);
         objects.set(id, { owner, sizeBytes, total, chunks: new Map(),
-          body: null, expiresAt: clock() + ttlMs });
+          body: null, downloaded: 0, expiresAt: clock() + ttlMs });
         reserved += sizeBytes;
         return { id, chunkBytes: CHUNK_BYTES, chunks: total };
       },
@@ -95,6 +103,10 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
         check(o.body, "unavailable");
         check(Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
           start >= 0 && end >= start && end < o.sizeBytes);
+        // C-F7: download budget 4x object size (resume-friendly,
+        // not an unbounded re-read oracle).
+        o.downloaded += end - start + 1;
+        check(o.downloaded <= o.sizeBytes * 4, "rate_limited");
         return Buffer.from(o.body.subarray(start, end + 1));
       },
       cancel(id) { return discard(id, lookup(id)); },

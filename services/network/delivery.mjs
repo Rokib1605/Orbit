@@ -184,8 +184,24 @@ export function delivery(database, resolve = async (_db, principal) => principal
         [room, start, limit]);
       // An edit may be newer than the join floor while its original is not.
       // Preserve sequence continuity without leaking old content or target IDs.
+      // B-F3: block means hide. Receipts from blocked pairs and
+      // heart/unheart events from a blocked sender are not served
+      // to the other party in a shared group (presence/inbox
+      // already hide blocked pairs; sync previously leaked read
+      // progress and reactions live).
+      const { rows: blockedRows } = await db.query(
+        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
+         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
+        [principal.accountId]);
+      const blockedSet = new Set(blockedRows.map((r) => r.other));
       const events = rows.map(({target_seq, reply_seq, ...event}) => {
         if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        // B-F9: compacted payload (deleted + retention) is a stub.
+        if (event.envelope === null)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if ((event.kind === "heart" || event.kind === "unheart") &&
+            blockedSet.has(event.sender))
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (reply_seq !== null && reply_seq <= floor) event.reply = null;
         return event;
@@ -199,7 +215,10 @@ export function delivery(database, resolve = async (_db, principal) => principal
         LEFT JOIN orbit_chat_prefs p ON p.account_id=x.account_id AND p.room_id=x.room_id
         WHERE x.room_id=$1 AND m.active AND COALESCE(p.read_receipts,true)
           AND LEAST(x.through,$3::int)>GREATEST($2::int,m.joined_after)
-        ORDER BY x.account_id`, [room,floor,next]);
+          AND NOT EXISTS (SELECT 1 FROM orbit_blocks bl
+            WHERE (bl.actor=$4 AND bl.target=x.account_id)
+               OR (bl.target=$4 AND bl.actor=x.account_id))
+        ORDER BY x.account_id`, [room,floor,next,principal.accountId]);
       return { rev: r.revision, floor, events, next, receipts, more: next < r.last_seq };
     });
   }
@@ -273,8 +292,18 @@ export function delivery(database, resolve = async (_db, principal) => principal
         FROM orbit_events e WHERE room_id=$1 AND seq>$2 AND seq<$3
         ORDER BY seq DESC LIMIT $4`, [room, floor, upper, limit + 1]);
       const more = rows.length > limit;
+      const { rows: blockedRows } = await db.query(
+        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
+         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
+        [principal.accountId]);
+      const blockedSet = new Set(blockedRows.map((r) => r.other));
       const page = rows.slice(0, limit).map(({target_seq, reply_seq, ...event}) => {
         if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if (event.envelope === null)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if ((event.kind === "heart" || event.kind === "unheart") &&
+            blockedSet.has(event.sender))
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (reply_seq !== null && reply_seq <= floor) event.reply = null;
         return event;

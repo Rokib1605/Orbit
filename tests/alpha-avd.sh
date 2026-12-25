@@ -10,10 +10,22 @@ mkdir -p "$ANDROID_AVD_HOME"
 # This loopback-only test does not use Play services. Keep the guest
 # small enough for a cold boot alongside the host on a two-core runner.
 image="system-images;android-34;default;x86_64"
-sudo chown "$(id -un)" /dev/kvm
-if ! sdkmanager --install "$image" >/dev/null || [[ ! -d "$ANDROID_HOME/system-images/android-34/default/x86_64" ]]; then
+# KVM is mandatory for -accel on; fail loudly with evidence instead
+# of dying silently on chown when the runner lacks /dev/kvm.
+if [[ ! -e /dev/kvm ]]; then
+  echo "FATAL: /dev/kvm missing on this runner; emulator acceleration unavailable" >&2
+  ls -l /dev/kvm 2>&1 || true
+  exit 1
+fi
+sudo chown "$(id -un)" /dev/kvm || sudo chmod 666 /dev/kvm
+emulator -accel-check || true
+# Accept licenses up front; an unaccepted license makes
+# sdkmanager --install prompt/fail, previously hidden by >/dev/null.
+yes | sdkmanager --licenses >/dev/null 2>&1 || true
+if ! sdkmanager --install "$image" >"$RUNNER_TEMP/sdkmanager.log" 2>&1 || [[ ! -d "$ANDROID_HOME/system-images/android-34/default/x86_64" ]]; then
+  tail -20 "$RUNNER_TEMP/sdkmanager.log" || true
   image="system-images;android-34;google_apis;x86_64"
-  sdkmanager --install "$image" >/dev/null
+  sdkmanager --install "$image" >"$RUNNER_TEMP/sdkmanager.log" 2>&1 || { tail -20 "$RUNNER_TEMP/sdkmanager.log"; exit 1; }
 fi
 echo "Android test image $image"
 echo no | avdmanager create avd --force --name orbit --package "$image" --device pixel_6 --path "$ANDROID_AVD_HOME/orbit.avd"
@@ -31,9 +43,21 @@ adb start-server
 emulator -avd orbit -accel on -cores 2 -memory 2560 -camera-back none -camera-front none -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics >"$RUNNER_TEMP/avd.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
-for i in {1..120}; do
-  if ! kill -0 "$pid" 2>/dev/null; then tail -30 "$RUNNER_TEMP/avd.log"; exit 1; fi
-  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+for i in {1..150}; do
+  if ! kill -0 "$pid" 2>/dev/null; then echo "Emulator exited during boot:"; tail -30 "$RUNNER_TEMP/avd.log"; exit 1; fi
+  # Bound every adb probe: a wedged adb shell must not eat the
+  # whole job timeout without diagnostics.
+  if [[ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+    # sys.boot_completed can precede package-manager readiness;
+    # adb install then fails/stalls. Wait for the package service.
+    for j in {1..30}; do
+      timeout 10 adb shell service check package 2>/dev/null | grep -q "found" && break
+      sleep 2
+    done
+    timeout 10 adb shell service check package || true
+    # Artifact evidence: the APK under test must be in cwd (the
+    # download-artifact step drops it at the workspace root).
+    ls -l ORBIT-*.apk SHA256SUMS 2>&1 || { echo "FATAL: APK artifact missing from workspace root"; ls -la; exit 1; }
     adb shell wm size | grep -F '720x1500' || adb shell wm size 720x1500
     adb shell wm density | grep -F 280 || adb shell wm density 280
     adb shell settings put system screen_off_timeout 1800000
@@ -61,4 +85,8 @@ for i in {1..120}; do
   sleep 2
 done
 echo "Timed out waiting for virtual phone"
+timeout 10 adb devices || true
+timeout 10 adb shell getprop sys.boot_completed || true
+timeout 10 adb shell getprop dev.bootcomplete || true
+tail -50 "$RUNNER_TEMP/avd.log" || true
 exit 1

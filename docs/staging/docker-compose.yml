@@ -20,20 +20,16 @@ services:
   app:
     profiles: ["app"]
     image: adda-network
-    # Linux-only disposable staging: retain the service's strict loopback
-    # bind by sharing the host network, rather than publishing an
-    # unreachable container-local 127.0.0.1 listener.
-    network_mode: host
     environment:
       ADDA_MODE: staging
       ADDA_ALLOW_LOCAL_DB: "1"
-      ADDA_ALLOW_SYNTHETIC_STAGING: "1"
-      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@127.0.0.1:54329/adda_staging
+      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@db:5432/adda_staging
       OIDC_ISSUER: https://id.example.invalid
       OIDC_CLIENT_ID: fixture
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
       OIDC_REDIRECT_URI: https://client.example.invalid/callback
       PORT: "4184"
+    ports: ["127.0.0.1:4184:4184"]
     depends_on:
       db:
         condition: service_healthy
