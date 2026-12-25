@@ -436,7 +436,7 @@ class _AuthFlowState extends State<AuthFlow> {
     ),
     _Step.create => _shell(
       'Create account',
-      'Preview registration. Verified sign-in uses the identity provider (OIDC) once configured; OTP is used only if the selected provider supports it.',
+      'Preview registration (synthetic only). Registration is closed by default outside the lab; new identities may be refused. Verified sign-in uses the identity provider (OIDC) once configured.',
       [
         _field(_email, 'Email', keyboard: TextInputType.emailAddress),
         _field(

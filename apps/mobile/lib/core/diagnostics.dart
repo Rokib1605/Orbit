@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
+import 'two_phone_runbook.dart';
+
 /// MA29 — diagnostics and support (brief §22).
 ///
 /// SAFETY BOUNDARY: diagnostics contain only structured codes,
@@ -335,6 +337,34 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
             'Not available yet — support channels are not open in '
             'this preview. Copy the text above if a reviewer asks '
             'for it.',
+          ),
+        ),
+        const ListTile(
+          leading: Icon(Icons.phone_android_outlined),
+          title: Text('Synthetic two-phone runbook'),
+          subtitle: Text(
+            '$twoPhonePrepOnlyLabel See TWO_PHONE_RUNBOOK.md. '
+            'Copy the redacted results template, fill it with '
+            'fictional data only, and attach the diagnostics '
+            'export above.',
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: OutlinedButton.icon(
+            key: const Key('ma39-copy-template'),
+            onPressed: () async {
+              await Clipboard.setData(
+                ClipboardData(text: buildResultsTemplate()),
+              );
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Two-phone template copied')),
+                );
+              }
+            },
+            icon: const Icon(Icons.assignment_outlined),
+            label: const Text('Copy two-phone results template'),
           ),
         ),
       ],

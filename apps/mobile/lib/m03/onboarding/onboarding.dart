@@ -230,27 +230,31 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 controller: _page,
                 itemCount: _pages.length,
                 onPageChanged: (i) => setState(() => _index = i),
-                itemBuilder: (_, i) => Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    OrbitIllustration(_pages[i].scene, height: 240),
-                    const SizedBox(height: 28),
-                    Text(
-                      _pages[i].title,
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.headlineMedium,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      _pages[i].body,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 16,
-                        height: 1.45,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                // MA40: scrollable at large text / 360x720 so
+                // title/body never clip behind fixed art.
+                itemBuilder: (_, i) => SingleChildScrollView(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      OrbitIllustration(_pages[i].scene, height: 240),
+                      const SizedBox(height: 28),
+                      Text(
+                        _pages[i].title,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.headlineMedium,
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 12),
+                      Text(
+                        _pages[i].body,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 16,
+                          height: 1.45,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -259,7 +263,10 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               children: [
                 for (var i = 0; i < _pages.length; i++)
                   AnimatedContainer(
-                    duration: const Duration(milliseconds: 240),
+                    // MA40: honour reduced motion.
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 240),
                     margin: const EdgeInsets.symmetric(horizontal: 4),
                     width: i == _index ? 26 : 8,
                     height: 8,

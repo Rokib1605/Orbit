@@ -1631,3 +1631,76 @@ updates to A-UI-01/A-UI-02 fixtures and assertions. Actual
 counts are recorded in the MA37 checkpoint report to Muse 1
 (re-run on the exact pushed tree). Fake transport only; no
 live backend, APK, CI or two-phone claim.
+
+## MA38 — REV-03 rebase + core-gate client adaptation
+
+Base: `muse/adda-integration-next` @ `821beab2` (REV-03).
+Verified live: integration-next `821beab2`, ci-fix
+`efac5f2e` (MA37 accepted), backend-next `74e3fa03`.
+REV-03 `apps/mobile` tree is byte-identical to `b6c034a4`
+(128 files, blob-SHA compared via GitHub connector), and
+the local rehearsal tree matched `efac5f2e` exactly
+(0 mismatches), so MA33–MA37 needed no content rebase —
+only REV-03 client adaptation. Contract read live:
+`docs/ADDA_API_CONTRACT.md` @ `821beab2`.
+
+1. **Flag mirror** (`lib/core/feature_flags.dart`, new):
+   full b01/b03/b05/b06/b07/a07/a05/core mirror. Opt-in
+   default off in lab/staging, production forced off,
+   `a05` lab only, staging `core` requires synthetic ack.
+   No semantics beyond contract.
+2. **X1 core gate** (`CoreGate` + `connected.dart`):
+   content ops classified exactly per contract; account
+   ops never gated; unknown ops fail closed. While core
+   is gated, `unavailable` from inbox/sync/send preserves
+   rooms, drafts and outbox (never forgotten as access
+   loss), sets `coreGateUnavailable`, and the conversation
+   shows the preview label (`ma38-core-gate`): core
+   messaging preview/synthetic, not E2EE, account
+   settings still work.
+3. **Review defects verified with tests**: meetup exact
+   view incl. null `myRsvp` (going = count); MLS welcome
+   claim is a bare array `[{id,room,epoch,welcome}]`
+   deduped by welcome `id` (was `{welcomes:[...]}` +
+   room/epoch/blob — fixed, fixtures updated);
+   `keyThumbprint` is RFC 7638 JWK thumbprint, server
+   value only grouped for display, never SPKI-derived.
+   Hidden history renders as a divider. Registration
+   closed-by-default copy. Strict flag-spec parser
+   (unknown/malformed throws). Unknown ops fail closed.
+4. **REV-03 details**: `last_device` (409) mapped +
+   explained in devices UI (second device/recovery, no
+   retry loop); attachment reserve now requires `sha256`
+   locally (C3) and redeem requires `sha256` present.
+
+## MA39 — Synthetic two-phone runbook (prep only)
+
+`TWO_PHONE_RUNBOOK.md` + `lib/core/two_phone_runbook.dart`:
+checklist (install/digest, account ops, core gate,
+gated features, comfort), redacted diagnostics guidance,
+results template (pass/fail/blocked, gate names) copied
+from in-app Diagnostics. Prep only — NOT acceptance;
+synthetic data only; template redacts tokens/content/PII.
+
+## MA40 — Comfort UX pass
+
+Audit (360x720, large text, reduced motion, semantics,
+Bangla, two-tap, friendship-first) + fixes: single
+button announcement per inbox row incl. preview/time
+(visual subtree excluded); reduced-motion honoured by
+unread badge + onboarding dots; settings switch reports
+effective system state; "Text size" label; compounded
+text scale capped at 2.5; nav bar height grows with
+scale; onboarding page scrollable; Bangla search/composer
+keys wired; `flutter_localizations` delegates added
+(bn locale previously broke AppBar/RefreshIndicator).
+Friendship-first verified: no dating/couple defaults,
+no public scores. Widget tests at 360x720 Bangla large
+text + semantics + settings (`test/ma40_comfort_test.dart`).
+
+Tests MA38–MA40: actual counts recorded in the checkpoint
+report to Muse 1 (format + analyze + full flutter test
+re-run on the exact pushed tree). Fake transport only;
+no live backend, APK, CI or two-phone claim. Flags off.
+CI/APK/Keystore contract remain Muse 1's. Overall stays
+78/100 until CI green + APK + integration.

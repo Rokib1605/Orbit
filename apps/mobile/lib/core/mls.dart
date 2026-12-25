@@ -653,17 +653,30 @@ class MlsCoordinator {
   Future<int> claimWelcomes() async {
     gate.assertEnabled();
     final result = await rpc('mls_welcome_claim', {});
+    // REV-03 contract: result is a BARE ARRAY
+    // [{id, room, epoch, welcome}], not {welcomes:[...]}.
+    // Exact fields only; anything else fails closed.
+    if (result is! List) {
+      throw const MlsUnavailable('Malformed welcome claim response');
+    }
     var processed = 0;
-    for (final w in (result['welcomes'] as List? ?? const [])) {
-      final map = w as Map;
+    for (final w in result) {
+      if (w is! Map ||
+          w.length != 4 ||
+          w['id'] is! String ||
+          (w['id'] as String).isEmpty ||
+          w['room'] is! String ||
+          w['epoch'] is! int ||
+          w['welcome'] is! String) {
+        throw const MlsUnavailable('Malformed welcome entry');
+      }
+      final map = w;
       final room = map['room'] as String;
-      final epoch = (map['epoch'] as num).toInt();
+      final epoch = map['epoch'] as int;
       final welcome = map['welcome'] as String;
-      // REV-02 welcome dedupe: the same welcome (room, epoch,
-      // blob) claimed twice — in one batch or across claims —
-      // is processed exactly once.
-      final key = '$room\u0000$epoch\u0000$welcome';
-      if (!_seenWelcomeKeys.add(key)) continue;
+      // Dedupe by welcome id (contract), in one batch or
+      // across claims: processed exactly once.
+      if (!_seenWelcomeKeys.add(map['id'] as String)) continue;
       await engine.processWelcome(room, welcome, epoch);
       _tombstones.remove(room);
       await refreshState(room);

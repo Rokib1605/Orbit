@@ -420,7 +420,12 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
     try {
       await action();
     } on ApiException catch (e) {
-      _message = 'Request failed (${e.code}). Nothing was changed.';
+      // REV-03 A3: last active device cannot be revoked.
+      _message = e.code == 'last_device'
+          ? 'This is the last active device, so it cannot be '
+                'revoked. Add a second device or set up '
+                'recovery first. Nothing was changed.'
+          : 'Request failed (${e.code}). Nothing was changed.';
     } finally {
       if (mounted) setState(() => _busy = false);
     }

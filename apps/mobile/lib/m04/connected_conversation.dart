@@ -322,6 +322,15 @@ class _ConnectedConversationScreenState
                     ),
                   ),
                 ),
+                if (c.coreGated)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: Text(
+                      c.coreGateLabel,
+                      key: const Key('ma38-core-gate'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
                 if (c.isSendingPaused(room))
                   Padding(
                     padding: const EdgeInsets.all(8),

@@ -139,7 +139,10 @@ class InboxRow extends StatelessWidget {
                           ),
                         AnimatedScale(
                           scale: d.unread > 0 ? 1 : 0,
-                          duration: const Duration(milliseconds: 220),
+                          // MA40: honour reduced motion.
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 220),
                           curve: Curves.easeOutBack,
                           child: d.unread > 0
                               ? Badge(

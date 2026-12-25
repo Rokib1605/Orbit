@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/l10n.dart';
 import '../m04/design_tokens.dart';
 import 'theme.dart';
 
@@ -172,9 +173,9 @@ class _OrbitComposerState extends State<OrbitComposer> {
                   keyboardType: TextInputType.multiline,
                   textInputAction: TextInputAction.newline,
                   onChanged: widget.onChanged,
-                  decoration: const InputDecoration(
-                    hintText: 'Message',
-                    contentPadding: EdgeInsets.symmetric(
+                  decoration: InputDecoration(
+                    hintText: context.tr('messageHint'),
+                    contentPadding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 12,
                     ),

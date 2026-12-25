@@ -195,6 +195,7 @@ class ApiException implements Exception {
       'unavailable' => (ApiErrorKind.forbidden, 403),
       'invalid_request' || 'bad_reply' => (ApiErrorKind.validation, 400),
       'invite_unavailable' ||
+      'last_device' ||
       'roster_changed' ||
       'cursor_ahead' ||
       'id_conflict' ||

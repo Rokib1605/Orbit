@@ -127,12 +127,10 @@ void main() {
         switch (op) {
           case 'mls_welcome_claim':
             claims++;
-            return {
-              'welcomes': [
-                {'room': 'r1', 'epoch': 1, 'welcome': welcome},
-                {'room': 'r1', 'epoch': 1, 'welcome': welcome},
-              ],
-            };
+            return [
+              {'id': 'w1', 'room': 'r1', 'epoch': 1, 'welcome': welcome},
+              {'id': 'w1', 'room': 'r1', 'epoch': 1, 'welcome': welcome},
+            ];
           case 'mls_state':
             return {
               'room': 'r1',

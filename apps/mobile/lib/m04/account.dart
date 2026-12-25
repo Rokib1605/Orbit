@@ -251,6 +251,26 @@ String formatFingerprint(String value) {
 bool fingerprintsMatch(String a, String b) =>
     formatFingerprint(a) == formatFingerprint(b);
 
+/// REV-03: `keyThumbprint` is the RFC 7638 JWK thumbprint
+/// (SHA-256, base64url, 43 chars) of the P-256 key, computed
+/// by the server. The client must NOT derive or compare a
+/// SHA-256-of-SPKI hash. This only validates and groups the
+/// server-supplied value for display; malformed values are
+/// shown as unavailable, never "fixed" locally.
+String? formatKeyThumbprint(String? thumbprint) {
+  if (thumbprint == null ||
+      !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(thumbprint)) {
+    return null;
+  }
+  return [
+    for (var i = 0; i < thumbprint.length; i += 4)
+      thumbprint.substring(
+        i,
+        i + 4 > thumbprint.length ? thumbprint.length : i + 4,
+      ),
+  ].join(' ');
+}
+
 // ---------------------------------------------------------------------------
 // Device proof (Keystore abstraction)
 // ---------------------------------------------------------------------------

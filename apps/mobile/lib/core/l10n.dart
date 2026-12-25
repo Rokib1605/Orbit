@@ -81,6 +81,9 @@ abstract final class AddaStrings {
     'voiceMessage': 'Voice message',
     'photo': 'Photo',
     'file': 'File',
+    'searchChats': 'Search chats and messages',
+    'messageHint': 'Message',
+    'send': 'Send',
     'today': 'Today',
     'yesterday': 'Yesterday',
   };
@@ -135,6 +138,9 @@ abstract final class AddaStrings {
     'voiceMessage': 'ভয়েস বার্তা',
     'photo': 'ছবি',
     'file': 'ফাইল',
+    'searchChats': 'চ্যাট ও বার্তা খুঁজুন',
+    'messageHint': 'বার্তা লিখুন',
+    'send': 'পাঠান',
     'today': 'আজ',
     'yesterday': 'গতকাল',
   };

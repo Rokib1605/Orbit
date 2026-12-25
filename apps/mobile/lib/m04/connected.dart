@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
 import '../core/draft_vault.dart';
+import '../core/feature_flags.dart';
 import '../core/network.dart' show AddaRpcGateway;
 import 'history_backend.dart';
 import 'inbox_state.dart';
@@ -22,6 +23,8 @@ export 'history_backend.dart'
         localHistoryLabel;
 
 export '../core/draft_vault.dart' show DraftStore, DraftVault;
+export '../core/feature_flags.dart'
+    show BackendFlag, CoreGate, FlagMirror, parseFlagSpec;
 import 'storage.dart';
 
 /// MA01b — connected multi-room layer (Android side).
@@ -342,6 +345,20 @@ class MultiRoomController extends ChangeNotifier {
   /// `nextBefore` cursor; when off, the existing local-window
   /// behaviour over already-synced events is kept and labelled.
   final HistoryBackendFlags historyFlags;
+
+  /// MA38 REV-03 flag mirror (b01/b03/b05/b06/b07/a07/a05/
+  /// core). Default: everything opt-in off, production
+  /// forced off. Drives X1 core-gate labelling/preservation.
+  final FlagMirror flagMirror;
+
+  /// MA38: a core content op returned `unavailable` while
+  /// the X1 core gate is off in the mirror. Rooms, drafts
+  /// and outbox are preserved (never forgotten as if access
+  /// was lost); account ops remain available.
+  bool coreGateUnavailable = false;
+
+  bool get coreGated => !flagMirror.coreEnabled;
+  String get coreGateLabel => flagMirror.coreGateLabel;
   final BackendHistoryRepository? _historyRepository;
 
   /// MA04 durable local store (synthetic data only until CP02
@@ -396,6 +413,7 @@ class MultiRoomController extends ChangeNotifier {
     this.localStore,
     DateTime Function()? clock,
     this.historyFlags = const HistoryBackendFlags(),
+    this.flagMirror = FlagMirror.defaults,
     BackendHistoryRepository? historyRepository,
   }) : _rpc = rpc,
        _accountId = accountId,
@@ -785,10 +803,24 @@ class MultiRoomController extends ChangeNotifier {
   }) async {
     final a = _a;
     final request = ++_inboxRequest;
-    final result = await _call('inbox', {
-      'limit': limit.clamp(1, 50),
-      'cursor': refresh ? null : a.inboxCursor,
-    });
+    dynamic result;
+    try {
+      result = await _call('inbox', {
+        'limit': limit.clamp(1, 50),
+        'cursor': refresh ? null : a.inboxCursor,
+      });
+    } catch (e) {
+      if (flagMirror.coreGateBlocksContent &&
+          failureCodeOf(e) == 'unavailable') {
+        // MA38 X1: inbox is content-gated; keep local rooms,
+        // drafts and outbox exactly as they are.
+        coreGateUnavailable = true;
+        _touch();
+        return rooms;
+      }
+      rethrow;
+    }
+    coreGateUnavailable = false;
     if (request != _inboxRequest) return rooms;
     if (result is! Json || result['rooms'] is! List) {
       throw const ConnectedFailure('bad_response');
@@ -851,6 +883,14 @@ class MultiRoomController extends ChangeNotifier {
     final error = payload['error'];
     if (error is String) {
       // Per-room errors do not fail the whole call (contract).
+      if (error == 'unavailable' && flagMirror.coreGateBlocksContent) {
+        // MA38 X1 core gate: content ops are unavailable by
+        // gate, not by access loss. Preserve room, draft and
+        // outbox; label preview. Account ops still work.
+        coreGateUnavailable = true;
+        a.roomErrors[roomId] = 'unavailable';
+        return false;
+      }
       if (error == 'unavailable') _forgetRoom(roomId);
       if (error == 'cursor_ahead') {
         // MA19 conflict recovery: local cursor is beyond the
@@ -1217,7 +1257,8 @@ class MultiRoomController extends ChangeNotifier {
           id: 'hidden:$seq',
           seq: seq,
           sender: '',
-          text: 'Message unavailable (redacted)',
+          // MA38: hidden-history divider, not a message.
+          text: '— Earlier message hidden —',
         )..redacted = true;
       } else if (kind == 'message') {
         final id = e['id'] as String;
@@ -1541,6 +1582,7 @@ class MultiRoomController extends ChangeNotifier {
       _ingestEvent(room, event);
       lastWriteErrorCode = null;
       _a.sendingPausedRooms.remove(room);
+      coreGateUnavailable = false;
       if (pendingItem != null) {
         removePending(room, pendingItem['clientId'] as String);
       }
@@ -1554,6 +1596,9 @@ class MultiRoomController extends ChangeNotifier {
       // retry applies (unavailable is not permanent).
       if ((op == 'send' || op == 'edit') && failureCodeOf(e) == 'unavailable') {
         _a.sendingPausedRooms.add(room);
+        if (flagMirror.coreGateBlocksContent) {
+          coreGateUnavailable = true;
+        }
       }
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;

@@ -362,7 +362,7 @@ ThemeData addaTheme(
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: dark ? surface : Colors.white,
       indicatorColor: primary,
-      height: 72,
+      // MA40: no fixed height; bar grows with text scale.
       labelTextStyle: WidgetStateProperty.resolveWith(
         (states) => TextStyle(
           fontFamily: 'Roboto',

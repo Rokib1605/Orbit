@@ -62,12 +62,15 @@ class FakeMlsServer {
       case 'mls_welcome_claim':
         final out = List.of(welcomes);
         welcomes.clear();
-        return {
-          'welcomes': [
-            for (final w in out)
-              {'room': w['room'], 'epoch': w['epoch'], 'welcome': w['welcome']},
-          ],
-        };
+        return [
+          for (final (i, w) in out.indexed)
+            {
+              'id': 'welcome-$i-${w['room']}',
+              'room': w['room'],
+              'epoch': w['epoch'],
+              'welcome': w['welcome'],
+            },
+        ];
       case 'mls_commit_fetch':
         final after = data['afterEpoch'] as int;
         return {

@@ -12,7 +12,8 @@ import 'storage.dart' show formatBytes;
 ///
 /// Backend contract (muse/adda-backend-next @ 3cd1b583, MB16):
 /// `attachment_reserve` {room, blobRef, sizeBytes ≤25MiB, kind
-/// image|voice|file|video|audio|document, sha256? base64url},
+/// image|voice|file|video|audio|document, sha256 base64url}
+/// (REV-03 C3: digest REQUIRED and immutable),
 /// `attachment_complete` {id, sha256} — digest required, must
 /// match the reserved digest; metadata alone never marks ready.
 /// `attachment_list` {room} ready only, `attachment_remove` {id},
@@ -158,7 +159,8 @@ class RedeemedAttachment {
         raw['kind'] is! String ||
         raw['blobRef'] is! String ||
         !_blobRefPattern.hasMatch(raw['blobRef'] as String) ||
-        (raw['sha256'] != null && raw['sha256'] is! String)) {
+        raw['sha256'] is! String) {
+      // REV-03: redeem sha256 is always present (C3).
       throw const AttachmentUnavailable('Malformed redeem response');
     }
     return RedeemedAttachment(
@@ -195,12 +197,19 @@ class BackendAttachmentRepository {
     final errors = [...manifest.validate(), ...serverContractErrors(manifest)];
     if (errors.isNotEmpty) throw AttachmentUnavailable(errors.join('; '));
     final digest = digestBase64Url(manifest.checksumSha256);
+    if (digest == null) {
+      // REV-03 C3: reserve requires sha256; fail locally
+      // instead of sending a payload the server rejects.
+      throw const AttachmentUnavailable(
+        'A SHA-256 digest is required to reserve an upload',
+      );
+    }
     final result = await gateway.call('attachment_reserve', {
       'room': room,
       'blobRef': blobRef,
       'sizeBytes': manifest.sizeBytes,
       'kind': backendKind(manifest.kind, manifest.mimeType),
-      if (digest != null) 'sha256': digest,
+      'sha256': digest,
     });
     return ServerAttachment.parse(result);
   }

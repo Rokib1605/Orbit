@@ -281,7 +281,7 @@ class SettingsScreen extends StatelessWidget {
           onSelectionChanged: (s) => prefs.update(() => prefs.accent = s.first),
         ),
         const SizedBox(height: 16),
-        Text('Chat text size · ${(prefs.textScale * 100).round()}%'),
+        Text('Text size · ${(prefs.textScale * 100).round()}%'),
         Slider(
           value: prefs.textScale,
           min: .85,
@@ -293,8 +293,15 @@ class SettingsScreen extends StatelessWidget {
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Reduced motion'),
-          subtitle: const Text('Follow system when off'),
-          value: prefs.reducedMotion ?? false,
+          // MA40: report effective state; null pref follows
+          // the system setting, which may already be on.
+          subtitle: Text(
+            prefs.reducedMotion == null &&
+                    MediaQuery.disableAnimationsOf(context)
+                ? 'On from system settings'
+                : 'Follow system when off',
+          ),
+          value: prefs.reducedMotion ?? MediaQuery.disableAnimationsOf(context),
           onChanged: (v) =>
               prefs.update(() => prefs.reducedMotion = v ? true : null),
         ),

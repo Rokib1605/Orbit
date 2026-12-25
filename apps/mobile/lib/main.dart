@@ -4,6 +4,7 @@ import 'package:orbit_delivery/delivery.dart' show DeliveryFailure;
 import 'alpha/phone_screen.dart';
 import 'alpha/friends_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -193,14 +194,26 @@ class _OrbitAppState extends State<OrbitApp> with WidgetsBindingObserver {
     themeMode: usbLab ? ThemeMode.dark : prefs.themeMode,
     locale: AppLanguage.fromPreference(prefs.language).locale,
     supportedLocales: const [Locale('en'), Locale('bn')],
+    // MA40: Material/Cupertino delegates so bn locale does
+    // not break AppBar/RefreshIndicator/dialogs.
+    localizationsDelegates: const [
+      GlobalMaterialLocalizations.delegate,
+      GlobalWidgetsLocalizations.delegate,
+      GlobalCupertinoLocalizations.delegate,
+    ],
     builder: (context, child) {
       final mq = MediaQuery.of(context);
       return AddaStringsScope(
         language: AppLanguage.fromPreference(prefs.language),
         child: MediaQuery(
           data: mq.copyWith(
+            // MA40: cap compounded system x in-app scale so
+            // large-text layouts stay usable (guard only).
             textScaler: TextScaler.linear(
-              mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale),
+              (mq.textScaler.scale(1) * (usbLab ? 1 : prefs.textScale)).clamp(
+                0.85,
+                2.5,
+              ),
             ),
             disableAnimations: prefs.reducedMotion ?? mq.disableAnimations,
           ),
@@ -1019,7 +1032,7 @@ class _HomeState extends ConsumerState<Home> {
               controller: query,
               onChanged: s.setSearch,
               decoration: InputDecoration(
-                hintText: 'Search chats and messages',
+                hintText: context.tr('searchChats'),
                 prefixIcon: const Icon(Icons.search),
                 suffixIcon: s.search.isEmpty
                     ? null
@@ -1180,24 +1193,33 @@ class _HomeState extends ConsumerState<Home> {
           ? s.unmute(e.id)
           : s.muteFor(e.id, const Duration(hours: 1)),
     );
+    // MA40: one button announcement per row (incl. preview
+    // and time for triage); visual subtree excluded so the
+    // row is not read three times.
     return Semantics(
       container: true,
+      button: true,
       selected: selected,
+      onTap: () => openChat(context, s, e.id),
       label:
           '${e.title}, ${r.group ? 'group chat' : 'direct chat'}'
           '${e.unread > 0 ? ', ${e.unread} unread' : ''}'
           '${e.pinned ? ', pinned' : ''}'
           '${e.muted ? ', muted' : ''}'
           '${e.archived ? ', archived' : ''}'
-          '${e.isDraft ? ', draft' : ''}',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: selected
-              ? OrbitColors.mint.withValues(alpha: .10)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(18),
+          '${e.isDraft ? ', draft' : ''}'
+          '${e.timeLabel.isNotEmpty ? ', ${e.timeLabel}' : ''}'
+          '${e.preview.isNotEmpty ? ', ${e.preview}' : ''}',
+      child: ExcludeSemantics(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: selected
+                ? OrbitColors.mint.withValues(alpha: .10)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: row,
         ),
-        child: row,
       ),
     );
   }
