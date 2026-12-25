@@ -67,9 +67,22 @@ export function sessions(database, clock = Date.now) {
         !await activeDevice(db,a.account_id,a.device_id)) denied();
     // Device activity for the trusted-device list, throttled to one
     // write per minute per device. Timestamp only, no IP/location.
-    await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
-      AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
-      [a.device_id,new Date(at)]);
+    // A7: this UPDATE runs while the txn holds FOR SHARE on the
+    // device row (activeDevice). Concurrent resolves of one device
+    // each held SHARE and each tried to upgrade via UPDATE —
+    // deadlock (40P01) on real PostgreSQL, invisible on embedded
+    // PGlite's serialized transactions. Best-effort instead: only
+    // the txn that wins a non-blocking advisory try-lock updates;
+    // others skip (their SHARE locks release at commit, so the
+    // winner's UPDATE cannot cycle). Hash collisions only skip an
+    // occasional activity write.
+    const {rows:[gate]} = await db.query(
+      "SELECT pg_try_advisory_xact_lock(246187104, hashtext($1)) AS locked",
+      [a.device_id]);
+    if (gate.locked)
+      await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
+        AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
+        [a.device_id,new Date(at)]);
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 

@@ -108,7 +108,16 @@ export function delivery(database, resolve = async (_db, principal) => principal
         return { event, duplicate: true };
       };
       const existing = await prior();
-      if (existing) return replay(existing);
+      if (existing) {
+        // Replay is only for a revision the client could have seen:
+        // the original rev (lost response, roster moved since) or
+        // the current rev. A future/bogus rev is a protocol error,
+        // not a retry — fail closed. (CI Dart contract exercise
+        // asserts roster_changed for rev 9 on a rev-1 room; B-F1
+        // replay-before-check initially broke that in both jobs.)
+        check(rev <= r.revision, "roster_changed");
+        return replay(existing);
+      }
       check(r.revision === rev, "roster_changed");
       // Fail closed while an MLS group for this room is suspended
       // (e.g. device revoked, rekey pending): no new message/edit
