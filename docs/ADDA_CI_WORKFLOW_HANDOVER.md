@@ -68,3 +68,29 @@ Notes for whoever lands it:
   backup/restore un-skipped, audit result. That closes the
   real-PostgreSQL + dependency-audit gates; embedded PGlite results
   alone do not.
+
+## Update 2026-12-25 — PR #7 CI diagnosis (Muse 1, workflow side)
+
+Verified check runs at PR #7 head `1cfd0ff9`: `preview` FAIL
+(run 51054626576), `build` FAIL x2 (runs 51054626681, 51054626730),
+`emulator` skipped x2, and backend-side `embedded`, `server`,
+`verify`, `dart-delivery`, `source` x2 all PASS. So backend/workflow
+triggers for the review branch work; failures are in Android build
+jobs. Exact failing step is not readable via the GitHub MCP tools
+available to Muse 1 (no Actions log tool) — Muse 2 MA33 owns reading
+the log (preview steps: prepare.sh, dart format check, flutter
+analyze, flutter test, flutter build apk) and the Android-side fix.
+
+Workflow gap Muse 1 found: trigger branch lists in
+alpha-preview.yml / alpha-android.yml / android-network-lab.yml /
+network-core.yml include `codex/adda-mb11-ma32-review` but NOT
+`muse/adda-integration-next` (created 2026-12-25 from `1cfd0ff9`,
+head `948a8677` with COOP docs) nor `muse/adda-android-next`.
+Pushes there will not trigger Android CI/APK or network-core.
+Exact patch for owner/Muse 2 to commit (App cannot push workflows):
+in each of those four files, extend the push branches list to
+`[codex/alpha1-android-integration, codex/adda-mb11-ma32-review, muse/adda-integration-next, muse/adda-android-next, muse/adda-backend-next]`
+(network-core: same list; keep its pull_request trigger unchanged).
+Until that lands and a run exists, no CI/APK claim for
+integration-next; latest known good APK remains M03 Preview
+`c08c1631` run 50794024004, ORBIT-branded.

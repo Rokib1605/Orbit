@@ -24,11 +24,11 @@ update this file in place at each checkpoint.
 |---|---|---|
 | `main` | `30c7815f2907a6255847417733573cadf2b89ad9` | untouched, owner approval to merge |
 | `codex/alpha1-android-integration` | `7298565e36c3f843b1a90cac8abfb1a067eab4b4` | frozen ChatGPT-era integration |
-| `muse/adda-backend-next` | `eb14c94cc0f6dcdab06b061da353c9528262ade9` | MB11–MB22 @`3cd1b583` + COOP-01 docs @`7a18a8c9`/`ae71c3fa` |
+| `muse/adda-backend-next` | `13e4d6e35045eab3057dac37e3961b6029356c2d` | MB11–MB22 @`3cd1b583` + COOP-01 docs @`7a18a8c9`/`ae71c3fa` |
 | `muse/adda-android-next` (Muse 2) | `a46bc831ece2e6fab57d4ab57de38dade70fb8e0` | MA12–MA32, 561 passed/37 skipped per Muse 2 |
 | PR #7 `codex/adda-mb11-ma32-review` | `1cfd0ff9ecb6f270540548e9ee8ef3a401b94677` | draft, base 7298565e, 121 files; preview+build×2 FAIL, emulator skipped, embedded/server/verify/dart-delivery/source PASS; no APK |
 | `muse/adda-integration` | `d50df0bcdf1cc07af5a4abbed4e33309cffead1b` | backend-only delta, behind PR #7, superseded |
-| `muse/adda-integration-next` | created 2026-12-25 from PR #7 `1cfd0ff9` | current integration line; COOP docs pushed next |
+| `muse/adda-integration-next` | `948a8677073be4b37a0974a7b9b77ce647d8420e` | PR #7 `1cfd0ff9` + COOP docs; current integration line |
 
 Direct Muse-to-Muse connection confirmed/verified 2026-12-25; Muse 1
 queued the full Muse 2 assignment into that conversation (contracts
@@ -46,8 +46,11 @@ confirmed. GitHub + `docs/` contracts remain source of truth.
 | SPOT-01 targeted tests | local only | security-next+auth-device-next+history-next+meetups-next: 5 pass/0 fail (18.8 s) | embedded PGlite only | logout_all isolation, history redaction, meetup privacy |
 | INT-01 integration branch | created @`7298565e` | head read back in create result | Android content integration: ancestry main+snapshot; exact steps below | backend delta file list vs integration tree |
 
-Full suite last run (2026-12-22): 96 tests, 94 pass, 0 fail, 2 skipped,
-embedded PGlite. Not rerun in full this round yet — do not claim it.
+Full suite rerun 2026-12-25 on local backend-next snapshot (pre-PR7
+review fixes): 96 tests, 94 pass, 0 fail, 2 skipped, 230 s, embedded
+PGlite. PR #7 CI at 1cfd0ff9: server/embedded PASS; earlier candidate
+d9d19736 real-PostgreSQL server job 97/97 incl. backup/restore
+(recorded in docs/ADDA_REVIEW_MB11_MA32_2026_12_22.md).
 
 ## Blocked / mocked (unchanged gates)
 
