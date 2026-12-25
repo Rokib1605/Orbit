@@ -485,6 +485,23 @@ class PlatformChannelTempFileStore implements TempFileStore {
 /// in a room never overtakes an earlier unfinished one),
 /// restart persistence of the synthetic manifest, retry/cancel.
 class AttachmentQueue extends ChangeNotifier {
+  /// MA48: retained terminal (completed/cancelled) entries are
+  /// capped; non-terminal entries are never pruned. Without a
+  /// bound the queue and every _persist() encode grew forever.
+  static const maxRetainedTerminal = 200;
+
+  void _pruneTerminal() {
+    var terminal = _entries.where((e) => e.isTerminal).length;
+    if (terminal <= maxRetainedTerminal) return;
+    _entries.removeWhere((e) {
+      if (e.isTerminal && terminal > maxRetainedTerminal) {
+        terminal--;
+        return true;
+      }
+      return false;
+    });
+  }
+
   final String accountId;
   final StorageBackend? backend;
   final SyntheticTransferTransport transport;
@@ -517,6 +534,7 @@ class AttachmentQueue extends ChangeNotifier {
         .where((e) => e.clientId == entry.clientId)
         .firstOrNull;
     if (existing != null) return existing;
+    _pruneTerminal();
     _entries.add(entry);
     _persist();
     notifyListeners();
@@ -630,6 +648,7 @@ class AttachmentQueue extends ChangeNotifier {
             if (AttachmentTransfer.fromJson(e) != null)
               AttachmentTransfer.fromJson(e)!,
         ]);
+      _pruneTerminal();
       notifyListeners();
       return true;
     } catch (_) {

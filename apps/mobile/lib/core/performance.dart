@@ -40,8 +40,10 @@ class BoundedLruCache<K, V> {
   int get length => _entries.length;
 
   V? get(K key) {
-    final value = _entries.remove(key);
-    if (value == null) return null;
+    // MA48: containsKey, not a null check — a stored null value
+    // is a hit and must refresh recency, not evict itself.
+    if (!_entries.containsKey(key)) return null;
+    final value = _entries.remove(key) as V;
     _entries[key] = value;
     return value;
   }

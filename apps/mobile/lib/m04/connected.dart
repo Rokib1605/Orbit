@@ -803,8 +803,36 @@ class MultiRoomController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// MA48: bumped on every state mutation signal; keys the
+  /// [messagesFor] projection cache.
+  int _projectionVersion = 0;
+  int _batchDepth = 0;
+  bool _notifyPending = false;
+
   void _touch() {
-    if (!_disposed) notifyListeners();
+    _projectionVersion++;
+    if (_disposed) return;
+    // MA48: inside a synchronous batch (sync page apply) many
+    // ingests each signalled a rebuild; coalesce to one notify
+    // at batch end. State reads mid-batch are unaffected.
+    if (_batchDepth > 0) {
+      _notifyPending = true;
+      return;
+    }
+    notifyListeners();
+  }
+
+  T _batched<T>(T Function() body) {
+    _batchDepth++;
+    try {
+      return body();
+    } finally {
+      _batchDepth--;
+      if (_batchDepth == 0 && _notifyPending) {
+        _notifyPending = false;
+        if (!_disposed) notifyListeners();
+      }
+    }
   }
 
   /// Switch the active account. MA45 purge-by-default: the
@@ -1365,9 +1393,11 @@ class MultiRoomController extends ChangeNotifier {
             continue;
           }
           if (entry.value is Json) {
-            if (_applyRoomSync(entry.key, entry.value as Json, limit: limit)) {
-              anyMore = true;
-            }
+            final applied = _batched(
+              () =>
+                  _applyRoomSync(entry.key, entry.value as Json, limit: limit),
+            );
+            if (applied) anyMore = true;
           }
         }
         // MA19 partial-sync recovery: persist each applied batch
@@ -1483,16 +1513,26 @@ class MultiRoomController extends ChangeNotifier {
 
   /// Foreground periodic sync. Stopped on dispose/revoke; the
   /// caller owns lifecycle (pause in background).
+  bool _foregroundSyncInFlight = false;
+
   void startForegroundSync(Duration interval) {
     stopForegroundSync();
-    _foregroundTimer = Timer.periodic(interval, (_) {
-      if (!_disposed && !isRevoked) {
-        unawaited(
-          syncAll().catchError((Object _) {
-            // State already reflects offline/revoked.
-          }),
-        );
-      }
+    // MA48: floor the poll interval (entry-level battery/radio)
+    // and never overlap syncs — a slow round-trip must not pile
+    // up concurrent sync_all calls behind the timer.
+    final effective = interval < const Duration(seconds: 5)
+        ? const Duration(seconds: 5)
+        : interval;
+    _foregroundTimer = Timer.periodic(effective, (_) {
+      if (_disposed || isRevoked || _foregroundSyncInFlight) return;
+      _foregroundSyncInFlight = true;
+      unawaited(
+        syncAll()
+            .catchError((Object _) {
+              // State already reflects offline/revoked.
+            })
+            .whenComplete(() => _foregroundSyncInFlight = false),
+      );
     });
   }
 
@@ -1534,7 +1574,35 @@ class MultiRoomController extends ChangeNotifier {
   /// edit / delete / heart / unheart), oldest first, plus pending
   /// optimistic sends at the end. [window] limits to the latest N
   /// projected messages for history pagination.
+  /// MA48: bounded projection cache (<=8 rooms). Re-projecting
+  /// re-sorts all events and re-decodes every envelope on each
+  /// build; keyed by _projectionVersion so any mutation signal
+  /// invalidates exactly. Returned lists are unmodifiable and
+  /// message objects are shared until the next mutation.
+  final Map<String, (int, String, int?, List<ConnectedMessage>)>
+  _projectionCache = {};
+
   List<ConnectedMessage> messagesFor(String room, {int? window}) {
+    final effectiveWindow = window ?? _a.historyWindow[room];
+    final hit = _projectionCache[room];
+    if (hit != null &&
+        hit.$1 == _projectionVersion &&
+        hit.$2 == _accountId &&
+        hit.$3 == effectiveWindow) {
+      return hit.$4;
+    }
+    final result = _projectMessages(room, effectiveWindow);
+    if (_projectionCache.length >= 8) _projectionCache.clear();
+    _projectionCache[room] = (
+      _projectionVersion,
+      _accountId,
+      effectiveWindow,
+      result,
+    );
+    return result;
+  }
+
+  List<ConnectedMessage> _projectMessages(String room, int? window) {
     final byId = <String, ConnectedMessage>{};
     for (final e in eventsFor(room)) {
       final kind = e['kind'];
@@ -1595,9 +1663,10 @@ class MultiRoomController extends ChangeNotifier {
               (p['outbox'] as OutboxEntry).state == OutboxState.queued,
       );
     }
-    final w = window ?? _a.historyWindow[room];
-    if (w != null && list.length > w) return list.sublist(list.length - w);
-    return list;
+    if (window != null && list.length > window) {
+      return List.unmodifiable(list.sublist(list.length - window));
+    }
+    return List.unmodifiable(list);
   }
 
   bool _hasLocalOlder(String room) {

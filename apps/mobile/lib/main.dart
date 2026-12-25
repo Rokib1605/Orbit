@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'art.dart';
+import 'chrome_l10n.dart';
 import 'm02/cards.dart';
 import 'm02/composer.dart';
 import 'm02/message_bubble.dart';
@@ -258,7 +259,7 @@ Future<bool> confirm(
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(d),
-            child: const Text('Cancel'),
+            child: Text(c.tr('cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(d, true),
@@ -376,8 +377,21 @@ class _HomeState extends ConsumerState<Home> {
               ),
             TextButton.icon(
               onPressed: () => go(4),
+              style: TextButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
               icon: portrait(s.avatar(s.me), 30),
-              label: Text(s.names[s.me] ?? s.me),
+              // MA49: cap name width so 2.5x text cannot push
+              // AppBar actions off a 360dp screen.
+              label: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 110),
+                child: Text(
+                  s.names[s.me] ?? s.me,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
             const SizedBox(width: 6),
           ],
@@ -443,13 +457,13 @@ class _HomeState extends ConsumerState<Home> {
                   NavigationDestination(
                     icon: i == 0 && unreadBadge > 0
                         ? Badge(
-                            label: Text('$unreadBadge'),
+                            label: Text(localizedDigits(context, unreadBadge)),
                             child: Icon(icons[i]),
                           )
                         : Icon(icons[i]),
                     selectedIcon: i == 0 && unreadBadge > 0
                         ? Badge(
-                            label: Text('$unreadBadge'),
+                            label: Text(localizedDigits(context, unreadBadge)),
                             child: Icon(selectedIcons[i]),
                           )
                         : Icon(selectedIcons[i]),
@@ -545,10 +559,14 @@ class _HomeState extends ConsumerState<Home> {
     1 =>
       s.connected
           ? [
-              const OrbitEmptyState(
+              OrbitEmptyState(
                 scene: OrbitScene.live,
-                title: 'No live rooms',
-                hint: 'Voice and video are unavailable in the USB rehearsal.',
+                title: chrome(context, 'No live rooms', 'কোনো লাইভ রুম নেই'),
+                hint: chrome(
+                  context,
+                  'Voice and video are unavailable in the USB rehearsal.',
+                  'USB রিহার্সালে ভয়েস ও ভিডিও পাওয়া যাচ্ছে না।',
+                ),
               ),
             ]
           : [
@@ -557,7 +575,13 @@ class _HomeState extends ConsumerState<Home> {
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.call_outlined),
-                  title: const Text('Incoming call (synthetic demo)'),
+                  title: Text(
+                    chrome(
+                      context,
+                      'Incoming call (synthetic demo)',
+                      'ইনকামিং কল (সিন্থেটিক ডেমো)',
+                    ),
+                  ),
                   subtitle: const Text(
                     'Signalling only — the client cannot list real '
                     'incoming calls yet.',
@@ -581,7 +605,13 @@ class _HomeState extends ConsumerState<Home> {
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.video_call_outlined),
-                  title: const Text('Incoming video call (MA09 demo)'),
+                  title: Text(
+                    chrome(
+                      context,
+                      'Incoming video call (MA09 demo)',
+                      'ইনকামিং ভিডিও কল (MA09 ডেমো)',
+                    ),
+                  ),
                   subtitle: const Text(
                     'Answer audio or video — camera off by default, '
                     'explicit consent required. Signalling only.',
@@ -603,7 +633,13 @@ class _HomeState extends ConsumerState<Home> {
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.groups_outlined),
-                  title: const Text('Group call (MA09 demo)'),
+                  title: Text(
+                    chrome(
+                      context,
+                      'Group call (MA09 demo)',
+                      'গ্রুপ কল (MA09 ডেমো)',
+                    ),
+                  ),
                   subtitle: const Text(
                     'Participant grid, mute/speaker/hold controls. '
                     'Synthetic — no media is flowing.',
@@ -634,10 +670,16 @@ class _HomeState extends ConsumerState<Home> {
               ),
             ]
           : [
-              const InboxSectionHeader('Upcoming plans'),
+              InboxSectionHeader(
+                chrome(context, 'Upcoming plans', 'আসন্ন পরিকল্পনা'),
+              ),
               MeetupCard(
                 title: 'Chikli Lake',
-                timeLabel: 'Today · 5:00 PM (Dhaka)',
+                timeLabel: chrome(
+                  context,
+                  'Today · 5:00 PM (Dhaka)',
+                  'আজ · বিকেল ৫:০০ (ঢাকা)',
+                ),
                 attendees: [
                   for (final u in s.going)
                     Attendee(
@@ -656,14 +698,22 @@ class _HomeState extends ConsumerState<Home> {
                 title: const Text('Friday Adda'),
                 subtitle: Text(
                   s.going.isEmpty
-                      ? 'No one going yet'
+                      ? chrome(
+                          context,
+                          'No one going yet',
+                          'এখনো কেউ যাচ্ছে না',
+                        )
                       : s.going.map((u) => s.names[u]).join('  ·  '),
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => openChat(context, s, 'friday'),
               ),
-              const Text(
-                'Sample plan only. Reminders below are best-effort.',
+              Text(
+                chrome(
+                  context,
+                  'Sample plan only. Reminders below are best-effort.',
+                  'শুধু নমুনা পরিকল্পনা। নিচের রিমাইন্ডার সর্বোচ্চ চেষ্টা মাত্র।',
+                ),
                 style: small,
               ),
               const SizedBox(height: 16),
@@ -692,9 +742,13 @@ class _HomeState extends ConsumerState<Home> {
       ListTile(
         contentPadding: EdgeInsets.zero,
         leading: const Icon(Icons.bookmarks_outlined),
-        title: const Text('Saved & Moments'),
-        subtitle: const Text(
-          'Search, filter by person, chat or date, jump to original',
+        title: Text(chrome(context, 'Saved & Moments', 'সংরক্ষিত ও মুহূর্ত')),
+        subtitle: Text(
+          chrome(
+            context,
+            'Search, filter by person, chat or date, jump to original',
+            'খুঁজুন, ব্যক্তি/চ্যাট/তারিখে ফিল্টার করুন, মূল বার্তায় যান',
+          ),
         ),
         trailing: const Icon(Icons.chevron_right),
         onTap: () {
@@ -728,9 +782,13 @@ class _HomeState extends ConsumerState<Home> {
       TextField(
         controller: momentQuery,
         onChanged: (_) => setState(() {}),
-        decoration: const InputDecoration(
-          hintText: 'Search saved messages',
-          prefixIcon: Icon(Icons.search),
+        decoration: InputDecoration(
+          hintText: chrome(
+            context,
+            'Search saved messages',
+            'সংরক্ষিত বার্তা খুঁজুন',
+          ),
+          prefixIcon: const Icon(Icons.search),
         ),
       ),
       const SizedBox(height: 10),
@@ -739,7 +797,7 @@ class _HomeState extends ConsumerState<Home> {
         child: Row(
           children: [
             ChoiceChip(
-              label: const Text('All chats'),
+              label: Text(chrome(context, 'All chats', 'সব চ্যাট')),
               selected: momentFilter == null,
               onSelected: (_) => setState(() => momentFilter = null),
             ),
@@ -757,12 +815,16 @@ class _HomeState extends ConsumerState<Home> {
       ),
       const SizedBox(height: 14),
       if (all.isEmpty)
-        const OrbitEmptyState(
+        OrbitEmptyState(
           scene: OrbitScene.moments,
-          title: 'Save a moment',
-          hint:
-              'Hold any message and choose Save. '
-              'Saved messages will live here.',
+          title: chrome(context, 'Save a moment', 'একটি মুহূর্ত সংরক্ষণ করুন'),
+          hint: chrome(
+            context,
+            'Hold any message and choose Save. '
+                'Saved messages will live here.',
+            'যেকোনো বার্তা চেপে ধরে সংরক্ষণ বেছে নিন। '
+                'সংরক্ষিত বার্তা এখানে থাকবে।',
+          ),
         ),
       for (final m in all)
         MomentCard(
@@ -781,17 +843,23 @@ class _HomeState extends ConsumerState<Home> {
       avatar: portrait(s.avatar(s.me), 72),
       displayName: s.names[s.me] ?? s.me,
       username: s.me,
-      bio: 'Local preview profile',
+      bio: chrome(context, 'Local preview profile', 'লোকাল প্রিভিউ প্রোফাইল'),
       onEdit: () => ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Edit profile is a preview in this build.'),
+        SnackBar(
+          content: Text(
+            chrome(
+              context,
+              'Edit profile is a preview in this build.',
+              'এই বিল্ডে প্রোফাইল সম্পাদনা একটি প্রিভিউ।',
+            ),
+          ),
         ),
       ),
     ),
     const SizedBox(height: 14),
     SettingsTile(
       icon: Icons.qr_code_2,
-      title: 'Friend code',
+      title: chrome(context, 'Friend code', 'বন্ধু কোড'),
       subtitle: '@${s.me}',
       onTap: () => showModalBottomSheet<void>(
         context: context,
@@ -803,7 +871,7 @@ class _HomeState extends ConsumerState<Home> {
     ),
     SettingsTile(
       icon: Icons.devices_outlined,
-      title: 'Account & devices',
+      title: chrome(context, 'Account & devices', 'অ্যাকাউন্ট ও ডিভাইস'),
       subtitle:
           'Preview sign-in — not verified identity · sessions, '
           'signed device approval',
@@ -811,7 +879,11 @@ class _HomeState extends ConsumerState<Home> {
         context,
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: const Text('Account & devices')),
+            appBar: AppBar(
+              title: Text(
+                chrome(context, 'Account & devices', 'অ্যাকাউন্ট ও ডিভাইস'),
+              ),
+            ),
             body: const AccountScreen(),
           ),
         ),
@@ -819,7 +891,7 @@ class _HomeState extends ConsumerState<Home> {
     ),
     SettingsTile(
       icon: Icons.storage_outlined,
-      title: 'Storage & offline',
+      title: chrome(context, 'Storage & offline', 'স্টোরেজ ও অফলাইন'),
       subtitle:
           'Offline data on this device · synthetic only, '
           'not encrypted yet',
@@ -827,7 +899,11 @@ class _HomeState extends ConsumerState<Home> {
         context,
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: const Text('Storage & offline')),
+            appBar: AppBar(
+              title: Text(
+                chrome(context, 'Storage & offline', 'স্টোরেজ ও অফলাইন'),
+              ),
+            ),
             body: Column(
               children: [
                 Expanded(
@@ -847,7 +923,7 @@ class _HomeState extends ConsumerState<Home> {
     ),
     SettingsTile(
       icon: Icons.lock_outline,
-      title: 'Privacy & chat',
+      title: chrome(context, 'Privacy & chat', 'গোপনীয়তা ও চ্যাট'),
       subtitle:
           'Online status hidden by default · typing, last seen, '
           'read receipts, gestures',
@@ -859,18 +935,26 @@ class _HomeState extends ConsumerState<Home> {
     SwitchListTile(
       contentPadding: EdgeInsets.zero,
       secondary: const Icon(Icons.visibility_outlined),
-      title: const Text('Message previews'),
+      title: Text(chrome(context, 'Message previews', 'বার্তার প্রিভিউ')),
       subtitle: Text(
         s.showPreviews
-            ? 'Last message and draft text shown in the chat list'
-            : 'Previews hidden in the chat list and search',
+            ? chrome(
+                context,
+                'Last message and draft text shown in the chat list',
+                'চ্যাট তালিকায় শেষ বার্তা ও খসড়া দেখানো হয়',
+              )
+            : chrome(
+                context,
+                'Previews hidden in the chat list and search',
+                'চ্যাট তালিকা ও খোঁজায় প্রিভিউ লুকানো',
+              ),
       ),
       value: s.showPreviews,
       onChanged: s.setShowPreviews,
     ),
     SettingsTile(
       icon: Icons.notifications_outlined,
-      title: 'Notifications',
+      title: context.tr('notifications'),
       subtitle:
           'Content-free by default · synthetic push, '
           'no delivery yet',
@@ -878,7 +962,7 @@ class _HomeState extends ConsumerState<Home> {
         context,
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: const Text('Notifications')),
+            appBar: AppBar(title: Text(context.tr('notifications'))),
             body: NotificationSettingsScreen(
               prefs: sharedNotificationPrefs,
               onQuietHours: () => Navigator.push(
@@ -894,13 +978,17 @@ class _HomeState extends ConsumerState<Home> {
     ),
     SettingsTile(
       icon: Icons.settings_outlined,
-      title: 'Settings',
-      subtitle: 'Appearance, language, notifications',
+      title: context.tr('settings'),
+      subtitle: chrome(
+        context,
+        'Appearance, language, notifications',
+        'রূপ, ভাষা, বিজ্ঞপ্তি',
+      ),
       onTap: () => Navigator.push(
         context,
         MaterialPageRoute<void>(
           builder: (_) => Scaffold(
-            appBar: AppBar(title: const Text('Settings')),
+            appBar: AppBar(title: Text(context.tr('settings'))),
             body: SettingsScreen(
               prefs: prefs,
               onPrivacy: () => Navigator.push(
@@ -965,7 +1053,15 @@ class _HomeState extends ConsumerState<Home> {
                 context,
                 MaterialPageRoute<void>(
                   builder: (_) => Scaffold(
-                    appBar: AppBar(title: const Text('Account & devices')),
+                    appBar: AppBar(
+                      title: Text(
+                        chrome(
+                          context,
+                          'Account & devices',
+                          'অ্যাকাউন্ট ও ডিভাইস',
+                        ),
+                      ),
+                    ),
                     body: const AccountScreen(),
                   ),
                 ),
@@ -992,10 +1088,20 @@ class _HomeState extends ConsumerState<Home> {
                   SnackBar(
                     content: Text(
                       wasConnected
-                          ? 'Signed out on this device. '
-                                'Local data purged.'
-                          : 'Logged out of preview. Local data '
-                                'purged; preview sample data was reset.',
+                          ? chrome(
+                              context,
+                              'Signed out on this device. '
+                                  'Local data purged.',
+                              'এই ডিভাইস থেকে সাইন আউট হয়েছে। '
+                                  'লোকাল ডেটা মুছে ফেলা হয়েছে।',
+                            )
+                          : chrome(
+                              context,
+                              'Logged out of preview. Local data '
+                                  'purged; preview sample data was reset.',
+                              'প্রিভিউ থেকে লগ আউট হয়েছে। লোকাল ডেটা '
+                                  'মোছা হয়েছে; নমুনা ডেটা রিসেট হয়েছে।',
+                            ),
                     ),
                   ),
                 );
@@ -1037,7 +1143,11 @@ class _HomeState extends ConsumerState<Home> {
     final hits = searching
         ? searchLocalMessages(s, s.search)
         : const <MessageSearchHit>[];
-    final entries = buildInboxEntries(s, list);
+    final entries = buildInboxEntries(
+      s,
+      list,
+      bangla: context.appLanguage.usesBanglaChrome,
+    );
     _inboxPager.syncKey('${s.me}|${s.filter}|${s.search}');
     final window = _inboxPager.window(entries);
     final pinned = window.where((e) => e.pinned).toList();
@@ -1067,7 +1177,7 @@ class _HomeState extends ConsumerState<Home> {
                 suffixIcon: s.search.isEmpty
                     ? null
                     : IconButton(
-                        tooltip: 'Clear search',
+                        tooltip: chrome(context, 'Clear search', 'খোঁজা মুছুন'),
                         onPressed: () {
                           query.clear();
                           s.setSearch('');
@@ -1081,6 +1191,8 @@ class _HomeState extends ConsumerState<Home> {
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
+                  // Filter keys stay English internally; only
+                  // the visible chip label is localized (MA49).
                   for (final name in [
                     'All',
                     'Groups',
@@ -1093,7 +1205,13 @@ class _HomeState extends ConsumerState<Home> {
                       child: ChoiceChip(
                         showCheckmark: false,
                         selected: s.filter == name,
-                        label: Text(name),
+                        label: Text(switch (name) {
+                          'All' => chrome(context, 'All', 'সব'),
+                          'Groups' => chrome(context, 'Groups', 'গ্রুপ'),
+                          'Direct' => chrome(context, 'Direct', 'সরাসরি'),
+                          'Unread' => chrome(context, 'Unread', 'অপঠিত'),
+                          _ => context.tr('archived'),
+                        }),
                         onSelected: (_) => s.setFilter(name),
                       ),
                     ),
@@ -1128,7 +1246,7 @@ class _HomeState extends ConsumerState<Home> {
               padding: const EdgeInsets.symmetric(vertical: 10),
               child: InkWell(
                 onTap: () => openChat(context, s, 'friday'),
-                child: plan(s),
+                child: plan(s, context),
               ),
             ),
           ),
@@ -1136,24 +1254,44 @@ class _HomeState extends ConsumerState<Home> {
           box(
             OrbitEmptyState(
               scene: OrbitScene.empty,
-              title: searching ? 'No results' : 'No chats here',
+              title: searching
+                  ? chrome(context, 'No results', 'কোনো ফলাফল নেই')
+                  : chrome(context, 'No chats here', 'এখানে কোনো চ্যাট নেই'),
               hint: searching
-                  ? 'Nothing matches \u201c${s.search}\u201d. '
-                        'Try another search.'
+                  ? chrome(
+                      context,
+                      'Nothing matches \u201c${s.search}\u201d. '
+                          'Try another search.',
+                      '\u201c${s.search}\u201d-এর সঙ্গে কিছু মেলেনি। '
+                          'অন্য কিছু খুঁজুন।',
+                    )
                   : s.filter == 'Archived'
-                  ? 'Archived chats will live here. Long-press a chat '
-                        'to archive it.'
+                  ? chrome(
+                      context,
+                      'Archived chats will live here. Long-press a chat '
+                          'to archive it.',
+                      'আর্কাইভ করা চ্যাট এখানে থাকবে। আর্কাইভ করতে '
+                          'চ্যাটটি চেপে ধরুন।',
+                    )
                   : s.filter == 'Unread'
-                  ? 'You are all caught up.'
-                  : 'Start a chat or try another filter.',
+                  ? chrome(
+                      context,
+                      'You are all caught up.',
+                      'সব পড়া হয়ে গেছে।',
+                    )
+                  : chrome(
+                      context,
+                      'Start a chat or try another filter.',
+                      'একটি চ্যাট শুরু করুন বা অন্য ফিল্টার দেখুন।',
+                    ),
             ),
           ),
         if (searching && list.isNotEmpty)
-          box(const InboxSectionHeader('Conversations')),
+          box(InboxSectionHeader(chrome(context, 'Conversations', 'কথোপকথন'))),
         if (!searching && pinned.isNotEmpty) ...[
-          box(const InboxSectionHeader('Pinned')),
+          box(InboxSectionHeader(context.tr('pinned'))),
           rows(pinned),
-          box(const InboxSectionHeader('All chats')),
+          box(InboxSectionHeader(chrome(context, 'All chats', 'সব চ্যাট'))),
         ],
         rows(rest),
         if (_inboxPager.hasMore(entries.length))
@@ -1162,13 +1300,18 @@ class _HomeState extends ConsumerState<Home> {
               onPressed: () => setState(() => _inboxPager.grow(entries.length)),
               icon: const Icon(Icons.expand_more),
               label: Text(
-                'Show more chats '
-                '(${entries.length - window.length} more)',
+                chrome(
+                  context,
+                  'Show more chats '
+                      '(${entries.length - window.length} more)',
+                  'আরও চ্যাট দেখুন '
+                      '(${localizedDigits(context, entries.length - window.length)}টি বাকি)',
+                ),
               ),
             ),
           ),
         if (hits.isNotEmpty) ...[
-          box(const InboxSectionHeader('Messages')),
+          box(InboxSectionHeader(chrome(context, 'Messages', 'বার্তা'))),
           SliverPadding(
             padding: pad,
             sliver: SliverList.builder(
@@ -1178,11 +1321,17 @@ class _HomeState extends ConsumerState<Home> {
                 return MessageHitRow(
                   roomTitle: s.title(hit.room),
                   senderName: hit.message.from == s.me
-                      ? 'You'
+                      ? chrome(context, 'You', 'আপনি')
                       : s.names[hit.message.from] ?? hit.message.from,
                   // MA17 privacy: snippets honour the preview setting.
-                  snippet: s.showPreviews ? hit.message.text : hiddenPreview,
-                  timeLabel: formatInboxTime(hit.message.time, s.clock()),
+                  snippet: s.showPreviews
+                      ? hit.message.text
+                      : chrome(context, hiddenPreview, hiddenPreviewBn),
+                  timeLabel: formatInboxTime(
+                    hit.message.time,
+                    s.clock(),
+                    bangla: context.appLanguage.usesBanglaChrome,
+                  ),
                   archived: s.archived(hit.room.id),
                   onTap: () => openChat(context, s, hit.room.id),
                 );
@@ -1231,15 +1380,23 @@ class _HomeState extends ConsumerState<Home> {
       button: true,
       selected: selected,
       onTap: () => openChat(context, s, e.id),
-      label:
-          '${e.title}, ${r.group ? 'group chat' : 'direct chat'}'
-          '${e.unread > 0 ? ', ${e.unread} unread' : ''}'
-          '${e.pinned ? ', pinned' : ''}'
-          '${e.muted ? ', muted' : ''}'
-          '${e.archived ? ', archived' : ''}'
-          '${e.isDraft ? ', draft' : ''}'
-          '${e.timeLabel.isNotEmpty ? ', ${e.timeLabel}' : ''}'
-          '${e.preview.isNotEmpty ? ', ${e.preview}' : ''}',
+      label: context.appLanguage.usesBanglaChrome
+          ? '${e.title}, ${r.group ? 'গ্রুপ চ্যাট' : 'সরাসরি চ্যাট'}'
+                '${e.unread > 0 ? ', ${localizedDigits(context, e.unread)}টি অপঠিত' : ''}'
+                '${e.pinned ? ', পিন করা' : ''}'
+                '${e.muted ? ', নীরব' : ''}'
+                '${e.archived ? ', আর্কাইভ করা' : ''}'
+                '${e.isDraft ? ', খসড়া' : ''}'
+                '${e.timeLabel.isNotEmpty ? ', ${e.timeLabel}' : ''}'
+                '${e.preview.isNotEmpty ? ', ${e.preview}' : ''}'
+          : '${e.title}, ${r.group ? 'group chat' : 'direct chat'}'
+                '${e.unread > 0 ? ', ${e.unread} unread' : ''}'
+                '${e.pinned ? ', pinned' : ''}'
+                '${e.muted ? ', muted' : ''}'
+                '${e.archived ? ', archived' : ''}'
+                '${e.isDraft ? ', draft' : ''}'
+                '${e.timeLabel.isNotEmpty ? ', ${e.timeLabel}' : ''}'
+                '${e.preview.isNotEmpty ? ', ${e.preview}' : ''}',
       child: ExcludeSemantics(
         child: DecoratedBox(
           decoration: BoxDecoration(
@@ -1255,7 +1412,10 @@ class _HomeState extends ConsumerState<Home> {
   }
 
   List<Widget> profile(OrbitStore s) => [
-    const Text('Switch sample profile', style: bold),
+    Text(
+      chrome(context, 'Switch sample profile', 'নমুনা প্রোফাইল বদলান'),
+      style: bold,
+    ),
     const SizedBox(height: 8),
     Wrap(
       spacing: 8,
@@ -1274,9 +1434,13 @@ class _HomeState extends ConsumerState<Home> {
       ],
     ),
     const Divider(height: 30),
-    const Text('Friends', style: bold),
-    const Text(
-      'Blocking stops direct chats. Shared groups stay visible.',
+    Text(chrome(context, 'Friends', 'বন্ধুরা'), style: bold),
+    Text(
+      chrome(
+        context,
+        'Blocking stops direct chats. Shared groups stay visible.',
+        'ব্লক করলে সরাসরি চ্যাট বন্ধ হয়। শেয়ার করা গ্রুপ দেখা যায়।',
+      ),
       style: small,
     ),
     for (final u in s.names.keys.where((u) => u != s.me))
@@ -1297,16 +1461,17 @@ class _HomeState extends ConsumerState<Home> {
               },
               child: Text(
                 s.direct(u) != null
-                    ? 'Chat'
+                    ? chrome(context, 'Chat', 'চ্যাট')
                     : s.incoming(u)
-                    ? 'Accept'
+                    ? chrome(context, 'Accept', 'গ্রহণ করুন')
                     : s.sent(u)
-                    ? 'Cancel'
-                    : 'Add',
+                    ? context.tr('cancel')
+                    : chrome(context, 'Add', 'যোগ করুন'),
               ),
             ),
           IconButton(
-            tooltip: '${s.blocked(u) ? "Unblock" : "Block"} ${s.names[u]}',
+            tooltip:
+                '${s.blocked(u) ? chrome(context, 'Unblock', 'আনব্লক করুন') : chrome(context, 'Block', 'ব্লক করুন')} ${s.names[u]}',
             icon: Icon(
               s.blocked(u) ? Icons.lock_open : Icons.block,
               color: s.blocked(u) ? mint : muted,
@@ -1315,9 +1480,17 @@ class _HomeState extends ConsumerState<Home> {
               if (s.blocked(u) ||
                   await confirm(
                     context,
-                    'Block ${s.names[u]}?',
-                    'This hides your direct chat and clears your draft.',
-                    'Block',
+                    chrome(
+                      context,
+                      'Block ${s.names[u]}?',
+                      '${s.names[u]}-কে ব্লক করবেন?',
+                    ),
+                    chrome(
+                      context,
+                      'This hides your direct chat and clears your draft.',
+                      'এতে সরাসরি চ্যাট লুকিয়ে যাবে ও খসড়া মুছে যাবে।',
+                    ),
+                    chrome(context, 'Block', 'ব্লক করুন'),
                   ))
                 s.block(u);
             },
@@ -1328,35 +1501,53 @@ class _HomeState extends ConsumerState<Home> {
     ListTile(
       contentPadding: EdgeInsets.zero,
       leading: const Icon(Icons.laptop),
-      title: const Text('Sample laptop'),
-      subtitle: Text(s.revoked ? 'Session revoked' : 'Simulated session'),
+      title: Text(chrome(context, 'Sample laptop', 'নমুনা ল্যাপটপ')),
+      subtitle: Text(
+        s.revoked
+            ? chrome(context, 'Session revoked', 'সেশন বাতিল হয়েছে')
+            : chrome(context, 'Simulated session', 'সিমুলেটেড সেশন'),
+      ),
       trailing: s.revoked
           ? null
-          : TextButton(onPressed: s.revoke, child: const Text('Revoke')),
+          : TextButton(
+              onPressed: s.revoke,
+              child: Text(chrome(context, 'Revoke', 'বাতিল করুন')),
+            ),
     ),
-    const Text(
-      'All profiles share this device. Use fictional messages only. Data is stored locally without end-to-end encryption.',
+    Text(
+      chrome(
+        context,
+        'All profiles share this device. Use fictional messages only. Data is stored locally without end-to-end encryption.',
+        'সব প্রোফাইল এই ডিভাইস ভাগ করে। শুধু কাল্পনিক বার্তা ব্যবহার করুন। ডেটা এন্ড-টু-এন্ড এনক্রিপশন ছাড়া লোকালভাবে থাকে।',
+      ),
       style: small,
     ),
     TextButton(
       onPressed: () async {
         if (await confirm(
               context,
-              'Reset preview?',
-              'Erase all local messages and restore the samples?',
-              'Reset',
+              chrome(context, 'Reset preview?', 'প্রিভিউ রিসেট করবেন?'),
+              chrome(
+                context,
+                'Erase all local messages and restore the samples?',
+                'সব লোকাল বার্তা মুছে নমুনা ফিরিয়ে আনবেন?',
+              ),
+              chrome(context, 'Reset', 'রিসেট করুন'),
             ) &&
             mounted) {
           s.reset();
           restart();
         }
       },
-      child: const Text('Reset sample data', style: TextStyle(color: coral)),
+      child: Text(
+        chrome(context, 'Reset sample data', 'নমুনা ডেটা রিসেট করুন'),
+        style: const TextStyle(color: coral),
+      ),
     ),
   ];
 }
 
-Widget plan(OrbitStore s) {
+Widget plan(OrbitStore s, [BuildContext? context]) {
   final joined = s.going.contains(s.me);
   return Container(
     padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
@@ -1381,14 +1572,29 @@ Widget plan(OrbitStore s) {
                   color: Colors.white,
                 ),
               ),
-              Text('5 PM  ·  ${s.going.length} going', style: small),
+              Text(
+                context == null
+                    ? '5 PM  ·  ${s.going.length} going'
+                    : chrome(
+                        context,
+                        '5 PM  ·  ${s.going.length} going',
+                        'বিকেল ৫টা  ·  ${localizedDigits(context, s.going.length)} জন যাচ্ছে',
+                      ),
+                style: small,
+              ),
             ],
           ),
         ),
         TextButton(
           style: TextButton.styleFrom(foregroundColor: mint),
           onPressed: s.rsvp,
-          child: Text(joined ? 'Going ✓' : 'Join'),
+          child: Text(
+            context == null
+                ? (joined ? 'Going ✓' : 'Join')
+                : joined
+                ? chrome(context, 'Going ✓', 'যাচ্ছি ✓')
+                : chrome(context, 'Join', 'যোগ দিন'),
+          ),
         ),
       ],
     ),

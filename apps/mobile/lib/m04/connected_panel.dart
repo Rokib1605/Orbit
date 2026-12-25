@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m03/inbox/inbox.dart' show InboxSectionHeader;
 import 'connected.dart';
 import 'design_tokens.dart';
@@ -344,7 +346,11 @@ class _ConnectedInboxPanelState extends State<ConnectedInboxPanel> {
                 Padding(
                   padding: const EdgeInsets.only(left: 6),
                   child: Text(
-                    formatInboxTime(r.lastMessageAt!, now),
+                    formatInboxTime(
+                      r.lastMessageAt!,
+                      now,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ),
                     style: const TextStyle(fontSize: 11.5),
                   ),
                 ),
@@ -356,11 +362,13 @@ class _ConnectedInboxPanelState extends State<ConnectedInboxPanel> {
                 Padding(
                   padding: const EdgeInsets.only(left: 6),
                   child: Semantics(
-                    label: '${r.unread} unread',
+                    label: context.appLanguage.usesBanglaChrome
+                        ? '${localizedDigits(context, r.unread)}টি অপঠিত'
+                        : '${r.unread} unread',
                     child: CircleAvatar(
                       radius: 10,
                       child: Text(
-                        '${r.unread}',
+                        localizedDigits(context, r.unread),
                         style: const TextStyle(fontSize: 11),
                       ),
                     ),

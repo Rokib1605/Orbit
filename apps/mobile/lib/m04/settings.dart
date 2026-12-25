@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../core/release.dart';
 
 /// MA25 settings/privacy honesty audit.
@@ -120,7 +122,7 @@ Future<bool> confirmDestructive(
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialog, false),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialog, true),
@@ -154,7 +156,9 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
   Widget build(BuildContext context) {
     final blocked = widget.blockedNames();
     return Scaffold(
-      appBar: AppBar(title: const Text('Blocked accounts')),
+      appBar: AppBar(
+        title: Text(chrome(context, 'Blocked accounts', 'ব্লক করা অ্যাকাউন্ট')),
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
@@ -188,7 +192,7 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
                     setState(() {});
                   }
                 },
-                child: const Text('Unblock'),
+                child: Text(chrome(context, 'Unblock', 'আনব্লক করুন')),
               ),
             ),
         ],
@@ -223,7 +227,7 @@ class DataControlsScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Your data')),
+    appBar: AppBar(title: Text(context.tr('yourData'))),
     body: ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
@@ -251,7 +255,7 @@ class DataControlsScreen extends StatelessWidget {
                 actions: [
                   TextButton(
                     onPressed: () => Navigator.pop(dialog),
-                    child: const Text('Done'),
+                    child: Text(chrome(context, 'Done', 'সম্পন্ন')),
                   ),
                 ],
               ),
@@ -356,7 +360,7 @@ class HelpAboutScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Help & about')),
+    appBar: AppBar(title: Text(context.tr('helpAbout'))),
     body: ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [

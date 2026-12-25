@@ -115,7 +115,10 @@ class OrbitStore extends ChangeNotifier {
 
   /// MA28 low-memory: shed derived visible-list cache only.
   /// Drafts/outbox/messages are data and are never shed.
-  void shedDerivedCaches() => _visibleCache.clear();
+  void shedDerivedCaches() {
+    _visibleCache.clear();
+    _inboxCache = null;
+  }
 
   final DateTime Function() clock;
   final Random _random = Random.secure();
@@ -336,11 +339,20 @@ class OrbitStore extends ChangeNotifier {
   int _visibleVersion = 0;
   final Map<String, (int, String, List<Message>)> _visibleCache = {};
 
+  /// MA48: cached [inbox] projection. Computing it scans every
+  /// message of every room (search lowercases each text) and
+  /// sorts; the home build reads it several times per frame.
+  /// Keyed by (_visibleVersion, me, filter, search): every data
+  /// mutation bumps _visibleVersion via _changed()/synchronize(),
+  /// and filter/search are in the key, so a hit is exact.
+  (int, String, String, String, List<Room>)? _inboxCache;
+
   void _reindex() {
     _byRoom.clear();
     _byId.clear();
     _roomById.clear();
     _visibleCache.clear();
+    _inboxCache = null;
     for (final r in _rooms) {
       _roomById[r.id] = r;
     }
@@ -956,6 +968,14 @@ class OrbitStore extends ChangeNotifier {
   Message? lastMessage(String id) => messages(id).lastOrNull;
 
   List<Room> get inbox {
+    final hit = _inboxCache;
+    if (hit != null &&
+        hit.$1 == _visibleVersion &&
+        hit.$2 == me &&
+        hit.$3 == filter &&
+        hit.$4 == search) {
+      return hit.$5;
+    }
     final q = search.toLowerCase().trim();
     bool matches(Room r) {
       if (q.isEmpty) return true;
@@ -998,7 +1018,9 @@ class OrbitStore extends ChangeNotifier {
       }
       return a.id.compareTo(b.id);
     });
-    return rooms;
+    final result = List<Room>.unmodifiable(rooms);
+    _inboxCache = (_visibleVersion, me, filter, search, result);
+    return result;
   }
 
   /// Send a message. One [clientId] per intentional send: retrying

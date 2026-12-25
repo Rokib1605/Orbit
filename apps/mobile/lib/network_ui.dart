@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:orbit_network_contract/client.dart';
 
+import 'chrome_l10n.dart';
+import 'core/l10n.dart';
 import 'm04/scheduled.dart';
 
 String newUuid() {
@@ -881,7 +883,7 @@ class NetworkErrorBanner extends StatelessWidget {
         ),
         if (onDismiss != null)
           IconButton(
-            tooltip: 'Dismiss',
+            tooltip: chrome(context, 'Dismiss', 'বন্ধ করুন'),
             onPressed: onDismiss,
             icon: const Icon(Icons.close, size: 18),
           ),
@@ -1015,7 +1017,7 @@ class ScheduledListScreen extends StatelessWidget {
       actions: [
         if (!controller.isLocal)
           IconButton(
-            tooltip: 'Refresh',
+            tooltip: chrome(context, 'Refresh', 'রিফ্রেশ করুন'),
             onPressed: controller.refreshScheduled,
             icon: const Icon(Icons.refresh),
           ),
@@ -1077,7 +1079,11 @@ class ScheduledListScreen extends StatelessWidget {
                     '${scheduledStateLabel(deriveScheduledState(status: job.status, sendAt: job.sendAt, now: DateTime.now(), localPreview: controller.isLocal))}',
                   ),
                   trailing: PopupMenuButton<String>(
-                    tooltip: 'Scheduled message actions',
+                    tooltip: chrome(
+                      context,
+                      'Scheduled message actions',
+                      'নির্ধারিত বার্তার কাজ',
+                    ),
                     onSelected: (action) async {
                       if (action == 'cancel') {
                         await controller.cancelScheduledJob(job.id);
@@ -1088,12 +1094,17 @@ class ScheduledListScreen extends StatelessWidget {
                         }
                       }
                     },
-                    itemBuilder: (_) => const [
+                    itemBuilder: (_) => [
                       PopupMenuItem(
                         value: 'reschedule',
-                        child: Text('Reschedule…'),
+                        child: Text(
+                          chrome(context, 'Reschedule…', 'সময় বদলান…'),
+                        ),
                       ),
-                      PopupMenuItem(value: 'cancel', child: Text('Cancel')),
+                      PopupMenuItem(
+                        value: 'cancel',
+                        child: Text(context.tr('cancel')),
+                      ),
                     ],
                   ),
                 ),

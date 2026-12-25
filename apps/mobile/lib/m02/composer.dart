@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
 import '../core/l10n.dart';
 import '../m04/design_tokens.dart';
 import 'theme.dart';
@@ -35,7 +36,7 @@ class ReplyBar extends StatelessWidget {
           ),
         ),
         IconButton(
-          tooltip: 'Cancel reply',
+          tooltip: chrome(context, 'Cancel reply', 'উত্তর বাতিল করুন'),
           onPressed: onCancel,
           icon: const Icon(Icons.close),
         ),
@@ -67,7 +68,10 @@ class SendErrorBar extends StatelessWidget {
             ),
           ),
         ),
-        TextButton(onPressed: onRetry, child: const Text('Retry')),
+        TextButton(
+          onPressed: onRetry,
+          child: Text(chrome(context, 'Retry', 'আবার চেষ্টা করুন')),
+        ),
       ],
     ),
   );
@@ -191,7 +195,7 @@ class _OrbitComposerState extends State<OrbitComposer> {
                     return Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: Text(
-                        '$runes / $maxRunes',
+                        '${localizedDigits(context, runes)} / ${localizedDigits(context, maxRunes)}',
                         style: TextStyle(
                           fontSize: 11,
                           color: runes > maxRunes
@@ -227,7 +231,9 @@ class _OrbitComposerState extends State<OrbitComposer> {
                       width: AddaSpace.touchTarget,
                       height: AddaSpace.touchTarget,
                     ),
-                    tooltip: editing ? 'Apply edit' : 'Send',
+                    tooltip: editing
+                        ? chrome(context, 'Apply edit', 'সম্পাদনা প্রয়োগ করুন')
+                        : context.tr('send'),
                     style: hasText
                         ? null
                         : IconButton.styleFrom(

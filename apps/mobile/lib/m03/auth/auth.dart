@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../chrome_l10n.dart';
+import '../../core/l10n.dart';
 import '../components/design.dart';
 
 /// Injectable authentication contract. ChatGPT's backend implements
@@ -311,7 +313,7 @@ class _AuthFlowState extends State<AuthFlow> {
                 children: [
                   if (_step != _Step.welcome)
                     IconButton(
-                      tooltip: 'Back',
+                      tooltip: context.tr('back'),
                       onPressed: _busy
                           ? null
                           : () => setState(() => _step = _Step.welcome),
@@ -700,16 +702,22 @@ Future<bool> confirmLogout(BuildContext context) async =>
     await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Log out?'),
-        content: const Text('You will need to sign in again on this device.'),
+        title: Text(chrome(context, 'Log out?', 'লগ আউট করবেন?')),
+        content: Text(
+          chrome(
+            context,
+            'You will need to sign in again on this device.',
+            'এই ডিভাইসে আবার সাইন ইন করতে হবে।',
+          ),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(d, false),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(d, true),
-            child: const Text('Log out'),
+            child: Text(chrome(context, 'Log out', 'লগ আউট')),
           ),
         ],
       ),

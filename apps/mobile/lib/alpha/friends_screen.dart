@@ -3,6 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:orbit_delivery/delivery.dart';
 import 'package:orbit_delivery/phone.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
+
 /// The paired account's actual relationships. No sample profiles or local
 /// friendship flags are read or written here.
 class FriendsScreen extends StatefulWidget {
@@ -99,7 +102,7 @@ class _FriendsScreenState extends State<FriendsScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialog, false),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialog, true),
@@ -120,7 +123,11 @@ class _FriendsScreenState extends State<FriendsScreen> {
         title: const Text('Friends'),
         actions: [
           IconButton(
-            tooltip: 'Refresh friends',
+            tooltip: chrome(
+              context,
+              'Refresh friends',
+              'বন্ধুদের রিফ্রেশ করুন',
+            ),
             onPressed: _busy ? null : () => _request('profile'),
             icon: const Icon(Icons.refresh),
           ),

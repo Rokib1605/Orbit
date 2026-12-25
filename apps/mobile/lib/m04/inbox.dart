@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m03/components/design.dart';
 import '../store.dart';
 import 'inbox_state.dart';
@@ -92,16 +94,35 @@ class InboxStateBanner extends StatelessWidget {
     final offline = state == InboxLoadState.offline;
     final revoked = state == InboxLoadState.revoked;
     final label = revoked
-        ? 'Session ended — this device is no longer signed in. '
-              'Sign in again to reconnect. Nothing is live.'
+        ? chrome(
+            context,
+            'Session ended — this device is no longer signed in. '
+                'Sign in again to reconnect. Nothing is live.',
+            'সেশন শেষ — এই ডিভাইস আর সাইন ইন করা নেই। '
+                'আবার সংযোগ করতে সাইন ইন করুন। কিছুই লাইভ নয়।',
+          )
         : offline
         ? connected
-              ? 'Offline — showing chats already on this phone. '
-                    'New messages will appear after reconnecting.'
-              : 'Offline (local preview) — showing sample chats '
-                    'stored on this phone.'
-        : 'Could not refresh chats. Showing what is already '
-              'on this phone.';
+              ? chrome(
+                  context,
+                  'Offline — showing chats already on this phone. '
+                      'New messages will appear after reconnecting.',
+                  'অফলাইন — এই ফোনে থাকা চ্যাট দেখানো হচ্ছে। '
+                      'আবার সংযোগ হলে নতুন বার্তা আসবে।',
+                )
+              : chrome(
+                  context,
+                  'Offline (local preview) — showing sample chats '
+                      'stored on this phone.',
+                  'অফলাইন (লোকাল প্রিভিউ) — এই ফোনে থাকা '
+                      'নমুনা চ্যাট দেখানো হচ্ছে।',
+                )
+        : chrome(
+            context,
+            'Could not refresh chats. Showing what is already '
+                'on this phone.',
+            'চ্যাট রিফ্রেশ করা যায়নি। ফোনে যা আছে তাই দেখানো হচ্ছে।',
+          );
     return Semantics(
       liveRegion: true,
       label: label,
@@ -130,7 +151,7 @@ class InboxStateBanner extends StatelessWidget {
               TextButton.icon(
                 onPressed: onRetry,
                 icon: const Icon(Icons.refresh, size: 17),
-                label: const Text('Retry'),
+                label: Text(chrome(context, 'Retry', 'আবার চেষ্টা করুন')),
               ),
           ],
         ),
@@ -146,7 +167,7 @@ class InboxLoadingList extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     liveRegion: true,
-    label: 'Loading conversations',
+    label: chrome(context, 'Loading conversations', 'কথোপকথন লোড হচ্ছে'),
     child: const Column(
       children: [
         OrbitSkeletonRow(),
@@ -183,14 +204,17 @@ class MessageHitRow extends StatelessWidget {
     final mutedColor = Theme.of(context).colorScheme.onSurfaceVariant;
     return Semantics(
       button: true,
-      label:
-          'Message in $roomTitle from $senderName: $snippet'
-          '${archived ? ', archived chat' : ''}',
+      onTap: onTap,
+      label: context.appLanguage.usesBanglaChrome
+          ? '$roomTitle-এ $senderName-এর বার্তা: $snippet'
+                '${archived ? ', আর্কাইভ করা চ্যাট' : ''}'
+          : 'Message in $roomTitle from $senderName: $snippet'
+                '${archived ? ', archived chat' : ''}',
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -224,7 +248,7 @@ class MessageHitRow extends StatelessWidget {
                           Padding(
                             padding: const EdgeInsets.only(right: 6),
                             child: Text(
-                              'Archived',
+                              context.tr('archived'),
                               style: TextStyle(fontSize: 11, color: mutedColor),
                             ),
                           ),

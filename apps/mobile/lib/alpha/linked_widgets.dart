@@ -216,7 +216,7 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(c),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           FilledButton(
             onPressed: validTitle(name)

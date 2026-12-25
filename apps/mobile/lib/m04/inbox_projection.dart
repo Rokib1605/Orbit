@@ -43,10 +43,15 @@ class InboxEntry {
 
 /// Masked preview copy (also used for search snippets).
 const hiddenPreview = 'Preview hidden';
+const hiddenPreviewBn = 'প্রিভিউ লুকানো';
 
 /// Build entries for [rooms] (already filtered/sorted by the
 /// store) honouring the preview-privacy setting.
-List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
+List<InboxEntry> buildInboxEntries(
+  OrbitStore s,
+  List<Room> rooms, {
+  bool bangla = false,
+}) {
   final now = s.clock();
   return [
     for (final r in rooms)
@@ -57,17 +62,17 @@ List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
         final String preview;
         if (!s.showPreviews) {
           preview = isDraft
-              ? hiddenPreview
+              ? (bangla ? hiddenPreviewBn : hiddenPreview)
               : m == null
-              ? 'Start a conversation'
-              : hiddenPreview;
+              ? (bangla ? 'কথোপকথন শুরু করুন' : 'Start a conversation')
+              : (bangla ? hiddenPreviewBn : hiddenPreview);
         } else if (isDraft) {
           preview = draft;
         } else if (m == null) {
           preview = 'Start a conversation';
         } else {
           final who = m.from == s.me
-              ? 'You: '
+              ? (bangla ? 'আপনি: ' : 'You: ')
               : r.group
               ? '${s.names[m.from] ?? m.from}: '
               : '';
@@ -77,7 +82,9 @@ List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
           room: r,
           title: s.title(r),
           preview: preview,
-          timeLabel: m == null ? '' : formatInboxTime(m.time, now),
+          timeLabel: m == null
+              ? ''
+              : formatInboxTime(m.time, now, bangla: bangla),
           lastActivity: m?.time,
           unread: s.unread(r.id),
           pinned: s.pinned(r.id),

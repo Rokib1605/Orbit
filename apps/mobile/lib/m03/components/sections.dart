@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../chrome_l10n.dart';
 import 'design.dart';
 
 /// Saved-message card for Moments.
@@ -56,7 +57,7 @@ class MomentCard extends StatelessWidget {
               ),
             ),
             IconButton(
-              tooltip: 'Remove bookmark',
+              tooltip: chrome(context, 'Remove bookmark', 'বুকমার্ক সরান'),
               onPressed: onRemove,
               icon: const Icon(Icons.bookmark, color: OrbitColors.gold),
             ),
@@ -89,8 +90,9 @@ class LivePreview extends StatelessWidget {
           children: [
             const OrbitIllustration(OrbitScene.live, height: 180),
             const SizedBox(height: 12),
-            const Text(
-              'Voice & video rooms',
+            Text(
+              chrome(context, 'Voice & video rooms', 'ভয়েস ও ভিডিও রুম'),
+              textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 20,
                 fontWeight: FontWeight.w800,
@@ -98,21 +100,35 @@ class LivePreview extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 6),
-            const Text(
-              'Preview only — live rooms are not available yet. '
-              'No microphone or camera permission is requested.',
+            Text(
+              chrome(
+                context,
+                'Preview only — live rooms are not available yet. '
+                    'No microphone or camera permission is requested.',
+                'শুধু প্রিভিউ — লাইভ রুম এখনো পাওয়া যাচ্ছে না। '
+                    'মাইক্রোফোন বা ক্যামেরার অনুমতি চাওয়া হয় না।',
+              ),
               textAlign: TextAlign.center,
-              style: TextStyle(color: OrbitColors.mutedDark, height: 1.4),
+              style: const TextStyle(color: OrbitColors.mutedDark, height: 1.4),
             ),
             const SizedBox(height: 18),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            // MA49: Wrap so 2.5x labels reflow instead of
+            // overflowing a 360dp card.
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 14,
+              runSpacing: 10,
               children: [
-                _control(Icons.mic_off, 'Mute'),
-                const SizedBox(width: 14),
-                _control(Icons.videocam_off, 'Camera'),
-                const SizedBox(width: 14),
-                _control(Icons.call_end, 'Leave', danger: true),
+                _control(Icons.mic_off, chrome(context, 'Mute', 'নীরব করুন')),
+                _control(
+                  Icons.videocam_off,
+                  chrome(context, 'Camera', 'ক্যামেরা'),
+                ),
+                _control(
+                  Icons.call_end,
+                  chrome(context, 'Leave', 'ছেড়ে যান'),
+                  danger: true,
+                ),
               ],
             ),
           ],
@@ -137,8 +153,21 @@ class LivePreview extends StatelessWidget {
               room.$1,
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
-            subtitle: Text(room.$2),
-            trailing: const Chip(label: Text('Preview')),
+            subtitle: Text(
+              chrome(
+                context,
+                room.$2,
+                room.$2
+                    .replaceAll('Group voice room', 'গ্রুপ ভয়েস রুম')
+                    .replaceAll('Focus room', 'ফোকাস রুম')
+                    .replaceAll('Preview', 'প্রিভিউ'),
+              ),
+            ),
+            // MA49: trailing chip would squeeze the title out
+            // at large text; subtitle already says Preview.
+            trailing: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                ? null
+                : Chip(label: Text(chrome(context, 'Preview', 'প্রিভিউ'))),
           ),
         ),
     ],
@@ -155,6 +184,13 @@ Widget _control(IconData icon, String label, {bool danger = false}) => Column(
       child: Icon(icon, color: danger ? OrbitColors.night : Colors.white),
     ),
     const SizedBox(height: 6),
-    Text(label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+    ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 110),
+      child: Text(
+        label,
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: Colors.white, fontSize: 12),
+      ),
+    ),
   ],
 );

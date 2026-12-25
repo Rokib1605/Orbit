@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../chrome_l10n.dart';
+import '../../core/l10n.dart';
 import '../components/design.dart';
 
 /// Data for one inbox row. Delivery/read text is shown only when
@@ -52,10 +54,13 @@ class InboxRow extends StatelessWidget {
     final mutedColor = Theme.of(context).colorScheme.onSurfaceVariant;
     final row = Semantics(
       button: true,
-      label:
-          '${d.title}${d.unread > 0 ? ', ${d.unread} unread' : ''}'
-          '${d.pinned ? ', pinned' : ''}${d.muted ? ', muted' : ''}'
-          '${d.isDraft ? ', draft' : ''}',
+      label: context.appLanguage.usesBanglaChrome
+          ? '${d.title}${d.unread > 0 ? ', ${localizedDigits(context, d.unread)}টি অপঠিত' : ''}'
+                '${d.pinned ? ', পিন করা' : ''}${d.muted ? ', নীরব' : ''}'
+                '${d.isDraft ? ', খসড়া' : ''}'
+          : '${d.title}${d.unread > 0 ? ', ${d.unread} unread' : ''}'
+                '${d.pinned ? ', pinned' : ''}${d.muted ? ', muted' : ''}'
+                '${d.isDraft ? ', draft' : ''}',
       child: InkWell(
         onTap: onTap,
         onLongPress: onLongPress,
@@ -85,25 +90,35 @@ class InboxRow extends StatelessWidget {
                             ),
                           ),
                         ),
-                        if (d.pinned)
+                        // MA49: at 2.5x the pin/mute glyphs yield
+                        // to title+time; the semantics label above
+                        // still announces pinned/muted.
+                        if (d.pinned &&
+                            MediaQuery.textScalerOf(context).scale(1) <= 1.6)
                           const Icon(
                             Icons.push_pin,
                             size: 15,
                             color: OrbitColors.gold,
                           ),
-                        if (d.muted)
+                        if (d.muted &&
+                            MediaQuery.textScalerOf(context).scale(1) <= 1.6)
                           Icon(Icons.volume_off, size: 15, color: mutedColor),
                         const SizedBox(width: 4),
-                        Text(
-                          d.timeLabel,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: d.unread > 0 && !d.muted
-                                ? Theme.of(context).colorScheme.primary
-                                : mutedColor,
-                            fontWeight: d.unread > 0
-                                ? FontWeight.w700
-                                : FontWeight.normal,
+                        Flexible(
+                          child: Text(
+                            d.timeLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.end,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: d.unread > 0 && !d.muted
+                                  ? Theme.of(context).colorScheme.primary
+                                  : mutedColor,
+                              fontWeight: d.unread > 0
+                                  ? FontWeight.w700
+                                  : FontWeight.normal,
+                            ),
                           ),
                         ),
                       ],
@@ -113,7 +128,9 @@ class InboxRow extends StatelessWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            d.isDraft ? 'Draft · ${d.preview}' : d.preview,
+                            d.isDraft
+                                ? '${context.tr('draft')} · ${d.preview}'
+                                : d.preview,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -132,9 +149,17 @@ class InboxRow extends StatelessWidget {
                         if (d.deliveryLabel != null)
                           Padding(
                             padding: const EdgeInsets.only(right: 8),
-                            child: Text(
-                              d.deliveryLabel!,
-                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 90),
+                              child: Text(
+                                d.deliveryLabel!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: mutedColor,
+                                ),
+                              ),
                             ),
                           ),
                         AnimatedScale(
@@ -150,7 +175,9 @@ class InboxRow extends StatelessWidget {
                                       ? mutedColor
                                       : OrbitColors.mint,
                                   textColor: OrbitColors.night,
-                                  label: Text('${d.unread}'),
+                                  label: Text(
+                                    localizedDigits(context, d.unread),
+                                  ),
                                 )
                               : const SizedBox.shrink(),
                         ),
@@ -179,13 +206,17 @@ class InboxRow extends StatelessWidget {
       background: _swipeBg(
         Alignment.centerLeft,
         Icons.push_pin,
-        d.pinned ? 'Unpin' : 'Pin',
+        d.pinned
+            ? chrome(context, 'Unpin', 'আনপিন করুন')
+            : chrome(context, 'Pin', 'পিন করুন'),
         OrbitColors.gold,
       ),
       secondaryBackground: _swipeBg(
         Alignment.centerRight,
         Icons.volume_off,
-        d.muted ? 'Unmute' : 'Mute',
+        d.muted
+            ? chrome(context, 'Unmute', 'শব্দ চালু করুন')
+            : chrome(context, 'Mute', 'নীরব করুন'),
         OrbitColors.lilac,
       ),
       child: row,
@@ -239,8 +270,12 @@ class ConnectionBanner extends StatelessWidget {
         Expanded(
           child: Text(
             offline
-                ? 'You are offline. Messages will send when you reconnect.'
-                : 'Reconnecting…',
+                ? chrome(
+                    context,
+                    'You are offline. Messages will send when you reconnect.',
+                    'আপনি অফলাইন। আবার সংযোগ হলে বার্তা পাঠানো হবে।',
+                  )
+                : chrome(context, 'Reconnecting…', 'আবার সংযোগ হচ্ছে…'),
           ),
         ),
       ],
@@ -253,15 +288,18 @@ class InboxSectionHeader extends StatelessWidget {
   const InboxSectionHeader(this.label, {super.key});
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(4, 14, 4, 4),
-    child: Text(
-      label.toUpperCase(),
-      style: TextStyle(
-        fontSize: 11,
-        letterSpacing: 1.4,
-        fontWeight: FontWeight.w800,
-        color: Theme.of(context).colorScheme.onSurfaceVariant,
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(4, 14, 4, 4),
+      child: Text(
+        label.toUpperCase(),
+        style: TextStyle(
+          fontSize: 11,
+          letterSpacing: 1.4,
+          fontWeight: FontWeight.w800,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
       ),
     ),
   );

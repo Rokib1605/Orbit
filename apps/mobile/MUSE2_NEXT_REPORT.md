@@ -2054,3 +2054,50 @@ Tests MA44–MA46: new ma44_ma45 (23) + ma46 (17);
 full `flutter test` 705 passed / 37 skipped / 0 failed on
 the exact tree (665 base + 40 new). Flags off; no live
 backend/device/APK verification; no fake claims.
+
+## MA47 — Integration readiness audit vs codex b6af4c5e
+
+Deliverable `INTEGRATION_READINESS_MA47.md`: 3-way blob-SHA compare
+(local ci-fix tree vs codex/adda-mb11-ma32-review b6af4c5e live vs
+MA37 baseline efac5f2e). Identical 91, changed ci-fix-only 44,
+new MA38–46 files 11, only-codex 0, both-changed/conflict-risk 0 —
+codex apps/mobile is byte-identical to MA37; post-MA37 codex work
+touched no mobile file. Ci-fix wins all mobile files (pubspec pair
+together; only dep delta SDK flutter_localizations); codex wins
+outside apps/mobile. Exclude local strays connected.dart.orig and
+.flutter-plugins-dependencies. Prepare-script assumptions, flags
+off, REV-04 not coded, cherry-pick order in the doc. No APK/CI claim.
+
+## MA48 — Entry-level performance
+
+Inbox projection exact cache (store.dart, keyed version/me/filter/
+search, unmodifiable, shed on low-memory); connected messagesFor
+bounded projection cache (≤8 rooms), sync-apply notify coalescing
+(60 own-send echoes → 2 notifies, VM), foreground-sync 5s floor +
+in-flight guard; attachment terminal entries capped 200 oldest-first
+(queued/active/paused/failed never pruned); BoundedLruCache stored
+null is a hit. VM measure: inbox search 50×200, 20 cold recomputes
+374,610µs vs 20 cached 97µs (worker run; coordinator rerun printed
+cold20=214859us warm20=127us). No FPS/device claim. Noted not fixed:
+main startup sequential awaits, network_ui 3s poll, eventsById
+unbounded in memory, totalUnread time-dependent scan, draft typing
+notify, linked-store 15s synchronize.
+
+## MA49 — Bangla/accessibility deep pass
+
+New lib/chrome_l10n.dart (bn digits/chrome helpers); Bangla chrome
+across main/settings/profile/auth/inbox/composer/cards/sections/
+network_ui/alpha; bn-digit dates/numbers (inbox time, badges,
+counts, composer counter, text-size %); inbox semantics Bangla +
+traversal, header semantics, visible focus; ≥48dp Text/Outlined
+buttons, chips, meetup expand/join, AppBar profile; 2.5× text
+360×720 overflows fixed (LivePreview Wrap, MeetupCard stack,
+InboxRow flexible time, AppBar name ellipsis). English unchanged.
+Remaining: thread.dart chrome, deeper m04 bodies, onboarding/auth
+body, network_lab, some formatters (dhakaLabel/formatWhen/bytes),
+bubble TimeOfDay digits.
+
+Tests MA47–MA49: new ma48 (5) + ma49 (9); dart format touched
+23 files 0 changed, flutter analyze no issues, full flutter test
+719 passed / 37 skipped / 0 failed on exact tree (705 + 14 new).
+Flags off; REV-04 not coded; no live backend/device/APK claim.

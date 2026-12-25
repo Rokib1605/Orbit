@@ -347,6 +347,10 @@ ThemeData addaTheme(
     colorScheme: scheme,
     extensions: [tokens],
     scaffoldBackgroundColor: surface,
+    // MA49: visible keyboard/switch focus (was theme default,
+    // near-invisible on panel surfaces).
+    focusColor: primary.withValues(alpha: .35),
+    hoverColor: primary.withValues(alpha: .12),
     appBarTheme: AppBarTheme(
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
@@ -434,6 +438,10 @@ ThemeData addaTheme(
         color: onPrimary,
       ),
       showCheckmark: false,
+      // MA49: rendered chip height reaches the 48dp target,
+      // not just the padded tap area.
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 2),
     ),
     cardTheme: CardThemeData(
       elevation: 0,
@@ -452,6 +460,19 @@ ThemeData addaTheme(
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
         minimumSize: const Size.square(AddaSpace.touchTarget),
+      ),
+    ),
+    // MA49: every button family keeps a >=48dp target.
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(48, AddaSpace.touchTarget),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(48, AddaSpace.touchTarget),
+        tapTargetSize: MaterialTapTargetSize.padded,
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(

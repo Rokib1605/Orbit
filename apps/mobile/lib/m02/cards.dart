@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
 import 'theme.dart';
 
 /// Compact introduction at the top of a short direct chat.
@@ -77,6 +78,22 @@ class _MeetupCardState extends State<MeetupCard> {
   @override
   Widget build(BuildContext context) {
     final w = widget;
+    // MA49: at large text the Join action stacks below the
+    // title instead of squeezing it off a 360dp card.
+    final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.6;
+    final joinButton = TextButton(
+      style: TextButton.styleFrom(
+        foregroundColor: M02Colors.mint,
+        minimumSize: const Size(48, 48),
+      ),
+      onPressed: w.onToggleRsvp,
+      child: Text(
+        w.actionLabel ??
+            (w.joined
+                ? chrome(context, 'Going ✓', 'যাচ্ছি ✓')
+                : chrome(context, 'Join', 'যোগ দিন')),
+      ),
+    );
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
       decoration: BoxDecoration(
@@ -106,7 +123,11 @@ class _MeetupCardState extends State<MeetupCard> {
                       ),
                     ),
                     Text(
-                      '${w.timeLabel}  ·  ${w.attendees.length} going',
+                      chrome(
+                        context,
+                        '${w.timeLabel}  ·  ${w.attendees.length} going',
+                        '${w.timeLabel}  ·  ${localizedDigits(context, w.attendees.length)} জন যাচ্ছে',
+                      ),
                       style: const TextStyle(
                         color: M02Colors.muted,
                         fontSize: 13,
@@ -134,14 +155,16 @@ class _MeetupCardState extends State<MeetupCard> {
                     ],
                   ),
                 ),
-              TextButton(
-                style: TextButton.styleFrom(foregroundColor: M02Colors.mint),
-                onPressed: w.onToggleRsvp,
-                child: Text(w.actionLabel ?? (w.joined ? 'Going ✓' : 'Join')),
-              ),
+              if (!largeText) joinButton,
               IconButton(
-                tooltip: _open ? 'Hide attendees' : 'Show attendees',
-                visualDensity: VisualDensity.compact,
+                tooltip: _open
+                    ? chrome(context, 'Hide attendees', 'অংশগ্রহণকারী লুকান')
+                    : chrome(context, 'Show attendees', 'অংশগ্রহণকারী দেখুন'),
+                // MA49: no compact density — keep >=48dp target.
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: 48,
+                ),
                 onPressed: () => setState(() => _open = !_open),
                 icon: Icon(
                   _open ? Icons.expand_less : Icons.expand_more,
@@ -150,6 +173,8 @@ class _MeetupCardState extends State<MeetupCard> {
               ),
             ],
           ),
+          if (largeText)
+            Align(alignment: Alignment.centerRight, child: joinButton),
           AnimatedCrossFade(
             duration: reducedMotion(context)
                 ? Duration.zero
@@ -175,7 +200,9 @@ class _MeetupCardState extends State<MeetupCard> {
                               const SizedBox(width: 8),
                               Flexible(
                                 child: Text(
-                                  a.isMe ? '${a.name} (you)' : a.name,
+                                  a.isMe
+                                      ? '${a.name} ${chrome(context, '(you)', '(আপনি)')}'
+                                      : a.name,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(color: Colors.white),
                                 ),
@@ -190,8 +217,12 @@ class _MeetupCardState extends State<MeetupCard> {
                           ),
                         ),
                       if (w.attendees.isEmpty)
-                        const Text(
-                          'No one has joined yet.',
+                        Text(
+                          chrome(
+                            context,
+                            'No one has joined yet.',
+                            'এখনো কেউ যোগ দেয়নি।',
+                          ),
                           style: TextStyle(
                             color: M02Colors.muted,
                             fontSize: 13,
