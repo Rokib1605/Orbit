@@ -38,8 +38,7 @@ export function relationships(database, resolve, clock=Date.now) {
   // before locking). A uid-only lambda here binds uid to the db
   // client: embedded PGlite coerced that object param to a string
   // and silently locked the wrong key, while the real pg driver
-  // threw "Converting circular structure to JSON" (CI server job,
-  // workers.test relationships.create).
+  // threw "Converting circular structure to JSON" (CI server job).
   async function transaction(access,accounts,work) {
     return database.transaction(async db=>{
       const first=await resolve(db,access);
@@ -143,9 +142,22 @@ export function relationships(database, resolve, clock=Date.now) {
         check(r && r.owner===uid && r.rev===1 && r.members.join()===members.join(),"room_conflict");
         return r;
       }
-      for (const member of data.members) check(await friend(db,uid,member),"unavailable");
-      for(let i=0;i<members.length;i++) for(let j=i+1;j<members.length;j++)
-        check(!await blocked(db,members[i],members[j]),"unavailable");
+      // A8: batched graph checks (was O(n^2) sequential queries
+      // under the account locks: <=31 friend + <=496 block checks).
+      const {n:friendCount}=await one(db,
+        `SELECT count(*)::int AS n FROM orbit_friends
+         WHERE (a=$1 AND b=ANY($2::uuid[])) OR (b=$1 AND a=ANY($2::uuid[]))`,
+        [uid,data.members]);
+      check(friendCount===data.members.length,"unavailable");
+      check(!await one(db,
+        `SELECT 1 FROM orbit_blocks
+         WHERE actor=ANY($1::uuid[]) AND target=ANY($1::uuid[]) LIMIT 1`,
+        [members]),"unavailable");
+      // A10: bound rooms owned per account.
+      const {n:owned}=await one(db,
+        `SELECT count(*)::int AS n FROM orbit_rooms
+         WHERE owner=$1 AND NOT closed`,[uid]);
+      check(owned<100,"rate_limited");
       const direct=members.length===2;
       if(direct) {
         const r=await one(db,"SELECT room_id FROM orbit_direct_pairs WHERE a=$1 AND b=$2",members);
@@ -195,7 +207,12 @@ export function relationships(database, resolve, clock=Date.now) {
       check(!existing?.active,"room_conflict");
       const members=(await all(db,"SELECT account_id AS id FROM orbit_members WHERE room_id=$1 AND active",[data.room])).map(m=>m.id);
       check(members.length<32,"room_full");
-      for (const m of members) check(!await blocked(db,m,data.member),"unavailable");
+      // A8: one batched block check against the whole roster.
+      check(!await one(db,
+        `SELECT 1 FROM orbit_blocks
+         WHERE (actor=$1 AND target=ANY($2::uuid[]))
+            OR (target=$1 AND actor=ANY($2::uuid[])) LIMIT 1`,
+        [data.member,members]),"unavailable");
       // New member begins after current history (join floor).
       if (existing) {
         await db.query("UPDATE orbit_members SET active=true,joined_after=$3 WHERE room_id=$1 AND account_id=$2",

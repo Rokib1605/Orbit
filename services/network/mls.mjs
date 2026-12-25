@@ -45,7 +45,7 @@ export async function queueDeviceRevocation(db, accountId, deviceId) {
     await db.query(
       `INSERT INTO orbit_mls_rekey_queue(id,room_id,device_id,reason)
        VALUES($1,$2,$3,'device_revoked')
-       ON CONFLICT (room_id,device_id,reason,status) DO NOTHING`,
+       ON CONFLICT (room_id,device_id,reason) WHERE status='pending' DO NOTHING`,
       [randomUUID(), room_id, deviceId]);
     await db.query(
       "UPDATE orbit_mls_groups SET suspended=true WHERE room_id=$1",
@@ -256,14 +256,37 @@ export function mlsService(database, resolve, clock = Date.now) {
       // member cannot squat the group as sole roster member.
       check(room.kind !== "group" || room.owner === p.accountId, "unavailable");
       const rh = rosterHash([p.deviceId]);
-      try {
+      const existing = await one(db,
+        "SELECT epoch FROM orbit_mls_groups WHERE room_id=$1 FOR UPDATE",
+        [data.room]);
+      if (existing) {
+        // C-F3: a direct room's epoch-0 sole-member state created
+        // by the peer (no commits yet) must not squat the room
+        // forever. The other DM party may reset it to their own
+        // device; anything with history stays room_conflict.
+        const { rows: roster } = await db.query(
+          `SELECT account_id,device_id FROM orbit_mls_members
+           WHERE room_id=$1 AND removed_epoch IS NULL`, [data.room]);
+        const commits = await one(db,
+          "SELECT count(*)::int AS n FROM orbit_mls_commits WHERE room_id=$1",
+          [data.room]);
+        check(room.kind === "direct" && existing.epoch === 0 &&
+          roster.length === 1 && roster[0].account_id !== p.accountId &&
+          commits.n === 0, "room_conflict");
         await db.query(
-          "INSERT INTO orbit_mls_groups(room_id,epoch,roster_hash) VALUES($1,0,$2)",
+          "DELETE FROM orbit_mls_members WHERE room_id=$1", [data.room]);
+        await db.query(
+          `INSERT INTO orbit_mls_members(room_id,account_id,device_id,added_epoch)
+           VALUES($1,$2,$3,0)`, [data.room, p.accountId, p.deviceId]);
+        await db.query(
+          "UPDATE orbit_mls_groups SET roster_hash=$2,suspended=false WHERE room_id=$1",
           [data.room, rh]);
-      } catch (e) {
-        if (e.code === "23505") check(false, "room_conflict");
-        throw e;
+        return { room: data.room, epoch: 0, rosterHash: rh,
+          suspended: false, reset: true };
       }
+      await db.query(
+        "INSERT INTO orbit_mls_groups(room_id,epoch,roster_hash) VALUES($1,0,$2)",
+        [data.room, rh]);
       await db.query(
         `INSERT INTO orbit_mls_members(room_id,account_id,device_id,added_epoch)
          VALUES($1,$2,$3,0)`, [data.room, p.accountId, p.deviceId]);
@@ -304,6 +327,26 @@ export function mlsService(database, resolve, clock = Date.now) {
       }
       const g = await groupState(db, data.room);
       check(data.epoch === g.epoch, "cursor_ahead"); // stale/future epoch
+      // C-F2: while suspended (rekey pending after removal/revoke)
+      // only a removal commit covering every pending-rekey device
+      // may advance the epoch. Adds during suspension strand a
+      // roster device that can never receive a welcome yet passes
+      // the send gate; empty commits cannot clear suspension.
+      if (g.suspended) {
+        const { rows: pendingRows } = await db.query(
+          `SELECT device_id FROM orbit_mls_rekey_queue
+           WHERE room_id=$1 AND status='pending'`, [data.room]);
+        const removes = new Set(data.remove ?? []);
+        check((data.add ?? []).length === 0 &&
+          pendingRows.every((r) => removes.has(r.device_id)),
+          "unavailable");
+      }
+      // C-F2: bound commit rate per sender device (blob storage).
+      const { n: recentCommits } = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_mls_commits
+         WHERE sender_device=$1 AND created_at > $2`,
+        [p.deviceId, new Date(clock() - 3600_000)]);
+      check(recentCommits < 60, "rate_limited");
       const sender = await one(db,
         `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
          AND removed_epoch IS NULL`, [data.room, p.deviceId]);
@@ -444,10 +487,15 @@ export function mlsService(database, resolve, clock = Date.now) {
       const pending = await one(db,
         `SELECT count(*)::int AS n FROM orbit_mls_rekey_queue
          WHERE room_id=$1 AND status='pending'`, [data.room]);
+      // C-F4: full roster only for a current roster device. Other
+      // room members (incl. roster-removed) get epoch/suspension
+      // only, matching fetchCommits' roster requirement.
+      const onRoster = rows.some((r) => r.device_id === p.deviceId);
       return { room: data.room, epoch: g.epoch, rosterHash: g.roster_hash,
-        suspended: g.suspended, members: rows.map((r) => ({
-          accountId: r.account_id, deviceId: r.device_id })),
-        pendingRekeys: pending.n };
+        suspended: g.suspended,
+        members: onRoster ? rows.map((r) => ({
+          accountId: r.account_id, deviceId: r.device_id })) : [],
+        pendingRekeys: onRoster ? pending.n : 0 };
     });
   }
 

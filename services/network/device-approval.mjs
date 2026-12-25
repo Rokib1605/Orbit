@@ -6,6 +6,7 @@ import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { calculateJwkThumbprint } from "jose";
 import { NetworkFailure } from "./delivery.mjs";
 import { sessions } from "./sessions.mjs";
+import { audit } from "./audit.mjs";
 
 const random = () => randomBytes(32).toString("base64url");
 const check = ok => { if (!ok) throw new NetworkFailure("sign_in"); };
@@ -79,6 +80,7 @@ export function deviceApprovals(database,clock=Date.now) {
           WHERE d.account_id=$1 AND d.revoked_at IS NULL LIMIT 1`,[account.id]));
         check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[thumbprint]));
         check([...pending.values()].filter(i=>i.account===account.id).length<5);
+        await audit(db,"device_approval_requested",account.id,null);
         return account.id;
       });
       check(clock()<deadline);
@@ -132,6 +134,8 @@ export function deviceApprovals(database,clock=Date.now) {
       });
       live(item);
       delete item.review;
+      await database.transaction(db=>
+        audit(db,"device_approval_decided",principal.accountId,principal.deviceId));
       if (!approve) {
         pending.delete(id);
         return {status:"denied"};
@@ -176,6 +180,7 @@ export function deviceApprovals(database,clock=Date.now) {
         await db.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,item.account]);
         await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[deviceId,item.thumbprint]);
         live(item);
+        await audit(db,"device_added",item.account,deviceId);
         const result=await within(db,clock).issue({issuer:item.issuer,subject:item.subject,deviceId});
         live(item);
         check(+source.access_until>clock() && +source.expires_at>clock());

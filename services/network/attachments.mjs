@@ -70,6 +70,15 @@ export function attachments(database, resolve, clock = Date.now) {
          WHERE account_id=$1 AND status='pending' AND expires_at>$2`,
         [principal.accountId, now]);
       check(pending.n < 50, "rate_limited");
+      // C-F10: ready-count cap per account so completing many tiny
+      // attachments cannot flood storage/listings unboundedly
+      // (byte quota alone is declared-size based until the byte
+      // endpoint verifies actual bytes).
+      const ready = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_attachments
+         WHERE account_id=$1 AND status='ready' AND expires_at>$2`,
+        [principal.accountId, now]);
+      check(ready.n < 500, "rate_limited");
       const row = await one(db,
         `INSERT INTO orbit_attachments(id,account_id,room_id,blob_ref,
            size_bytes,kind,expires_at,roster_revision,sha256)
@@ -106,15 +115,21 @@ export function attachments(database, resolve, clock = Date.now) {
   }
 
   async function list(access, data) {
-    check(data && uuid(data.room));
+    check(data && uuid(data.room) &&
+      (data.afterId === undefined || uuid(data.afterId)) &&
+      Object.keys(data).every(k => ["room","afterId"].includes(k)));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const revision = await member(db, principal, data.room);
+      // C-F10: cursor pagination by (created_at,id); afterId is
+      // the last id of the previous page. Oldest-first order kept.
       const { rows } = await db.query(
         `SELECT * FROM orbit_attachments WHERE room_id=$1
            AND status='ready' AND expires_at > $2 AND roster_revision=$3
-         ORDER BY created_at LIMIT 100`,
-        [data.room, new Date(clock()), revision]);
+           AND ($4::uuid IS NULL OR (created_at,id) >
+             (SELECT created_at,id FROM orbit_attachments WHERE id=$4))
+         ORDER BY created_at,id LIMIT 100`,
+        [data.room, new Date(clock()), revision, data.afterId ?? null]);
       return rows.map(view);
     });
   }

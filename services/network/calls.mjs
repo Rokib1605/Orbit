@@ -187,8 +187,19 @@ export function callService(database, resolve, clock = Date.now) {
       callCheck(call, "unavailable");
       callCheck([call.caller, call.callee].includes(principal.accountId),
         "unavailable");
+      // C-F5: bind actions to the call's devices, not just the
+      // account. Caller acts only from callerDevice. Callee may
+      // ring/accept/decline from any own device (that device
+      // becomes calleeDevice on accept); after accept, callee
+      // actions (signal/poll/hangup/state/reconnect) require it.
+      // SDP/ICE therefore never reach the account's other devices.
+      if (principal.accountId === call.caller)
+        callCheck(principal.deviceId === call.callerDevice, "unavailable");
+      else if (call.calleeDevice)
+        callCheck(principal.deviceId === call.calleeDevice, "unavailable");
       call = await currentCall(db, data.id);
       callCheck(call, "unavailable");
+      if (call.state === "ended") signals.delete(call.id);
       return work(principal, call);
     });
   }
@@ -212,6 +223,9 @@ export function callService(database, resolve, clock = Date.now) {
     }
     const next = transition(call, "ended", { now: clock(), reason });
     calls.set(call.id, next);
+    // C-F5: signal queue (SDP/ICE incl. IP candidates) is deleted
+    // at end, not re-readable through the retention window.
+    signals.delete(call.id);
     return view(next);
   });
 
@@ -226,6 +240,7 @@ export function callService(database, resolve, clock = Date.now) {
           (call.callee === accountId && call.calleeDevice === deviceId)) {
         calls.set(call.id, transition(call, "ended",
           { now: clock(), reason: "disconnected" }));
+        signals.delete(call.id);
       }
     }
   }

@@ -62,6 +62,17 @@ export function databaseCleanup(database, clock = Date.now) {
            SELECT device_id,provider FROM orbit_push_tokens
            WHERE updated_at < $1 LIMIT $2)`,
         [cut(90), batch]);
+      // REV-04 A12/B-F6 retention: security audit hashes 180 days;
+      // settled scheduled jobs (envelope already nulled) 30 days.
+      counts.audit = await del(
+        `DELETE FROM orbit_security_audit WHERE id IN (
+           SELECT id FROM orbit_security_audit WHERE at < $1 LIMIT $2)`,
+        [cut(180), batch]);
+      counts.scheduledSettled = await del(
+        `DELETE FROM orbit_scheduled WHERE id IN (
+           SELECT id FROM orbit_scheduled
+           WHERE settled_at IS NOT NULL AND settled_at < $1 LIMIT $2)`,
+        [cut(30), batch]);
       counts.attachments = await del(
         `UPDATE orbit_attachments SET status='expired'
          WHERE id IN (SELECT id FROM orbit_attachments

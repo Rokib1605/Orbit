@@ -33,7 +33,13 @@ function decodeCursor(cursor) {
   }
 }
 
-export function inbox(database, resolve, deliveryApi = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
+export function inbox(database, resolve, deliveryApi = null,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), nowFn = Date.now) {
+  // B-F2: concurrent long-polls per account are capped in-process.
+  // With the 2s re-check interval below, one poll costs at most
+  // ~13 sync rounds (was ~50 at 500ms) and an account can hold at
+  // most 2, bounding sync transactions per device per minute.
+  const activePolls = new Map();
   async function summary(access, data = {}) {
     fields(data,["limit","cursor"]);
     const limit = data.limit === undefined ? 20 : data.limit;
@@ -150,11 +156,18 @@ export function inbox(database, resolve, deliveryApi = null, sleep = (ms) => new
     check(Number.isInteger(waitMs) && waitMs >= 0 && waitMs <= 25000);
     for (const [room, after] of entries)
       check(uuid(room) && Number.isInteger(after) && after >= 0 && after <= 2147483647);
-    const start=Date.now(), deadline=start+waitMs;
+    const start=nowFn(), deadline=start+waitMs;
+    let pollKey = null;
+    try {
     for (;;) {
       // Authenticate regardless of room count. Never return a partial success
       // or cached room data if the session expires/revokes mid-poll.
-      await database.transaction(db=>resolve(db,access));
+      const principal = await database.transaction(db=>resolve(db,access));
+      if (waitMs > 0 && pollKey === null) {
+        pollKey = principal.accountId;
+        check((activePolls.get(pollKey) ?? 0) < 2, "rate_limited");
+        activePolls.set(pollKey, (activePolls.get(pollKey) ?? 0) + 1);
+      }
       const rooms = {};
       let ready = entries.length===0;
       for (const [room, after] of entries) {
@@ -170,12 +183,19 @@ export function inbox(database, resolve, deliveryApi = null, sleep = (ms) => new
           ready=true; // removed or invalid rooms should wake a caller promptly
         }
       }
-      const remaining=deadline-Date.now();
+      const remaining=deadline-nowFn();
       if (ready || remaining<=0) {
         await database.transaction(db=>resolve(db,access));
-        return { rooms, waitedMs: Math.max(0,Date.now()-start) };
+        return { rooms, waitedMs: Math.max(0,nowFn()-start) };
       }
-      await sleep(Math.min(500,remaining));
+      await sleep(Math.min(2000,remaining));
+    }
+    } finally {
+      if (pollKey !== null) {
+        const n = (activePolls.get(pollKey) ?? 1) - 1;
+        if (n <= 0) activePolls.delete(pollKey);
+        else activePolls.set(pollKey, n);
+      }
     }
   }
 

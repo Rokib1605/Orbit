@@ -18,6 +18,7 @@ import { workers } from "./workers.mjs";
 import { mlsService, queueDeviceRevocation } from "./mls.mjs";
 import { databaseCleanup } from "./cleanup.mjs";
 import { meetups } from "./meetups.mjs";
+import { audit } from "./audit.mjs";
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = value => createHash("sha256").update(value).digest("base64url");
@@ -51,9 +52,18 @@ export function sessions(database, clock = Date.now) {
         [verified.issuer,verified.subject]);
       if (!account || !await activeDevice(db,account.id,verified.deviceId)) denied();
       const at=clock(), p=pair(at,at+familyMs), id=randomUUID();
+      // A10: cap live session families per device (5). Issuing a
+      // sixth ends the oldest family instead of accumulating
+      // unbounded 24h bearer families on one device.
+      await db.query(`UPDATE orbit_sessions SET ended_at=$3,access_hash=NULL
+        WHERE id IN (SELECT id FROM orbit_sessions
+          WHERE account_id=$1 AND device_id=$2 AND ended_at IS NULL
+            AND expires_at>$3 ORDER BY expires_at DESC,id DESC OFFSET 4)`,
+        [account.id,verified.deviceId,new Date(at)]);
       await db.query(`INSERT INTO orbit_sessions(id,account_id,device_id,access_hash,access_until,expires_at)
         VALUES($1,$2,$3,$4,$5,$6)`,[id,account.id,verified.deviceId,hash(p.access),p.accessUntil,p.expiresAt]);
       await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),id]);
+      await audit(db,"session_issued",account.id,verified.deviceId);
       return p;
     });
   }
@@ -77,7 +87,7 @@ export function sessions(database, clock = Date.now) {
     // winner's UPDATE cannot cycle). Hash collisions only skip an
     // occasional activity write.
     const {rows:[gate]} = await db.query(
-      "SELECT pg_try_advisory_xact_lock(246187104, hashtext($1)) AS locked",
+      "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
       [a.device_id]);
     if (gate.locked)
       await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
@@ -105,6 +115,8 @@ export function sessions(database, clock = Date.now) {
           !await activeDevice(db,s.account_id,s.device_id)) {
         // Commit family invalidation before reporting the error.
         await end(db,s.id,now);
+        if (current?.used_at)
+          await audit(db,"refresh_reuse",s.account_id,s.device_id);
         return;
       }
       const p=pair(at,+s.expires_at);
@@ -212,6 +224,8 @@ export function sessions(database, clock = Date.now) {
       await db.query("DELETE FROM orbit_push_tokens WHERE device_id=$1 AND account_id=$2",
         [id,principal.accountId]);
       await queueDeviceRevocation(db, principal.accountId, id);
+      if (!target.revoked_at)
+        await audit(db,"device_revoked",principal.accountId,id);
       return {...result, accountId: principal.accountId};
     });
     presenceApi.disconnect(result.accountId, id);
@@ -230,6 +244,8 @@ export function sessions(database, clock = Date.now) {
           created_at AS "createdAt",access_until AS "accessUntil",
           expires_at AS "expiresAt" FROM orbit_sessions
         WHERE account_id=$1 AND ended_at IS NULL AND expires_at>$2
+          AND device_id IN (SELECT id FROM orbit_devices
+            WHERE account_id=$1 AND revoked_at IS NULL)
         ORDER BY created_at,id`,[principal.accountId,new Date(clock())]);
       return rows.map(row=>({...row,current:row.id===principal.sessionId}));
     });
@@ -245,6 +261,7 @@ export function sessions(database, clock = Date.now) {
       deviceIds=[...new Set(rows.map(r=>r.device_id))];
       await db.query("DELETE FROM orbit_push_tokens WHERE account_id=$1",
         [principal.accountId]);
+      await audit(db,"logout_all",principal.accountId,null);
     });
     for (const deviceId of deviceIds) {
       presenceApi.disconnect(principal.accountId, deviceId);
