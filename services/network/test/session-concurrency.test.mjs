@@ -36,6 +36,19 @@ test("parallel rotation with same refresh: at most one succeeds", async (t) => {
   }
 });
 
+test("A7 concurrent resolves of one device all succeed", async (t) => {
+  // Real-PG repro shape: parallel resolves hold device FOR SHARE
+  // and race the throttled last_seen UPDATE (previously deadlock
+  // 40P01). Embedded PGlite serializes txns, so this asserts the
+  // contract; the server CI job exercises true concurrency.
+  const { s, pair } = await setup(t);
+  const results = await Promise.all(
+    Array.from({ length: 20 }, () => s.scope(pair.access)));
+  assert.ok(results.every((r) => r.deviceId));
+  const devices = await s.devices(pair.access);
+  assert.ok(devices[0].lastSeenAt, "activity timestamp recorded");
+});
+
 test("revoked device cannot rotate or resolve", async (t) => {
   const { db, person, s, pair } = await setup(t);
   await db.transaction(async (c) => { // A3: not last device

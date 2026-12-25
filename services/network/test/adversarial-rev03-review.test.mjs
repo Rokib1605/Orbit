@@ -149,6 +149,15 @@ test("B-F1 idempotent replay survives roster change", async (t) => {
   const retryNew = await s.delivery.send(tokens[0],
     { room: group, rev: 2, clientId, envelope: blob("once") });
   assert.equal(retryNew.duplicate, true);
+  // A future/bogus revision the client cannot have seen is not a
+  // lost-response retry: fail closed with roster_changed. The Dart
+  // contract exercise (CI-only, ORBIT_DART_CONTRACT=1) asserts this
+  // exact case (recovery.dart retries with rev 9 on a rev-1 room);
+  // B-F1 replay-before-revision-check broke it in both CI jobs
+  // while the local suite skipped the Dart test.
+  await assert.rejects(s.delivery.send(tokens[0],
+    { room: group, rev: 99, clientId, envelope: blob("once") }),
+    (e) => e.code === "roster_changed");
 });
 
 test("A3 revoking the last active device is refused", async (t) => {
