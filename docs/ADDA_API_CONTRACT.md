@@ -173,3 +173,104 @@ Idempotency: repeating the same rename returns the same
 `{id,label}` with no side effects; renaming to a new label simply
 overwrites. Safe to retry after a network failure. No feature flag
 gate; available wherever `devices` is.
+
+## MA34/MA35 exact shapes (verified against code 2026-12-25)
+
+Published so Muse 2 builds on contract, not chat answers. All
+errors are `{version:1,error:{code}}`; `sign_in`=401,
+`unavailable`=403, `invalid_request`=400, `cursor_ahead`/`id_conflict`=409,
+`rate_limited`=429. Account/device always from bearer token.
+
+### Meetups (flag `b05`, prototype, synthetic/lab only)
+`b05` is on by default only in lab; staging default off (opt-in
+requires `ADDA_SYNTHETIC_DATA=1`, REV-02), production forced off.
+Meetup title/location are server-readable plaintext — label
+preview/synthetic in UI, never E2EE.
+Meetup object, exact fields:
+`{id, room, title, location, startsAt, createdBy, cancelledAt,
+going, myRsvp}` — `title`/`location` string|null (trimmed),
+`startsAt`/`cancelledAt` ISO timestamps (`cancelledAt` null unless
+cancelled), `going` integer count of going RSVPs, `myRsvp`
+true|false|null (null = caller has not RSVP'd).
+- `meetup_create` data exact `{room, startsAt, title?, location?}`:
+  group rooms only, active members only; `startsAt` ISO 8601 with
+  offset, future, ≤366 days; title ≤120, location ≤200 chars.
+  Result: meetup object with `going:0, myRsvp:null, cancelledAt:null`.
+  Non-member/direct room/closed room: `unavailable`. Malformed
+  fields/time: `invalid_request`.
+- `meetup_list` data exact `{room}`. Result: array of meetup
+  objects, upcoming and non-cancelled only, `startsAt` ascending,
+  max 100, with real `going`/`myRsvp`. Non-member: `unavailable`
+  (location never returned to non-members).
+- `meetup_rsvp` data exact `{id, going}` (boolean). Result is
+  ONLY `{id, going}` — not a meetup object; refetch list for
+  counts. Cancelled, past, unknown id, or non-member:
+  `unavailable`. Malformed id/going: `invalid_request`.
+  Re-RSVP overwrites; idempotent for same value.
+- `meetup_cancel` data exact `{id}`, creator or room owner only
+  (others: `unavailable`). Result: meetup object with
+  `cancelledAt` set, BUT `going`/`myRsvp` are NOT joined in this
+  response (always `going:0, myRsvp:null`) — do not display counts
+  from cancel response; cancelled meetups also disappear from
+  `meetup_list`, so update local state from the cancel result's
+  id/cancelledAt only. Cancel is idempotent (repeat returns same
+  cancelledAt).
+
+### History (MA35; no feature flag, always available to members)
+`history` data exact `{room, before?, limit?}`: `before` is a seq
+cursor (exclusive), `limit` 1–100 default 50. Result exact:
+`{rev, floor, events, nextBefore, more}` — events newest first;
+`nextBefore` is the seq to pass as `before` for the next older
+page, or null when `more` is false; `floor` is caller's join
+floor (events at/below it are never returned).
+Events are IDENTICAL in shape and redaction to `sync` events.
+Full event exact fields: `{id, room, seq, sender, deviceId,
+clientId, rev, envelope, reply, kind, target, at}` (`reply`/
+`target` uuid|null, `at` ISO timestamp, envelope opaque).
+Hidden/redacted form, exact fields only:
+`{room, seq, rev, kind:"hidden"}` — used when an edit/delete
+targets a pre-join event; no id/sender/envelope/target leaks.
+If only the replied-to event is pre-join, event is full but
+`reply` is null. Clients must render `hidden` as a placeholder
+keeping seq continuity, never as a message.
+Errors: `before` greater than last_seq+1: `cursor_ahead`
+(`before` = last_seq+1 is valid and means newest page; omit
+`before` for newest). `before`<1 or bad limit: `invalid_request`.
+Non-member/closed room: `unavailable`. Revoked device/session:
+`sign_in`. For reference `sync` data `{room, after?, limit?}`
+result `{rev, floor, events, next, receipts, more}`, oldest
+first, `after`>last_seq is `cursor_ahead`.
+
+### Notification preferences: NO dedicated op exists
+There is deliberately no `notification_prefs` op yet; do not
+invent one client-side. The boundary is three existing ops:
+- Per-chat mute: `chat_pref_set` (flag `b07`) data
+  `{room, pinned?, archived?, muteUntil?, readReceipts?,
+  expectedVersion?}`, at least one pref field required;
+  `muteUntil` ISO future ≤366 days or null to unmute. Result exact
+  `{room, pinned, archived, muteUntil, readReceipts, version}`.
+  Stale `expectedVersion`: `id_conflict` (refetch and retry).
+  Non-member: `unavailable`. `chat_pref_list` data `{}` returns
+  array of the same objects for active rooms only.
+- Quiet hours / availability: `availability_set` (flag `b05`)
+  data `{status:"available"|"busy"|"quiet"|"away",
+  ttlMinutes:5..1440, quietStart?, quietEnd?}` — quietStart/End
+  are minutes-of-day 0–1439 in Asia/Dhaka, must be sent together
+  or both omitted. Result `{status, expiresAt}`.
+  `availability_clear` data `{}` result `{}`.
+  `availability_friends` data `{}` result
+  `[{id, status, expiresAt}]`, friends only, blocked excluded,
+  quiet hours mask status to `"quiet"`, expired entries vanish.
+  Availability is in-memory prototype state, not durable prefs.
+- Push registration: `push_register` (flag `a07`) data exact
+  `{provider:"fcm"|"apns"|"webpush", token}` (token 16–512
+  chars), result `{provider, registered:true}`; token is stored
+  hashed only and NO provider dispatch exists yet — registration
+  does not mean notifications will arrive. `push_unregister`
+  data `{provider}`, result `{provider, registered:false}`.
+  Push payloads, when a provider lands, are wake-up only, never
+  message content.
+Flags `b05`/`b07`/`a07`: lab default on (synthetic), staging
+default off (synthetic-ack opt-in), production forced off.
+Android must hide or label these preview when flags are off and
+must not promise notification delivery from registration alone.

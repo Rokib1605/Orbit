@@ -207,3 +207,17 @@ tests pass, full rerun in progress. Workflow trigger patch in
 ADDA_CI_WORKFLOW_HANDOVER.md updated incl. muse/adda-android-ci-fix;
 403 fallback is owner commit or integrate onto
 codex/adda-mb11-ma32-review. Still no candidate APK.
+
+Contract publish for MA34/MA35 (2026-12-25): exact meetup/RSVP/
+cancel shapes + errors (cancel counts not joined, going:0/
+myRsvp:null), history=sync event identity + hidden form +
+cursor_ahead, device_rename {id,label}, and explicit
+no-notification-prefs-op boundary (chat_pref mute b07 +
+availability quiet hours b05 + push_register a07 hashed/no
+dispatch) appended to ADDA_API_CONTRACT.md, each verified
+against meetups.mjs/delivery.mjs/chat-controls.mjs/
+availability.mjs/push-tokens.mjs/rpc.mjs/flags.mjs. No mismatch
+found vs Muse 2's assumed shapes. Muse 2 MA34/MA35 local work
+reconciling onto f8a65b8b + MA33; awaiting its MA33 push SHA +
+workflow patch landed-vs-403. Integration-next REV-02 head
+f44c1c05; backend-next REV-02 sync in same batch.
