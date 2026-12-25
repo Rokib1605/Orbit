@@ -162,13 +162,11 @@ class BackendHistoryRepository {
         keys.containsAll(fields);
   }
 
-  static bool _strictIso(Object? v) {
-    if (v is! String) return false;
-    final m = RegExp(
-      r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$',
-    ).firstMatch(v);
-    return m != null && DateTime.tryParse(v) != null;
-  }
+  static bool _strictIso(Object? v) =>
+      // MA41: shared strict validator; the previous regex +
+      // tryParse accepted overflow dates (2026-13-40, +99:99)
+      // by normalization.
+      v is String && parseStrictIso8601(v) != null;
 
   static HistoryPage parsePage(
     Object? raw, {
@@ -204,6 +202,7 @@ class BackendHistoryRepository {
     if (rawEvents is! List || rawEvents.length > limit) throw bad();
     if (more && rawEvents.isEmpty) throw bad();
     final events = <Map<String, dynamic>>[];
+    final seenIds = <String>{};
     int? previousSeq;
     for (final entry in rawEvents) {
       if (entry is! Map) throw bad();
@@ -221,20 +220,37 @@ class BackendHistoryRepository {
       if (previousSeq != null && seq >= previousSeq) throw bad();
       previousSeq = seq;
       if (!hidden) {
-        for (final key in [
-          'id',
-          'sender',
-          'deviceId',
-          'clientId',
-          'envelope',
-          'kind',
-        ]) {
+        // MA41: kind allowlist (unknown kinds fail closed,
+        // never stored/projected), bounded control-free ids,
+        // bounded envelope, no duplicate event ids in a page.
+        const kinds = {'message', 'edit', 'delete', 'heart', 'unheart'};
+        if (!kinds.contains(event['kind'])) throw bad();
+        for (final key in ['id', 'sender', 'deviceId', 'clientId']) {
           final v = event[key];
-          if (v is! String || v.isEmpty) throw bad();
+          if (v is! String ||
+              v.isEmpty ||
+              v.length > 128 ||
+              hasControlChars(v)) {
+            throw bad();
+          }
         }
+        final envelope = event['envelope'];
+        if (envelope is! String ||
+            envelope.isEmpty ||
+            envelope.length > 65536 ||
+            hasControlChars(envelope)) {
+          throw bad();
+        }
+        if (!seenIds.add(event['id'] as String)) throw bad();
         for (final key in ['reply', 'target']) {
           final v = event[key];
-          if (v != null && (v is! String || v.isEmpty)) throw bad();
+          if (v != null &&
+              (v is! String ||
+                  v.isEmpty ||
+                  v.length > 128 ||
+                  hasControlChars(v))) {
+            throw bad();
+          }
         }
         if (!_strictIso(event['at'])) throw bad();
       }

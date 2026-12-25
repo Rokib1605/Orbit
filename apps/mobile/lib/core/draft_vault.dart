@@ -10,7 +10,11 @@
 /// itself is never truncated (truncating user input silently
 /// would lose data); durable persistence remains AccountLocalStore.
 class DraftStore {
-  DraftStore({this.maxEntries = 200})
+  /// MA42: shared bound so the controller's persisted draft map
+  /// enforces the same cap as this in-session store.
+  static const defaultMaxEntries = 200;
+
+  DraftStore({this.maxEntries = defaultMaxEntries})
     : assert(maxEntries > 0, 'maxEntries must be positive');
 
   final int maxEntries;

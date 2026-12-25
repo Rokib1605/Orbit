@@ -7,7 +7,9 @@ import 'package:orbit_network_contract/client.dart';
 
 import '../core/draft_vault.dart';
 import '../core/feature_flags.dart';
-import '../core/network.dart' show AddaRpcGateway;
+import '../core/diagnostics.dart' show diagnosticsLog;
+import '../core/network.dart'
+    show AddaRpcGateway, hasControlChars, isValidPageCursor, parseStrictIso8601;
 import 'history_backend.dart';
 import 'inbox_state.dart';
 
@@ -88,7 +90,11 @@ enum ConnectedState { unknown, live, offline, error, revoked }
 /// a production MLS client must derive previews from verified
 /// decrypted events (contract note).
 String? decodeEnvelopePreview(Object? envelope) {
-  if (envelope is! String || envelope.isEmpty) return null;
+  // MA41: bound before decoding — an oversized envelope must
+  // not become an unbounded allocation on the sync path.
+  if (envelope is! String || envelope.isEmpty || envelope.length > 65536) {
+    return null;
+  }
   try {
     return utf8.decode(base64Url.decode(base64Url.normalize(envelope)));
   } catch (_) {
@@ -136,24 +142,56 @@ class ConnectedRoomSummary {
   bool get isGroup => kind == 'group';
   bool mutedAt(DateTime now) => muteUntil != null && muteUntil!.isAfter(now);
 
+  /// MA41: validating parse. Wrong types, negative/huge
+  /// counters, unknown kinds, control-char ids and malformed
+  /// timestamps throw [FormatException] instead of crashing
+  /// with a cast error or coercing into plausible state.
+  /// Callers decide: inbox fails closed, local restore skips
+  /// the corrupt room.
   factory ConnectedRoomSummary.fromJson(Json j) {
+    Never bad() => throw const FormatException('malformed room summary');
+    String reqId(Object? v) {
+      if (v is! String || v.isEmpty || v.length > 128 || hasControlChars(v)) {
+        bad();
+      }
+      return v;
+    }
+
+    String? optId(Object? v) => v == null ? null : reqId(v);
+    int reqCount(Object? v) {
+      if (v == null) return 0;
+      if (v is! int || v < 0) bad();
+      return v;
+    }
+
+    bool reqBool(Object? v) {
+      if (v == null) return false;
+      if (v is! bool) bad();
+      return v;
+    }
+
+    final kind = j['kind'] ?? 'direct';
+    if (kind != 'direct' && kind != 'group') bad();
+    final rawMembers = j['members'] ?? const [];
+    if (rawMembers is! List || rawMembers.length > 4096) bad();
+    final muteRaw = j['muteUntil'];
+    DateTime? muteUntil;
+    if (muteRaw != null) {
+      muteUntil = muteRaw is String ? parseStrictIso8601(muteRaw) : null;
+      if (muteUntil == null) bad();
+    }
     final s = ConnectedRoomSummary(
-      room: j['room'] as String,
-      kind: j['kind'] as String? ?? 'direct',
-      owner: j['owner'] as String?,
-      rev: (j['rev'] as num?)?.toInt() ?? 0,
-      seq: (j['seq'] as num?)?.toInt() ?? 0,
-      floor: (j['floor'] as num?)?.toInt() ?? 0,
-      members: [
-        for (final m in (j['members'] as List? ?? const []))
-          if (m is String) m,
-      ],
-      unread: (j['unread'] as num?)?.toInt() ?? 0,
-      pinned: j['pinned'] == true,
-      archived: j['archived'] == true,
-      muteUntil: j['muteUntil'] is String
-          ? DateTime.tryParse(j['muteUntil'] as String)
-          : null,
+      room: reqId(j['room']),
+      kind: kind as String,
+      owner: optId(j['owner']),
+      rev: reqCount(j['rev']),
+      seq: reqCount(j['seq']),
+      floor: reqCount(j['floor']),
+      members: [for (final m in rawMembers) reqId(m)],
+      unread: reqCount(j['unread']),
+      pinned: reqBool(j['pinned']),
+      archived: reqBool(j['archived']),
+      muteUntil: muteUntil,
     );
     s.applyLastMessage(j['lastMessage']);
     return s;
@@ -163,7 +201,7 @@ class ConnectedRoomSummary {
   /// appear here (contract); a null lastMessage clears the preview.
   void applyLastMessage(Object? raw) {
     previewStale = false;
-    if (raw is! Json) {
+    if (raw == null) {
       lastMessageId = null;
       lastMessageSeq = null;
       lastMessageSender = null;
@@ -171,13 +209,36 @@ class ConnectedRoomSummary {
       previewText = null;
       return;
     }
-    lastMessageId = raw['id'] as String?;
-    lastMessageSeq = (raw['seq'] as num?)?.toInt();
-    lastMessageSender = raw['sender'] as String?;
-    lastMessageAt = raw['at'] is String
-        ? DateTime.tryParse(raw['at'] as String)
-        : null;
-    previewText = decodeEnvelopePreview(raw['envelope']);
+    if (raw is! Json) {
+      throw const FormatException('malformed lastMessage');
+    }
+    String? optId(Object? v) {
+      if (v == null) return null;
+      if (v is! String || v.isEmpty || v.length > 128 || hasControlChars(v)) {
+        throw const FormatException('malformed lastMessage');
+      }
+      return v;
+    }
+
+    final seq = raw['seq'];
+    if (seq != null && (seq is! int || seq < 0)) {
+      throw const FormatException('malformed lastMessage');
+    }
+    final atRaw = raw['at'];
+    DateTime? at;
+    if (atRaw != null) {
+      at = atRaw is String ? parseStrictIso8601(atRaw) : null;
+      if (at == null) throw const FormatException('malformed lastMessage');
+    }
+    final envelope = raw['envelope'];
+    if (envelope != null && (envelope is! String || envelope.length > 65536)) {
+      throw const FormatException('malformed lastMessage');
+    }
+    lastMessageId = optId(raw['id']);
+    lastMessageSeq = seq as int?;
+    lastMessageSender = optId(raw['sender']);
+    lastMessageAt = at;
+    previewText = decodeEnvelopePreview(envelope);
   }
 
   /// Wire-shaped JSON for MA04 local persistence (synthetic
@@ -337,6 +398,11 @@ String newClientId() {
 String encodeEnvelope(String text) =>
     base64Url.encode(utf8.encode(text)).replaceAll('=', '');
 
+/// MA41: wire seq/rev/floor values must be non-negative
+/// ints. A string/double/negative yields null (fail closed)
+/// instead of a cast crash or silent truncation.
+int? seqOf(Object? v) => v is int && v >= 0 ? v : null;
+
 class MultiRoomController extends ChangeNotifier {
   final ConnectedRpc _rpc;
 
@@ -365,6 +431,20 @@ class MultiRoomController extends ChangeNotifier {
   /// encryption lands). Null = in-memory only (preview/tests).
   final AccountLocalStore? localStore;
   final DateTime Function() _clock;
+
+  /// MA42: jitter source for outbox retry backoff, returning a
+  /// value in [0, 1). Injectable so retry timing is
+  /// deterministic in tests; production uses [Random].
+  final double Function() _jitterSource;
+
+  /// MA42: bound on one write submission. A transport that
+  /// never answers must not leave an entry in flight forever:
+  /// on timeout the entry stays queued (code `timeout`, same
+  /// clientId) for bounded retry — never marked sent/delivered
+  /// without a server ack. A late ack is ignored; the retry or
+  /// a sync echo dedupes by clientId. Backstop for transports
+  /// without their own timeout (the MA13 gateway has one).
+  final Duration sendTimeout;
   String _accountId;
   final Map<String, _AccountState> _accounts = {};
   ConnectedState _state = ConnectedState.unknown;
@@ -412,12 +492,15 @@ class MultiRoomController extends ChangeNotifier {
     required String accountId,
     this.localStore,
     DateTime Function()? clock,
+    double Function()? jitterSource,
+    this.sendTimeout = const Duration(seconds: 30),
     this.historyFlags = const HistoryBackendFlags(),
     this.flagMirror = FlagMirror.defaults,
     BackendHistoryRepository? historyRepository,
   }) : _rpc = rpc,
        _accountId = accountId,
        _clock = clock ?? DateTime.now,
+       _jitterSource = jitterSource ?? Random().nextDouble,
        _historyRepository = historyRepository;
 
   bool get backendHistoryEnabled => historyFlags.effectiveBackendHistory;
@@ -474,9 +557,8 @@ class MultiRoomController extends ChangeNotifier {
         for (final e in a.eventsById.entries)
           e.key:
               (e.value.values.toList()..sort(
-                    (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-                      (y['seq'] as num?)?.toInt() ?? 0,
-                    ),
+                    (x, y) =>
+                        (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0),
                   ))
                   .reversed
                   .take(200)
@@ -539,21 +621,44 @@ class MultiRoomController extends ChangeNotifier {
     a.clearSensitive();
     for (final raw in state.rooms) {
       if (raw['room'] is! String) continue;
-      final summary = ConnectedRoomSummary.fromJson(raw);
+      // MA41: a corrupt persisted summary is skipped, never
+      // a restore crash and never coerced state.
+      final ConnectedRoomSummary summary;
+      try {
+        summary = ConnectedRoomSummary.fromJson(raw);
+      } on FormatException {
+        continue;
+      }
       a.rooms[summary.room] = summary;
-      a.order.add(summary.room);
+      if (!a.order.contains(summary.room)) a.order.add(summary.room);
     }
     a.cursors.addAll(state.cursors);
     a.privateReadThrough.addAll(state.privateReadThrough);
-    for (final e in state.drafts.entries) {
+    // MA42: restore at most the shared draft bound (newest
+    // last), matching DraftStore eviction.
+    final draftEntries = state.drafts.entries.toList();
+    final draftSkip = draftEntries.length > DraftStore.defaultMaxEntries
+        ? draftEntries.length - DraftStore.defaultMaxEntries
+        : 0;
+    for (final e in draftEntries.skip(draftSkip)) {
       a.drafts[e.key] = e.value;
       DraftVault.set(_accountId, e.key, e.value);
     }
+    // MA42: clientIds the restored events already confirm as
+    // accepted by the server. A crash between ack and the
+    // next snapshot must not resurrect them as queued sends.
+    final confirmedClientIds = <String>{
+      for (final events in state.events.values)
+        for (final e in events)
+          if (e['sender'] == account && e['clientId'] is String)
+            e['clientId'] as String,
+    };
     final seenClientIds = <String>{};
     for (final entry in state.outbox) {
       // MA19: a duplicated persisted entry (crash mid-write,
       // older build) must not become two sends; first wins.
-      if (!seenClientIds.add(entry.clientId)) {
+      if (!seenClientIds.add(entry.clientId) ||
+          confirmedClientIds.contains(entry.clientId)) {
         droppedDuplicates++;
         continue;
       }
@@ -572,9 +677,9 @@ class MultiRoomController extends ChangeNotifier {
       final byId = a.eventsById.putIfAbsent(e.key, () => {});
       final seqs = a.seqs.putIfAbsent(e.key, () => {});
       for (final event in e.value) {
-        if (event['id'] is String && event['seq'] is num) {
+        if (event['id'] is String && seqOf(event['seq']) != null) {
           byId[event['id'] as String] = Map<String, dynamic>.from(event);
-          seqs.add((event['seq'] as num).toInt());
+          seqs.add(seqOf(event['seq'])!);
         }
       }
     }
@@ -606,6 +711,12 @@ class MultiRoomController extends ChangeNotifier {
     restoredFromLocal = false;
     persistFailed = false;
     cursorResetRooms.clear();
+    // MA41: diagnostics + error/gate state are per-account
+    // too — the diagnostics contract requires clearing on
+    // logout/switch, but no caller did.
+    coreGateUnavailable = false;
+    lastWriteErrorCode = null;
+    diagnosticsLog.clear();
     _setState(ConnectedState.unknown);
     await _wipe(account);
   }
@@ -631,11 +742,7 @@ class MultiRoomController extends ChangeNotifier {
   bool get inboxHasMore => _a.inboxHasMore;
   List<Json> eventsFor(String room) {
     final list = (_a.eventsById[room]?.values.toList() ?? <Json>[])
-      ..sort(
-        (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-          (y['seq'] as num?)?.toInt() ?? 0,
-        ),
-      );
+      ..sort((x, y) => (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0));
     return List.unmodifiable(list);
   }
 
@@ -668,6 +775,9 @@ class MultiRoomController extends ChangeNotifier {
     restoredFromLocal = false;
     persistFailed = false;
     cursorResetRooms.clear();
+    coreGateUnavailable = false;
+    lastWriteErrorCode = null;
+    diagnosticsLog.clear();
     _state = ConnectedState.unknown;
     _touch();
     // Restore only the new account's namespace; the previous
@@ -684,7 +794,14 @@ class MultiRoomController extends ChangeNotifier {
     if (text.isEmpty) {
       _a.drafts.remove(room);
     } else {
+      // MA42: persisted drafts share DraftStore's bound and
+      // least-recently-written eviction, so durable state
+      // cannot grow past the in-session cap.
+      _a.drafts.remove(room);
       _a.drafts[room] = text;
+      while (_a.drafts.length > DraftStore.defaultMaxEntries) {
+        _a.drafts.remove(_a.drafts.keys.first);
+      }
     }
     _persistSoon();
     _touch();
@@ -717,6 +834,9 @@ class MultiRoomController extends ChangeNotifier {
     restoredFromLocal = false;
     persistFailed = false;
     cursorResetRooms.clear();
+    coreGateUnavailable = false;
+    lastWriteErrorCode = null;
+    diagnosticsLog.clear();
     _setState(ConnectedState.revoked);
     // Revocation stops the outbox and wipes the durable
     // namespace (MA04); nothing queued is sent after this.
@@ -820,18 +940,43 @@ class MultiRoomController extends ChangeNotifier {
       }
       rethrow;
     }
-    coreGateUnavailable = false;
     if (request != _inboxRequest) return rooms;
     if (result is! Json || result['rooms'] is! List) {
       throw const ConnectedFailure('bad_response');
     }
+    // MA41: validate the WHOLE page before mutating any
+    // state. Previously a malformed entry mid-page threw a
+    // cast error after refresh had already forgotten rooms
+    // (partial state), and oversized pages / duplicate room
+    // ids / malformed cursors were accepted.
+    final rawRooms = result['rooms'] as List;
+    // Page cap is a DoS bound, not the contract limit
+    // (existing UI tests load 120-room pages; whether
+    // the server may exceed the requested limit is a
+    // contract question for Muse 1).
+    if (rawRooms.length > 500 || !isValidPageCursor(result['nextCursor'])) {
+      throw const ConnectedFailure('bad_response');
+    }
+    final summaries = <ConnectedRoomSummary>[];
+    final seenRooms = <String>{};
+    for (final raw in rawRooms) {
+      if (raw is! Json) throw const ConnectedFailure('bad_response');
+      final ConnectedRoomSummary summary;
+      try {
+        summary = ConnectedRoomSummary.fromJson(raw);
+      } on FormatException {
+        throw const ConnectedFailure('bad_response');
+      }
+      if (!seenRooms.add(summary.room)) {
+        throw const ConnectedFailure('bad_response');
+      }
+      summaries.add(summary);
+    }
+    coreGateUnavailable = false;
     if (refresh) {
       // Authoritative first page: drop rooms the server no longer
       // lists (e.g. blocked direct rooms are excluded).
-      final fresh = <String>{
-        for (final raw in result['rooms'] as List)
-          if (raw is Json && raw['room'] is String) raw['room'] as String,
-      };
+      final fresh = seenRooms;
       for (final id in a.order.toList()) {
         if (!fresh.contains(id)) {
           if (result['nextCursor'] == null) {
@@ -844,9 +989,7 @@ class MultiRoomController extends ChangeNotifier {
       }
       a.order.clear();
     }
-    for (final raw in result['rooms'] as List) {
-      if (raw is! Json || raw['room'] is! String) continue;
-      final summary = ConnectedRoomSummary.fromJson(raw);
+    for (final summary in summaries) {
       final prior = a.rooms[summary.room];
       if (prior != null &&
           (summary.rev < prior.rev || summary.seq < prior.seq)) {
@@ -919,8 +1062,13 @@ class MultiRoomController extends ChangeNotifier {
     a.roomErrors.remove(roomId);
     final summary = a.rooms[roomId];
     if (summary == null) return false;
-    final rev = (payload['rev'] as num?)?.toInt() ?? summary.rev;
-    final floor = (payload['floor'] as num?)?.toInt() ?? summary.floor;
+    final rev = seqOf(payload['rev']) ?? summary.rev;
+    final floor = seqOf(payload['floor']) ?? summary.floor;
+    if ((payload['rev'] != null && seqOf(payload['rev']) == null) ||
+        (payload['floor'] != null && seqOf(payload['floor']) == null)) {
+      a.roomErrors[roomId] = 'bad_response';
+      return false;
+    }
     if (rev < summary.rev || floor < summary.floor) return false;
     if (floor > summary.floor) {
       // A new admission cannot inherit drafts, receipts, history or pending
@@ -933,16 +1081,17 @@ class MultiRoomController extends ChangeNotifier {
     if (floor > cursorFor(roomId)) a.cursors[roomId] = floor;
     final events = payload['events'];
     var expected = cursorFor(roomId) + 1;
+    // MA41: per-room page is contract-bounded (limit <= 100);
+    // an oversized event/receipt list fails closed per-room.
+    if (events is List && events.length > 100) {
+      a.roomErrors[roomId] = 'bad_response';
+      return false;
+    }
     if (events is List) {
-      final sorted =
-          [
-            for (final e in events)
-              if (e is Json) e,
-          ]..sort(
-            (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-              (y['seq'] as num?)?.toInt() ?? 0,
-            ),
-          );
+      final sorted = [
+        for (final e in events)
+          if (e is Json) e,
+      ]..sort((x, y) => (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0));
       for (final event in sorted) {
         // Wrong-room protection: an event is only ever applied to
         // the room it claims, and only when that matches the
@@ -951,7 +1100,7 @@ class MultiRoomController extends ChangeNotifier {
           droppedWrongRoom++;
           continue;
         }
-        final seq = (event['seq'] as num?)?.toInt();
+        final seq = seqOf(event['seq']);
         // A server-redacted event has only a sequence and room.
         // Advance over it without manufacturing a message or exposing history.
         if (seq == expected && event['kind'] == 'hidden') {
@@ -966,12 +1115,32 @@ class MultiRoomController extends ChangeNotifier {
         }
         final byId = a.eventsById.putIfAbsent(roomId, () => {});
         final seqs = a.seqs.putIfAbsent(roomId, () => {});
-        if (seq == expected && byId[id]?['seq'] == seq) {
+        if (seq == expected && seqs.contains(seq)) {
+          // MA42: this seq was already ingested ahead of the
+          // cursor (history fetch, send ack, or restored
+          // events), possibly under a different id. Advance
+          // over it instead of stalling the room on a false
+          // gap; the server copy is authoritative, so it
+          // replaces any stale local copy of that seq.
+          if (!byId.containsKey(id)) {
+            byId.removeWhere((_, e) => (e['seq'] as num?)?.toInt() == seq);
+            byId[id] = Map<String, dynamic>.from(event);
+            if (event['sender'] == _accountId && event['clientId'] is String) {
+              removePending(roomId, event['clientId'] as String);
+            }
+            _applyEventToSummary(roomId, event);
+          }
           expected++;
           droppedDuplicates++;
           continue;
         }
         if (byId.containsKey(id) || seqs.contains(seq) || seq < expected) {
+          // MA42: a duplicate echo of my own send still
+          // confirms it — clear any pending copy so the outbox
+          // entry is not resent after the server accepted it.
+          if (event['sender'] == _accountId && event['clientId'] is String) {
+            removePending(roomId, event['clientId'] as String);
+          }
           droppedDuplicates++;
           continue;
         }
@@ -989,7 +1158,7 @@ class MultiRoomController extends ChangeNotifier {
         _applyEventToSummary(roomId, event);
       }
     }
-    final next = (payload['next'] as num?)?.toInt();
+    final next = seqOf(payload['next']);
     // Advance only over contiguously applied events; never trust a
     // `next` that jumps over a gap we refused to apply.
     final appliedThrough = expected - 1;
@@ -1003,11 +1172,13 @@ class MultiRoomController extends ChangeNotifier {
     // Public receipts (server-enforced privacy). Private progress
     // is tracked separately and never merged into this map.
     final receipts = payload['receipts'];
-    if (receipts is List) {
+    if (receipts is List && receipts.length <= 4096) {
       final map = a.publicReceipts[roomId] = <String, int>{};
       for (final r in receipts) {
-        if (r is Json && r['accountId'] is String && r['through'] is num) {
-          final through = (r['through'] as num).toInt();
+        if (r is Json &&
+            r['accountId'] is String &&
+            seqOf(r['through']) != null) {
+          final through = seqOf(r['through'])!;
           final prev = map[r['accountId'] as String] ?? 0;
           if (through > prev) map[r['accountId'] as String] = through;
         }
@@ -1019,7 +1190,7 @@ class MultiRoomController extends ChangeNotifier {
   void _applyEventToSummary(String roomId, Json event) {
     final summary = _a.rooms[roomId];
     if (summary == null) return;
-    final seq = (event['seq'] as num?)?.toInt() ?? 0;
+    final seq = seqOf(event['seq']) ?? 0;
     // The inbox already accounts for its snapshot. Catch-up should
     // populate history without counting the same message twice.
     if (seq <= summary.seq) return;
@@ -1119,13 +1290,12 @@ class MultiRoomController extends ChangeNotifier {
                 for (final e in result['events'] as List)
                   if (e is Json) e,
               ]..sort(
-                (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-                  (y['seq'] as num?)?.toInt() ?? 0,
-                ),
+                (x, y) =>
+                    (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0),
               );
           var expected = cursorFor(roomId) + 1;
           for (final e in events) {
-            final seq = (e['seq'] as num?)?.toInt();
+            final seq = seqOf(e['seq']);
             if (seq == null || seq < expected) continue;
             if (seq > expected) break; // still gapped: stop honestly
             if (e['kind'] == 'hidden') {
@@ -1135,14 +1305,19 @@ class MultiRoomController extends ChangeNotifier {
               expected = seq + 1;
             } else if (_ingestEvent(roomId, e)) {
               expected = seq + 1;
-            } else if (seq == cursorFor(roomId)) {
-              expected = seq + 1; // duplicate already applied
+            } else if (e['room'] == roomId &&
+                e['id'] is String &&
+                (seq == cursorFor(roomId) || seq == expected)) {
+              // MA42: duplicate already applied locally (maybe
+              // ahead of the cursor) — advance over it; a
+              // wrong-room event never advances the cursor.
+              if (seq == expected) _a.cursors[roomId] = seq;
+              expected = seq + 1;
             }
           }
           if (cursorFor(roomId) >= expected - 1 &&
               events.isNotEmpty &&
-              ((events.last['seq'] as num?)?.toInt() ?? 0) <=
-                  cursorFor(roomId)) {
+              (seqOf(events.last['seq']) ?? 0) <= cursorFor(roomId)) {
             _a.roomErrors.remove(roomId);
           }
         }
@@ -1252,7 +1427,7 @@ class MultiRoomController extends ChangeNotifier {
     for (final e in eventsFor(room)) {
       final kind = e['kind'];
       if (kind == 'hidden') {
-        final seq = (e['seq'] as num?)?.toInt() ?? 0;
+        final seq = seqOf(e['seq']) ?? 0;
         byId['hidden:$seq'] = ConnectedMessage(
           id: 'hidden:$seq',
           seq: seq,
@@ -1264,7 +1439,7 @@ class MultiRoomController extends ChangeNotifier {
         final id = e['id'] as String;
         byId[id] = ConnectedMessage(
           id: id,
-          seq: (e['seq'] as num?)?.toInt() ?? 0,
+          seq: seqOf(e['seq']) ?? 0,
           sender: e['sender'] as String? ?? '',
           text: decodeEnvelopePreview(e['envelope']),
           replyTo: e['reply'] as String?,
@@ -1333,7 +1508,7 @@ class MultiRoomController extends ChangeNotifier {
     if (summary == null) return false;
     final loaded = eventsFor(room);
     if (loaded.isEmpty) return summary.seq > summary.floor;
-    final firstSeq = (loaded.first['seq'] as num?)?.toInt();
+    final firstSeq = seqOf(loaded.first['seq']);
     return firstSeq != null && firstSeq > summary.floor + 1;
   }
 
@@ -1384,9 +1559,7 @@ class MultiRoomController extends ChangeNotifier {
     if (!backendHistoryEnabled) {
       final loaded = eventsFor(room);
       final summary = a.rooms[room];
-      final firstSeq = loaded.isEmpty
-          ? null
-          : (loaded.first['seq'] as num?)?.toInt();
+      final firstSeq = loaded.isEmpty ? null : seqOf(loaded.first['seq']);
       if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
         try {
           final result = await _call('sync', {
@@ -1422,9 +1595,7 @@ class MultiRoomController extends ChangeNotifier {
       return false;
     }
     final loaded = eventsFor(room);
-    final firstSeq = loaded.isEmpty
-        ? null
-        : (loaded.first['seq'] as num?)?.toInt();
+    final firstSeq = loaded.isEmpty ? null : seqOf(loaded.first['seq']);
     final before = a.historyNextBefore[room] ?? firstSeq;
     if (before != null && before <= summary.floor + 1) {
       a.historyExhausted.add(room);
@@ -1496,7 +1667,7 @@ class MultiRoomController extends ChangeNotifier {
       droppedWrongRoom++;
       return false;
     }
-    final seq = (event['seq'] as num?)?.toInt();
+    final seq = seqOf(event['seq']);
     if (seq == null) return false;
     // REV-02: redacted hidden events are stored as placeholders
     // (seq only, no content) so the thread renders the redaction
@@ -1535,6 +1706,31 @@ class MultiRoomController extends ChangeNotifier {
     return true;
   }
 
+  /// MA42: [_call] bounded by [sendTimeout] for write ops.
+  /// Handlers stay attached to the underlying future, so a
+  /// late success/failure after the timeout is observed (and
+  /// session revocation inside [_call] still applies) but
+  /// never resurrects the timed-out submission as sent.
+  Future<dynamic> _callWrite(String op, Json data) {
+    final completer = Completer<dynamic>();
+    final timer = Timer(sendTimeout, () {
+      if (!completer.isCompleted) {
+        completer.completeError(const ConnectedFailure('timeout'));
+      }
+    });
+    _call(op, data).then(
+      (value) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.complete(value);
+      },
+      onError: (Object e, StackTrace st) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.completeError(e, st);
+      },
+    );
+    return completer.future;
+  }
+
   /// MA19: server rejections automatic retry cannot fix.
   /// `unavailable` is deliberately NOT here: existing transports
   /// also surface it for offline, and per-room unavailability is
@@ -1564,7 +1760,7 @@ class MultiRoomController extends ChangeNotifier {
       final membership = _a.rooms[room];
       if (membership == null) return false;
       final revision = membership.rev;
-      final result = await _call(op, data);
+      final result = await _callWrite(op, data);
       if (!identical(membership, _a.rooms[room]) ||
           membership.rev != revision) {
         return false;
@@ -1614,7 +1810,7 @@ class MultiRoomController extends ChangeNotifier {
             minDelay: code == 'rate_limited'
                 ? const Duration(seconds: 30)
                 : null,
-            jitter: Random().nextDouble() * 0.25,
+            jitter: _jitterSource().clamp(0.0, 1.0) * 0.25,
           );
         }
         _persistSoon();
@@ -1837,7 +2033,8 @@ class MultiRoomController extends ChangeNotifier {
       ];
     }
     if (result['owner'] is String) summary.owner = result['owner'] as String;
-    if (result['rev'] is num) summary.rev = (result['rev'] as num).toInt();
+    final rev = seqOf(result['rev']);
+    if (rev != null) summary.rev = rev;
   }
 
   Future<bool> _membershipOp(String op, String room, Json data) async {

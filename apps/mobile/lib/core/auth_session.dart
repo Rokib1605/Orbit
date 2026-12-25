@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'diagnostics.dart' show diagnosticsLog;
 import 'network.dart';
 
 /// MA14 — authentication session layer.
@@ -58,14 +59,23 @@ class BackendSession {
     if (raw is! Map) throw ApiException.fromCode('bad_response');
     DateTime ts(String key) {
       final v = raw[key];
-      final parsed = v is String ? DateTime.tryParse(v) : null;
+      // MA41: strict ISO only; DateTime.tryParse normalizes
+      // overflow dates, which could move an expiry boundary.
+      final parsed = v is String ? parseStrictIso8601(v) : null;
       if (parsed == null) throw ApiException.fromCode('bad_response');
       return parsed;
     }
 
     final id = raw['id'];
     final deviceId = raw['deviceId'];
-    if (id is! String || id.isEmpty || deviceId is! String) {
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 128 ||
+        hasControlChars(id) ||
+        deviceId is! String ||
+        deviceId.isEmpty ||
+        deviceId.length > 128 ||
+        hasControlChars(deviceId)) {
       throw ApiException.fromCode('bad_response');
     }
     return BackendSession(
@@ -103,17 +113,26 @@ class BackendDevice {
   factory BackendDevice.parse(Object? raw) {
     if (raw is! Map) throw ApiException.fromCode('bad_response');
     final id = raw['id'] ?? raw['deviceId'];
-    if (id is! String || id.isEmpty) {
+    if (id is! String || id.isEmpty || id.length > 128 || hasControlChars(id)) {
       throw ApiException.fromCode('bad_response');
     }
     DateTime? ts(String key) {
       final v = raw[key];
-      return v is String ? DateTime.tryParse(v) : null;
+      if (v == null) return null;
+      // MA41: a present-but-malformed timestamp fails closed
+      // instead of silently becoming "never seen".
+      final parsed = v is String ? parseStrictIso8601(v) : null;
+      if (parsed == null) throw ApiException.fromCode('bad_response');
+      return parsed;
     }
 
     String? str(String key) {
       final v = raw[key];
-      return v is String && v.isNotEmpty ? v : null;
+      if (v == null) return null;
+      if (v is! String || v.length > 256 || hasControlChars(v)) {
+        throw ApiException.fromCode('bad_response');
+      }
+      return v.isEmpty ? null : v;
     }
 
     return BackendDevice(
@@ -143,14 +162,18 @@ class BackendAuthRepository {
 
   Future<List<BackendSession>> sessionsList() async {
     final result = await gateway.call('sessions_list', const {});
-    if (result is! List) throw ApiException.fromCode('bad_response');
+    if (result is! List || result.length > 100) {
+      throw ApiException.fromCode('bad_response');
+    }
     return result.map(BackendSession.parse).toList();
   }
 
   Future<List<BackendDevice>> devices() async {
     final result = await gateway.call('devices', const {});
     final list = result is Map ? result['devices'] : result;
-    if (list is! List) throw ApiException.fromCode('bad_response');
+    if (list is! List || list.length > 100) {
+      throw ApiException.fromCode('bad_response');
+    }
     return list.map(BackendDevice.parse).toList();
   }
 
@@ -164,8 +187,12 @@ class BackendAuthRepository {
   Future<int> logoutAll() async {
     final result = await gateway.call('logout_all', const {});
     final ended = result is Map ? result['ended'] : null;
-    if (ended is! num) throw ApiException.fromCode('bad_response');
-    return ended.toInt();
+    // MA41: exact non-negative int; a double/negative/huge
+    // count is malformed, never saturated into a claim.
+    if (ended is! int || ended < 0 || ended > 100000) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return ended;
   }
 
   /// Rename a device. Exact contract data `{id, label}`; the
@@ -201,7 +228,7 @@ class BackendAuthRepository {
     if (result is! Map ||
         result['id'] != deviceId ||
         result['revokedAt'] is! String ||
-        DateTime.tryParse(result['revokedAt'] as String) == null) {
+        parseStrictIso8601(result['revokedAt'] as String) == null) {
       throw ApiException.fromCode('bad_response');
     }
   }
@@ -258,7 +285,23 @@ class AuthSessionController extends ChangeNotifier {
     phase = AuthSessionPhase.previewOnly;
     sessions = const [];
     devices = const [];
+    diagnosticsLog.clear();
     notifyListeners();
+  }
+
+  /// MA41: credential clearing must never abort the purge.
+  /// A vault/storage failure still runs the sensitive-state
+  /// callback and diagnostics clear (generation-guarded).
+  Future<void> _clearCredentialsAndSensitive(int generation) async {
+    try {
+      await credentials.clear();
+    } catch (_) {
+      // Local sign-out proceeds; the callback below still
+      // wipes rooms/drafts/outbox held by the app layer.
+    }
+    if (generation != _generation) return;
+    diagnosticsLog.clear();
+    onSensitiveStateCleared?.call();
   }
 
   /// Restore: a stored token triggers a backend check; only a
@@ -267,7 +310,20 @@ class AuthSessionController extends ChangeNotifier {
   /// or preview, never verified.
   Future<void> restore() async {
     final generation = ++_generation;
-    final token = await credentials.accessToken();
+    // MA41: drop any previous account's device list up
+    // front, before the first await.
+    devices = const [];
+    String? token;
+    try {
+      token = await credentials.accessToken();
+    } catch (_) {
+      if (generation != _generation) return;
+      phase = AuthSessionPhase.unavailable;
+      sessions = const [];
+      devices = const [];
+      notifyListeners();
+      return;
+    }
     if (generation != _generation) return;
     if (repository == null || token == null || token.isEmpty) {
       phase = AuthSessionPhase.signedOut;
@@ -277,6 +333,9 @@ class AuthSessionController extends ChangeNotifier {
       return;
     }
     phase = AuthSessionPhase.restoring;
+    // MA41: a previous account's device list must not render
+    // under this restore, whatever its outcome.
+    devices = const [];
     notifyListeners();
     try {
       final list = await repository!.sessionsList();
@@ -284,17 +343,21 @@ class AuthSessionController extends ChangeNotifier {
       final current = list.where((s) => s.current).firstOrNull;
       sessions = list;
       if (current == null) {
+        // MA41: server says this session is not current —
+        // purge credentials/sensitive state exactly like the
+        // revoked/authRequired error path, never retain them.
         phase = AuthSessionPhase.authRequired;
         sessions = const [];
         devices = const [];
+        await _clearCredentialsAndSensitive(generation);
+        if (generation != _generation) return;
       } else if (current.familyExpiredAt(_now()) ||
           current.accessExpiredAt(_now())) {
         phase = AuthSessionPhase.sessionExpired;
         sessions = const [];
         devices = const [];
-        await credentials.clear();
+        await _clearCredentialsAndSensitive(generation);
         if (generation != _generation) return;
-        onSensitiveStateCleared?.call();
       } else {
         phase = AuthSessionPhase.signedInVerified;
       }
@@ -312,9 +375,8 @@ class AuthSessionController extends ChangeNotifier {
       if (phase == AuthSessionPhase.revoked ||
           phase == AuthSessionPhase.authRequired) {
         sessions = const [];
-        await credentials.clear();
+        await _clearCredentialsAndSensitive(generation);
         if (generation != _generation) return;
-        onSensitiveStateCleared?.call();
       }
     }
     if (generation == _generation) notifyListeners();
@@ -354,6 +416,10 @@ class AuthSessionController extends ChangeNotifier {
       await repository?.logout();
     } on ApiException catch (e) {
       lastErrorCode = e.code; // local sign-out still proceeds
+    } catch (_) {
+      // MA41: even a non-API transport failure must not keep
+      // local credentials/sensitive state alive.
+      lastErrorCode = 'network_unavailable';
     }
     await _finishSignOut(AuthSessionPhase.signedOut);
   }
@@ -369,8 +435,14 @@ class AuthSessionController extends ChangeNotifier {
     int? ended;
     try {
       ended = await repository?.logoutAll();
-    } on ApiException catch (e) {
-      lastErrorCode = e.code;
+    } catch (e) {
+      // MA41: the user asked to log out everywhere. If the
+      // server cannot confirm, other devices may stay signed
+      // in (surfaced by rethrowing) — but THIS device must
+      // not retain verified state, credentials or sensitive
+      // data, matching logout() semantics.
+      lastErrorCode = e is ApiException ? e.code : 'network_unavailable';
+      await _finishSignOut(AuthSessionPhase.signedOut);
       rethrow;
     }
     await _finishSignOut(AuthSessionPhase.signedOut);
@@ -384,9 +456,8 @@ class AuthSessionController extends ChangeNotifier {
     sessions = const [];
     devices = const [];
     phase = next;
-    await credentials.clear();
+    await _clearCredentialsAndSensitive(generation);
     if (generation != _generation) return;
-    onSensitiveStateCleared?.call();
     notifyListeners();
   }
 
@@ -551,10 +622,19 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                 onPressed: _busy
                     ? null
                     : () => _run(() async {
-                        final ended = await c.logoutAll();
-                        _message = ended == null
-                            ? 'No backend session in this build.'
-                            : 'Logged out everywhere ($ended device(s)).';
+                        try {
+                          final ended = await c.logoutAll();
+                          _message = ended == null
+                              ? 'No backend session in this build.'
+                              : 'Logged out everywhere ($ended device(s)).';
+                        } on ApiException catch (e) {
+                          // MA41: local sign-out already happened;
+                          // only the server-wide part is unconfirmed.
+                          _message =
+                              'Signed out on this device. The server '
+                              'could not confirm logging out other '
+                              'devices (${e.code}).';
+                        }
                       }),
                 child: const Text('Log out everywhere'),
               ),

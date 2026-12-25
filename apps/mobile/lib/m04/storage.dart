@@ -263,8 +263,12 @@ class OutboxEntry {
   static const maxBackoff = Duration(seconds: 60);
 
   /// Exponential backoff: 2s, 4s, 8s, 16s, capped at 60s.
+  /// MA42: the shift input is bounded first, so a corrupt or
+  /// restored attempt count can never overflow into a small
+  /// (hammering) delay; any count past the cap stays at the cap.
   static Duration backoffFor(int attempts) {
-    final seconds = attempts <= 0 ? 2 : 2 << (attempts - 1);
+    final bounded = attempts.clamp(0, 6);
+    final seconds = bounded <= 0 ? 2 : 2 << (bounded - 1);
     return Duration(seconds: seconds.clamp(2, 60));
   }
 
@@ -346,14 +350,24 @@ class OutboxEntry {
         raw['envelope'] is! String) {
       return null;
     }
+    // MA42: clamp a corrupt/restored attempt count into the
+    // honest bound. An entry that already used every automatic
+    // attempt restores as failed (manual retry only), never as
+    // a fresh queued entry that would burn more auto-retries.
+    final attempts = ((raw['attempts'] as num?)?.toInt() ?? 0).clamp(
+      0,
+      maxAttempts,
+    );
     return OutboxEntry(
       clientId: raw['clientId'] as String,
       room: raw['room'] as String,
       envelope: raw['envelope'] as String,
       revision: raw['revision'] as int?,
       replyTo: raw['reply'] as String?,
-      attempts: (raw['attempts'] as num?)?.toInt() ?? 0,
-      state: raw['state'] == 'failed' ? OutboxState.failed : OutboxState.queued,
+      attempts: attempts,
+      state: raw['state'] == 'failed' || attempts >= maxAttempts
+          ? OutboxState.failed
+          : OutboxState.queued,
       createdAt:
           DateTime.tryParse(raw['createdAt'] as String? ?? '') ??
           DateTime.fromMillisecondsSinceEpoch(0),

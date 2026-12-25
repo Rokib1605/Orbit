@@ -71,6 +71,12 @@ class BackendPushRepository {
         'Push token must be 16–512 characters',
       );
     }
+    // MA41: whitespace/control characters in a token are a
+    // header/log injection vector; real provider tokens
+    // never contain them.
+    if (hasControlChars(token) || token.contains(RegExp(r'\s'))) {
+      throw const PushBackendUnavailable('Push token is malformed');
+    }
     final raw = await gateway.call('push_register', {
       'provider': provider.wire,
       'token': token,

@@ -130,11 +130,18 @@ final _bearerPattern = RegExp(
 final _jwtPattern = RegExp(
   r'\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b',
 );
+// MA41: also matches JSON-quoted forms ("accessToken": "…",
+// "password": "short") and camelCase/kebab key spellings —
+// the previous pattern required an unquoted key immediately
+// followed by : or =, so short JSON secrets passed through.
 final _secretAssignment = RegExp(
-  r'\b(access_?token|refresh_?token|push_?token|token|secret|password|'
-  r'private_?key|api_?key|authorization)\b\s*[:=]\s*\S+',
+  r'''["']?\b(access[_-]?token|refresh[_-]?token|push[_-]?token|'''
+  r'''id[_-]?token|client[_-]?secret|token|secret|password|passwd|'''
+  r'''private[_-]?key|api[_-]?key|authorization)\b["']?\s*[:=]\s*'''
+  r'''["']?[^\s"',}]+''',
   caseSensitive: false,
 );
+final _phonePattern = RegExp(r'(\+\d{7,15}\b|\b\d{3}[- ]\d{3,4}[- ]\d{4}\b)');
 final _longBlobPattern = RegExp(r'\b[A-Za-z0-9+/_\-]{40,}={0,2}\b');
 final _coordinatePattern = RegExp(r'-?\d{1,3}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}');
 final _emailPattern = RegExp(r'\b[\w.+\-]+@[\w\-]+\.[\w.\-]+\b');
@@ -149,6 +156,7 @@ String redactText(String input) => input
     .replaceAllMapped(_secretAssignment, (m) => '${m.group(1)}=[redacted]')
     .replaceAll(_coordinatePattern, '[redacted-location]')
     .replaceAll(_emailPattern, '[redacted-email]')
+    .replaceAll(_phonePattern, '[redacted-phone]')
     .replaceAll(_longBlobPattern, '[redacted-blob]');
 
 /// Immutable, counts-and-states-only snapshot for export.
@@ -178,14 +186,34 @@ class DiagnosticsSnapshot {
   final List<DiagnosticEvent> events;
   final int? lastSyncAgeSeconds;
 
+  // MA41: appVersion and count keys are caller-supplied
+  // strings; without allowlisting they are a free-text
+  // channel into the export (message text, identifiers).
+  static String _safeVersion(String v) =>
+      RegExp(r'^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$').hasMatch(v)
+      ? v
+      : 'redacted';
+
+  Map<String, int> get _safeCounts {
+    final out = <String, int>{};
+    var redacted = 0;
+    for (final e in counts.entries) {
+      final key = RegExp(r'^[A-Za-z][A-Za-z0-9_.-]{0,63}$').hasMatch(e.key)
+          ? e.key
+          : 'redacted_count_${redacted++}';
+      out[key] = e.value;
+    }
+    return out;
+  }
+
   Map<String, Object?> toJson() => {
     'app': 'Adda',
-    'appVersion': appVersion,
+    'appVersion': _safeVersion(appVersion),
     'generatedAt': generatedAt.toUtc().toIso8601String(),
     'connectionState': sanitizeDiagnosticCode(connectionState),
     'environment': sanitizeDiagnosticCode(environment),
     if (lastSyncAgeSeconds != null) 'lastSyncAgeSeconds': lastSyncAgeSeconds,
-    'counts': counts,
+    'counts': _safeCounts,
     'errorCodes': {
       for (final e in events)
         if (e.category == DiagnosticCategory.error)

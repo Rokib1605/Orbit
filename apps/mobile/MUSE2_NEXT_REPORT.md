@@ -1704,3 +1704,255 @@ re-run on the exact pushed tree). Fake transport only;
 no live backend, APK, CI or two-phone claim. Flags off.
 CI/APK/Keystore contract remain Muse 1's. Overall stays
 78/100 until CI green + APK + integration.
+
+## MA41 — Adversarial self-review (auth, purge, logging, parsers)
+
+Scope audited: `lib/core/auth_session.dart`,
+`lib/m04/connected.dart`, account-switch/logout purge,
+secret-logging grep over `lib/`, and meetup / history /
+push / flags / MLS-welcome parsers. Regression tests:
+`test/ma41_adversarial_test.dart` (23 tests). Flags stay
+off; no fake claims added. Findings by severity:
+
+### High
+
+1. **MLS welcome claim partial state + lost welcomes**
+   (`lib/core/mls.dart` `claimWelcomes`). A malformed tail
+   entry threw after earlier welcomes had already joined
+   groups; an id was marked seen *before* `processWelcome`,
+   so a processing failure made that welcome unclaimable
+   forever; negative epoch, empty room/welcome and
+   unbounded batch size were accepted. Fix: validate the
+   whole batch first (exact shape, epoch ≥ 0, bounded
+   control-free id/room, bounded welcome, ≤100 entries),
+   mark seen only after successful processing.
+2. **Inbox page partial mutation** (`lib/m04/connected.dart`
+   `loadInbox`). A malformed entry mid-page threw a cast
+   error after refresh had already forgotten rooms.
+   Fix: validate the whole page before mutating anything;
+   oversized page (>500), duplicate room ids and malformed
+   `nextCursor` fail closed as `bad_response`, prior
+   rooms/drafts untouched.
+
+### Medium
+
+3. **Diagnostics never cleared on switch/logout/revoke**
+   (`lib/m04/connected.dart`, `lib/core/auth_session.dart`).
+   The diagnostics contract requires clearing; no caller
+   did, so a previous account's error codes/correlation
+   ids leaked into the next account's export. Fix: clear
+   in `switchAccount`/`logoutLocal`/`handleRevoked` and
+   on auth sign-out/preview; also reset
+   `coreGateUnavailable`/`lastWriteErrorCode`.
+4. **Auth restore retained credentials** when
+   `sessions_list` had no current session (phase
+   `authRequired`, token + sensitive state kept), and a
+   previous account's device list survived into a new
+   restore. Fix: purge exactly like the revoked path;
+   drop devices before the first await.
+5. **Sign-out could be aborted by failures**
+   (`lib/core/auth_session.dart`). `logoutAll` server
+   failure left verified phase, credentials and sensitive
+   state on this device; a throwing `credentials.clear()`
+   skipped the sensitive-state callback and notify;
+   non-API transport errors skipped local sign-out.
+   Fix: local purge always completes (error still
+   rethrown/surfaced honestly for `logoutAll`; panel copy
+   now says other devices are unconfirmed).
+6. **Meetup controller stale refresh** (`lib/m04/meetup_backend.dart`).
+   No generation guard: a slow refresh for room A could
+   overwrite room B's list (member-only locations) and
+   late completions notified after dispose. Fix:
+   generation + disposed guards on refresh/create/rsvp/
+   cancel local mutations.
+7. **DateTime normalization accepted invalid dates**
+   (meetup `startsAt`, history `at`, session/device
+   timestamps, inbox `muteUntil`/`lastMessage.at`).
+   `DateTime.tryParse` normalizes `2026-13-40T25:61:61+99:99`
+   into a different valid date, moving expiry/meetup
+   boundaries. Fix: shared `parseStrictIso8601`
+   (`lib/core/network.dart`) validating every component
+   and UTC offset range; malformed device timestamps now
+   fail closed instead of silently becoming null.
+8. **Diagnostics redaction gaps** (`lib/core/diagnostics.dart`).
+   JSON-quoted short secrets (`"password": "hunter2"`,
+   `"accessToken": "…"`) passed `redactText`; phone
+   numbers were not redacted; snapshot `appVersion` and
+   count keys were unsanitized free-text channels into
+   the export. Fix: quoted/camelCase assignment pattern,
+   phone pattern, allowlisted version/count keys.
+9. **Parser bounds/control characters** (meetup, history,
+   push, sessions/devices, room summaries). Unbounded or
+   control-char ids/titles/locations/envelopes, duplicate
+   meetup/history ids, unknown history event kinds,
+   whitespace/control push tokens, and `logout_all`
+   `ended` as negative/double/huge were accepted or
+   coerced. Fix: bounded control-free strings, duplicate
+   rejection, history kind allowlist
+   (message/edit/delete/heart/unheart), push-token
+   charset check, `ended` exact bounded int, session/
+   device list caps. Sync payload wrong types
+   (`rev: "one"`, `seq: "two"`) crashed on casts; now
+   per-room `bad_response` with no cursor movement, and
+   event/receipt lists are bounded.
+10. **Server error-code echo** (`lib/core/network.dart`).
+    Arbitrary server "codes" reached UI/diagnostics
+    verbatim. Fix: only machine-shaped codes
+    (`^[a-z][a-z0-9_]{0,63}$`) pass; others collapse to
+    `bad_response`. Flag-spec and `ADDA_ENV` parse errors
+    no longer echo input; flag spec is length-bounded.
+
+### Low / info / accepted risk
+
+11. **Account switch retains the previous account's
+    isolated in-memory + durable namespace** (rooms,
+    drafts, outbox) so switching back restores it. This
+    is designed, tested multi-account isolation, not a
+    purge: nothing is exposed under the new account and
+    generation guards stop stale RPC/outbox submission.
+    Logout/revocation do purge (in-memory, DraftVault,
+    durable namespace, diagnostics). Accepted; if the
+    product decision changes to purge-on-switch, it is a
+    behaviour change for Muse 1/rokib to approve.
+12. **Secret-logging grep clean**: no `print`/`debugPrint`/
+    `log(` calls anywhere in `lib/`; diagnostics API takes
+    no free text; crash reporter records type only; push
+    token display is masked. No fix needed beyond item 8.
+13. **Flag-spec duplicate entries keep last-wins**
+    (designed and covered by existing MA38 tests; local
+    config, not wire data). Accepted.
+14. **Inbox page cap is a 500-room DoS bound, not the
+    contract limit** — existing UI tests load 120-room
+    pages despite a requested limit ≤ 50. Whether the
+    server may exceed the requested limit is a contract
+    question for Muse 1 (see below).
+
+### Questions for Muse 1 (backend owner)
+
+- May `inbox` return more rooms than the requested
+  `limit` (≤50)? Client now bounds at 500 and fails
+  closed above that.
+- History event kinds: is the allowlist
+  message/edit/delete/heart/unheart (+ hidden) complete,
+  or are system/member kinds planned? Unknown kinds now
+  fail closed.
+- Bounds chosen client-side pending contract values:
+  welcome batch ≤100, welcome blob ≤256 KiB, envelope
+  ≤64 KiB, sessions/devices ≤100, ids ≤128 chars,
+  members/receipts ≤4096. Confirm or adjust.
+- `logout_all` failure semantics: client now purges this
+  device and surfaces that other devices are unconfirmed.
+  Confirm that matches the intended contract.
+
+## MA42 — Offline resilience (outbox / sync / drafts)
+
+Audit first: MA19/MA04/MA18 already provided most of this —
+exponential backoff (2s→60s cap) with jitter, max 5 automatic
+attempts, permanent vs transient failure split, rate-limit
+floor, stable clientId across retries/restarts, duplicate
+clientId suppression, sync gap refusal + `sync` gap-fill,
+cursor_ahead reset, per-room flush ordering, draft + outbox
+persistence in the versioned per-account store, honest
+queued/failed labels (accepted ≠ delivered). Extended, not
+duplicated. Gaps closed:
+
+- **Deterministic jitter**: retry jitter used a fresh
+  `Random()` per failure; now an injectable `jitterSource`
+  on `MultiRoomController` (clock was already injectable),
+  so retry times are exact in tests.
+- **Send timeout**: a hung transport left an entry in flight
+  forever. Write ops are now bounded by injectable
+  `sendTimeout` (30s default, backstop behind the MA13
+  gateway timeout); on timeout the entry stays queued with
+  code `timeout`, same clientId, never sent/delivered. A
+  late ack is observed but ignored; retry/sync echo dedupes.
+- **Sync merge stall**: a seq pre-ingested ahead of the
+  cursor (history fetch / ack / restored events) under a
+  different id stalled the room on a false `sync_gap`. Merge
+  now advances over it and the server copy replaces any
+  stale local copy; duplicate own-echoes clear pending;
+  gap-fill advances over already-applied seqs (wrong-room
+  events never advance the cursor).
+- **Restart dedupe**: an outbox entry already confirmed in
+  restored events (crash between ack and snapshot) is
+  dropped on restore instead of being resent.
+- **Bounded restore**: persisted `attempts` is clamped to
+  `[0, maxAttempts]`; an exhausted entry restores as failed
+  (manual retry only). `backoffFor` bounds its shift input
+  so corrupt counts cannot overflow into a small delay.
+- **Draft bound**: the controller's persisted draft map now
+  shares `DraftStore.defaultMaxEntries` (200) with
+  least-recently-written eviction, on write and on restore.
+
+Tests: `test/ma42_offline_test.dart` (16) — backoff/jitter
+exactness and caps, corrupt-attempt restore, flaky fail-twice-
+then-succeed with exact retry times, injected jitter, send
+timeout + late ack + deduped retry, partial/malformed acks
+(missing event, wrong clientId, missing seq, wrong room)
+never confirming, sync-echo confirmation, out-of-order +
+duplicate merge, gap-fill with duplicates, pre-ingested seq
+merge, draft + failed-entry restart, confirmed-entry restart
+drop, serialize/restore round-trip, auto-retry exhaustion
+with manual retry, draft bound. Fake transport only.
+`dart format` clean on touched files, `flutter analyze` no
+issues, full suite 642 passed / 37 skipped (626 base + 16
+new; one earlier full run had a single failure that did not
+reproduce on re-run).
+
+Honest limits: no live backend, device, or real-network
+verification; timeout/ack semantics assume the contract's
+`(sender, clientId)` server dedupe (Muse 1 to confirm it
+holds for a resend after a client-side timeout where the
+server may already have accepted). Draft text length remains
+unbounded by design (never silently truncated); only draft
+count is capped. Flags off; no delivered state is produced
+without a server acceptance signal.
+
+## MA43 — Release readiness audit (no claim)
+
+Docs-only audit extending MA31 (`MA31_RELEASE_PREP.md`,
+`lib/core/release.dart`, `ma31_release_test`): new
+`RELEASE_READINESS_MA43.md` + `PRIVACY_DRAFT.md`. No code
+changed, so `flutter analyze` / `ma31_release_test` were not
+re-run for MA43; the audited copy (handed over as
+`muse/adda-android-ci-fix` @ `52214c05`, SHA unverified from
+inside the copy — no `.git`/workflows/path deps) cannot
+resolve `../../packages/*` for a local run. No signed
+production APK or Play claim; no gate flipped.
+
+Verified in-tree: version `0.1.0+1` in pubspec equals
+`addaAppVersion` — keep, bump versionCode monotonically at
+first distributed build (unverified whether a `+1` APK was
+already sideloaded). No committed `android/`, manifest or
+`build.gradle*`; shell is generated by `tool/prepare*.sh`
+(label/icon/`allowBackup="false"`; debug-only `INTERNET` +
+localhost/127.0.0.1 cleartext in alpha/network-lab variants).
+All 7 `permissionAudit` entries remain `inManifestToday:
+false`; flagged `READ_MEDIA_IMAGES` as excess (system photo
+picker preferred) and `SCHEDULE_EXACT_ALARM` as
+Play-policy-sensitive. No keystore/`.jks`/`.p12`/`.pem`/
+`.key`/`key.properties`/APK/AAB and no `signingConfigs` or
+store passwords in the tree (git history not auditable from
+this copy); release signing still not authorized,
+`releaseBuildAllowed: false`. `.gitignore` gap noted:
+keystore patterns not yet ignored. Privacy draft states
+synthetic/lab-only data, content-free push design with no
+provider dispatch, no E2EE claim while `core` is gated and
+MLS `a05` is off/lab-only, no server account-deletion op
+(UI deletes nothing), `logout_all` session/push-registration
+effects per contract (backend unverified here), contact and
+retention as owner placeholders.
+
+Exact blockers: CI green + APK artifact (unverified here);
+owner-authorized release signing with owner-held key + Play
+App Signing decision; final applicationId/label confirmation;
+owner two-phone acceptance; verified IdP; reviewed MLS/E2EE;
+push provider dispatch; call media/TURN; media bytes/object
+store; server account deletion + export; published privacy
+policy + data-safety form; native `android/` shell + 15
+`adda/*` channels/Keystore; Play listing/rating/target SDK.
+Questions for Muse 1 (CI evidence on `52214c05`, prior `+1`
+distribution, backend push/retention/deletion facts) and for
+the owner (signing-key custody — owner-only, applicationId,
+privacy contact/review, acceptance scheduling) are listed in
+`RELEASE_READINESS_MA43.md` §7.

@@ -162,14 +162,21 @@ abstract final class CoreGate {
 Set<BackendFlag> parseFlagSpec(String spec) {
   final out = <BackendFlag>{};
   if (spec.trim().isEmpty) return out;
+  // MA41: bounded input, and exception text never echoes
+  // the input (it may be pasted config containing other
+  // material). Duplicate entries keep the designed,
+  // tested last-wins semantics for local config.
+  if (spec.length > 256) {
+    throw const FormatException('Flag spec too long');
+  }
   for (final part in spec.split(',')) {
     final kv = part.trim().split(':');
     if (kv.length != 2 || (kv[1] != 'on' && kv[1] != 'off')) {
-      throw FormatException('Malformed flag entry: $part');
+      throw const FormatException('Malformed flag entry');
     }
     final flag = BackendFlag.byId(kv[0].trim());
     if (flag == null) {
-      throw FormatException('Unknown flag: ${kv[0]}');
+      throw const FormatException('Unknown flag');
     }
     if (kv[1] == 'on') {
       out.add(flag);

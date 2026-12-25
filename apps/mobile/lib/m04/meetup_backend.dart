@@ -82,24 +82,11 @@ class MeetupBackendUnavailable implements Exception {
 /// explicit timezone (`Z` or `±hh:mm`/`±hhmm`). Date-only,
 /// space-separated and timezone-less values are rejected
 /// (REV-01) instead of being guessed into a local time.
-DateTime? parseStrictIsoStartsAt(String value) {
-  final m = RegExp(
-    r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})'
-    r'(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$',
-  ).firstMatch(value);
-  if (m == null) return null;
-  final year = int.parse(m.group(1)!);
-  final month = int.parse(m.group(2)!);
-  final day = int.parse(m.group(3)!);
-  final hour = int.parse(m.group(4)!);
-  final minute = int.parse(m.group(5)!);
-  final second = m.group(6) == null ? 0 : int.parse(m.group(6)!);
-  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
-    return null;
-  }
-  if (day < 1 || day > DateTime.utc(year, month + 1, 0).day) return null;
-  return DateTime.tryParse(value);
-}
+DateTime? parseStrictIsoStartsAt(String value) =>
+    // MA41: shared strict validator — also rejects overflow
+    // UTC offsets (+99:99) that DateTime.tryParse would
+    // silently normalize into a different day.
+    parseStrictIso8601(value);
 
 /// One backend meetup as parsed from `meetup_list` /
 /// `meetup_create`. Optional fields stay null when the server
@@ -184,14 +171,25 @@ class BackendMeetup {
     }
     String reqId(String key) {
       final v = raw[key];
-      if (v is! String || v.isEmpty || v.trim() != v) throw bad();
+      if (v is! String ||
+          v.isEmpty ||
+          v.length > 128 ||
+          v.trim() != v ||
+          hasControlChars(v)) {
+        throw bad();
+      }
       return v;
     }
 
     String? optTrimmed(String key, int max) {
       final v = raw[key];
       if (v == null) return null;
-      if (v is! String || v.trim() != v || v.length > max) throw bad();
+      if (v is! String ||
+          v.trim() != v ||
+          v.length > max ||
+          hasControlChars(v)) {
+        throw bad();
+      }
       return v;
     }
 
@@ -295,12 +293,22 @@ class BackendMeetupRepository {
       );
     }
     final t = title?.trim();
+    if (t != null && hasControlChars(t)) {
+      throw const MeetupBackendUnavailable(
+        'Meetup title must not contain control characters',
+      );
+    }
     if (t != null && t.length > maxTitleChars) {
       throw const MeetupBackendUnavailable(
         'Meetup title must be at most 120 characters',
       );
     }
     final loc = location?.trim();
+    if (loc != null && hasControlChars(loc)) {
+      throw const MeetupBackendUnavailable(
+        'Meetup location must not contain control characters',
+      );
+    }
     if (loc != null && loc.length > maxLocationChars) {
       throw const MeetupBackendUnavailable(
         'Meetup location must be at most 200 characters',
@@ -340,6 +348,10 @@ class BackendMeetupRepository {
     }
     final now = clock();
     final meetups = [for (final e in raw) BackendMeetup.parse(e, room: room)];
+    // MA41: duplicate ids make RSVP/cancel ambiguous.
+    if (meetups.map((m) => m.id).toSet().length != meetups.length) {
+      throw const MeetupBackendUnavailable('Malformed meetup list response');
+    }
     for (var i = 0; i < meetups.length; i++) {
       final m = meetups[i];
       if (m.cancelled || !m.startsAtUtc.isAfter(now)) {
@@ -406,6 +418,24 @@ class MeetupBackendController extends ChangeNotifier {
   String? room;
   List<BackendMeetup> meetups = const [];
 
+  /// MA41: generation guard — a slow refresh for room A must
+  /// never overwrite room B's list (meetup locations are
+  /// member-only), and late completions after dispose must
+  /// not notify a dead controller.
+  int _generation = 0;
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    _disposed = true;
+    super.dispose();
+  }
+
   MeetupBackendController({
     required this.me,
     this.flags = const MeetupBackendFlags(),
@@ -430,25 +460,29 @@ class MeetupBackendController extends ChangeNotifier {
   Future<bool> refresh(String roomId) async {
     if (!enabled) {
       state = MeetupBackendState.disabled;
-      notifyListeners();
+      _notify();
       return false;
     }
+    final generation = ++_generation;
     room = roomId;
     state = MeetupBackendState.loading;
     error = null;
-    notifyListeners();
+    _notify();
     try {
       final now = clock();
-      meetups = (await repository!.list(
+      final list = (await repository!.list(
         roomId,
       )).where((m) => !m.cancelled && m.startsAtUtc.isAfter(now)).toList();
+      if (generation != _generation || _disposed) return false;
+      meetups = list;
       state = MeetupBackendState.ready;
-      notifyListeners();
+      _notify();
       return true;
     } catch (e) {
+      if (generation != _generation || _disposed) return false;
       state = MeetupBackendState.error;
       error = e.toString();
-      notifyListeners();
+      _notify();
       return false;
     }
   }
@@ -464,6 +498,7 @@ class MeetupBackendController extends ChangeNotifier {
     // leaves it intact for retry/editing.
     if (title != null) draftTitle = title;
     if (location != null) draftLocation = location;
+    final generation = _generation;
     try {
       final created = await repository!.create(
         room: roomId,
@@ -475,14 +510,18 @@ class MeetupBackendController extends ChangeNotifier {
         meetups = [...meetups, created]
           ..sort((a, b) => a.startsAtUtc.compareTo(b.startsAtUtc));
       }
-      draftTitle = '';
-      draftLocation = '';
-      error = null;
-      notifyListeners();
+      if (generation == _generation && !_disposed) {
+        draftTitle = '';
+        draftLocation = '';
+        error = null;
+      }
+      _notify();
       return created;
     } catch (e) {
-      error = e.toString();
-      notifyListeners();
+      if (generation == _generation && !_disposed) {
+        error = e.toString();
+      }
+      _notify();
       return null;
     }
   }
@@ -493,16 +532,19 @@ class MeetupBackendController extends ChangeNotifier {
       await repository!.rsvp(m.id, going: going);
       // Counts are not in the RSVP result: refetch list.
       if (room == m.room) await refresh(m.room);
-      meetups = [
-        for (final x in meetups)
-          if (x.id == m.id) x.copyWith(myRsvpGoing: going) else x,
-      ];
+      if (_disposed) return true;
+      if (room == m.room) {
+        meetups = [
+          for (final x in meetups)
+            if (x.id == m.id) x.copyWith(myRsvpGoing: going) else x,
+        ];
+      }
       error = null;
-      notifyListeners();
+      _notify();
       return true;
     } catch (e) {
       error = e.toString();
-      notifyListeners();
+      _notify();
       return false;
     }
   }
@@ -513,17 +555,21 @@ class MeetupBackendController extends ChangeNotifier {
       await repository!.cancel(m.id, room: m.room);
       // REV-01 server list semantics: cancelled meetups are
       // not listed, so it leaves the local list too (it does
-      // not stay behind marked cancelled).
-      meetups = [
-        for (final x in meetups)
-          if (x.id != m.id) x,
-      ];
+      // not stay behind marked cancelled). MA41: only when
+      // still viewing that room — another room's list must
+      // not be mutated by a late completion.
+      if (room == m.room) {
+        meetups = [
+          for (final x in meetups)
+            if (x.id != m.id) x,
+        ];
+      }
       error = null;
-      notifyListeners();
+      _notify();
       return true;
     } catch (e) {
       error = e.toString();
-      notifyListeners();
+      _notify();
       return false;
     }
   }

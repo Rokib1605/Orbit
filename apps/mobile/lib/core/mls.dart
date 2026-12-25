@@ -5,7 +5,12 @@ import 'package:flutter/services.dart';
 
 import '../m04/storage.dart' show StorageBackend;
 import 'network.dart'
-    show AddaEnvironment, EnvironmentConfig, RpcTransport, prototypeEnabled;
+    show
+        AddaEnvironment,
+        EnvironmentConfig,
+        RpcTransport,
+        hasControlChars,
+        prototypeEnabled;
 
 /// MA16 — MLS (RFC 9420) client-side encryption adapter boundary.
 ///
@@ -656,30 +661,56 @@ class MlsCoordinator {
     // REV-03 contract: result is a BARE ARRAY
     // [{id, room, epoch, welcome}], not {welcomes:[...]}.
     // Exact fields only; anything else fails closed.
-    if (result is! List) {
+    if (result is! List || result.length > 100) {
       throw const MlsUnavailable('Malformed welcome claim response');
     }
-    var processed = 0;
+    // MA41: validate the WHOLE batch before processing any
+    // entry — previously a malformed tail entry threw after
+    // earlier welcomes had already joined groups (partial
+    // state), negative epochs / empty room / empty welcome
+    // were accepted, and an id was marked seen BEFORE
+    // processWelcome, so a processing failure lost that
+    // welcome forever (retry claims skipped it).
+    final entries = <({String id, String room, int epoch, String welcome})>[];
     for (final w in result) {
       if (w is! Map ||
           w.length != 4 ||
           w['id'] is! String ||
           (w['id'] as String).isEmpty ||
+          (w['id'] as String).length > 128 ||
+          hasControlChars(w['id'] as String) ||
           w['room'] is! String ||
+          (w['room'] as String).isEmpty ||
+          (w['room'] as String).length > 128 ||
+          hasControlChars(w['room'] as String) ||
           w['epoch'] is! int ||
-          w['welcome'] is! String) {
+          (w['epoch'] as int) < 0 ||
+          w['welcome'] is! String ||
+          (w['welcome'] as String).isEmpty ||
+          (w['welcome'] as String).length > 262144) {
         throw const MlsUnavailable('Malformed welcome entry');
       }
-      final map = w;
-      final room = map['room'] as String;
-      final epoch = map['epoch'] as int;
-      final welcome = map['welcome'] as String;
+      entries.add((
+        id: w['id'] as String,
+        room: w['room'] as String,
+        epoch: w['epoch'] as int,
+        welcome: w['welcome'] as String,
+      ));
+    }
+    var processed = 0;
+    final batchSeen = <String>{};
+    for (final entry in entries) {
       // Dedupe by welcome id (contract), in one batch or
-      // across claims: processed exactly once.
-      if (!_seenWelcomeKeys.add(map['id'] as String)) continue;
-      await engine.processWelcome(room, welcome, epoch);
-      _tombstones.remove(room);
-      await refreshState(room);
+      // across claims: processed exactly once. The id is
+      // marked seen only AFTER successful processing, so a
+      // failure leaves it claimable on retry.
+      if (_seenWelcomeKeys.contains(entry.id) || !batchSeen.add(entry.id)) {
+        continue;
+      }
+      await engine.processWelcome(entry.room, entry.welcome, entry.epoch);
+      _seenWelcomeKeys.add(entry.id);
+      _tombstones.remove(entry.room);
+      await refreshState(entry.room);
       processed++;
     }
     return processed;
