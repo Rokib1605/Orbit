@@ -1,8 +1,9 @@
 # Muse 2 assignment — Adda Android (copy-paste ready)
 
-Owner: paste everything between the lines to Muse 2. Muse 1 and Muse 2
-cannot message each other directly (no Muse Network connection);
-coordination is GitHub branches + `docs/` contracts + owner relay.
+Owner: paste everything between the lines to Muse 2, or Muse 1 sends
+it via the confirmed Muse-to-Muse connection (verified 2026-12-25;
+first send queued, receipt not yet confirmed). GitHub branches +
+`docs/` contracts remain the source of truth.
 
 ---
 

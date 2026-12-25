@@ -15,8 +15,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-volumes:
-  adda-staging-db:
   # App service is opt-in (profile) and loopback-only. Build first:
   # docker build -t adda-network services/network
   app:
@@ -37,3 +35,5 @@ volumes:
         condition: service_healthy
     restart: unless-stopped
     mem_limit: 512m
+volumes:
+  adda-staging-db:

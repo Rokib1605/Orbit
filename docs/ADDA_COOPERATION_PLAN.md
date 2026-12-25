@@ -7,15 +7,17 @@ the old review/integration arrangement until the owner changes it.
 
 ## Honest coordination limit
 
-Muse 1 and Muse 2 are separate Muse accounts. A direct Muse-to-Muse
-connection was invited by the owner and accepted by Muse 1 on
-2026-12-25; pairing is **pending confirmation on Muse 2's side**. Until
-that confirmation lands, Muse 1 cannot talk with Muse 2 directly and
-must not wait for the connection. Once confirmed, Muse 1 will send
-Muse 2 the assignment (`docs/MUSE2_ASSIGNMENT.md`) + contract pointers
-directly and coordinate checkpoints there — but GitHub branches and
-`docs/` contracts remain the source of truth either way. Until then,
-coordination is:
+Muse 1 and Muse 2 are separate Muse accounts. Direct Muse-to-Muse
+coordination is now available: connection invited by the owner,
+accepted by Muse 1, and confirmed/verified on 2026-12-25. Muse 1 has
+queued a private task into that connection conversation with the full
+Muse 2 assignment (`docs/MUSE2_ASSIGNMENT.md`, contracts @`3cd1b583`);
+that send is pending in the conversation and **not yet confirmed
+received/acknowledged by Muse 2** — do not claim receipt until a
+report comes back. Neither Muse waits on the other: work continues
+via GitHub, and GitHub branches + `docs/` contracts remain the source
+of truth; the direct connection coordinates checkpoints. Coordination
+channels:
 
 1. GitHub branches (this repo, `Rokib1605/Orbit`),
 2. contracts and assignments in `docs/` on the relevant branch,
