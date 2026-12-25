@@ -112,7 +112,7 @@ export function attachments(database, resolve, clock = Date.now) {
       const { rows } = await db.query(
         `SELECT * FROM orbit_attachments WHERE room_id=$1
            AND status='ready' AND expires_at > $2 AND roster_revision=$3
-         ORDER BY created_at`,
+         ORDER BY created_at LIMIT 100`,
         [data.room, new Date(clock()), revision]);
       return rows.map(view);
     });
@@ -141,6 +141,18 @@ export function attachments(database, resolve, clock = Date.now) {
       check(row, "unavailable");
       const revision = await member(db, principal, row.room_id);
       check(revision === row.roster_revision, "unavailable");
+      // REV-02 grant cap + hygiene: at most 20 live unredeemed
+      // grants per device; expired/redeemed rows are pruned here so
+      // the grants table cannot grow without bound.
+      await db.query(
+        `DELETE FROM orbit_attachment_grants WHERE device_id=$1
+           AND (expires_at <= $2 OR redeemed_at < $2 - interval '1 day')`,
+        [principal.deviceId, new Date(clock())]);
+      const live = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_attachment_grants
+         WHERE device_id=$1 AND redeemed_at IS NULL AND expires_at>$2`,
+        [principal.deviceId, new Date(clock())]);
+      check(live.n < 20, "rate_limited");
       const token = randomBytes(32).toString("base64url");
       const expiresAt = new Date(clock() + 5 * 60000);
       await db.query(
@@ -171,7 +183,11 @@ export function attachments(database, resolve, clock = Date.now) {
       check(att, "unavailable");
       const revision = await member(db, principal, att.room_id);
       check(revision === att.roster_revision, "unavailable");
-      return { ...view(att), sha256: att.sha256 };
+      // Download path: redeem returns the opaque blob reference so
+      // the (future) object-store adapter can fetch ciphertext.
+      // There is still no byte endpoint and no plaintext key here;
+      // the grant is one-time, device-bound and roster-checked.
+      return { ...view(att), sha256: att.sha256, blobRef: att.blob_ref };
     });
   }
 

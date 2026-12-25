@@ -25,6 +25,10 @@ test("H1 prototype features default off outside lab, forced off in production", 
   assert.equal(featureFlags("a05:on", "staging").opEnabled("mls_commit"), false);
   assert.throws(() => loadConfig(deployed("production", "b05:on")),
     /prototype features must stay off/);
-  assert.equal(loadConfig(deployed("staging", "b05:on")).mode, "staging");
+  // REV-02: staging prototype opt-in needs synthetic-data ack.
+  assert.throws(() => loadConfig(deployed("staging", "b05:on")),
+    /ADDA_SYNTHETIC_DATA/);
+  assert.equal(loadConfig({ ...deployed("staging", "b05:on"),
+    ADDA_SYNTHETIC_DATA: "1" }).mode, "staging");
   assert.equal(loadConfig(deployed("production", "")).mode, "production");
 });

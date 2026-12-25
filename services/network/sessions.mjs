@@ -139,9 +139,16 @@ export function sessions(database, clock = Date.now) {
 
   async function deviceMutation(access,work) {
     return database.transaction(async db=>{
-      // Serialize device mutations before resolving the acting session, so two
-      // devices cannot deadlock by each trying to revoke the other's device.
-      await db.query("SELECT pg_advisory_xact_lock(246187103)");
+      // REV-02: account-scoped advisory lock instead of one global
+      // device lock. Resolve first to learn the account, lock that
+      // account's key, then re-resolve so a session revoked while
+      // waiting cannot act. Same-account device mutations still
+      // serialize (no cross-device revoke deadlock); other accounts
+      // proceed in parallel. Enrollment/device-approval keep the
+      // global key: they run before an account is known and are rare.
+      const first=await resolve(db,access);
+      await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
+        [first.accountId]);
       const principal=await resolve(db,access);
       return work(db,principal);
     });

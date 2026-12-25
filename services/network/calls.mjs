@@ -35,13 +35,14 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
   return {
     ...call,
     state: next,
+    endedAt: next === "ended" ? now : (call.endedAt ?? null),
     endReason: next === "ended" ? reason ?? "hangup" : call.endReason,
   };
 }
 
 export function expireIfRinging(call, now = Date.now()) {
   if ((call.state === "inviting" || call.state === "ringing") && now >= call.ringDeadline) {
-    return { ...call, state: "ended", endReason: "timeout" };
+    return { ...call, state: "ended", endedAt: now, endReason: "timeout" };
   }
   return call;
 }
@@ -73,7 +74,13 @@ export function callService(database, resolve, clock = Date.now) {
     let removed = 0;
     for (const [id, current] of calls) {
       const call = expireIfRinging(current, now);
-      if (call.state === "ended" && now > call.ringDeadline + 300_000) {
+      // REV-02 retention: ended calls (and their signal queues) are
+      // kept 5 minutes after they ended, not after the ring
+      // deadline, so long connected calls cannot linger and short
+      // ones still allow idempotent hang-up/state reads.
+      const endedAt = call.state === "ended"
+        ? (call.endedAt ?? call.ringDeadline) : null;
+      if (call.state === "ended" && now > endedAt + 300_000) {
         calls.delete(id); signals.delete(id); removed++;
       } else if (current !== call) calls.set(id, call);
     }
@@ -120,6 +127,8 @@ export function callService(database, resolve, clock = Date.now) {
       callCheck(data.callee !== principal.accountId);
       callCheck(await permitted(db, principal.accountId, data.callee), "unavailable");
       sweep();
+      // REV-02 global quota: bound in-memory call state.
+      callCheck(calls.size < 10000, "rate_limited");
       // Recheck busy synchronously with the map write below: no await
       // between this check and calls.set, so concurrent invites
       // cannot both pass.
@@ -199,7 +208,11 @@ export function callService(database, resolve, clock = Date.now) {
     if (data.kind === "answer")
       callCheck(principal.accountId === call.callee, "unavailable");
     const queue = signals.get(call.id) ?? [];
-    callCheck(queue.length < 200, "rate_limited");
+    // REV-02 per-sender quota: neither party can fill the whole
+    // queue (200 x 16 KiB) and starve the other's ICE candidates.
+    callCheck(queue.length < 200 &&
+      queue.filter(s => s.from === principal.accountId).length < 100,
+      "rate_limited");
     const entry = { seq: queue.length + 1, from: principal.accountId,
       kind: data.kind, payload: data.payload, at: clock() };
     queue.push(entry);
@@ -218,8 +231,11 @@ export function callService(database, resolve, clock = Date.now) {
     callCheck(Number.isInteger(after) && after >= 0);
     const queue = (signals.get(call.id) ?? [])
       .filter(s => s.seq > after && s.from !== principal.accountId);
-    return { signals: queue.slice(0, 50),
-      next: queue.at(-1)?.seq ?? after, state: call.state };
+    const page = queue.slice(0, 50);
+    // next is the last RETURNED seq; using the queue tail would
+    // silently skip signals 51+ for the polling party.
+    return { signals: page,
+      next: page.at(-1)?.seq ?? after, state: call.state };
   });
 
   const reconnect = (access, data) => act(access, data, (principal, call) => {
