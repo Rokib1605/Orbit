@@ -1,6 +1,7 @@
 // Synthetic authenticated HTTP adapter. Never expose this listener publicly;
 // managed identity, verified devices, HTTPS and CP02 are separate gates.
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { rpc } from "./rpc.mjs";
 import { NetworkFailure } from "./delivery.mjs";
 
@@ -43,16 +44,28 @@ function bearer(req) {
 export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null} = {}) {
   if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
   const dispatch = rpc(session);
-  // Refresh-endpoint throttle: 30/min per remote address (loopback lab;
-  // a deployed edge must enforce distributed limits too).
+  // Refresh-endpoint throttle (REV-02): keyed primarily by a hash of
+  // the presented refresh token (30/min per token), because behind
+  // the TLS reverse proxy every client shares the proxy's loopback
+  // address and a per-IP-only limit would throttle all users as one.
+  // A generous per-address aggregate (600/min) still bounds a single
+  // source spraying distinct tokens. Token material is never stored:
+  // only its SHA-256. A deployed edge must also enforce distributed
+  // limits; X-Forwarded-For is never trusted here.
   const refreshBuckets = new Map();
-  const refreshAllowed = (addr) => {
+  const bucketAllowed = (key, limit) => {
     const now = Date.now();
-    const b = refreshBuckets.get(addr) ?? { count: 0, resetAt: now + 60000 };
+    if (refreshBuckets.size > 10000)
+      for (const [k, v] of refreshBuckets)
+        if (now >= v.resetAt) refreshBuckets.delete(k);
+    const b = refreshBuckets.get(key) ?? { count: 0, resetAt: now + 60000 };
     if (now >= b.resetAt) { b.count = 0; b.resetAt = now + 60000; }
-    refreshBuckets.set(addr, b);
-    return ++b.count <= 30;
+    refreshBuckets.set(key, b);
+    return ++b.count <= limit;
   };
+  const refreshAllowed = (addr, token) =>
+    bucketAllowed("ip:" + addr, 600) &&
+    bucketAllowed("tok:" + createHash("sha256").update(token).digest("base64url"), 30);
   const server = createServer(async (req, res) => {
     try {
       const address = server.address();
@@ -75,11 +88,11 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       const {value, error, status} = await readJson(req);
       if (error) return fail(res, status, error);
       if (req.url === "/v1/session/refresh") {
-        if (!refreshAllowed(req.socket.remoteAddress ?? "unknown"))
-          return fail(res, 429, "rate_limited");
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 1 || typeof value.refresh !== "string")
           return fail(res, 400, "invalid_request");
+        if (!refreshAllowed(req.socket.remoteAddress ?? "unknown", value.refresh))
+          return fail(res, 429, "rate_limited");
         const pair = await session.rotate(value.refresh);
         return send(res, 200, {version: 1, result: pair});
       }

@@ -1331,3 +1331,303 @@ Fictional accounts/data only. Deny each permission once first.
 - Reviewer check first: this handover vs per-milestone sections
   (status labels, pushed vs local SHAs), then
   `lib/core/release.dart` gates and `MA31_RELEASE_PREP.md`.
+
+## A-UI-01 — Meetup backend wiring (MB18)
+
+- Base: `muse/adda-android-next` content (MA12–MA32, pushed
+  head `a46bc831`); cooperative branch `muse/adda-android-coop`.
+  Verify against the branch head that contains this section.
+- Contract: `docs/ADDA_API_CONTRACT.md` on
+  `muse/adda-backend-next` (fetched 2026-12-25): `meetup_create`
+  `{room, startsAt, title?, location?}` group rooms only,
+  `meetup_list` `{room}`, `meetup_rsvp` `{id, going}`,
+  `meetup_cancel` `{id}` creator/owner; cancelled meetups
+  reject RSVPs; location never to non-members.
+- Implemented (apps/mobile only): `lib/m04/meetup_backend.dart`
+  — `BackendMeetupRepository` over the MA13 `AddaRpcGateway`
+  with exact payloads, client validation mirroring contract
+  limits (future start ≤1 year, title ≤120, location ≤200),
+  strict fail-closed parsing, location-privacy projection
+  (non-member never sees location even if a payload carries
+  it; MA23 `visiblePlace` precision applies when the host
+  chose it), `MeetupBackendController` that mutates local
+  state only after server acceptance (failed RPC changes
+  nothing and surfaces an error), and `BackendMeetupPanel`
+  wired into the meetup detail screen via an optional
+  `SpacesController.meetupBackend` injection.
+- Feature flag: `MeetupBackendFlags.backendMeetups` defaults
+  **off** (unreviewed). Default UI remains the local synthetic
+  meetup flow, labelled synthetic; no live-backend claim.
+- Contract gaps for Muse 1 (response shapes are not published
+  in the contract; parsing accepts a bare array or
+  `{meetups:[...]}` for list and a full object or `{id}` for
+  create, and reads `id/startsAt/title/location/creator|
+  creatorId/cancelled/goingCount/myRsvp|going`):
+  1. Exact response object for each op (field names/types).
+  2. Whether `meetup_list` includes cancelled/past meetups.
+  3. RSVP count fields (going only, or going/not-going) and
+     caller-RSVP field name.
+  4. Whether create returns the full meetup or only an id.
+  5. Error code when RSVPing a cancelled meetup / cancelling
+     as non-creator (assumed `unavailable`/`invalid_request`).
+- Mocked/blocked: fake transport in tests only; no live
+  backend, APK, or two-phone verification for this checkpoint.
+- Reviewer check first: payload exactness + failure honesty
+  in `test/a_ui_01_meetups_test.dart`, then the contract gaps
+  above against Muse 1's MB18 implementation.
+- Tests actually run (A-UI-01): `dart format` on touched
+  files; `flutter analyze` clean (full app); new
+  `test/a_ui_01_meetups_test.dart` 17/17; full `flutter test`
+  **578 passed / 37 skipped / 0 failed** (baseline 561/37
+  re-verified inside the same run: 561 pre-existing + 17 new).
+
+## A-UI-02 — History backward pagination (MB14)
+
+- Base: cooperative branch `muse/adda-android-coop` after
+  A-UI-01. Verify against the branch head that contains this
+  section.
+- Contract: `docs/ADDA_API_CONTRACT.md` on
+  `muse/adda-backend-next` (fetched 2026-12-25): `history`
+  `{room, before? (seq, exclusive), limit? (1–100, default
+  50)}`, active members only, join floor enforced, hidden
+  pre-join targets redacted as in `sync`; result `{rev,
+  floor, events (newest first), nextBefore, more}`. Delivery
+  semantics: send-accepted is not delivered; idempotent on
+  `(sender, clientId)`; ordering by per-room `seq`.
+- Implemented (apps/mobile only):
+  `lib/m04/history_backend.dart` — `BackendHistoryRepository`
+  over the MA13 `AddaRpcGateway` (exact payload, limit
+  clamped 1–100, `history` added to idempotent ops) with
+  strict fail-closed parsing of `rev`/`floor`/`events`/
+  `nextBefore`/`more` (wrong-room, pre-join seq ≤ floor,
+  seq ≥ exclusive `before`, non-descending/duplicate seq,
+  `more` without a progressing cursor all rejected; redacted
+  `hidden` events accepted as in sync). Wired into
+  `MultiRoomController.loadOlderMessages`: cursor walks
+  `nextBefore` (initially oldest loaded seq), stops at join
+  floor / `more=false`, ingests oldest-first through the
+  existing sync-event path with dedupe by id, seq and
+  (sender, clientId), pending/outbox never dropped, failed
+  fetch changes nothing (no window widening, no cursor move)
+  and surfaces an honest error/retry label in the thread UI
+  (`a-ui-02-status`). A join floor that moves mid-walk stops
+  paging as `roster_changed` instead of crossing it.
+- Feature flag: `HistoryBackendFlags.backendHistory`
+  defaults **off** (unreviewed). Flag off keeps the existing
+  local-window older loading over already-synced events
+  (MA18 behaviour, incl. `sync` widening), labelled
+  "backend history paging is off in this build"; no live
+  claim either way.
+- Contract gaps for Muse 1:
+  1. Are `history` event objects identical in shape to
+     `sync`/`sync_all` events? Assumed yes; existing sync
+     ingestion is reused. Confirm field set (id/room/seq/
+     kind/sender/envelope/clientId/reply/target).
+  2. `rev` semantics for history: roster revision at fetch
+     time? Must paging abort if it changes mid-walk?
+     (Currently: parsed strictly, not acted on; a moved
+     join floor aborts as `roster_changed`.)
+  3. Does `nextBefore` equal the oldest returned seq, or
+     may it skip redacted seqs? Is it null exactly when
+     `more` is false? (Currently: any progressing cursor
+     accepted; walk stops on `more=false`, null cursor, or
+     cursor ≤ floor+1.)
+  4. History-specific error codes: `before` beyond head /
+     at-or-below floor / non-member (assumed shared
+     `invalid_request`/`unavailable`).
+  5. Are edit/delete/heart events included in history, or
+     only messages? (Currently ingested like sync events.)
+- Mocked/blocked: fake transport in tests only; no live
+  backend, APK, or two-phone verification for this
+  checkpoint.
+- Reviewer check first: cursor/floor/failure-honesty tests
+  in `test/a_ui_02_history_test.dart`, then the contract
+  gaps above against Muse 1's MB14 implementation.
+- Tests actually run (A-UI-02): `dart format` on touched
+  files; `flutter analyze` clean (full app); new
+  `test/a_ui_02_history_test.dart` 11/11; full `flutter test`
+  **589 passed / 37 skipped / 0 failed** (baseline 578/37
+  from A-UI-01 + 11 new, re-verified in the same run).
+
+## MA34 — Meetup backend wiring (MB18) + REV-01 adaptation
+
+- Local commits on `muse/adda-android-ma34-36-local` (from
+  MA32 `51cd58f`): meetup wiring cherry-pick + REV-01
+  adaptation. Parent rebases onto integration-next and pushes;
+  this agent did not push (GitHub 429 hard stop). Status lines
+  below are true once that push lands.
+- REV-01: `meetup_list` treated as upcoming/non-cancelled
+  only — repository `list()` and controller `refresh()` filter
+  `!cancelled && startsAt > now` defensively; a cancelled
+  meetup leaves the local list after server-accepted cancel
+  (does not stay marked cancelled); RSVP payload exactly
+  `{id, going}`; cancel counts are not assumed joined into the
+  list. Strict ISO `startsAt`: `T` separator and explicit
+  timezone (`Z`/offset) required — date-only, space-separated
+  and timezone-less values rejected, invalid month/day
+  rejected. Draft title/location kept on failed create,
+  cleared only after server acceptance. Failures (incl.
+  `unavailable`) surface honestly, state unchanged.
+- Flag `backendMeetups` default off, production-forced-off
+  (MA36 resolver). Fake transport in tests only.
+
+## MA35 — History backward pagination (MB14) + REV-02
+
+- Local commits: history cherry-pick + tombstone test.
+  Dedupe by seq/id/(sender,clientId), stop on `more=false` /
+  null cursor / join floor, pre-join (seq ≤ floor) rejected,
+  tombstoned message never resurrected by an older page
+  (projects deleted), `hidden` redaction accepted and rendered
+  as a redacted placeholder only (MA36), never content.
+- REV-02 `cursor_ahead`: paging stops entirely, honest error
+  surfaced, same cursor never auto-retried (MA36).
+- Flag `backendHistory` default off, production-forced-off.
+
+## MA36 — Contract-shape audit/fixes + REV-02
+
+### Audit table (wired / unwired / blocked)
+
+| Area | Verdict |
+|---|---|
+| device_rename `{id,label}` / device_revoke `{id}` | Adapter wired + strict validation (label trimmed 1–64 code points, no C0/DEL/C1 controls; rename response exactly `{id,label}`; revoke response `{id,revokedAt}`); panel Rename/Revoke wired + refresh after. Aligned with MA33 worker adapter (worker wins on merge; C1 range is the only addition). No acting-account field. |
+| call_signal_poll cursor | Fixed: cursor advances through last returned signal; >50 in one poll caps processing at 50, cursor stops there, remainder re-polled. |
+| attachment_grant_redeem | Adapter fixed: separate `RedeemedAttachment {id,room,sizeBytes,kind,blobRef,sha256?}`, no `status`/`isReady` requirement. UI unwired (no download UI consumes it yet). Digest required before reserve (no orphan reservation). Quota errors surfaced honestly (code matched defensively on `*quota*`; exact code is a contract question). |
+| Prototype flags | Central `PrototypeFlagResolver` keyed off `EnvironmentConfig`: lab/staging opt-in default off, production forced off regardless of constructor. Applied to meetup, history, MLS (`a05`), deviceApprovalLab (default changed true→off). Flag ids `b05`/`b07`/`a07` NOT FOUND in this tree — if added they must resolve through the same gate. |
+| MLS-suspended send/edit | No suspended error code exists in this tree's contract surface, so none was invented: raw failure code surfaces in the notice (`lastWriteErrorCode`), composer text/editing state and outbox entry kept, auto-retry bounded (existing outbox max attempts) then manual. `MlsCoordinator.assertSendAllowed` is NOT wired into send/edit: no MLS coordinator is available in that path (send path is the non-MLS connected controller; wiring it would be fake integration). Contract question below. |
+| Schedule horizon | 365→366 days (validator, network_ui picker, meetup pickers); 366 allowed, 367 rejected. Schedule is lab-wired (Network Lab `scheduleMessage`); main-app scheduling remains local/prototype. |
+| push_register / push_unregister | BLOCKED-ON-CONTRACT: schema unpublished, no provider; content-free notification boundary matches (no content in push payload by design here); no registration faked. |
+| REV-02 welcome dedupe | Done: duplicate welcomes (room, epoch, blob) processed exactly once, in-batch and across claims. |
+| REV-02 MLS removal UI | Done (flag-off/lab): `MlsMemberRemovalPanel` + removal state (`removedDevicesByRoom`, notice) recorded only after server-accepted commit; off state is an honest disabled label. Panel not yet mounted in a production screen (MLS off). |
+| REV-02 refresh 429 backoff | Done: gateway retries `rate_limited` with 5s→10s→… (cap 30s) backoff instead of 250ms. |
+| REV-02 quota errors | Surfaced honestly in media sessions (see above). |
+| REV-02 redeem blobRef | Included in redeem result type (above). |
+
+### Keystore proof-of-possession interface proposal (for Muse 1)
+
+Existing client seam: `DeviceProofProvider`
+(`lib/m04/account.dart`): `publicKeySpki()` (P-256, DER SPKI
+base64url), `signChallenge(challengeUtf8)` (ECDSA SHA-256,
+DER signature base64url), `isHardwareBacked`; platform-channel
+implementation `adda/device_proof`, fake for tests labelled
+not-Keystore. Proposal — exact contract asks:
+
+1. Registration binding op: name + exact request/response.
+   Proposed `device_key_register {publicKeySpki, label?}` →
+   `{id, keyThumbprint}` where thumbprint = base64url
+   SHA-256 of SPKI (confirm algorithm/encoding; devices list
+   already carries nullable `keyThumbprint`). Is registration
+   allowed before/without a session, and how is it bound to
+   the acting account (token only)?
+2. Challenge op: proposed `device_proof_challenge {id}` →
+   `{challenge, expiresAt}` — challenge format (opaque string
+   signed as exact UTF-8? structured with domain separator,
+   e.g. `adda-device-proof:v1:<id>:<nonce>:<expiresAt>`?),
+   nonce length, expiry, single-use semantics.
+3. Verify op: proposed `device_proof_verify {id, challenge,
+   signature}` → `{verified, verifiedAt}` — or is proof
+   attached to other ops instead of a standalone verify?
+4. Where proof is required: session refresh? sensitive ops
+   (device_revoke, logout_all, MLS key-package register)?
+   Every RPC (header vs data field)? Step-up only?
+5. Error codes: unknown device, expired/reused challenge,
+   bad signature, key mismatch/rotated, hardware-attestation
+   required/rejected. Rate limits for challenge issuance.
+6. Key rotation/revocation: re-register replaces thumbprint?
+   What happens to sessions bound to the old key?
+7. Attestation: is Android Keystore attestation certificate
+   chain required, optional, or out of scope for v1?
+
+No PoP op is implemented client-side beyond the existing
+provider seam; nothing claims hardware-backed proof today.
+
+### Contract questions for Muse 1 (MA34–MA36)
+
+1. Meetup response shapes (see A-UI-01 gaps); does
+   `meetup_list` ever include cancelled/past (client filters
+   either way)? RSVP count fields / caller-RSVP field name.
+2. History event shape vs sync; `rev` semantics mid-walk;
+   `nextBefore` exactness; edit/delete/heart inclusion;
+   should `hidden` render as a placeholder (current) or be
+   invisible? `cursor_ahead` recovery: full resync expected?
+3. MLS-suspended send/edit error code (none in tree): exact
+   code, retryable or permanent, and does it apply to
+   `send`/`edit` on non-MLS rooms?
+4. Attachment quota error code (exact string) and whether
+   redeem `sha256` is always present; byte-fetch endpoint
+   for `blobRef` (still none client-side).
+5. push_register/unregister schema + content-free payload
+   confirmation (blocked-on-contract above).
+6. Flag ids `b05`/`b07`/`a07`: what features, and should the
+   client mirror them through the prototype resolver?
+7. Keystore PoP asks 1–7 above.
+8. REV-02 base `b6c034a4` apps/mobile delta vs `f8a65b8b` is
+   UNVERIFIED by this agent (no GitHub access); parent
+   verifies overlap before push.
+
+### Mocked / blocked
+
+Fake transports in tests only; no live backend, APK, CI or
+two-phone verification. Flags off. MA33 CI/APK blocker is
+with Muse 1 (workflow patch 403).
+
+## MA37 — Exact-shape parsers, push adapter, MLS-suspended UX
+
+Base: `muse/adda-android-ci-fix` @ `275cd660` (MA34–MA36
+accepted by Muse 1). Contract: `docs/ADDA_API_CONTRACT.md`
+on integration-next `b6c034a4`, read live via GitHub
+connector. Flags off; `apps/mobile` only. Flags `b05`/`b07`/
+`a07` are backend flags (staging off, production forced
+off) — no client flags invented with those IDs; corresponding
+client features keep preview/synthetic labelling. No
+notification-prefs op exists; prefs stay local, labelled.
+No production Keystore ops implemented (proposal in review).
+
+1. **Meetup exact shapes** (`lib/m04/meetup_backend.dart`):
+   object exact `{id, room, title, location, startsAt,
+   createdBy, cancelledAt, going, myRsvp}`; extra/missing/
+   wrong-type/wrong-room/untrimmed fields fail closed.
+   Create requires `going:0, myRsvp:null, cancelledAt:null`
+   (no id-only form). List is bare array only, max 100,
+   upcoming non-cancelled, `startsAt` ascending — violations
+   rejected, not filtered. RSVP result ONLY `{id, going}`
+   (validated against request; counts refetched via list).
+   Cancel result validated `cancelledAt` set with counts not
+   joined (`going:0, myRsvp:null`); counts never displayed
+   from cancel response.
+2. **History exact shapes** (`lib/m04/history_backend.dart`):
+   result exact `{rev, floor, events, nextBefore, more}`,
+   `nextBefore` null exactly when `more` is false and equal
+   to oldest returned seq when paging; full event exact
+   `{id, room, seq, sender, deviceId, clientId, rev,
+   envelope, reply, kind, target, at}`; hidden exact
+   `{room, seq, rev, kind:"hidden"}` only (any leaked field
+   rejected). Int types strict (no doubles), page size
+   bounded by requested limit. `cursor_ahead` handling
+   unchanged: paging stops, no retry loop.
+3. **Push adapter** (`lib/m04/push_backend.dart`, new):
+   `push_register {provider:"fcm"|"apns"|"webpush", token}`
+   token 16–512, result exact `{provider, registered:true}`;
+   `push_unregister {provider}` result exact
+   `{provider, registered:false}`. Client flag default off,
+   production forced off via prototype resolver. Synthetic
+   tokens never sent to backend. Registration state is
+   `registeredBackendNoDispatch` with explicit no-dispatch
+   copy — no provider/delivery claim, content-free only.
+   Account switch unregisters previous provider first;
+   `AuthSessionController.onBeforeLogoutAll` hook unregisters
+   best-effort before `logout_all` (server deletes
+   registrations regardless; hook failure never blocks).
+4. **MLS-suspended UX** (`lib/m04/connected.dart`,
+   `connected_conversation.dart`): send/edit `unavailable`
+   marks the room sending-paused; banner + notice copy
+   "Sending paused — your message is kept and will retry. It
+   has not been delivered." Draft and outbox entry are kept,
+   bounded retry applies (`unavailable` is not permanent),
+   no delivered state is shown, success clears paused. No
+   error code invented beyond contract `unavailable`.
+
+Tests: `test/ma37_push_mls_test.dart` (7 new) plus exact-shape
+updates to A-UI-01/A-UI-02 fixtures and assertions. Actual
+counts are recorded in the MA37 checkpoint report to Muse 1
+(re-run on the exact pushed tree). Fake transport only; no
+live backend, APK, CI or two-phone claim.

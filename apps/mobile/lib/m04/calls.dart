@@ -857,16 +857,29 @@ class CallController extends ChangeNotifier {
     return true;
   }
 
-  /// Poll MB19 signals after the cursor; advances only over
-  /// contiguously received sequence numbers.
+  /// Max signals processed from one poll (MA36 defensive cap).
+  static const maxSignalsPerPoll = 50;
+
+  /// Poll MB19 signals after the cursor. The cursor advances
+  /// through the last returned signal (MA36: seqs are server
+  /// assigned and a gap means those seqs belong to signals not
+  /// addressed to this device / already expired — waiting for
+  /// contiguity would stall polling forever). If a poll returns
+  /// more than [maxSignalsPerPoll], only the first 50 (lowest
+  /// seqs) are processed and the cursor stops there, so the
+  /// remainder is re-polled next time instead of being dropped
+  /// or processed unboundedly.
   Future<List<CallSignal>> pollSignals() async {
     final repo = signalRepository;
     if (repo == null || callId == null || !_signalPhaseAllowed) return [];
     final signals = await repo.pollSignals(callId!, after: signalCursor);
-    for (final signal in signals) {
-      if (signal.seq == signalCursor + 1) signalCursor = signal.seq;
+    final processed = signals.length > maxSignalsPerPoll
+        ? signals.sublist(0, maxSignalsPerPoll)
+        : signals;
+    if (processed.isNotEmpty && processed.last.seq > signalCursor) {
+      signalCursor = processed.last.seq;
     }
-    return signals;
+    return processed;
   }
 
   void setHold(bool value) {

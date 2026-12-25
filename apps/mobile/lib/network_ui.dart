@@ -968,7 +968,7 @@ Future<DateTime?> showSchedulePicker(BuildContext context) {
                   context: sheetContext,
                   initialDate: now.add(const Duration(days: 1)),
                   firstDate: now,
-                  lastDate: now.add(const Duration(days: 365)),
+                  lastDate: now.add(const Duration(days: 366)),
                 );
                 if (date == null || !sheetContext.mounted) return;
                 final time = await showTimePicker(

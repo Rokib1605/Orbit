@@ -4,7 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../m04/storage.dart' show StorageBackend;
-import 'network.dart' show RpcTransport;
+import 'network.dart'
+    show AddaEnvironment, EnvironmentConfig, RpcTransport, prototypeEnabled;
 
 /// MA16 — MLS (RFC 9420) client-side encryption adapter boundary.
 ///
@@ -64,12 +65,31 @@ class MlsDecryptFailure implements Exception {
 class MlsFeatureGate {
   final bool enabled;
   final bool labSynthetic;
-  const MlsFeatureGate({this.enabled = false, this.labSynthetic = false});
+  final AddaEnvironment environment;
+  const MlsFeatureGate({
+    this.enabled = false,
+    this.labSynthetic = false,
+    this.environment = AddaEnvironment.lab,
+  });
   static const off = MlsFeatureGate();
   static const lab = MlsFeatureGate(enabled: true, labSynthetic: true);
 
+  factory MlsFeatureGate.forEnvironment(
+    EnvironmentConfig config, {
+    bool requested = false,
+    bool labSynthetic = false,
+  }) => MlsFeatureGate(
+    enabled: requested,
+    labSynthetic: labSynthetic,
+    environment: config.environment,
+  );
+
+  /// MA36: production forces MLS off regardless of constructor.
+  bool get effectiveEnabled => prototypeEnabled(environment, enabled);
+  bool get effectiveLabSynthetic => effectiveEnabled && labSynthetic;
+
   void assertEnabled() {
-    if (!enabled) {
+    if (!effectiveEnabled) {
       throw const MlsUnavailable(
         'MLS is disabled (flag a05 off); private messaging is '
         'not available in this build',
@@ -417,6 +437,7 @@ class MlsCoordinator {
 
   final Map<String, MlsGroupState> _groups = {};
   final Set<String> _seenMessageIds = {};
+  final Set<String> _seenWelcomeKeys = {};
   final Set<String> _tombstones = {};
   bool lastResortRotationNeeded = false;
 
@@ -439,7 +460,7 @@ class MlsCoordinator {
   /// paths can never show a lock/E2EE claim.
   EncryptionIndicator indicatorFor(String room) {
     final group = _groups[room];
-    if (!gate.enabled || group == null || group.suspended) {
+    if (!gate.effectiveEnabled || group == null || group.suspended) {
       return EncryptionIndicator.notEstablished;
     }
     if (!engine.isReviewed) return EncryptionIndicator.syntheticOnly;
@@ -593,6 +614,13 @@ class MlsCoordinator {
     return next;
   }
 
+  /// REV-02 removal state for UI surfacing: devices removed
+  /// per room in this session, plus the last honest notice.
+  /// Flag-off/lab only like the rest of MLS; a removal is
+  /// recorded only after the server accepts the commit.
+  final Map<String, List<String>> removedDevicesByRoom = {};
+  String? lastRemovalNotice;
+
   Future<MlsGroupState> removeMembers(
     String room,
     List<String> deviceIds,
@@ -607,10 +635,16 @@ class MlsCoordinator {
       'commit': commit.commitBlob,
       'remove': deviceIds,
     });
-    return _record(room, result, [
+    final next = _record(room, result, [
       for (final d in group.memberDeviceIds)
         if (!deviceIds.contains(d)) d,
     ]);
+    removedDevicesByRoom[room] = [...?removedDevicesByRoom[room], ...deviceIds];
+    lastRemovalNotice =
+        'Removed ${deviceIds.length} device(s) from this '
+        'group (epoch ${next.epoch}). Removed devices cannot '
+        'read new messages.';
+    return next;
   }
 
   /// Claim + process welcomes addressed to this device.
@@ -624,7 +658,13 @@ class MlsCoordinator {
       final map = w as Map;
       final room = map['room'] as String;
       final epoch = (map['epoch'] as num).toInt();
-      await engine.processWelcome(room, map['welcome'] as String, epoch);
+      final welcome = map['welcome'] as String;
+      // REV-02 welcome dedupe: the same welcome (room, epoch,
+      // blob) claimed twice — in one batch or across claims —
+      // is processed exactly once.
+      final key = '$room\u0000$epoch\u0000$welcome';
+      if (!_seenWelcomeKeys.add(key)) continue;
+      await engine.processWelcome(room, welcome, epoch);
       _tombstones.remove(room);
       await refreshState(room);
       processed++;
@@ -676,7 +716,7 @@ class MlsCoordinator {
       throw const MlsUnavailable('MLS group not established for this room');
     }
     assertSendAllowed(room, group.epoch);
-    if (!engine.isReviewed && !gate.labSynthetic) {
+    if (!engine.isReviewed && !gate.effectiveLabSynthetic) {
       throw const MlsUnavailable(
         'Private messaging is disabled until a reviewed MLS '
         'library is integrated and independently tested',
@@ -783,5 +823,101 @@ class MlsEncryptionBadge extends StatelessWidget {
         ],
       ),
     };
+  }
+}
+
+/// REV-02 MLS member-removal UI (flag-off/lab): surfaces group
+/// members, removed devices and the last removal notice.
+/// Removal actions exist only when the MLS gate is effectively
+/// on; otherwise the panel is an honest disabled label and no
+/// removal is simulated.
+class MlsMemberRemovalPanel extends StatefulWidget {
+  final MlsCoordinator coordinator;
+  final String room;
+  const MlsMemberRemovalPanel({
+    super.key,
+    required this.coordinator,
+    required this.room,
+  });
+
+  @override
+  State<MlsMemberRemovalPanel> createState() => _MlsMemberRemovalPanelState();
+}
+
+class _MlsMemberRemovalPanelState extends State<MlsMemberRemovalPanel> {
+  String? _error;
+  bool _busy = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.coordinator;
+    final group = c.groupState(widget.room);
+    final removed = c.removedDevicesByRoom[widget.room] ?? const <String>[];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Encrypted group members',
+              style: TextStyle(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            if (!c.gate.effectiveEnabled)
+              const Text(
+                'MLS is off in this build — member removal is '
+                'not available and nothing was changed.',
+                key: Key('ma36-mls-removal-off'),
+              )
+            else if (group == null)
+              const Text('Encryption group not established for this room.')
+            else ...[
+              Text(
+                'Epoch ${group.epoch}'
+                '${group.suspended ? ' · suspended pending rekey' : ''}',
+              ),
+              for (final d in group.memberDeviceIds)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(d == c.deviceId ? '$d (this device)' : d),
+                  trailing: d == c.deviceId
+                      ? null
+                      : OutlinedButton(
+                          key: Key('ma36-mls-remove-$d'),
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                                  setState(() {
+                                    _busy = true;
+                                    _error = null;
+                                  });
+                                  try {
+                                    await c.removeMembers(widget.room, [d]);
+                                  } catch (e) {
+                                    _error =
+                                        'Removal failed — member was '
+                                        'not removed. ($e)';
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _busy = false);
+                                    }
+                                  }
+                                },
+                          child: const Text('Remove'),
+                        ),
+                ),
+            ],
+            if (removed.isNotEmpty)
+              Text(
+                'Removed: ${removed.join(', ')}',
+                key: const Key('ma36-mls-removed'),
+              ),
+            if (c.lastRemovalNotice != null) Text(c.lastRemovalNotice!),
+            if (_error != null) Text(_error!),
+          ],
+        ),
+      ),
+    );
   }
 }

@@ -430,7 +430,15 @@ void main() {
     ) async {
       phone(t);
       final (:c, t: t2) = await makeEnrollment();
-      await t.pumpWidget(app(AccountScreen(enrollment: c)));
+      // MA36: device-approval lab is opt-in (default off).
+      await t.pumpWidget(
+        app(
+          AccountScreen(
+            enrollment: c,
+            flags: const AccountFlags(deviceApprovalLab: true),
+          ),
+        ),
+      );
       await t.pumpAndSettle();
       expect(
         find.text('Preview sign-in — not verified identity'),

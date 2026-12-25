@@ -18,7 +18,9 @@ import 'storage.dart' show formatBytes;
 /// `attachment_list` {room} ready only, `attachment_remove` {id},
 /// `attachment_grant` {id} → one-time 5-minute grant bound to
 /// attachment+account+device, `attachment_grant_redeem` {grant}
-/// → metadata only. There is NO object-store/byte endpoint yet:
+/// → {id, room, sizeBytes, kind, blobRef} (MA36/REV-02: NO
+/// `status` field — redeem has its own result type and never
+/// requires `ready`). There is NO object-store/byte endpoint yet:
 /// byte transfer sits behind [MediaByteTransport] with a labelled
 /// synthetic implementation and an honest unavailable one.
 /// An upload is "ready" ONLY after the server confirms complete
@@ -126,6 +128,50 @@ class ServerAttachment {
   }
 }
 
+/// `attachment_grant_redeem` result (MA36/REV-02 contract):
+/// exactly the metadata needed to fetch bytes — {id, room,
+/// sizeBytes, kind, blobRef}. There is no `status`; readiness
+/// was established by complete/list, not by redeem.
+class RedeemedAttachment {
+  final String id;
+  final String room;
+  final int sizeBytes;
+  final String kind;
+  final String blobRef;
+  final String? sha256; // base64url, when the server sends it
+  const RedeemedAttachment({
+    required this.id,
+    required this.room,
+    required this.sizeBytes,
+    required this.kind,
+    required this.blobRef,
+    this.sha256,
+  });
+
+  static RedeemedAttachment parse(Object? raw) {
+    if (raw is! Map ||
+        raw['id'] is! String ||
+        (raw['id'] as String).isEmpty ||
+        raw['room'] is! String ||
+        raw['sizeBytes'] is! num ||
+        (raw['sizeBytes'] as num) < 0 ||
+        raw['kind'] is! String ||
+        raw['blobRef'] is! String ||
+        !_blobRefPattern.hasMatch(raw['blobRef'] as String) ||
+        (raw['sha256'] != null && raw['sha256'] is! String)) {
+      throw const AttachmentUnavailable('Malformed redeem response');
+    }
+    return RedeemedAttachment(
+      id: raw['id'] as String,
+      room: raw['room'] as String,
+      sizeBytes: (raw['sizeBytes'] as num).toInt(),
+      kind: raw['kind'] as String,
+      blobRef: raw['blobRef'] as String,
+      sha256: raw['sha256'] as String?,
+    );
+  }
+}
+
 class DownloadGrant {
   final String grant;
   final DateTime? expiresAt;
@@ -207,14 +253,14 @@ class BackendAttachmentRepository {
 
   /// Redeems a one-time grant; returns metadata only. Knowing an
   /// attachment id alone never grants access.
-  Future<ServerAttachment> redeem(String grant) async {
+  Future<RedeemedAttachment> redeem(String grant) async {
     if (!_digestPattern.hasMatch(grant)) {
       throw const AttachmentUnavailable('Invalid download grant');
     }
     final result = await gateway.call('attachment_grant_redeem', {
       'grant': grant,
     });
-    return ServerAttachment.parse(result);
+    return RedeemedAttachment.parse(result);
   }
 }
 
@@ -231,7 +277,10 @@ abstract interface class MediaByteTransport {
     ServerAttachment reserved,
     void Function(double) onProgress,
   );
-  Future<void> download(ServerAttachment att, void Function(double) onProgress);
+  Future<void> download(
+    RedeemedAttachment att,
+    void Function(double) onProgress,
+  );
 }
 
 /// Labelled synthetic transport: moves no bytes.
@@ -252,7 +301,8 @@ class SyntheticByteTransport implements MediaByteTransport {
   @override
   Future<void> upload(ServerAttachment r, void Function(double) p) => _run(p);
   @override
-  Future<void> download(ServerAttachment a, void Function(double) p) => _run(p);
+  Future<void> download(RedeemedAttachment a, void Function(double) p) =>
+      _run(p);
 }
 
 /// Honest default until an object-store endpoint exists.
@@ -266,10 +316,26 @@ class UnavailableByteTransport implements MediaByteTransport {
         'No media storage endpoint is available in this build',
       );
   @override
-  Future<void> download(ServerAttachment a, void Function(double) p) =>
+  Future<void> download(RedeemedAttachment a, void Function(double) p) =>
       throw const AttachmentUnavailable(
         'No media storage endpoint is available in this build',
       );
+}
+
+/// Honest error text for media sessions (MA36/REV-02): quota
+/// rejections are named as quota (exact server code is a
+/// contract question for Muse 1 — matched defensively on any
+/// code containing `quota`), other API codes surface raw.
+String mediaErrorText(Object e) {
+  if (e is AttachmentUnavailable) return e.message;
+  if (e is ApiException) {
+    if (e.code.contains('quota')) {
+      return 'Storage quota exceeded (${e.code}) — '
+          'nothing was uploaded or downloaded';
+    }
+    return 'Request failed (${e.code}) — nothing was changed';
+  }
+  return '$e';
 }
 
 enum MediaUploadState {
@@ -331,6 +397,15 @@ class MediaUploadSession extends ChangeNotifier {
     _cancelRequested = false;
     error = null;
     try {
+      // MA36: require the digest BEFORE reserving, so a missing
+      // digest never leaves an orphan server reservation that
+      // can never complete.
+      if (digestBase64Url(manifest.checksumSha256) == null) {
+        throw const AttachmentUnavailable(
+          'Digest missing — cannot prove uploaded bytes; '
+          'nothing was reserved',
+        );
+      }
       if (reserved == null) {
         state = MediaUploadState.reserving;
         notifyListeners();
@@ -362,7 +437,7 @@ class MediaUploadSession extends ChangeNotifier {
       ready = await repository.complete(reserved!.id, checksum);
       state = MediaUploadState.ready;
     } catch (e) {
-      error = e is AttachmentUnavailable ? e.message : '$e';
+      error = mediaErrorText(e);
       state = MediaUploadState.failed;
     }
     notifyListeners();
@@ -413,7 +488,7 @@ class MediaDownloadSession extends ChangeNotifier {
   final AttachmentManifest expected;
   MediaDownloadState state = MediaDownloadState.idle;
   double progress = 0;
-  ServerAttachment? metadata;
+  RedeemedAttachment? metadata;
   String? error;
 
   MediaDownloadSession({
@@ -447,7 +522,9 @@ class MediaDownloadSession extends ChangeNotifier {
       state = MediaDownloadState.redeeming;
       notifyListeners();
       final att = await repository.redeem(grant.grant);
-      if (!att.isReady ||
+      // Redeem carries no status (MA36): verify identity/size/
+      // kind/digest only, never a `ready` flag.
+      if (att.id != attachmentId ||
           att.sizeBytes != expected.sizeBytes ||
           att.kind != backendKind(expected.kind, expected.mimeType)) {
         throw const AttachmentUnavailable(
@@ -472,7 +549,7 @@ class MediaDownloadSession extends ChangeNotifier {
       });
       state = MediaDownloadState.ready;
     } catch (e) {
-      error = e is AttachmentUnavailable ? e.message : '$e';
+      error = mediaErrorText(e);
       state = MediaDownloadState.failed;
     }
     notifyListeners();

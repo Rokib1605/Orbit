@@ -148,12 +148,14 @@ test("welcome queue: member queues, target claims once", async (t) => {
   await assert.rejects(s.mls.queueWelcome(tokens[0], { room: group,
     deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") }),
     (e) => e.code === "id_conflict");
-  // Non-member device gets nothing; target claims exactly once.
+  // Non-member device gets nothing; target claims, with REV-02
+  // 10-minute redelivery grace (client dedupes by welcome id).
   assert.deepEqual(await s.mls.claimWelcomes(tokens[2]), []);
   const claimed = await s.mls.claimWelcomes(tokens[1]);
   assert.equal(claimed.length, 1);
   assert.equal(claimed[0].welcome, blob("welcome1"));
-  assert.deepEqual(await s.mls.claimWelcomes(tokens[1]), []);
+  assert.deepEqual((await s.mls.claimWelcomes(tokens[1])).map(w => w.id),
+    [claimed[0].id]);
 });
 
 test("only active peers can consume packages and revocation invalidates them", async t => {

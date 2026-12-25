@@ -28,9 +28,10 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
     const exhausted = await sweepExhausted();
     let swept = 0;
     for (const sweep of sweeps) swept += sweep() ?? 0;
-    const scheduledResults = credentialsFor
-      ? await scheduled.dispatchDue(credentialsFor, clock())
-      : [];
+    // Scheduled dispatch always runs; credentialsFor is an optional
+    // adapter, not a prerequisite (REV-02 server wiring).
+    const scheduledResults =
+      await scheduled.dispatchDue(credentialsFor ?? null, clock());
     let remindersSent = 0;
     let remindersSkipped = 0;
     if (notify) {

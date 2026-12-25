@@ -1,5 +1,7 @@
-// Feature flags for B01-B07 prototypes. Default on for synthetic
-// testing; disable per feature via ADDA_FLAGS="b01:off,b06:off".
+// Feature flags for B01-B07 prototypes. Lab: default on for synthetic
+// testing. Staging: default OFF, explicit ADDA_FLAGS="b05:on" opt-in
+// for synthetic staging only. Production: forced OFF until each gate
+// in docs/B08_VERIFICATION.md passes and the feature is promoted here.
 // Production promotion requires each gate in docs/B08_VERIFICATION.md.
 const FEATURES = {
   b01: ["presence_set", "typing_set", "typing_clear", "room_state"],
@@ -30,16 +32,20 @@ const OP_FEATURE = new Map(
     ops.map((op) => [op, feature])),
 );
 
+const PROTOTYPE = ["b01", "b03", "b05", "b06", "b07", "a07"];
 export function featureFlags(env = process.env.ADDA_FLAGS ?? "", mode = process.env.ADDA_MODE ?? "lab") {
   const disabled = new Set(DEFAULT_OFF);
+  if (mode !== "lab") for (const f of PROTOTYPE) disabled.add(f);
   for (const part of env.split(",")) {
     const [name, value] = part.split(":").map(token => token.trim());
     if (name && value === "off" && FEATURES[name]) disabled.add(name);
-    if (name && value === "on" && FEATURES[name]) disabled.delete(name);
+    // Explicit opt-in works in lab/staging (synthetic) only; production
+    // and a05 outside lab can never be enabled by env alone.
+    if (name && value === "on" && FEATURES[name] && mode !== "production" &&
+        !(name === "a05" && mode !== "lab")) disabled.delete(name);
   }
-  // Also enforce the lab-only boundary for callers that construct RPC
-  // directly without starting the configuration validator.
   if (mode !== "lab") disabled.add("a05");
+  if (mode === "production") for (const f of PROTOTYPE) disabled.add(f);
   return {
     enabled: (feature) => !disabled.has(feature),
     opEnabled: (op) => {

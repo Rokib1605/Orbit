@@ -25,6 +25,8 @@ import 'package:flutter/services.dart';
 
 import '../m03/auth/auth.dart';
 import '../core/auth_session.dart';
+import '../core/network.dart'
+    show AddaEnvironment, EnvironmentConfig, prototypeEnabled;
 import 'connected.dart' show DraftVault;
 
 /// Feature flags for unfinished identity features. Defaults keep
@@ -34,13 +36,29 @@ class AccountFlags {
   final bool verifiedProvider;
   final bool passkeys;
   final bool recovery;
+
+  /// MA36: default OFF (was true) and production-forced-off via
+  /// the central prototype resolver; lab/staging opt-in only.
   final bool deviceApprovalLab;
+  final AddaEnvironment environment;
   const AccountFlags({
     this.verifiedProvider = false,
     this.passkeys = false,
     this.recovery = false,
-    this.deviceApprovalLab = true,
+    this.deviceApprovalLab = false,
+    this.environment = AddaEnvironment.lab,
   });
+
+  factory AccountFlags.forEnvironment(
+    EnvironmentConfig config, {
+    bool deviceApprovalLab = false,
+  }) => AccountFlags(
+    deviceApprovalLab: deviceApprovalLab,
+    environment: config.environment,
+  );
+
+  bool get effectiveDeviceApprovalLab =>
+      prototypeEnabled(environment, deviceApprovalLab);
 }
 
 enum IdentityKind { mockPreview, localPreview, verifiedProvider }
@@ -1192,7 +1210,7 @@ class _AccountScreenState extends State<AccountScreen> {
             ),
             const SizedBox(height: 10),
             FilledButton.icon(
-              onPressed: widget.flags.deviceApprovalLab
+              onPressed: widget.flags.effectiveDeviceApprovalLab
                   ? () async {
                       await _enrollment.startNewDevice(sample: 'rahim');
                       _reviewCode.text = _enrollment.requestId ?? '';

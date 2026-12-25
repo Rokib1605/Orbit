@@ -97,12 +97,8 @@ Result: `{room, epoch (next), rosterHash, suspended}`.
 
 ### mls_commit_fetch
 Data: `{room, afterEpoch (-1..), limit? (1–50, default 50)}`.
-Current active MLS roster devices only (in addition to room
-membership). Returns stored opaque commits with
-`epochFrom > afterEpoch` and no earlier than the current
-device admission transition, ordered by epoch, for offline catch-up.
-A rejoined device must start from its new Welcome/admission epoch;
-an unadmitted or removed MLS device cannot fetch commits.
+Room members only. Returns stored opaque commits with
+`epochFrom > afterEpoch`, ordered by epoch, for offline catch-up.
 Result: `{commits:[{id, epochFrom, senderDevice, commit, at}],
 next}` where `next` is the last returned `epochFrom` (or the
 input cursor when empty). Clients must process commits in epoch
@@ -143,3 +139,23 @@ vectors/interop, independent review, two-phone acceptance.
 Reviewer should check first: epoch-race handling, last-resort
 semantics, credential-thumbprint binding, and that `a05` stays
 off outside lab.
+
+## REV-02 changes (2026-12-25, Muse 1 project head)
+
+Flag `a05` remains default off outside lab; no cryptography added.
+
+- **Key-package stock cap:** max 100 unexpired unconsumed regular +
+  5 last-resort packages per device; registration beyond returns
+  `rate_limited`. Clients should replenish below stock 5, not flood.
+- **Claim-drain caps:** claiming your own device's package is
+  `unavailable`. Per claimer: max 10 claims against one target
+  device and 50 total per rolling 24h (`rate_limited`). Claims are
+  audited (`claimed_by_account/device`, migration 026).
+- **Roster removal authority:** add/remove lists are client-asserted
+  until a reviewed library verifies commits. Interim rule: a member
+  may remove only their own account's devices; removing another
+  account's device requires the room owner (`unavailable` otherwise).
+  Android UI must not offer member-removal of others to non-owners.
+- **Welcome claim grace:** `mls_welcome_claim` redelivers a welcome
+  for 10 minutes after first claim (crash safety). Clients MUST
+  dedupe by welcome `id` and persist before the grace expires.

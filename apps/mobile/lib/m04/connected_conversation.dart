@@ -107,7 +107,15 @@ class _ConnectedConversationScreenState
         _editing = null;
         _notice = null;
       } else {
-        _notice = 'Send failed — tap Retry on the message.';
+        // MA36: surface the raw failure code; composer text and
+        // editing state are kept so nothing typed is lost.
+        final code = c.lastWriteErrorCode;
+        _notice = code == 'unavailable'
+            ? MultiRoomController.sendingPausedLabel
+            : code == null
+            ? 'Send failed — tap Retry on the message.'
+            : 'Send failed ($code) — your text is kept; '
+                  'tap Retry on the message.';
       }
     });
   }
@@ -298,7 +306,34 @@ class _ConnectedConversationScreenState
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
-                if (_notice != null)
+                // A-UI-02: honest older-history mode label
+                // (local synced window vs backend paging,
+                // failure/retry, start of history).
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+                  child: Text(
+                    c.historyStatusLabel(room),
+                    key: const Key('a-ui-02-status'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: c.historyError(room) != null
+                          ? Theme.of(context).colorScheme.error
+                          : null,
+                    ),
+                  ),
+                ),
+                if (c.isSendingPaused(room))
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      MultiRoomController.sendingPausedLabel,
+                      key: const Key('ma37-sending-paused'),
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  )
+                else if (_notice != null)
                   Padding(
                     padding: const EdgeInsets.all(8),
                     child: Text(
@@ -337,7 +372,11 @@ class _ConnectedConversationScreenState
                                       _scroll.jumpTo(offset);
                                     }
                                   },
-                                  child: const Text('Load older messages'),
+                                  child: Text(
+                                    c.historyError(room) != null
+                                        ? 'Retry loading older messages'
+                                        : 'Load older messages',
+                                  ),
                                 ),
                               );
                             }

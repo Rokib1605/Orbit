@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'design_tokens.dart';
+import 'meetup_backend.dart' show BackendMeetupPanel, MeetupBackendController;
 import 'meetups.dart' show MeetupCommunityController, MeetupSafetyPanel;
 import 'storage.dart' show StorageBackend;
 
@@ -486,6 +487,11 @@ class SpacesController extends ChangeNotifier {
   final ReminderScheduler scheduler;
   final CalendarGateway calendar;
   final StorageBackend? backend;
+
+  /// A-UI-01: MB18 backend meetups. Null (default) keeps the
+  /// local synthetic meetup flow only; when injected, its own
+  /// flag (default off) still gates every backend action.
+  final MeetupBackendController? meetupBackend;
   final DateTime Function() clock;
   final List<Space> spaces = [];
   final List<MeetupPlan> meetups = [];
@@ -510,6 +516,7 @@ class SpacesController extends ChangeNotifier {
     ReminderScheduler? scheduler,
     CalendarGateway? calendar,
     this.backend,
+    this.meetupBackend,
     DateTime Function()? clock,
   }) : transport = transport ?? FakeSpacesTransport(),
        scheduler = scheduler ?? FakeReminderScheduler(),
@@ -1524,6 +1531,19 @@ class MeetupDetailScreen extends StatelessWidget {
                 meetup: m,
                 nameOf: c.nameOf,
               ),
+              if (c.meetupBackend != null) ...[
+                const SizedBox(height: 14),
+                BackendMeetupPanel(
+                  controller: c.meetupBackend!,
+                  roomId: c.spaces
+                      .where((s) => s.id == m.spaceId)
+                      .map((s) => s.chatRoomId)
+                      .firstOrNull,
+                  viewerIsMember: c.spaces.any(
+                    (s) => s.id == m.spaceId && s.memberIds.contains(c.me),
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
               const Text(
                 'History',
@@ -1699,7 +1719,7 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
       context: context,
       initialDate: local,
       firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
+      lastDate: DateTime.now().add(const Duration(days: 366)),
     );
     if (date == null || !mounted) return;
     final time = await showTimePicker(

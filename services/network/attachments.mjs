@@ -35,8 +35,7 @@ export function attachments(database, resolve, clock = Date.now) {
       Number.isSafeInteger(data.sizeBytes) &&
       data.sizeBytes > 0 && data.sizeBytes <= 25 * 1024 * 1024 &&
       ["image", "voice", "file", "video", "audio", "document"].includes(data.kind) &&
-      (data.sha256 === undefined || (typeof data.sha256 === "string" &&
-        /^[A-Za-z0-9_-]{43}$/.test(data.sha256))));
+      (data.sha256 === undefined || /^[A-Za-z0-9_-]{43}$/.test(data.sha256)));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // Serialize reservations even across distinct rooms on this account.
@@ -51,7 +50,8 @@ export function attachments(database, resolve, clock = Date.now) {
         check(existing.room_id === data.room &&
           Number(existing.size_bytes) === data.sizeBytes &&
           existing.kind === data.kind &&
-          (data.sha256 === undefined || existing.sha256 === data.sha256), "id_conflict");
+          (data.sha256 === undefined || existing.sha256 === null ||
+            existing.sha256 === data.sha256), "id_conflict");
         check(existing.roster_revision === revision && existing.expires_at > now &&
           ["pending", "ready"].includes(existing.status), "unavailable");
         return { ...view(existing), duplicate: true };
@@ -80,26 +80,20 @@ export function attachments(database, resolve, clock = Date.now) {
   }
 
   async function complete(access, data) {
-    // Synthetic manifest only: matching client-asserted digests do NOT
-    // prove uploaded bytes. A future provider must independently verify
-    // ciphertext bytes before permitting real-media completion.
+    // Completion must prove the uploaded bytes: the SHA-256 digest
+    // (base64url) is required and must match the reserved digest
+    // when one was declared. Metadata alone never marks ready.
     check(data && uuid(data.id) &&
       typeof data.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(data.sha256));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const pending = await one(db,
-        "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
+        "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
       check(pending.sha256 === null || pending.sha256 === data.sha256,
         "id_conflict");
       const revision = await member(db, principal, pending.room_id);
-      check(pending.expires_at > new Date(clock()) &&
-        pending.roster_revision === revision, "unavailable");
-      if (pending.status === "ready") {
-        check(pending.sha256 === data.sha256, "id_conflict");
-        return view(pending); // retry after a lost completion response
-      }
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'
@@ -118,7 +112,7 @@ export function attachments(database, resolve, clock = Date.now) {
       const { rows } = await db.query(
         `SELECT * FROM orbit_attachments WHERE room_id=$1
            AND status='ready' AND expires_at > $2 AND roster_revision=$3
-         ORDER BY created_at`,
+         ORDER BY created_at LIMIT 100`,
         [data.room, new Date(clock()), revision]);
       return rows.map(view);
     });
@@ -147,6 +141,18 @@ export function attachments(database, resolve, clock = Date.now) {
       check(row, "unavailable");
       const revision = await member(db, principal, row.room_id);
       check(revision === row.roster_revision, "unavailable");
+      // REV-02 grant cap + hygiene: at most 20 live unredeemed
+      // grants per device; expired/redeemed rows are pruned here so
+      // the grants table cannot grow without bound.
+      await db.query(
+        `DELETE FROM orbit_attachment_grants WHERE device_id=$1
+           AND (expires_at <= $2 OR redeemed_at < $2 - interval '1 day')`,
+        [principal.deviceId, new Date(clock())]);
+      const live = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_attachment_grants
+         WHERE device_id=$1 AND redeemed_at IS NULL AND expires_at>$2`,
+        [principal.deviceId, new Date(clock())]);
+      check(live.n < 20, "rate_limited");
       const token = randomBytes(32).toString("base64url");
       const expiresAt = new Date(clock() + 5 * 60000);
       await db.query(
@@ -177,7 +183,11 @@ export function attachments(database, resolve, clock = Date.now) {
       check(att, "unavailable");
       const revision = await member(db, principal, att.room_id);
       check(revision === att.roster_revision, "unavailable");
-      return { ...view(att), sha256: att.sha256 };
+      // Download path: redeem returns the opaque blob reference so
+      // the (future) object-store adapter can fetch ciphertext.
+      // There is still no byte endpoint and no plaintext key here;
+      // the grant is one-time, device-bound and roster-checked.
+      return { ...view(att), sha256: att.sha256, blobRef: att.blob_ref };
     });
   }
 

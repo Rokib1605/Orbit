@@ -223,6 +223,32 @@ void main() {
       );
     });
 
+    test('device_rename uses exact {id,label} schema', () async {
+      final repo = BackendAuthRepository(
+        AddaRpcGateway((op, data) async {
+          expect(op, 'device_rename');
+          expect(data, {'id': 'dev-2', 'label': 'Pixel'});
+          return {'id': 'dev-2', 'label': 'Pixel'};
+        }),
+      );
+      await repo.renameDevice('dev-2', '  Pixel  ');
+      await expectLater(
+        repo.renameDevice('dev-2', '   '),
+        throwsA(
+          isA<ApiException>().having((e) => e.code, 'code', 'invalid_request'),
+        ),
+      );
+      final contradictory = BackendAuthRepository(
+        AddaRpcGateway((op, data) async => {'id': 'other', 'label': 'Pixel'}),
+      );
+      await expectLater(
+        contradictory.renameDevice('dev-2', 'Pixel'),
+        throwsA(
+          isA<ApiException>().having((e) => e.code, 'code', 'bad_response'),
+        ),
+      );
+    });
+
     test('late restore cannot resurrect a signed-out session', () async {
       final started = Completer<void>();
       final answer = Completer<dynamic>();
@@ -241,6 +267,32 @@ void main() {
       expect(c.phase, AuthSessionPhase.signedOut);
       expect(c.sessions, isEmpty);
       expect(await c.credentials.accessToken(), isNull);
+    });
+
+    test('device_rename MA36 extra: C1 controls, astral 64, '
+        'extra-field response rejected', () async {
+      var calls = 0;
+      final repo = BackendAuthRepository(
+        AddaRpcGateway((op, d) async {
+          calls++;
+          return {'id': 'dev-2', 'label': d['label']};
+        }),
+      );
+      await expectLater(
+        repo.renameDevice('dev-2', 'a\u0085b'),
+        throwsA(isA<ApiException>()),
+      );
+      expect(calls, 0);
+      await repo.renameDevice('dev-2', '😀' * 64);
+      final extra = BackendAuthRepository(
+        AddaRpcGateway(
+          (op, d) async => {'id': 'dev-2', 'label': 'Pixel', 'x': 1},
+        ),
+      );
+      await expectLater(
+        extra.renameDevice('dev-2', 'Pixel'),
+        throwsA(isA<ApiException>()),
+      );
     });
 
     test('late device list cannot repopulate revoked state', () async {

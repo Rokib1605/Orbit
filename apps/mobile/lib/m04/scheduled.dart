@@ -21,7 +21,9 @@ import 'spaces.dart' show QuietHours;
 /// and do not exist on the server until retry succeeds.
 
 const maxPendingScheduled = 50;
-const maxScheduleHorizon = Duration(days: 365);
+
+/// REV-01 cap: 366 days (leap-year-safe one year).
+const maxScheduleHorizon = Duration(days: 366);
 const minScheduleLead = Duration(minutes: 1);
 
 enum ScheduleTimeError { past, tooSoon, tooFar }

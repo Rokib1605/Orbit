@@ -7,21 +7,18 @@ import 'attachments.dart'
         NotificationPrefs,
         PushTokenRegistry,
         maskPushToken;
+import 'push_backend.dart';
 import 'spaces.dart' show QuietHours;
 
 /// MA22 — notifications and deep links (brief §15).
 ///
 /// HONESTY BOUNDARY: there is no push provider and no FCM in
-/// this build. Backend contract (`muse/adda-backend-next`
-/// 3cd1b583, `docs/ADDA_API_CONTRACT.md`) lists
-/// `push_register`/`push_unregister` in the op surface but
-/// publishes no payload schema; Muse 1's report states push
-/// tokens are stored hashed, no provider is configured, a
-/// token vault is required, and push delivery stays disabled
-/// until CP02 identity/MLS gates pass. This module therefore
-/// never invents a registration payload and never claims
-/// delivery: registration is synthetic-labelled locally and
-/// the backend path reports itself unavailable.
+/// this build. MA37: `push_register`/`push_unregister` exact
+/// schemas are published (integration-next b6c034a4) and wired
+/// in push_backend.dart behind a default-off client flag;
+/// tokens are stored hashed server-side, NO provider dispatch
+/// exists, and registration never means notifications will
+/// arrive. Synthetic tokens are never sent to the backend.
 ///
 /// Privacy rules enforced here, in one place:
 /// - Notifications are content-free unless the user opted in
@@ -357,6 +354,7 @@ enum PushRegistrationState {
   unregistered,
   registering,
   registeredSynthetic,
+  registeredBackendNoDispatch,
   unavailable,
   failed,
 }
@@ -370,12 +368,85 @@ enum PushRegistrationState {
 /// disabled until CP02, so no backend registration is faked.
 class PushRegistrationController extends ChangeNotifier {
   final PushTokenRegistry registry;
+
+  /// MA37 backend adapter; null/off = synthetic-only path.
+  final BackendPushRepository? backend;
+  final PushBackendFlags pushFlags;
+  PushProvider? _backendProvider;
   PushRegistrationState state = PushRegistrationState.unregistered;
   String? _accountId;
   String? _token;
   String? notice;
 
-  PushRegistrationController(this.registry);
+  PushRegistrationController(
+    this.registry, {
+    this.backend,
+    this.pushFlags = const PushBackendFlags(),
+  });
+
+  bool get backendEnabled => backend != null && pushFlags.effectiveBackendPush;
+  PushProvider? get backendProvider => _backendProvider;
+
+  /// Register a real provider token with the backend (exact
+  /// contract payload). Refuses when the flag is off and
+  /// refuses synthetic-registry tokens: a lab token must
+  /// never be presented to the server as a device token.
+  /// Success means stored-hashed only — no dispatch claim.
+  Future<bool> registerBackend({
+    required String? accountId,
+    required NotificationPermissionState permission,
+    required PushProvider provider,
+    required String token,
+    required bool tokenIsSynthetic,
+  }) async {
+    if (!backendEnabled) {
+      state = PushRegistrationState.unavailable;
+      notice = pushBackendOffLabel;
+      notifyListeners();
+      return false;
+    }
+    if (tokenIsSynthetic) {
+      state = PushRegistrationState.unavailable;
+      notice = 'Synthetic tokens are never sent to the server.';
+      notifyListeners();
+      return false;
+    }
+    if (accountId == null || accountId.isEmpty) {
+      state = PushRegistrationState.unavailable;
+      notice = 'Sign in before registering for notifications.';
+      notifyListeners();
+      return false;
+    }
+    if (permission != NotificationPermissionState.granted) {
+      state = PushRegistrationState.unavailable;
+      notice = 'Notification permission is not granted.';
+      notifyListeners();
+      return false;
+    }
+    if (_accountId != null && _accountId != accountId) {
+      await _unregisterCurrent();
+    }
+    state = PushRegistrationState.registering;
+    notifyListeners();
+    try {
+      await backend!.register(provider, token);
+      _accountId = accountId;
+      _token = token;
+      _backendProvider = provider;
+      state = PushRegistrationState.registeredBackendNoDispatch;
+      notice = pushRegisteredNoDispatchLabel;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      _accountId = null;
+      _token = null;
+      _backendProvider = null;
+      state = PushRegistrationState.failed;
+      notice = 'Push registration failed. Nothing was registered.';
+      notifyListeners();
+      return false;
+    }
+  }
 
   String? get accountId => _accountId;
   String get maskedToken => maskPushToken(_token);
@@ -442,7 +513,17 @@ class PushRegistrationController extends ChangeNotifier {
 
   Future<void> _unregisterCurrent() async {
     final account = _accountId;
+    final provider = _backendProvider;
+    _backendProvider = null;
     _accountId = null;
+    if (provider != null && backend != null) {
+      try {
+        await backend!.unregister(provider);
+      } catch (_) {
+        // Best-effort: logout_all deletes registrations
+        // server-side; local state clears regardless.
+      }
+    }
     _token = null;
     if (account != null) {
       try {
