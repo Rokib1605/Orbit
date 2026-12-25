@@ -37,8 +37,14 @@ export function delivery(database, resolve = async (_db, principal) => principal
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,
       [principal.deviceId, principal.accountId]);
     check(device, "sign_in");
-    // All room mutations (including membership) acquire this lock. Re-read
-    // membership after obtaining it rather than authorize on a stale join.
+    // B1 (REV-03 review): membership pre-check BEFORE the room lock
+    // so a non-member/removed member who knows the room UUID cannot
+    // queue on FOR UPDATE ahead of legitimate sends. The pre-check
+    // is only a fast reject; membership is re-verified after the
+    // lock, which remains the authoritative check.
+    const pre = await one(db, `SELECT 1 FROM orbit_members
+      WHERE room_id=$1 AND account_id=$2 AND active`, [room, principal.accountId]);
+    check(pre, "unavailable");
     const r = await one(db, `SELECT * FROM orbit_rooms
       WHERE id=$1 AND NOT closed ${write ? "FOR UPDATE" : "FOR SHARE"}`, [room]);
     check(r, "unavailable");
@@ -85,6 +91,24 @@ export function delivery(database, resolve = async (_db, principal) => principal
     return database.transaction(async db => {
       const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
+      // B-F1: idempotent replay is resolved BEFORE revision and
+      // MLS-suspension checks. A send whose response was lost, then
+      // retried after a roster change, must return duplicate:true
+      // for the original event instead of roster_changed (which
+      // pushed clients to mint a new clientId and duplicate).
+      // Membership + join floor are already verified by authorize.
+      const key = [principal.accountId, clientId];
+      const prior = () => one(db, `SELECT ${selectEvent} FROM orbit_events
+        WHERE sender=$1 AND client_id=$2`, key);
+      const replay = event => {
+        check(event.room === room &&
+          event.deviceId === principal.deviceId && event.envelope === packet &&
+          event.reply === reply && event.kind === kind &&
+          event.target === target && event.seq > member.joined_after, "id_conflict");
+        return { event, duplicate: true };
+      };
+      const existing = await prior();
+      if (existing) return replay(existing);
       check(r.revision === rev, "roster_changed");
       // Fail closed while an MLS group for this room is suspended
       // (e.g. device revoked, rekey pending): no new message/edit
@@ -96,18 +120,6 @@ export function delivery(database, resolve = async (_db, principal) => principal
           "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1", [room]);
         check(!mls?.suspended, "unavailable");
       }
-      const key = [principal.accountId, clientId];
-      const prior = () => one(db, `SELECT ${selectEvent} FROM orbit_events
-        WHERE sender=$1 AND client_id=$2`, key);
-      const replay = event => {
-        check(event.room === room && event.rev === rev &&
-          event.deviceId === principal.deviceId && event.envelope === packet &&
-          event.reply === reply && event.kind === kind &&
-          event.target === target && event.seq > member.joined_after, "id_conflict");
-        return { event, duplicate: true };
-      };
-      const existing = await prior();
-      if (existing) return replay(existing);
       if (reply !== null) {
         check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3 AND kind='message' AND NOT EXISTS (SELECT 1 FROM orbit_events d WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')",
           [room, reply, member.joined_after]), "bad_reply");
@@ -224,7 +236,10 @@ export function delivery(database, resolve = async (_db, principal) => principal
       check(updated, "unavailable");
       await db.query("DELETE FROM orbit_receipts WHERE room_id=$1 AND account_id=$2", [room,member]);
       const { n } = await one(db, "SELECT count(*)::int AS n FROM orbit_members WHERE room_id=$1 AND active", [room]);
-      const closed = n < 3;
+      // B2: a group that drops to 2 members stays open and readable
+      // (close only below 2). Previously n<3 permanently destroyed
+      // history/sync for the remaining pair when one trio member left.
+      const closed = n < 2;
       const row = await one(db, `UPDATE orbit_rooms SET revision=revision+1,closed=$2
         WHERE id=$1 RETURNING revision AS rev,closed`, [room,closed]);
       return row;

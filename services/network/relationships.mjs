@@ -13,12 +13,29 @@ const one=async(db,sql,args=[]) => (await db.query(sql,args)).rows[0];
 const all=async(db,sql,args=[]) => (await db.query(sql,args)).rows;
 
 export function relationships(database, resolve, clock=Date.now) {
-  async function transaction(access,work) {
+  // REV-03 finer-grained graph locks (docs/ADDA_LOCK_ORDERING.md):
+  // the old single global lock serialized every invite/block/room
+  // op for all users. Now each mutation locks only the accounts it
+  // touches, as advisory locks in namespace 246187102 keyed by
+  // hashtext(accountId), ALWAYS in sorted account-id order, before
+  // any room/member row lock. Global order across modules:
+  // graph account locks (sorted) -> room row -> member/friend/block
+  // rows. No path takes these in reverse, so no deadlock cycle;
+  // hashtext collisions only add harmless extra serialization.
+  // After locking, the session is re-resolved so a session revoked
+  // while waiting cannot act.
+  async function lockAccounts(db,accounts,shared=false) {
+    for (const id of [...new Set(accounts)].sort())
+      await db.query(shared
+        ? "SELECT pg_advisory_xact_lock_shared(246187102, hashtext($1))"
+        : "SELECT pg_advisory_xact_lock(246187102, hashtext($1))",[id]);
+  }
+  async function transaction(access,accounts,work) {
     return database.transaction(async db=>{
-      // Serialize relationship and room creation mutations in the small pilot
-      // core. Delivery itself remains per-room. Replace this single graph
-      // lock with an ordered finer-grained policy before load testing.
-      await db.query("SELECT pg_advisory_xact_lock(246187102)");
+      const first=await resolve(db,access);
+      const ids=typeof accounts==="function"
+        ? await accounts(db,first.accountId) : accounts(first.accountId);
+      await lockAccounts(db,ids);
       const principal=await resolve(db,access);
       return work(db,principal.accountId);
     });
@@ -40,9 +57,9 @@ export function relationships(database, resolve, clock=Date.now) {
     }
   }
   function invite(access) {
-    return transaction(access,async(db,uid)=>{
+    return transaction(access,uid=>[uid],async(db,uid)=>{
       const now=new Date(clock());
-      await db.query("DELETE FROM orbit_invites WHERE expires_at<=$1",[now]);
+      await db.query("DELETE FROM orbit_invites WHERE issuer=$1 AND expires_at<=$2",[uid,now]);
       const {n}=await one(db,"SELECT count(*)::int AS n FROM orbit_invites WHERE issuer=$1",[uid]);
       check(n<12,"invite_limit");
       const code=randomBytes(32).toString("base64url"), expiresAt=new Date(+now+10*60_000);
@@ -53,7 +70,10 @@ export function relationships(database, resolve, clock=Date.now) {
   function accept(access,code) {
     check(typeof code==="string" && /^[A-Za-z0-9_-]{43}$/.test(code));
     return transaction(access,async(db,uid)=>{
-      const i=await one(db,"SELECT * FROM orbit_invites WHERE hash=$1 AND expires_at>$2",[hash(code),new Date(clock())]);
+      const peek=await one(db,"SELECT issuer FROM orbit_invites WHERE hash=$1",[hash(code)]);
+      return peek ? [uid,peek.issuer] : [uid];
+    },async(db,uid)=>{
+      const i=await one(db,"SELECT * FROM orbit_invites WHERE hash=$1 AND expires_at>$2 FOR UPDATE",[hash(code),new Date(clock())]);
       check(i && i.issuer!==uid,"invite_unavailable");
       check(!await blocked(db,uid,i.issuer) &&
         !await one(db,"SELECT hash FROM orbit_cancelled_invites WHERE hash=$1 AND recipient=$2",[i.hash,uid]),
@@ -65,7 +85,7 @@ export function relationships(database, resolve, clock=Date.now) {
   }
   function block(access,target) {
     check(uuid(target));
-    return transaction(access,async(db,uid)=>{
+    return transaction(access,uid=>[uid,target],async(db,uid)=>{
       // MB22: blocking must not require friendship (group co-members
       // and strangers can be blocked). Target must exist.
       check(target!==uid && await one(db,
@@ -87,7 +107,7 @@ export function relationships(database, resolve, clock=Date.now) {
   }
   function unblock(access,target) {
     check(uuid(target));
-    return transaction(access,async(db,uid)=>{
+    return transaction(access,uid=>[uid,target],async(db,uid)=>{
       check(await one(db,"DELETE FROM orbit_blocks WHERE actor=$1 AND target=$2 RETURNING actor",[uid,target]),"unavailable");
       await invalidate(db,uid,target);
       return profile(db,uid);
@@ -105,7 +125,7 @@ export function relationships(database, resolve, clock=Date.now) {
     check(data && typeof data==="object" && !Array.isArray(data) &&
       Object.keys(data).length===2 && uuid(data.room) && Array.isArray(data.members) &&
       data.members.length>0 && data.members.length<=31 && data.members.every(uuid));
-    return transaction(access,async(db,uid)=>{
+    return transaction(access,uid=>[uid,...data.members],async(db,uid)=>{
       const members=[uid,...data.members].sort(), id=data.room;
       check(new Set(members).size===members.length);
       const existing=await one(db,"SELECT * FROM orbit_rooms WHERE id=$1 FOR UPDATE",[id]);
@@ -150,7 +170,13 @@ export function relationships(database, resolve, clock=Date.now) {
   function addMember(access,data) {
     check(data && Object.keys(data).length===3 && uuid(data.room) &&
       uuid(data.member) && Number.isInteger(data.rev));
+    // Peek roster to lock every account the block-check touches;
+    // the revision check inside fails safe (roster_changed) if the
+    // roster moved between peek and lock.
     return transaction(access,async(db,uid)=>{
+      const rows=await all(db,"SELECT account_id AS id FROM orbit_members WHERE room_id=$1 AND active",[data.room]);
+      return [uid,data.member,...rows.map(r=>r.id)];
+    },async(db,uid)=>{
       const r=await one(db,"SELECT * FROM orbit_rooms WHERE id=$1 AND NOT closed FOR UPDATE",[data.room]);
       check(r && r.kind==="group","unavailable");
       check(r.owner===uid,"unavailable");
@@ -176,7 +202,10 @@ export function relationships(database, resolve, clock=Date.now) {
   function transferOwner(access,data) {
     check(data && Object.keys(data).length===3 && uuid(data.room) &&
       uuid(data.member) && Number.isInteger(data.rev));
-    return transaction(access,async(db,uid)=>{
+    // Ownership transfer touches no friend/block invariant; the
+    // room row lock serializes it against addMember. Locking the
+    // pair anyway keeps one uniform order (accounts -> room).
+    return transaction(access,uid=>[uid,data.member],async(db,uid)=>{
       const r=await one(db,"SELECT * FROM orbit_rooms WHERE id=$1 AND NOT closed FOR UPDATE",[data.room]);
       check(r && r.kind==="group","unavailable");
       check(r.owner===uid && data.member!==uid,"unavailable");
@@ -188,6 +217,13 @@ export function relationships(database, resolve, clock=Date.now) {
   }
   return {
     invite,accept,block,unblock,create,rooms,addMember,transferOwner,
-    profile: access=>transaction(access,profile),
+    // Shared graph lock: profile reads a coherent friends/blocked
+    // pair without blocking other readers; mutations hold the
+    // exclusive lock on this account and wait for readers.
+    profile: access=>database.transaction(async db=>{
+      const {accountId}=await resolve(db,access);
+      await lockAccounts(db,[accountId],true);
+      return profile(db,accountId);
+    }),
   };
 }

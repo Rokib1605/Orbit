@@ -64,8 +64,11 @@ export function mlsService(database, resolve, clock = Date.now) {
       data.ttlMinutes >= 5 && data.ttlMinutes <= 30 * 24 * 60 &&
       (data.ciphersuite === undefined || data.ciphersuite === 1) &&
       (data.lastResort === undefined || typeof data.lastResort === "boolean") &&
-      (data.credentialThumbprint === undefined ||
-        /^[A-Za-z0-9_-]{43}$/.test(data.credentialThumbprint)) &&
+      // C1 (REV-03 review): credential binding is mandatory. A
+      // package without the enrolled device-key thumbprint cannot
+      // be attributed to this device and must not be handed to
+      // claimers as if it were.
+      /^[A-Za-z0-9_-]{43}$/.test(data.credentialThumbprint ?? "") &&
       Object.keys(data).every(k => ["package","ttlMinutes","ciphersuite",
         "lastResort","credentialThumbprint"].includes(k)));
     return database.transaction(async (db) => {
@@ -75,6 +78,15 @@ export function mlsService(database, resolve, clock = Date.now) {
       // so one device cannot flood storage with 64 KiB blobs.
       await db.query("SELECT id FROM orbit_devices WHERE id=$1 FOR NO KEY UPDATE",
         [p.deviceId]);
+      // REV-03 stock hygiene: drop this device's expired packages
+      // and consumptions older than the 7-day audit retention, so
+      // stock rows cannot accumulate between cleanup worker runs.
+      // Recent consumptions stay for claim-drain accounting.
+      await db.query(
+        `DELETE FROM orbit_mls_key_packages WHERE device_id=$1
+           AND (expires_at <= $2
+             OR (consumed_at IS NOT NULL AND consumed_at < $2 - interval '7 days'))`,
+        [p.deviceId, new Date(clock())]);
       const held = await one(db,
         `SELECT count(*) FILTER (WHERE NOT last_resort)::int AS regular,
            count(*) FILTER (WHERE last_resort)::int AS "lastResort"
@@ -83,9 +95,7 @@ export function mlsService(database, resolve, clock = Date.now) {
         [p.deviceId, new Date(clock())]);
       check(data.lastResort ? held.lastResort < 5 : held.regular < 100,
         "rate_limited");
-      if (data.credentialThumbprint !== undefined) {
-        // Credential binding: the package must claim the same device
-        // key thumbprint enrolled for this device, never another's.
+      {
         const key = await one(db,
           "SELECT thumbprint FROM orbit_device_keys WHERE device_id=$1",
           [p.deviceId]);
@@ -102,7 +112,7 @@ export function mlsService(database, resolve, clock = Date.now) {
            VALUES($1,$2,$3,$4,$5,$6,1,$7,$8)`,
           [id, p.accountId, p.deviceId, hash(data.package), data.package,
             expiresAt, data.lastResort ?? false,
-            data.credentialThumbprint ?? null]);
+            data.credentialThumbprint]);
       } catch (e) {
         if (e.code === "23505") check(false, "id_conflict");
         throw e;
@@ -148,16 +158,46 @@ export function mlsService(database, resolve, clock = Date.now) {
           [p.accountId, target.account_id]), "unavailable");
       }
       const now = new Date(clock());
-      // REV-02 claim-drain guard: a shared-room member must not be
-      // able to exhaust a target device's one-time packages. Cap
-      // claims per claimer->target device (10/24h) and per claimer
-      // overall (50/24h); claims are audited in claimed_by_* columns.
+      // REV-03: serialize claims per claimer account. Without this,
+      // concurrent claims from two devices of one account both read
+      // the drain count below the cap and both consume, exceeding
+      // it. Lock order: claimer account row, then package rows.
+      await db.query("SELECT id FROM orbit_accounts WHERE id=$1 FOR NO KEY UPDATE",
+        [p.accountId]);
+      // REV-02 claim-drain guard, REV-03 ledger: cap claims per
+      // claimer->target device (10/24h) and per claimer overall
+      // (50/24h). Counted from the claim-audit ledger (migration
+      // 027, covers last-resort claims) plus un-audited legacy
+      // claimed_by_* consumptions.
+      // Count audit rows (every claim, incl. repeated last-resort
+      // claims of one package) plus legacy consumptions that have
+      // no audit row (pre-027 seeds/backfill gaps). A regular claim
+      // writes both, so the NOT EXISTS guard prevents double count.
       const drain = await one(db,
-        `SELECT count(*) FILTER (WHERE device_id=$2)::int AS target,
-           count(*)::int AS total FROM orbit_mls_key_packages
-         WHERE claimed_by_account=$1 AND consumed_at > $3`,
+        `SELECT
+           (SELECT count(*) FROM orbit_mls_claim_audit
+             WHERE claimer_account=$1 AND claimed_at > $3
+               AND target_device=$2)
+           + (SELECT count(*) FROM orbit_mls_key_packages kp
+               WHERE kp.claimed_by_account=$1 AND kp.consumed_at > $3
+                 AND kp.device_id=$2
+                 AND NOT EXISTS (SELECT 1 FROM orbit_mls_claim_audit a
+                   WHERE a.package_id=kp.id)) AS target,
+           (SELECT count(*) FROM orbit_mls_claim_audit
+             WHERE claimer_account=$1 AND claimed_at > $3)
+           + (SELECT count(*) FROM orbit_mls_key_packages kp
+               WHERE kp.claimed_by_account=$1 AND kp.consumed_at > $3
+                 AND NOT EXISTS (SELECT 1 FROM orbit_mls_claim_audit a
+                   WHERE a.package_id=kp.id)) AS total`,
         [p.accountId, data.deviceId, new Date(clock() - 24 * 3600_000)]);
+      drain.target = Number(drain.target); drain.total = Number(drain.total);
       check(drain.target < 10 && drain.total < 50, "rate_limited");
+      const audit = (packageId, lastResort) => db.query(
+        `INSERT INTO orbit_mls_claim_audit
+           (id,claimer_account,claimer_device,target_device,package_id,
+            last_resort,claimed_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+        [randomUUID(), p.accountId, p.deviceId, data.deviceId,
+         packageId, lastResort, now]);
       const row = await one(db,
         `UPDATE orbit_mls_key_packages
            SET consumed_at=$2, claimed_by_account=$3, claimed_by_device=$4
@@ -166,20 +206,31 @@ export function mlsService(database, resolve, clock = Date.now) {
                      AND expires_at>$2 AND NOT last_resort
                    ORDER BY created_at LIMIT 1
                    FOR UPDATE SKIP LOCKED)
-         RETURNING id,package,expires_at`,
+         RETURNING id,package,expires_at,credential_thumbprint,ciphersuite`,
         [data.deviceId, now, p.accountId, p.deviceId]);
-      if (row) return { id: row.id, package: row.package,
-        expiresAt: row.expires_at, lastResort: false };
+      if (row) {
+        await audit(row.id, false);
+        return { id: row.id, package: row.package,
+          expiresAt: row.expires_at, lastResort: false,
+          credentialThumbprint: row.credential_thumbprint,
+          ciphersuite: row.ciphersuite };
+      }
       // Last-resort packages are reusable by design (RFC 9420) but
       // flagged so the client rotates them as soon as possible.
       const last = await one(db,
-        `SELECT id,package,expires_at FROM orbit_mls_key_packages
+        `SELECT id,package,expires_at,credential_thumbprint,ciphersuite
+           FROM orbit_mls_key_packages
          WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
            AND last_resort ORDER BY created_at LIMIT 1`,
         [data.deviceId, now]);
       check(last, "unavailable");
+      // REV-03: last-resort packages stay reusable, but every claim
+      // is now audited and counts toward the drain caps above.
+      await audit(last.id, true);
       return { id: last.id, package: last.package,
-        expiresAt: last.expires_at, lastResort: true };
+        expiresAt: last.expires_at, lastResort: true,
+        credentialThumbprint: last.credential_thumbprint,
+        ciphersuite: last.ciphersuite };
     });
   }
 
@@ -257,6 +308,20 @@ export function mlsService(database, resolve, clock = Date.now) {
         `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
          AND removed_epoch IS NULL`, [data.room, p.deviceId]);
       check(sender, "unavailable");
+      // C-F1 (REV-03 review): add authority. Previously any roster
+      // member could add (or re-add after owner removal) any active
+      // member's device, defeating REV-02 removal authority. Now
+      // adding another account's device requires the room owner or
+      // a roster device of that same account. Self-device adds and
+      // owner adds are unaffected. Consent/key-package proof inside
+      // the opaque commit remains a CP02 library gate.
+      if ((data.add ?? []).length) {
+        const roomRow = await one(db,
+          "SELECT owner FROM orbit_rooms WHERE id=$1", [data.room]);
+        if (roomRow.owner !== p.accountId)
+          for (const d of data.add)
+            check(d.accountId === p.accountId, "unavailable");
+      }
       // REV-02 roster client-assertion mitigation: the add/remove
       // lists are client-asserted until a reviewed MLS library can
       // verify them against the opaque commit. Until then a member
@@ -329,21 +394,38 @@ export function mlsService(database, resolve, clock = Date.now) {
     });
   }
 
-  // Fail-closed send gate for the future encrypted send path.
-  async function assertSendAllowed(room, epoch) {
-    return database.transaction(async (db) => {
-      const g = await one(db,
-        `SELECT g.epoch,g.suspended FROM orbit_mls_groups g JOIN orbit_rooms r ON r.id=g.room_id
-         WHERE g.room_id=$1 AND NOT r.closed AND NOT EXISTS (
-           SELECT 1 FROM orbit_mls_members m
-           JOIN orbit_devices d ON d.id=m.device_id
-           LEFT JOIN orbit_members a ON a.room_id=m.room_id AND a.account_id=m.account_id
-           WHERE m.room_id=$1 AND m.removed_epoch IS NULL
-             AND (d.revoked_at IS NOT NULL OR a.active IS NOT TRUE))`,
-        [room]);
-      check(g && !g.suspended && g.epoch === epoch, "unavailable");
-      return { epoch: g.epoch };
-    });
+  // C2 (REV-03 review): fail-closed send gate, sender-bound and
+  // atomic. Callers MUST pass their open transaction `db` so the
+  // roster/revocation check and the event insert serialize against
+  // concurrent revocation/removal (the old (room, epoch) form in
+  // its own transaction authorized nobody and raced revocation).
+  // Checks: group exists, epoch current, not suspended, sender is
+  // a current roster device of an active member with a non-revoked
+  // device, and no roster device is revoked/inactive.
+  async function assertSendAllowed(db, room, epoch, accountId, deviceId) {
+    check(db && typeof db.query === "function" && uuidOk(room) &&
+      uuidOk(accountId) && uuidOk(deviceId) && Number.isInteger(epoch));
+    const g = await one(db,
+      `SELECT g.epoch,g.suspended FROM orbit_mls_groups g
+       JOIN orbit_rooms r ON r.id=g.room_id
+       WHERE g.room_id=$1 AND NOT r.closed FOR SHARE OF g, r`, [room]);
+    check(g && !g.suspended && g.epoch === epoch, "unavailable");
+    check(await one(db,
+      `SELECT 1 FROM orbit_mls_members m
+       JOIN orbit_members a ON a.room_id=m.room_id AND a.account_id=m.account_id
+       JOIN orbit_devices d ON d.id=m.device_id
+       WHERE m.room_id=$1 AND m.account_id=$2 AND m.device_id=$3
+         AND m.removed_epoch IS NULL AND a.active
+         AND d.revoked_at IS NULL`,
+      [room, accountId, deviceId]), "unavailable");
+    check(!await one(db,
+      `SELECT 1 FROM orbit_mls_members m
+       JOIN orbit_devices d ON d.id=m.device_id
+       LEFT JOIN orbit_members a ON a.room_id=m.room_id AND a.account_id=m.account_id
+       WHERE m.room_id=$1 AND m.removed_epoch IS NULL
+         AND (d.revoked_at IS NOT NULL OR a.active IS NOT TRUE)`,
+      [room]), "unavailable");
+    return { epoch: g.epoch };
   }
 
   async function state(access, data) {

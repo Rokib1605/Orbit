@@ -14,11 +14,18 @@ async function setup(t) {
   const people = [0, 1, 2].map(() => ({ accountId: uuid(), deviceId: uuid() }));
   const group = uuid();
   await db.transaction(async (c) => {
-    for (const p of people) {
+    for (const [i, p] of people.entries()) {
       await c.query("INSERT INTO orbit_accounts VALUES($1,'test',$2)",
         [p.accountId, p.accountId]);
       await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
         [p.deviceId, p.accountId]);
+      // C1: enrolled device key (thumbprint unique per device);
+      // A3: second active device so revocation tests are not
+      // last-device revocations. Person 1 thumbprint is "T"*43.
+      await c.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",
+        [p.deviceId, String.fromCharCode(83 + i).repeat(43)]);
+      await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+        [uuid(), p.accountId]);
     }
     await c.query("INSERT INTO orbit_rooms(id,kind,owner) VALUES($1,'group',$2)",
       [group, people[0].accountId]);
@@ -39,16 +46,17 @@ test("key packages: register, claim once, expiry, duplicate rejected",
   async (t) => {
     const { people, s, tokens, advance } = await setup(t);
     await s.mls.registerKeyPackage(tokens[1],
-      { package: blob("kp1"), ttlMinutes: 60 });
+      { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: "T".repeat(43) });
     await assert.rejects(s.mls.registerKeyPackage(tokens[1],
-      { package: blob("kp1"), ttlMinutes: 60 }), (e) => e.code === "id_conflict");
+      { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: "T".repeat(43) }),
+      (e) => e.code === "id_conflict");
     const claimed = await s.mls.claimKeyPackage(tokens[0],
       { deviceId: people[1].deviceId });
     assert.equal(claimed.package, blob("kp1"));
     await assert.rejects(s.mls.claimKeyPackage(tokens[0],
       { deviceId: people[1].deviceId }), (e) => e.code === "unavailable");
     await s.mls.registerKeyPackage(tokens[1],
-      { package: blob("kp2"), ttlMinutes: 5 });
+      { package: blob("kp2"), ttlMinutes: 5, credentialThumbprint: "T".repeat(43) });
     advance(6 * 60000);
     await assert.rejects(s.mls.claimKeyPackage(tokens[0],
       { deviceId: people[1].deviceId }), (e) => e.code === "unavailable");
@@ -56,7 +64,7 @@ test("key packages: register, claim once, expiry, duplicate rejected",
 
 test("epochs: add, stale, replay, concurrent conflict, removal rekey",
   async (t) => {
-    const { people, group, s, tokens } = await setup(t);
+    const { db, people, group, s, tokens } = await setup(t);
     const created = await s.mls.createGroup(tokens[0], { room: group });
     assert.equal(created.epoch, 0);
     await assert.rejects(s.mls.createGroup(tokens[0], { room: group }),
@@ -99,14 +107,18 @@ test("epochs: add, stale, replay, concurrent conflict, removal rekey",
     const after = await s.mls.state(tokens[0], { room: group });
     assert.equal(after.members.length, 2);
     assert.equal(after.pendingRekeys, 0);
-    await s.mls.assertSendAllowed(group, after.epoch);
-    await assert.rejects(s.mls.assertSendAllowed(group, after.epoch - 1),
+    // C2: sender-bound, in-transaction assert.
+    const ok = await db.transaction((conn) => s.mls.assertSendAllowed(
+      conn, group, after.epoch, people[0].accountId, people[0].deviceId));
+    assert.equal(ok.epoch, after.epoch);
+    await assert.rejects(db.transaction((conn) => s.mls.assertSendAllowed(
+      conn, group, after.epoch - 1, people[0].accountId, people[0].deviceId)),
       (e) => e.code === "unavailable");
   });
 
 test("revocation suspends group until removal commit; RPC gated off",
   async (t) => {
-    const { people, group, s, tokens } = await setup(t);
+    const { db, people, group, s, tokens } = await setup(t);
     await s.mls.createGroup(tokens[0], { room: group });
     await s.mls.commit(tokens[0], {
       room: group, commitId: uuid(), epoch: 0, commit: blob("add"),
@@ -117,7 +129,8 @@ test("revocation suspends group until removal commit; RPC gated off",
     const state = await s.mls.state(tokens[0], { room: group });
     assert.equal(state.suspended, true);
     assert.equal(state.pendingRekeys, 1);
-    await assert.rejects(s.mls.assertSendAllowed(group, state.epoch),
+    await assert.rejects(db.transaction((conn) => s.mls.assertSendAllowed(
+      conn, group, state.epoch, people[0].accountId, people[0].deviceId)),
       (e) => e.code === "unavailable");
     // Removal commit by remaining member clears suspension:
     const done = await s.mls.commit(tokens[0], {
@@ -160,7 +173,7 @@ test("welcome queue: member queues, target claims once", async (t) => {
 
 test("only active peers can consume packages and revocation invalidates them", async t => {
   const {db, people, group, s, tokens} = await setup(t);
-  await s.mls.registerKeyPackage(tokens[1], { package: blob("restricted"), ttlMinutes: 10 });
+  await s.mls.registerKeyPackage(tokens[1], { package: blob("restricted"), ttlMinutes: 10, credentialThumbprint: "T".repeat(43) });
   await db.transaction(c => c.query(
     "UPDATE orbit_members SET active=false WHERE room_id=$1 AND account_id=$2",
     [group, people[2].accountId]));

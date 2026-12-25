@@ -75,7 +75,7 @@ test("schedule, dedupe, reschedule, cancel, dispatch once", async (t) => {
 });
 
 test("stale membership revision fails instead of sending", async (t) => {
-  const { people, group, s, tokens, now, advance } = await setup(t);
+  const { db, people, group, s, tokens, now, advance } = await setup(t);
   const [a] = tokens;
   const job = await s.scheduled.schedule(a, {
     room: group, clientId: uuid(), envelope: env("stale"),
@@ -146,7 +146,7 @@ test("two workers deliver once; cancel race is consistent; restart recovers", as
 });
 
 test("revoked device and other-device session never send", async (t) => {
-  const { people, group, s, tokens, now, advance } = await setup(t);
+  const { db, people, group, s, tokens, now, advance } = await setup(t);
   const [a, b] = tokens;
   const job = await s.scheduled.schedule(a, { room: group, clientId: uuid(),
     envelope: env("mine"), sendAt: new Date(now() + 1000).toISOString() });
@@ -158,6 +158,10 @@ test("revoked device and other-device session never send", async (t) => {
 
   const job2 = await s.scheduled.schedule(a, { room: group, clientId: uuid(),
     envelope: env("revoked"), sendAt: new Date(now() + 1000).toISOString() });
+  await db.transaction(async (c) => { // A3: not last device
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [uuid(), people[0].accountId]);
+  });
   await s.revokeDevice(a, people[0].deviceId);
   advance(2000);
   res = await s.scheduled.dispatchDue(() => a);

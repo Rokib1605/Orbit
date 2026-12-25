@@ -19,6 +19,7 @@ export function createCall({ id, caller, callee, video = false, now = Date.now()
     id, caller, callee, video,
     state: "inviting",
     createdAt: now,
+    stateSince: now,
     ringDeadline: now + ringMs,
     endReason: null,
   };
@@ -35,6 +36,7 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
   return {
     ...call,
     state: next,
+    stateSince: now,
     endedAt: next === "ended" ? now : (call.endedAt ?? null),
     endReason: next === "ended" ? reason ?? "hangup" : call.endReason,
   };
@@ -42,8 +44,29 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
 
 export function expireIfRinging(call, now = Date.now()) {
   if ((call.state === "inviting" || call.state === "ringing") && now >= call.ringDeadline) {
-    return { ...call, state: "ended", endedAt: now, endReason: "timeout" };
+    return { ...call, state: "ended", stateSince: now, endedAt: now, endReason: "timeout" };
   }
+  return call;
+}
+
+// REV-03 stale-state expiry. Ringing already times out above, but
+// accepted/connecting/reconnecting calls previously never expired:
+// a callee who accepted and vanished (or a reconnect that never
+// recovered) kept both parties "busy" and the call+signal queue in
+// memory forever. Connected calls get a generous 4h ceiling so
+// abandoned state is always reclaimed; clients may simply re-call.
+export const CALL_STALE_MS = {
+  accepted: 120_000, connecting: 120_000,
+  reconnecting: 120_000, connected: 4 * 3600_000,
+};
+export function expireIfStale(call, now = Date.now()) {
+  const ringing = expireIfRinging(call, now);
+  if (ringing !== call || call.state === "ended") return ringing;
+  const limit = CALL_STALE_MS[call.state];
+  const since = call.stateSince ?? call.createdAt;
+  if (limit && now - since >= limit)
+    return { ...call, state: "ended", stateSince: now,
+      endedAt: now, endReason: "timeout" };
   return call;
 }
 
@@ -63,6 +86,7 @@ const callOne = async (db, sql, params = []) => (await db.query(sql, params)).ro
 
 export function callService(database, resolve, clock = Date.now) {
   const calls = new Map(); // id -> {...call, callerDevice, calleeDevice}
+  const inviteLog = new Map(); // accountId -> [timestamps] (C-F6)
   const signals = new Map(); // call id -> [{seq,from,kind,payload,at}]
   const view = (call) => ({
     id: call.id, caller: call.caller, callee: call.callee,
@@ -73,7 +97,7 @@ export function callService(database, resolve, clock = Date.now) {
     const now = clock();
     let removed = 0;
     for (const [id, current] of calls) {
-      const call = expireIfRinging(current, now);
+      const call = expireIfStale(current, now);
       // REV-02 retention: ended calls (and their signal queues) are
       // kept 5 minutes after they ended, not after the ring
       // deadline, so long connected calls cannot linger and short
@@ -102,7 +126,7 @@ export function callService(database, resolve, clock = Date.now) {
     const latest = calls.get(id);
     if (!latest) return;
     const now = clock();
-    const call = allowed ? expireIfRinging(latest, now) :
+    const call = allowed ? expireIfStale(latest, now) :
       transition(latest, "ended", { now, reason: "disconnected" });
     calls.set(id, call);
     return call;
@@ -127,8 +151,20 @@ export function callService(database, resolve, clock = Date.now) {
       callCheck(data.callee !== principal.accountId);
       callCheck(await permitted(db, principal.accountId, data.callee), "unavailable");
       sweep();
-      // REV-02 global quota: bound in-memory call state.
-      callCheck(calls.size < 10000, "rate_limited");
+      // C-F6: per-account invite rate (10/min) so invite/cancel
+      // loops cannot fill the global table or harass callees;
+      // ended-retained calls no longer count toward the global cap.
+      const nowMs = clock();
+      const recent = (inviteLog.get(principal.accountId) ?? [])
+        .filter(t => nowMs - t < 60000);
+      callCheck(recent.length < 10, "rate_limited");
+      recent.push(nowMs);
+      inviteLog.set(principal.accountId, recent);
+      if (inviteLog.size > 10000)
+        for (const [k, v] of inviteLog)
+          if (!v.some(t => nowMs - t < 60000)) inviteLog.delete(k);
+      const live = [...calls.values()].filter(c => c.state !== "ended").length;
+      callCheck(live < 10000, "rate_limited");
       // Recheck busy synchronously with the map write below: no await
       // between this check and calls.set, so concurrent invites
       // cannot both pass.
@@ -213,6 +249,12 @@ export function callService(database, resolve, clock = Date.now) {
     callCheck(queue.length < 200 &&
       queue.filter(s => s.from === principal.accountId).length < 100,
       "rate_limited");
+    // REV-03: offer/answer are one-shot negotiation messages (no
+    // renegotiation in this protocol); cap each kind at 4 per call
+    // so SDP floods cannot consume the ICE queue quota.
+    if (data.kind !== "ice")
+      callCheck(queue.filter(s => s.kind === data.kind).length < 4,
+        "rate_limited");
     const entry = { seq: queue.length + 1, from: principal.accountId,
       kind: data.kind, payload: data.payload, at: clock() };
     queue.push(entry);
