@@ -2,11 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/secure_storage.dart' show AppLockController;
 import 'attachments.dart'
-    show
-        NotificationPermissionState,
-        NotificationPrefs,
-        PushTokenRegistry,
-        maskPushToken;
+    show NotificationPermissionState, NotificationPrefs, PushTokenRegistry;
 import 'push_backend.dart';
 import 'spaces.dart' show QuietHours;
 
@@ -15,10 +11,14 @@ import 'spaces.dart' show QuietHours;
 /// HONESTY BOUNDARY: there is no push provider and no FCM in
 /// this build. MA37: `push_register`/`push_unregister` exact
 /// schemas are published (integration-next b6c034a4) and wired
-/// in push_backend.dart behind a default-off client flag;
-/// tokens are stored hashed server-side, NO provider dispatch
-/// exists, and registration never means notifications will
-/// arrive. Synthetic tokens are never sent to the backend.
+/// in push_backend.dart behind a default-off client flag
+/// (`a07`); the raw token is sent only for server-side
+/// hashing and is hash-only at rest there, NO provider
+/// dispatch exists, and registration never means
+/// notifications will arrive. Synthetic tokens are never
+/// sent to the backend. MA46: the client neither persists
+/// the raw token nor retains it in memory after registration
+/// — provider/state only.
 ///
 /// Privacy rules enforced here, in one place:
 /// - Notifications are content-free unless the user opted in
@@ -359,13 +359,32 @@ enum PushRegistrationState {
   failed,
 }
 
-/// Token registration lifecycle. Registration requires a
-/// signed-in account AND granted notification permission;
-/// logout, revocation and account switch unregister the
-/// previous account first. Tokens from the synthetic registry
-/// are labelled synthetic and deliver nothing; the backend
-/// `push_register` schema is unpublished and delivery is
-/// disabled until CP02, so no backend registration is faked.
+/// Token registration lifecycle (MA46).
+///
+/// Registration requires a signed-in account AND granted
+/// notification permission. The raw token is never persisted
+/// by this controller and is not retained in memory after
+/// registration completes: only the account id, provider and
+/// state are kept, so [maskedToken] reports
+/// "Registered (token not stored)" instead of token
+/// fragments. Synthetic-registry tokens are labelled
+/// synthetic, are discarded the same way, and deliver
+/// nothing; backend registration is hash-only server-side
+/// with no dispatch (flag `a07` off by default).
+///
+/// Failure honesty:
+/// - A failed re-registration keeps the previous handle
+///   (account/provider/state) instead of silently dropping it.
+/// - Changing provider unregisters the old provider; changing
+///   account unregisters the previous account first, and a
+///   failed unregister there aborts the switch so it can be
+///   retried rather than stranding the old registration.
+/// - Explicit unregister / sign-out / revocation / switch
+///   ([unregister], [unregisterForSignOut] and aliases) always
+///   clears local state — token, provider and account — even
+///   when the server cannot confirm removal, and then says
+///   so honestly instead of claiming notifications are
+///   guaranteed to stop.
 class PushRegistrationController extends ChangeNotifier {
   final PushTokenRegistry registry;
 
@@ -375,7 +394,10 @@ class PushRegistrationController extends ChangeNotifier {
   PushProvider? _backendProvider;
   PushRegistrationState state = PushRegistrationState.unregistered;
   String? _accountId;
-  String? _token;
+
+  /// A local (synthetic/preview) registry registration exists
+  /// for [_accountId]. The token value itself is discarded.
+  bool _localRegistered = false;
   String? notice;
 
   PushRegistrationController(
@@ -386,12 +408,53 @@ class PushRegistrationController extends ChangeNotifier {
 
   bool get backendEnabled => backend != null && pushFlags.effectiveBackendPush;
   PushProvider? get backendProvider => _backendProvider;
+  String? get accountId => _accountId;
+  bool get isSynthetic => registry.isSynthetic;
+
+  /// Any live handle (backend provider or local registry).
+  bool get hasRegistration => _backendProvider != null || _localRegistered;
+  bool get hasBackendRegistration => _backendProvider != null;
+
+  /// No raw token is retained, so there is nothing to mask:
+  /// report that plainly rather than showing fragments.
+  String get maskedToken =>
+      hasRegistration ? pushTokenNotStoredLabel : 'Not registered';
+
+  PushRegistrationState get _priorState => _backendProvider != null
+      ? PushRegistrationState.registeredBackendNoDispatch
+      : _localRegistered
+      ? (registry.isSynthetic
+            ? PushRegistrationState.registeredSynthetic
+            : PushRegistrationState.unavailable)
+      : PushRegistrationState.unregistered;
+
+  /// Refuse a new attempt without destroying a live handle.
+  bool _refuse(String reason) {
+    if (hasRegistration) {
+      state = _priorState;
+      notice = '$reason Previous registration kept.';
+    } else {
+      state = PushRegistrationState.unavailable;
+      notice = reason;
+    }
+    notifyListeners();
+    return false;
+  }
 
   /// Register a real provider token with the backend (exact
   /// contract payload). Refuses when the flag is off and
   /// refuses synthetic-registry tokens: a lab token must
   /// never be presented to the server as a device token.
-  /// Success means stored-hashed only — no dispatch claim.
+  /// Success means stored-hashed only — no dispatch claim —
+  /// and [token] is discarded, never retained or persisted.
+  ///
+  /// Same-account provider change registers the new provider
+  /// first, then unregisters the old one, so a failed
+  /// re-registration retains the previous handle. Account
+  /// change unregisters the previous account first (while
+  /// that session can still authorise it); if that fails the
+  /// switch is aborted and the previous handle kept for
+  /// retry.
   Future<bool> registerBackend({
     required String? accountId,
     required NotificationPermissionState permission,
@@ -399,83 +462,139 @@ class PushRegistrationController extends ChangeNotifier {
     required String token,
     required bool tokenIsSynthetic,
   }) async {
-    if (!backendEnabled) {
-      state = PushRegistrationState.unavailable;
-      notice = pushBackendOffLabel;
-      notifyListeners();
-      return false;
-    }
+    if (!backendEnabled) return _refuse(pushBackendOffLabel);
     if (tokenIsSynthetic) {
-      state = PushRegistrationState.unavailable;
-      notice = 'Synthetic tokens are never sent to the server.';
-      notifyListeners();
-      return false;
+      return _refuse('Synthetic tokens are never sent to the server.');
     }
     if (accountId == null || accountId.isEmpty) {
-      state = PushRegistrationState.unavailable;
-      notice = 'Sign in before registering for notifications.';
-      notifyListeners();
-      return false;
+      return _refuse('Sign in before registering for notifications.');
     }
     if (permission != NotificationPermissionState.granted) {
-      state = PushRegistrationState.unavailable;
-      notice = 'Notification permission is not granted.';
-      notifyListeners();
-      return false;
+      return _refuse('Notification permission is not granted.');
     }
-    if (_accountId != null && _accountId != accountId) {
-      await _unregisterCurrent();
+    final priorAccount = _accountId;
+    final priorProvider = _backendProvider;
+    final priorLocal = _localRegistered;
+    final accountSwitch = priorAccount != null && priorAccount != accountId;
+    if (accountSwitch) {
+      if (!await _unregisterCurrent(clearLocalOnFailure: false)) {
+        state = _priorState;
+        notice =
+            '$pushUnregisterUnconfirmedLabel '
+            'Account switch was not completed; previous '
+            'registration kept so removal can be retried.';
+        notifyListeners();
+        return false;
+      }
     }
     state = PushRegistrationState.registering;
     notifyListeners();
     try {
       await backend!.register(provider, token);
-      _accountId = accountId;
-      _token = token;
-      _backendProvider = provider;
-      state = PushRegistrationState.registeredBackendNoDispatch;
-      notice = pushRegisteredNoDispatchLabel;
-      notifyListeners();
-      return true;
     } catch (_) {
-      _accountId = null;
-      _token = null;
-      _backendProvider = null;
-      state = PushRegistrationState.failed;
-      notice = 'Push registration failed. Nothing was registered.';
+      if (accountSwitch) {
+        // Previous registration was already removed above.
+        _clearLocal();
+        state = PushRegistrationState.failed;
+        notice =
+            'Push registration failed. The previous '
+            'registration was removed and nothing is now '
+            'registered.';
+      } else if (priorProvider != null || priorLocal) {
+        // Failed re-register: previous handle retained.
+        state = _priorState;
+        notice =
+            'Push re-registration failed. Previous '
+            'registration kept; no new token was stored on '
+            'this device.';
+      } else {
+        _clearLocal();
+        state = PushRegistrationState.failed;
+        notice = 'Push registration failed. Nothing was registered.';
+      }
       notifyListeners();
       return false;
     }
+    // Success: keep provider/state only; the raw token goes
+    // out of scope here and was never stored.
+    _accountId = accountId;
+    _backendProvider = provider;
+    state = PushRegistrationState.registeredBackendNoDispatch;
+    notice = pushRegisteredNoDispatchLabel;
+    // Provider change: unregister the old provider now that
+    // the new one is registered.
+    if (!accountSwitch && priorProvider != null && priorProvider != provider) {
+      try {
+        await backend!.unregister(priorProvider);
+      } catch (_) {
+        notice =
+            '$pushRegisteredNoDispatchLabel Removing the '
+            'previous ${priorProvider.wire} registration '
+            'could not be confirmed — it may still exist on '
+            'the server.';
+      }
+    }
+    // A superseded local/synthetic registration for the same
+    // account is removed client-side too.
+    if (!accountSwitch && priorLocal) {
+      _localRegistered = false;
+      try {
+        await registry.unregister(accountId);
+      } catch (_) {
+        notice =
+            '$notice Removing the previous local registration '
+            'could not be confirmed.';
+      }
+    }
+    notifyListeners();
+    return true;
   }
 
-  String? get accountId => _accountId;
-  String get maskedToken => maskPushToken(_token);
-  bool get isSynthetic => registry.isSynthetic;
-
+  /// Local/synthetic registration path. The registry token
+  /// value is discarded; only the fact of registration is
+  /// kept. Switching account — or moving from a backend
+  /// registration to the local path — unregisters the
+  /// previous handle first and aborts honestly if that
+  /// removal cannot be confirmed.
   Future<void> register({
     required String? accountId,
     required NotificationPermissionState permission,
   }) async {
     if (accountId == null || accountId.isEmpty) {
-      state = PushRegistrationState.unavailable;
-      notice = 'Sign in before registering for notifications.';
-      notifyListeners();
+      _refuse('Sign in before registering for notifications.');
       return;
     }
     if (permission != NotificationPermissionState.granted) {
-      state = PushRegistrationState.unavailable;
-      notice = 'Notification permission is not granted.';
-      notifyListeners();
+      _refuse('Notification permission is not granted.');
       return;
     }
-    if (_accountId != null && _accountId != accountId) {
-      await _unregisterCurrent();
+    final priorAccount = _accountId;
+    final hadPrior = hasRegistration;
+    final needsUnregisterFirst =
+        hadPrior && (priorAccount != accountId || _backendProvider != null);
+    var priorRemoved = false;
+    if (needsUnregisterFirst) {
+      if (!await _unregisterCurrent(clearLocalOnFailure: false)) {
+        state = _priorState;
+        notice =
+            '$pushUnregisterUnconfirmedLabel '
+            'New registration was not attempted; previous '
+            'registration kept so removal can be retried.';
+        notifyListeners();
+        return;
+      }
+      priorRemoved = true;
     }
     state = PushRegistrationState.registering;
     notifyListeners();
     try {
-      _token = await registry.register(accountId);
+      final token = await registry.register(accountId);
+      if (token == null || token.isEmpty) {
+        throw StateError('registry returned no token');
+      }
+      // Token value intentionally discarded, not retained.
       _accountId = accountId;
+      _localRegistered = true;
       state = registry.isSynthetic
           ? PushRegistrationState.registeredSynthetic
           : PushRegistrationState.unavailable;
@@ -483,57 +602,183 @@ class PushRegistrationController extends ChangeNotifier {
           ? 'Registered (synthetic). No push will be delivered.'
           : 'Push provider is not configured in this build.';
     } catch (_) {
-      _token = null;
-      state = PushRegistrationState.failed;
-      notice = 'Push registration failed. Nothing was registered.';
-    }
-    notifyListeners();
-  }
-
-  Future<void> rotate() async {
-    final account = _accountId;
-    if (account == null) return;
-    try {
-      _token = await registry.rotate(account);
-      notice = 'Token rotated.';
-    } catch (_) {
-      state = PushRegistrationState.failed;
-      notice = 'Token rotation failed.';
-    }
-    notifyListeners();
-  }
-
-  /// Logout / revocation / account switch.
-  Future<void> unregister() async {
-    await _unregisterCurrent();
-    state = PushRegistrationState.unregistered;
-    notice = 'Unregistered. This device will not be notified.';
-    notifyListeners();
-  }
-
-  Future<void> _unregisterCurrent() async {
-    final account = _accountId;
-    final provider = _backendProvider;
-    _backendProvider = null;
-    _accountId = null;
-    if (provider != null && backend != null) {
-      try {
-        await backend!.unregister(provider);
-      } catch (_) {
-        // Best-effort: logout_all deletes registrations
-        // server-side; local state clears regardless.
+      if (hadPrior && !priorRemoved) {
+        state = _priorState;
+        notice =
+            'Push re-registration failed. Previous '
+            'registration kept.';
+      } else {
+        _clearLocal();
+        state = PushRegistrationState.failed;
+        notice = priorRemoved
+            ? 'Push registration failed. The previous '
+                  'registration was removed and nothing is now '
+                  'registered.'
+            : 'Push registration failed. Nothing was registered.';
       }
     }
-    _token = null;
-    if (account != null) {
+    notifyListeners();
+  }
+
+  /// Rotate the token.
+  ///
+  /// Backend-registered: rotation must re-register with the
+  /// backend using a fresh real provider token
+  /// ([newToken], [tokenIsSynthetic] false); without one it
+  /// reports unavailable and keeps the previous backend
+  /// handle — it never silently falls back to synthetic-only
+  /// rotation while claiming to be backend-registered. The
+  /// new raw token is discarded after registration.
+  ///
+  /// Local/synthetic: rotates through the registry and
+  /// discards the returned value. A failed rotation keeps
+  /// the previous handle.
+  Future<bool> rotate({String? newToken, bool tokenIsSynthetic = false}) async {
+    final account = _accountId;
+    if (account == null || !hasRegistration) {
+      notice = 'Token rotation is unavailable: nothing is registered.';
+      notifyListeners();
+      return false;
+    }
+    final provider = _backendProvider;
+    if (provider != null) {
+      if (!backendEnabled ||
+          newToken == null ||
+          newToken.isEmpty ||
+          tokenIsSynthetic) {
+        state = PushRegistrationState.registeredBackendNoDispatch;
+        notice =
+            'Token rotation is unavailable in this build: a '
+            'fresh provider token is required to re-register '
+            'with the server, and synthetic rotation was not '
+            'used. Previous backend registration kept.';
+        notifyListeners();
+        return false;
+      }
+      try {
+        await backend!.register(provider, newToken);
+      } catch (_) {
+        state = PushRegistrationState.registeredBackendNoDispatch;
+        notice =
+            'Token rotation failed. Previous backend '
+            'registration kept; no new token was stored on '
+            'this device.';
+        notifyListeners();
+        return false;
+      }
+      state = PushRegistrationState.registeredBackendNoDispatch;
+      notice =
+          'Token rotated and re-registered with the lab '
+          'server (token not stored on this device). No push '
+          'provider is configured yet, so notifications will '
+          'not arrive.';
+      notifyListeners();
+      return true;
+    }
+    try {
+      final token = await registry.rotate(account);
+      if (token == null || token.isEmpty) {
+        throw StateError('registry returned no token');
+      }
+      // Rotated token value intentionally discarded.
+      state = _priorState;
+      notice = registry.isSynthetic
+          ? 'Token rotated (synthetic). No push will be delivered.'
+          : 'Token rotated.';
+      notifyListeners();
+      return true;
+    } catch (_) {
+      state = _priorState;
+      notice = 'Token rotation failed. Previous registration kept.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Explicit unregister. Local state (account, provider,
+  /// any local registration) always clears; returns whether
+  /// removal was confirmed. On failure the notice says the
+  /// server registration may still exist — it never claims
+  /// notifications are guaranteed to stop.
+  Future<bool> unregister() => _unregisterAndReport();
+
+  /// Hook for sign-out: call BEFORE the session is ended
+  /// where possible, so the backend unregister can still be
+  /// authorised (best-effort; `logout_all` also deletes
+  /// registrations server-side per contract). Always clears
+  /// local token/provider/account state, even on failure.
+  /// Returns whether removal was confirmed. Wiring this into
+  /// auth is the auth owner's job; this is the clean API for
+  /// it (also usable as a `Future<void> Function()` tear-off).
+  Future<bool> unregisterForSignOut() => _unregisterAndReport();
+
+  /// Hook for session revocation. If the session is already
+  /// revoked the backend call may fail; local state still
+  /// clears and the notice stays honest about the possible
+  /// remaining server registration.
+  Future<bool> unregisterForRevocation() => _unregisterAndReport();
+
+  /// Hook for account switch: unregister the outgoing
+  /// account before the incoming one registers. Local state
+  /// always clears; check the return value / [notice] before
+  /// claiming the old registration is gone.
+  Future<bool> unregisterForAccountSwitch() => _unregisterAndReport();
+
+  Future<bool> _unregisterAndReport() async {
+    final hadRegistration = hasRegistration;
+    final confirmed = await _unregisterCurrent(clearLocalOnFailure: true);
+    state = PushRegistrationState.unregistered;
+    if (!hadRegistration) {
+      notice = 'Not registered for push on this device.';
+    } else if (confirmed) {
+      notice =
+          'Unregistered. This device is no longer registered '
+          'for push.';
+    } else {
+      notice = pushUnregisterUnconfirmedLabel;
+    }
+    notifyListeners();
+    return confirmed;
+  }
+
+  void _clearLocal() {
+    _backendProvider = null;
+    _accountId = null;
+    _localRegistered = false;
+  }
+
+  /// Attempt to remove the current handle. Returns true only
+  /// when every removal that applies was confirmed. Local
+  /// state clears on success, and also on failure when
+  /// [clearLocalOnFailure] (sign-out/revoke/switch/explicit
+  /// unregister — the token/provider must not survive into
+  /// the next session). When it is false (re-register /
+  /// switch-in-progress), the handle is retained so removal
+  /// can be retried.
+  Future<bool> _unregisterCurrent({required bool clearLocalOnFailure}) async {
+    final account = _accountId;
+    final provider = _backendProvider;
+    final local = _localRegistered;
+    var confirmed = true;
+    if (provider != null) {
+      if (backend == null) {
+        confirmed = false;
+      } else {
+        try {
+          await backend!.unregister(provider);
+        } catch (_) {
+          confirmed = false;
+        }
+      }
+    }
+    if (local && account != null) {
       try {
         await registry.unregister(account);
       } catch (_) {
-        // Local state is cleared regardless; a failed remote
-        // unregister must not keep the old account registered
-        // locally. Server-side cleanup on revocation is the
-        // backend's contract (push registrations are deleted).
+        confirmed = false;
       }
     }
+    if (confirmed || clearLocalOnFailure) _clearLocal();
+    return confirmed;
   }
 }

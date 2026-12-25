@@ -66,6 +66,8 @@ Future<void> main() async {
       saved: data,
       savedMeta: meta,
       save: (key, v) => prefs.setString(key, v),
+      // MA45: purge deletes persisted preview keys.
+      onDelete: (key) => prefs.remove(key),
     );
   } catch (_) {
     store = OrbitStore(seed)..failed = true;
@@ -303,6 +305,10 @@ class _HomeState extends ConsumerState<Home> {
   SpacesController spacesFor(OrbitStore s) {
     final existing = _spaces;
     if (existing != null && existing.me == s.me) return existing;
+    // MA45: account changed — dispose the previous account's
+    // spaces controller instead of retaining its state.
+    existing?.dispose();
+    _spaces = null;
     final c = SpacesController(
       me: s.me,
       names: s.names,
@@ -328,6 +334,8 @@ class _HomeState extends ConsumerState<Home> {
   void dispose() {
     query.dispose();
     momentQuery.dispose();
+    _spaces?.dispose();
+    _spaces = null;
     if (widget.prefs == null) prefs.dispose();
     super.dispose();
   }
@@ -369,7 +377,7 @@ class _HomeState extends ConsumerState<Home> {
             TextButton.icon(
               onPressed: () => go(4),
               icon: portrait(s.avatar(s.me), 30),
-              label: Text(s.names[s.me]!),
+              label: Text(s.names[s.me] ?? s.me),
             ),
             const SizedBox(width: 6),
           ],
@@ -771,7 +779,7 @@ class _HomeState extends ConsumerState<Home> {
   List<Widget> profileTab(OrbitStore s) => [
     ProfileHeader(
       avatar: portrait(s.avatar(s.me), 72),
-      displayName: s.names[s.me]!,
+      displayName: s.names[s.me] ?? s.me,
       username: s.me,
       bio: 'Local preview profile',
       onEdit: () => ScaffoldMessenger.of(context).showSnackBar(
@@ -962,11 +970,33 @@ class _HomeState extends ConsumerState<Home> {
                   ),
                 ),
               ),
-              onLogout: () {
+              onLogout: () async {
+                // MA45 purge-by-default: logout purges local
+                // data. Preview then reloads fictional samples
+                // (labelled reset); connected data is never
+                // kept or replaced with samples.
+                final wasConnected = s.connected;
                 Navigator.pop(context);
+                _spaces?.dispose();
+                _spaces = null;
+                await s.purge();
+                // MA45: also purge every durable account
+                // namespace (connected/attachments/vault/MLS/
+                // reminders), not just preview history/meta.
+                await AccountLocalStore(
+                  SharedPreferencesStorageBackend(),
+                ).purgeAllNamespaces();
+                if (!wasConnected) s.reset();
+                if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Logged out of preview. Sample data kept.'),
+                  SnackBar(
+                    content: Text(
+                      wasConnected
+                          ? 'Signed out on this device. '
+                                'Local data purged.'
+                          : 'Logged out of preview. Local data '
+                                'purged; preview sample data was reset.',
+                    ),
                   ),
                 );
                 go(0);

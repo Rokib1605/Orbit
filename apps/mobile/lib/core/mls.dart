@@ -729,20 +729,44 @@ class MlsCoordinator {
         'afterEpoch': cursor,
         'limit': 50,
       });
-      final commits = (result['commits'] as List? ?? const []);
+      // MA44: bound + type-check before processing any commit.
+      // The requested limit is 50; a longer/non-list page, a
+      // non-map entry, a non-int epoch or a non-string/oversized
+      // commit blob fails closed instead of crashing on a cast
+      // or processing an unbounded batch.
+      final rawCommits = result is Map ? result['commits'] : null;
+      if (rawCommits is! List || rawCommits.length > 50) {
+        throw const MlsUnavailable('Malformed commit fetch response');
+      }
+      final commits = rawCommits;
       if (commits.isEmpty) break;
+      // Validate the WHOLE page (shape + epoch contiguity)
+      // before processing any commit: a malformed/gapped tail
+      // must not leave a partially-applied page behind.
+      final entries = <({int epochFrom, String commit})>[];
+      var expected = cursor + 1;
       for (final c in commits) {
-        final map = c as Map;
-        final epochFrom = (map['epochFrom'] as num).toInt();
-        if (epochFrom != cursor + 1) {
+        if (c is! Map ||
+            c['epochFrom'] is! int ||
+            c['commit'] is! String ||
+            (c['commit'] as String).isEmpty ||
+            (c['commit'] as String).length > mlsBlobMaxChars) {
+          throw const MlsUnavailable('Malformed commit entry');
+        }
+        final epochFrom = c['epochFrom'] as int;
+        if (epochFrom != expected) {
           onSyncNeeded?.call(room);
           throw MlsUnavailable(
-            'Commit gap: expected epoch ${cursor + 1}, got $epochFrom; '
+            'Commit gap: expected epoch $expected, got $epochFrom; '
             'failing closed',
           );
         }
-        await engine.processCommit(room, map['commit'] as String, epochFrom);
-        cursor = epochFrom;
+        expected++;
+        entries.add((epochFrom: epochFrom, commit: c['commit'] as String));
+      }
+      for (final entry in entries) {
+        await engine.processCommit(room, entry.commit, entry.epochFrom);
+        cursor = entry.epochFrom;
         processed++;
       }
       if (commits.length < 50) break;

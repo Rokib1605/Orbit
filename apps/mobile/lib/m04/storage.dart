@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/draft_vault.dart' show DraftStore;
+
 /// MA04 — offline / local storage (A04/A05, Android side).
 ///
 /// SECURITY BOUNDARY: reviewed end-to-end encryption (CP02/A05)
@@ -430,7 +432,10 @@ class PersistedAccountState {
     drafts: {
       if (j['drafts'] is Json)
         for (final e in (j['drafts'] as Json).entries)
-          if (e.value is String) e.key: e.value as String,
+          // MA44: oversized persisted drafts are dropped on
+          // restore, never truncated or resurrected.
+          if (e.value is String && !DraftStore.isOversized(e.value as String))
+            e.key: e.value as String,
     },
     outbox: [
       for (final e in (j['outbox'] as List? ?? const []))
@@ -460,7 +465,10 @@ class PersistedAccountState {
     drafts: {
       if (j['drafts'] is Json)
         for (final e in (j['drafts'] as Json).entries)
-          if (e.value is String) e.key: e.value as String,
+          // MA44: oversized persisted drafts are dropped on
+          // restore, never truncated or resurrected.
+          if (e.value is String && !DraftStore.isOversized(e.value as String))
+            e.key: e.value as String,
     },
   );
 }
@@ -481,8 +489,15 @@ class LocalStoreLoad {
 
 /// Versioned, per-account local store. Account ids are encoded
 /// into the key namespace so one account's data can never be
-/// read through another account's namespace, and wiping one
-/// account leaves others untouched.
+/// read through another account's namespace.
+///
+/// MA45 purge-by-default: account switch purges the previous
+/// account's namespaces; sign-out / revocation / clear-local-data
+/// purge EVERY account namespace plus the global keys below.
+/// There is no isolated-retention mode: data for an account that
+/// is no longer the active signed-in account is not kept on the
+/// device. Appearance/onboarding preferences (orbit.m03.*,
+/// adda.ma02.accent) are not account data and are untouched.
 class AccountLocalStore {
   final StorageBackend backend;
   final SecureKeyStore? secureKeys;
@@ -531,19 +546,107 @@ class AccountLocalStore {
   Future<void> save(String accountId, PersistedAccountState state) =>
       backend.write(stateKey(accountId), jsonEncode(state.toJson()));
 
-  /// Wipe one account's namespace (logout/revocation/clear-data)
-  /// and delete its secure-store key alias (crypto-shredding
-  /// boundary once real wrapped keys exist). Other accounts are
-  /// untouched.
-  Future<void> wipeAccount(String accountId) async {
-    await backend.delete(stateKey(accountId));
-    await backend.delete(_quarantineKey(accountId));
+  /// MA45: every durable namespace that can hold account data.
+  /// Enumerated over backend keys so namespaces written by
+  /// other layers (attachments, vault, cache, MLS) are purged
+  /// even when this store did not write them.
+  static const purgePrefixes = [
+    'adda.ma04.',
+    'adda.ma05.',
+    'adda.ma15.vault.',
+    'adda.ma15.cache.',
+    'adda.ma16.mls.',
+  ];
+
+  /// MA45: non-namespaced keys holding account/preview data.
+  static const purgeGlobalKeys = {
+    'adda.ma06.reminders',
+    'adda.ma06.quietHours',
+    'orbit.local.v1',
+    'orbit.local.v1.meta',
+  };
+  static const purgeGlobalPrefixes = ['orbit.usb.queue.'];
+
+  static bool isPurgeKey(String key) =>
+      purgeGlobalKeys.contains(key) ||
+      purgePrefixes.any(key.startsWith) ||
+      purgeGlobalPrefixes.any(key.startsWith);
+
+  static String _enc(String accountId) =>
+      base64Url.encode(utf8.encode(accountId)).replaceAll('=', '');
+
+  static bool _isAccountKey(String key, String accountId) {
+    final enc = _enc(accountId);
+    return purgePrefixes.any(
+      (prefix) => key == '$prefix$enc' || key.startsWith('$prefix$enc.'),
+    );
+  }
+
+  /// Delete [keys], verifying each by read-back. Returns the
+  /// keys that could NOT be verified gone (delete threw, or
+  /// the value is still readable) instead of silently
+  /// swallowing failures on the purge path.
+  Future<List<String>> _deleteVerified(Iterable<String> keys) async {
+    final failures = <String>[];
+    for (final key in keys.toSet()) {
+      try {
+        await backend.delete(key);
+        if (await backend.read(key) != null) failures.add(key);
+      } catch (_) {
+        failures.add(key);
+      }
+    }
+    return failures;
+  }
+
+  /// MA45: purge every account namespace + global account keys
+  /// (sign-out / revocation / clear-local-data). Returns
+  /// unverified keys (empty = verified clean).
+  Future<List<String>> purgeAllNamespaces() async {
+    final Set<String> keys;
+    try {
+      keys = await backend.keys();
+    } catch (_) {
+      return const ['<key enumeration failed>'];
+    }
+    return _deleteVerified({
+      ...keys.where(isPurgeKey),
+      // Globals are attempted even if enumeration missed them.
+      ...purgeGlobalKeys,
+    });
+  }
+
+  /// MA45: purge one account's namespaces across all layers
+  /// (account switch). Global keys are left for the incoming
+  /// account's own lifecycle; sign-out purges them too.
+  Future<List<String>> purgeAccountNamespaces(String accountId) async {
+    final Set<String> keys;
+    try {
+      keys = await backend.keys();
+    } catch (_) {
+      return const ['<key enumeration failed>'];
+    }
+    return _deleteVerified({
+      ...keys.where((k) => _isAccountKey(k, accountId)),
+      stateKey(accountId),
+      _quarantineKey(accountId),
+    });
+  }
+
+  /// Wipe one account's namespaces (all layers) and delete its
+  /// secure-store key alias (crypto-shredding boundary once
+  /// real wrapped keys exist). Returns unverified keys.
+  Future<List<String>> wipeAccount(String accountId) async {
+    final failures = await purgeAccountNamespaces(accountId);
     try {
       await secureKeys?.deleteKey(keyAlias(accountId));
     } on SecureKeyUnavailable {
       // Native side pending: namespace wipe above still applies;
       // the limitation is documented, not hidden.
+    } catch (_) {
+      failures.add('secure-key:${keyAlias(accountId)}');
     }
+    return failures;
   }
 
   Future<int> usageBytes(String accountId) async {
@@ -619,9 +722,9 @@ class _StorageSettingsScreenState extends State<StorageSettingsScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Clear local data?'),
         content: const Text(
-          'Removes this account\'s locally stored inbox, drafts '
-          'and queued messages from this device. Other accounts '
-          'are not affected.',
+          'Removes locally stored inbox, drafts and queued '
+          'messages for all accounts from this device. '
+          'Signing out or switching accounts does the same.',
         ),
         actions: [
           TextButton(
@@ -636,7 +739,9 @@ class _StorageSettingsScreenState extends State<StorageSettingsScreen> {
       ),
     );
     if (confirmed != true) return;
-    await widget.store.wipeAccount(widget.accountId);
+    // MA45 purge-by-default: clear-local-data removes every
+    // account namespace, not just the current account's.
+    await widget.store.purgeAllNamespaces();
     await widget.onClearLocalData?.call();
     if (mounted) setState(() => _cleared = true);
     await _refresh();
@@ -676,7 +781,7 @@ class _StorageSettingsScreenState extends State<StorageSettingsScreen> {
         if (_cleared)
           const ListTile(
             leading: Icon(Icons.check_circle_outline),
-            title: Text('Local data cleared for this account'),
+            title: Text('Local data cleared for all accounts'),
           ),
         const SizedBox(height: 16),
         FilledButton.tonalIcon(

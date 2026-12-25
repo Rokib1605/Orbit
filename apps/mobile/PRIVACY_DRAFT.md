@@ -1,4 +1,4 @@
-# Adda — Privacy Policy (DRAFT, MA43)
+# Adda — Privacy Policy (DRAFT, MA43; MA46 honesty update)
 
 **Draft only — not published, not in effect, not legal advice.**
 Do not link this from a store listing. It describes the current
@@ -47,14 +47,27 @@ implementation ships and this policy is updated.
   encrypted at rest in this build — another reason to use
   fictional data only. Android backup is disabled
   (`allowBackup="false"` in the generated shell).
-- **Push registration (if enabled)**: a push token may be
-  registered with the lab server. Per the backend contract
-  the token is stored hashed and no push provider dispatch
-  exists yet, so notifications do not arrive. When a provider
-  lands, push payloads are designed to be **content-free
-  wake-ups only** — never message text. [Backend hashing /
-  retention: UNVERIFIED from the Android tree — Muse 1 to
-  confirm.]
+- **Push registration (flag `a07`, off by default)**: only
+  if that flag is enabled in a lab build may a push token be
+  registered with the lab server. The raw token is sent to
+  the server solely so it can be hashed for registration;
+  per the backend contract it is **hash-only at rest
+  server-side**, and the client does **not persist the raw
+  token and does not retain it in memory after registration
+  completes** (provider/registration state only). No push
+  provider dispatch exists yet, so notifications do not
+  arrive — registration is not a promise of delivery. When
+  a provider lands, push payloads are designed to be
+  **content-free wake-ups only** — never message text.
+  Unregister is attempted on explicit unregister and,
+  best-effort where wired, on sign-out, `logout_all`,
+  revocation and account switch; a failed unregister may
+  leave the server-side hash registration in place until
+  server cleanup. [How long the token hash is retained, and
+  exactly when it is deleted on unregister / `logout_all` /
+  revocation: **Muse 1 confirmation pending** — UNVERIFIED
+  from the Android tree; do not publish a retention period
+  until confirmed.]
 - **Diagnostics (only if you export/share them)**: counts-and-
   states only, passed through a redactor (tokens, keys,
   message text, exact location, emails are stripped).
@@ -69,24 +82,43 @@ declared in the current generated manifest; each will be
 requested at runtime only with its feature and explained
 before use. See `RELEASE_READINESS_MA43.md` §2.
 
-## Deletion, logout and export
+## Deletion, logout, local purge and export
 
-- **Account deletion is not available yet.** There is no
-  server deletion operation in this build; the in-app
-  "Delete account" flow explains this and deletes nothing.
-  A real deletion path (in-app and web) must exist before
-  public release. [Owner/Muse 1: contract + timeline.]
+- **Account deletion is preview-only / not available yet.**
+  Muse 1 has confirmed there is **no deletion contract** in
+  this build: there is no server deletion operation, and the
+  in-app "Delete account" flow explains this and **deletes
+  nothing**. A real deletion path (in-app and web) must
+  exist before public release. [Owner/Muse 1: contract +
+  timeline.]
+- **Export is preview-only.** "Export summary (preview)"
+  shows preview counts of data on this device only (no
+  message text), **creates no file**, and there is **no
+  server export and no export contract** in this build. It
+  must not be described as exporting your data.
+- **Local purge is not server erasure.** "Delete data on
+  this device" (where offered) and any sign-out purge remove
+  local data from that device only; they do not delete the
+  account, messages, or anything on a server, and they are
+  not a substitute for account deletion.
+- **Purge-by-default on switch / sign-out / revocation**
+  (MA45 implementing): local account data is to be purged
+  by default when switching accounts, signing out, or when
+  a session is revoked, so one account's local data does
+  not carry into the next session on the device. Push
+  unregister is attempted best-effort as part of those
+  transitions where wired (see push above). [MA45
+  implementation + verification in the release build still
+  in progress — re-check this statement against the shipped
+  build before publication; until then do not rely on
+  purge-by-default as a guarantee.]
 - **Logout everywhere (`logout_all`)** ends all sessions for
   the account and, per the backend contract, deletes push
   registrations server-side; the app also unregisters push
-  best-effort first. It does not delete the account or
-  messages. [Backend behaviour UNVERIFIED from Android tree.]
-- **Export** currently shows a counts-only summary of data
-  on this device (no message text). A full server export is
-  not available yet.
-- **Delete data on this device** (where offered) removes
-  local preview data from that device only; it does not
-  delete the account or anything on a server.
+  best-effort first where wired. It does not delete the
+  account or messages. [Backend behaviour UNVERIFIED from
+  Android tree; token-hash retention/deletion timing is
+  Muse 1 confirmation pending.]
 - Retention periods for lab data: [OWNER/Muse 1 TO SET —
   e.g. lab databases wiped on a stated schedule.]
 
@@ -104,11 +136,28 @@ before use. See `RELEASE_READINESS_MA43.md` §2.
 
 1. Owner fills contact/operator/retention/audience items and
    gets appropriate legal review for the launch regions.
-2. Muse 1 confirms backend facts (push-token hashing,
-   `logout_all` effects, logging, retention, deletion op).
-3. IdP, MLS/E2EE, push provider, TURN and object-store
-   decisions land, and every statement above is re-checked
-   against the actual release build (merged-manifest
-   permissions, SDK list, data-safety form must match).
-4. Publish at a stable public URL; link it in the store
+2. Muse 1 confirms backend facts: push-token hash-only
+   storage, **token-hash retention period and deletion on
+   unregister / `logout_all` / revocation**, logging,
+   retention, and the deletion/export contracts (neither
+   exists yet — both are preview-only above).
+3. MA45 purge-by-default on account switch / sign-out /
+   revocation is finished and verified in the release
+   build, including best-effort push unregister wiring on
+   those paths and honest failure behaviour when unregister
+   cannot be confirmed; verify the raw push token is not
+   persisted client-side or retained after registration
+   (storage, logs and diagnostics included).
+4. Deletion and export either ship for real (contract +
+   in-app/web paths, file actually produced for export) or
+   every preview-only statement above stays exactly as
+   honest in the published policy and in-app copy; local
+   purge must never be presented as server erasure.
+5. IdP, MLS/E2EE, push provider/dispatch, TURN and
+   object-store decisions land, flag `a07` state for the
+   release build is decided, and every statement above is
+   re-checked against the actual release build
+   (merged-manifest permissions, SDK list, data-safety
+   form must match).
+6. Publish at a stable public URL; link it in the store
    listing and in-app.

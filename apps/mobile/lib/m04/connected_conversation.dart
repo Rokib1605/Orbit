@@ -737,6 +737,10 @@ class _ConnectedConversationScreenState
                           controller: _composer,
                           minLines: 1,
                           maxLines: 4,
+                          // MA44: per-draft cap (4000 runes);
+                          // DraftStore also rejects oversize
+                          // keeping the prior draft.
+                          maxLength: 4000,
                           decoration: const InputDecoration(
                             hintText: 'Message (fictional test text)',
                             border: OutlineInputBorder(),

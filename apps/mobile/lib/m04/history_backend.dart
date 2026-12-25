@@ -176,6 +176,11 @@ class BackendHistoryRepository {
   }) {
     HistoryBackendUnavailable bad() =>
         const HistoryBackendUnavailable('Malformed history response');
+    // MA44: the published limit range is 1..100; a caller
+    // asking outside it is a programming/contract error, not
+    // something to clamp silently at parse time (fetch()
+    // already clamps before the wire). Fail closed.
+    if (limit < 1 || limit > maxLimit) throw bad();
     if (raw is! Map || !_exactKeys(raw, _resultFields)) throw bad();
     int reqInt(String key, {int min = 0}) {
       final v = raw[key];

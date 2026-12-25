@@ -285,7 +285,11 @@ void main() {
       expect(c.state, PushRegistrationState.registeredSynthetic);
       expect(c.notice, contains('synthetic'));
       expect(c.maskedToken, isNot(contains(registry.tokenFor('a1')!)));
-      expect(maskPushToken('abcdefghijklmnop'), 'abcd••••mnop');
+      // MA46: no token fragments are ever shown.
+      expect(
+        maskPushToken('abcdefghijklmnop'),
+        'Registered (token not stored)',
+      );
       expect(maskPushToken(null), 'Not registered');
     });
 
@@ -338,7 +342,7 @@ void main() {
     await tester.tap(find.text('Register'));
     await tester.pumpAndSettle();
     expect(find.textContaining('synthetic-token'), findsNothing);
-    expect(find.textContaining('••••'), findsOneWidget);
+    expect(find.textContaining('token not stored'), findsOneWidget);
     expect(find.textContaining('No push will be delivered'), findsWidgets);
   });
 }

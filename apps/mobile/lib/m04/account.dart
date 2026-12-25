@@ -663,6 +663,20 @@ class EnrollmentController extends ChangeNotifier {
   String get newDeviceFingerprint =>
       candidateSpki == null ? '' : formatFingerprint(candidateSpki!);
 
+  /// MA45: drop all enrollment ceremony state (request,
+  /// review, candidate key, claimed session). Called on
+  /// logout / account switch / revocation so no enrollment
+  /// material for the previous account is retained.
+  void clear() {
+    request = null;
+    reviewState = null;
+    candidateSpki = null;
+    error = null;
+    status = 'idle';
+    claimedSession = null;
+    notifyListeners();
+  }
+
   Future<void> startNewDevice({String? sample}) async {
     error = null;
     try {
@@ -766,10 +780,12 @@ class DeviceSession {
 
 enum AccountSessionState { signedIn, signedOut, revoked }
 
-/// Session/device management with per-account isolation.
-/// Revoking the current session (or receiving a revocation)
-/// clears sensitive in-memory state for that account, mirroring
-/// MultiRoomController.handleRevoked.
+/// Session/device management, MA45 purge-by-default:
+/// switching accounts always purges the previous account's
+/// sessions/devices/drafts/durable data; logout and revocation
+/// purge ALL accounts. No account's session/device list is
+/// retained in isolation for a later switch-back (it starts
+/// empty and re-fetches). Mirrors MultiRoomController.
 class SessionController extends ChangeNotifier {
   final Map<String, List<DeviceSession>> _byAccount;
   String _accountId;
@@ -860,6 +876,32 @@ class SessionController extends ChangeNotifier {
     }
   }
 
+  /// MA45: purge one account completely (sessions/devices,
+  /// drafts, sensitive callback, durable wipe hook).
+  void _purgeAccount(String accountId) {
+    _byAccount.remove(accountId);
+    _clearSensitive(accountId);
+  }
+
+  /// MA45: purge every account (logout / revocation).
+  void _purgeAllAccounts() {
+    final ids = _byAccount.keys.toList();
+    _byAccount.clear();
+    DraftVault.clearAll();
+    for (final id in ids) {
+      onSensitiveStateCleared?.call(id);
+      final wipe = onWipeLocalData;
+      if (wipe != null) wipe(id).catchError((Object _) {});
+    }
+    if (ids.isEmpty) {
+      // Still fire for the current account: app-layer state
+      // (rooms/drafts/outbox) must purge even with no seed.
+      onSensitiveStateCleared?.call(_accountId);
+      final wipe = onWipeLocalData;
+      if (wipe != null) wipe(_accountId).catchError((Object _) {});
+    }
+  }
+
   /// Revoke one session/device. Revoking the current device
   /// signs this device out as revoked and clears sensitive
   /// in-memory state.
@@ -884,29 +926,44 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Server-side revocation arrived for this device/session.
+  /// MA45: purges all accounts, not just the current one.
   void handleRevoked() {
-    _clearSensitive(_accountId);
-    _byAccount[_accountId] = [];
+    _purgeAllAccounts();
     state = AccountSessionState.revoked;
     notifyListeners();
   }
 
+  /// MA45: logout purges ALL accounts' sessions/devices,
+  /// drafts and durable data. Nothing is retained for a
+  /// later switch-back.
   void logout() {
-    _clearSensitive(_accountId);
-    _byAccount[_accountId]?.removeWhere((s) => s.current);
+    _purgeAllAccounts();
     state = AccountSessionState.signedOut;
     notifyListeners();
   }
 
-  /// Switch account. The previous account's sessions/devices are
-  /// not visible under the new account (isolation), and its
-  /// sensitive in-memory state is cleared on switch-away logout
-  /// semantics only when [clearPrevious] is set.
-  void switchAccount(String accountId, {bool clearPrevious = false}) {
+  /// Switch account. MA45 purge-by-default: the previous
+  /// account is ALWAYS purged (sessions/devices/drafts/
+  /// durable). [clearPrevious] is accepted for compatibility
+  /// but ignored — passing false no longer retains anything.
+  /// The incoming account starts with whatever the server
+  /// re-fetches; a previously purged account starts empty.
+  void switchAccount(String accountId, {bool clearPrevious = true}) {
     if (accountId == _accountId && state == AccountSessionState.signedIn) {
       return;
     }
-    if (clearPrevious) _clearSensitive(_accountId);
+    if (accountId != _accountId) {
+      // Purge every non-target account, not just the previous.
+      for (final id
+          in _byAccount.keys.where((id) => id != accountId).toList()) {
+        _purgeAccount(id);
+      }
+      if (!_byAccount.containsKey(_accountId)) {
+        // Current account had no seed entry; still purge its
+        // drafts/durable state via the sensitive path.
+        _clearSensitive(_accountId);
+      }
+    }
     _accountId = accountId;
     _byAccount.putIfAbsent(accountId, () => []);
     state = AccountSessionState.signedIn;
@@ -1128,8 +1185,8 @@ class _AccountScreenState extends State<AccountScreen> {
               child: Text(
                 revoked
                     ? 'Session revoked — you are signed out on this '
-                          'device. Sensitive in-memory state cleared.'
-                    : 'Signed out. Sensitive in-memory state cleared.',
+                          'device. Local data for all accounts was purged.'
+                    : 'Signed out. Local data for all accounts was purged.',
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
@@ -1391,20 +1448,36 @@ class _AccountScreenState extends State<AccountScreen> {
                     label: Text(id),
                     selected:
                         _sessions.accountId == id && !revoked && !signedOut,
-                    onSelected: (_) => _sessions.switchAccount(id),
+                    onSelected: (_) {
+                      // MA45: enrollment/recovery state for the
+                      // outgoing account is not retained.
+                      _enrollment.clear();
+                      _recoveryCode.clear();
+                      _recoveryMessage = null;
+                      _reviewCode.clear();
+                      _fingerprintsCompared = false;
+                      _sessions.switchAccount(id);
+                    },
                   ),
               ],
             ),
             const SizedBox(height: 6),
             const Text(
-              'Switching accounts never shows the previous '
-              "account's sessions or devices.",
+              'Switching accounts purges the previous account\'s '
+              'local sessions, devices, drafts and stored data '
+              'from this device. Signing out purges all accounts.',
               style: TextStyle(fontSize: 12.5),
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
               onPressed: () async {
                 if (await confirmLogout(context)) {
+                  // MA45: clear enrollment/recovery state too.
+                  _enrollment.clear();
+                  _recoveryCode.clear();
+                  _recoveryMessage = null;
+                  _reviewCode.clear();
+                  _fingerprintsCompared = false;
                   _sessions.logout();
                   widget.onSignedOut?.call();
                 }

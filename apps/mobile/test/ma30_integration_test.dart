@@ -285,7 +285,8 @@ void main() {
       expect(backend.sent, isEmpty);
     });
 
-    test('account switch isolates inbox, outbox and drafts', () async {
+    test('account switch purges previous inbox, outbox and drafts '
+        '(MA45 purge-by-default)', () async {
       final backend = SyntheticBackend()..online = false;
       final connected = MultiRoomController(
         rpc: backend.call,
@@ -302,9 +303,12 @@ void main() {
       expect(connected.outboxEntries, isEmpty);
       expect(connected.draftFor('g1'), isEmpty);
 
+      // MA45: switch-back starts empty — the previous
+      // account was purged on switch-away, not retained.
       await connected.switchAccount('me');
-      expect(connected.queuedCount, 1);
-      expect(connected.draftFor('g1'), 'my draft');
+      expect(connected.rooms, isEmpty);
+      expect(connected.queuedCount, 0);
+      expect(connected.draftFor('g1'), isEmpty);
     });
   });
 

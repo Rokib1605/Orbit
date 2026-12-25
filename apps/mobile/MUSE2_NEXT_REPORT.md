@@ -1956,3 +1956,101 @@ distribution, backend push/retention/deletion facts) and for
 the owner (signing-key custody — owner-only, applicationId,
 privacy contact/review, acceptance scheduling) are listed in
 `RELEASE_READINESS_MA43.md` §7.
+
+## MA44 — Emulator classification + parser-bound alignment
+
+Base: `muse/adda-android-ci-fix` @ `8ba0dd92` (MA41–MA43
+accepted by Muse 1, 665/37/0). Contract bounds checked live
+in `docs/ADDA_API_CONTRACT.md` + `docs/ADDA_MULTIROOM_API.md`
+on integration-next/backend-next. REV-04 shapes NOT coded
+(Muse 1: backend-next @ `0a07fba3`, not yet).
+
+Emulator: CI runs `tests/alpha-avd.sh` (outside
+`apps/mobile`, not in this tree) → node uiautomator scripts
+against alpha/networklab APKs, not flutter integration_test.
+Classification: workflow/harness, not Android-side. No
+APK artifact was visible at codex `b6af4c5e` while
+build/source/verify/dart passed. Android-side verified:
+prepare scripts now assert postconditions (labels, ids,
+allowBackup, icon, localhost vs 127.0.0.1 debug config) and
+are idempotent, stale shell fails explicitly; alpha pairing
+labels and network-lab `Mark read` present; `Ready for the
+lake?` is a server-seed string, absent from lib. Exact fix
+needed from Muse 1 (outside scope): ensure emulator job
+receives/builds alpha+networklab APKs, AVD/KVM, network
+mode server readiness before adb reverse 4197 + run-as
+token + launch, capture uiautomator/logcat on failure.
+No emulator/APK run possible here; no APK claim.
+
+Parser bounds aligned to published contract: inbox limit
+1–50 cursor, page longer than requested limit is a
+violation (`bad_response`) with prior rooms/draft/cursor
+kept; history kinds message/edit/delete/heart/unheart/
+hidden only (already) + parsePage limit 1–100 guard;
+sync/sync_all kind allowlist + requested-limit page bounds
+fail-closed keeping prior cursor; call poll raw >50
+rejected before payload parsing; attachment list ≤100 +
+strict ServerAttachment.parse (id/size/kind/status/sha256/
+expiresAt); MLS commit fetch ≤50 whole-page validated.
+Draft bound decision: per-draft cap 4000 runes (preview
+message cap), never silently truncate — oversize keeps
+prior draft exactly and surfaces a notice; restore drops
+oversized; composer maxLength 4000; count cap 200 stands.
+Preview OrbitStore exception documented (send surfaces
+too-long, retry reuses clientId).
+
+## MA45 — Purge-by-default account switch/sign-out/revoke
+
+Account switch purges all non-target accounts (memory,
+DraftVault, durable namespaces; previous never persisted),
+no isolated retention without encrypted storage.
+Logout/clear-local-data/revoke purge ALL accounts, reset
+scalars/diagnostics, revoke wipe awaitable, persist-chain
+ordering preserved, stray persist/restore cannot resurrect.
+Namespace enumeration purge (ma04/ma05/ma15/ma16 prefixes
++ ma06 reminders/quietHours + orbit.local + usb queue)
+with read-back verification and failures returned, not
+swallowed; appearance/onboarding allowlist untouched.
+Auth: push-unregister hook before plain logout, logout_all
+and revoke; logout_all failure of any exception type
+completes local purge with copy "Signed out on this
+device…"; sensitive-clear callback always fires;
+revokeDevice(current) signs out locally as revoked.
+SessionController switch/logout/revoke purge all
+sessions/device lists; enrollment/recovery cleared.
+OrbitStore.purge() + main logout honest copy (no "Sample
+data kept"); spaces disposed on account change/logout.
+No-residue sentinel tests: A+B rooms/drafts/outbox/
+diagnostics/device lists gone after switch/logout/clear/
+revoke, switch-back empty, durable keys gone.
+
+## MA46 — Deletion/export preview + push lifecycle + privacy
+
+Deletion/export: no contract, preview-only. Export renamed
+"Export summary (preview)", audit previewOnly, counts only,
+no file, no server export; delete dialog states not
+available yet, no deletion contract, deletes nothing;
+local-delete success only after wipe, failure honest;
+local purge is not account deletion/server erasure.
+Push: client never persists raw token and no longer
+retains it in memory after registration (provider/state
+only, "Registered (token not stored)"); raw token sent
+only for server-side hashing, hash-only at rest, flag a07
+off, no dispatch. Provider change unregisters old after
+new succeeds; account switch unregisters previous first
+(failure aborts switch, handle kept); failed re-register
+retains prior handle; failed unregister clears local and
+honestly reports server may still hold registration;
+rotate backend-aware or unavailable, never silent
+synthetic rotation; unregisterForSignOut/Revocation/
+AccountSwitch hooks exposed for auth wiring. Token-hash
+retention/deletion timing: Muse 1 confirmation pending.
+PRIVACY_DRAFT updated: purge-by-default, push hash-only,
+deletion/export preview, local purge != server erasure,
+before-publish checklist.
+
+Tests MA44–MA46: new ma44_ma45 (23) + ma46 (17);
+`dart format` touched files, `flutter analyze` no issues,
+full `flutter test` 705 passed / 37 skipped / 0 failed on
+the exact tree (665 base + 40 new). Flags off; no live
+backend/device/APK verification; no fake claims.

@@ -136,33 +136,48 @@ void main() {
       expect(await callee.sendSignal(CallSignalKind.answer, [1]), isTrue);
     });
 
-    test('poll caps at 50, cursor stops there for re-poll (MA36)', () async {
-      final c = CallController(
-        signalRepository: BackendCallSignallingRepository(
-          AddaRpcGateway((op, data) async {
-            final after = (data['after'] as int?) ?? 0;
-            return {
-              'signals': [
-                for (var seq = after + 1; seq <= 60; seq++)
-                  {
-                    'seq': seq,
-                    'kind': 'ice',
-                    'payload': encodeCallSignalPayload([seq]),
-                  },
-              ],
-            };
-          }),
-        ),
-      );
-      await c.startOutgoing(peerId: 'p', name: 'Peer');
-      await c.remoteAccepted();
-      final first = await c.pollSignals();
-      expect(first.length, 50);
-      expect(c.signalCursor, 50);
-      final rest = await c.pollSignals();
-      expect(rest.map((s) => s.seq), [for (var i = 51; i <= 60; i++) i]);
-      expect(c.signalCursor, 60);
-    });
+    test(
+      'poll over published max 50 is rejected, cursor kept (MA44)',
+      () async {
+        var oversized = true;
+        final c = CallController(
+          signalRepository: BackendCallSignallingRepository(
+            AddaRpcGateway((op, data) async {
+              final after = (data['after'] as int?) ?? 0;
+              // First response violates the published max-50 page;
+              // afterwards the server pages compliantly.
+              final end = oversized ? 60 : (after + 50).clamp(0, 60);
+              return {
+                'signals': [
+                  for (var seq = after + 1; seq <= end; seq++)
+                    {
+                      'seq': seq,
+                      'kind': 'ice',
+                      'payload': encodeCallSignalPayload([seq]),
+                    },
+                ],
+              };
+            }),
+          ),
+        );
+        await c.startOutgoing(peerId: 'p', name: 'Peer');
+        await c.remoteAccepted();
+        // MA44: rejected whole, not truncated; cursor does not
+        // advance past signals that were never processed.
+        await expectLater(
+          c.pollSignals(),
+          throwsA(isA<CallSignallingUnavailable>()),
+        );
+        expect(c.signalCursor, 0);
+        oversized = false;
+        final first = await c.pollSignals();
+        expect(first.length, 50);
+        expect(c.signalCursor, 50);
+        final rest = await c.pollSignals();
+        expect(rest.map((s) => s.seq), [for (var i = 51; i <= 60; i++) i]);
+        expect(c.signalCursor, 60);
+      },
+    );
 
     test('reconnect requires server confirmation', () async {
       var fail = true;

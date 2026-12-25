@@ -283,15 +283,25 @@ void main() {
           'at': '2026-12-22T11:00:00.000Z',
         },
       };
+      // MA44: inbox pages are bounded by the requested limit
+      // (1..50); load 120 rooms as 50/50/20 cursor pages.
       final controller = MultiRoomController(
         accountId: 'me',
-        rpc: (op, data) async => {
-          'rooms': [for (var i = 0; i < 120; i++) roomJson(i)],
-          'nextCursor': null,
+        rpc: (op, data) async {
+          final limit = data['limit'] as int;
+          final offset = int.tryParse(data['cursor'] as String? ?? '') ?? 0;
+          final end = (offset + limit).clamp(0, 120);
+          return {
+            'rooms': [for (var i = offset; i < end; i++) roomJson(i)],
+            'nextCursor': end < 120 ? '$end' : null,
+          };
         },
       );
       addTearDown(controller.dispose);
-      await controller.loadInbox(refresh: true);
+      await controller.loadInbox(limit: 50, refresh: true);
+      await controller.loadInbox(limit: 50);
+      await controller.loadInbox(limit: 50);
+      expect(controller.rooms.length, 120);
       controller.setDraft('cr2', 'connected draft');
       await t.pumpWidget(
         MaterialApp(

@@ -74,8 +74,9 @@ const settingsAudit = <SettingAuditEntry>[
   ),
   SettingAuditEntry(
     'export',
-    SettingCapability.workingLocal,
-    'Exports a summary of data on this device; no server export yet',
+    SettingCapability.previewOnly,
+    'Preview only: counts on this device; no file is created '
+        'and no server export is available yet',
   ),
   SettingAuditEntry(
     'deleteAccount',
@@ -196,10 +197,16 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
   }
 }
 
-/// Data export + account deletion, honest about backend state.
-/// Export summarises this device only. Account deletion has no
-/// published backend operation, so the flow explains that and
-/// deletes nothing — it never pretends success.
+/// Data controls, honest about backend state (MA46).
+///
+/// Muse 1 confirmed there is no deletion/export contract yet,
+/// so both are preview-only here: the export row shows
+/// preview counts from this device only (no file is created
+/// and nothing is exported from a server), and account
+/// deletion explains that it is not available yet and deletes
+/// nothing — it never pretends success. The separate local
+/// wipe row is a device-only action and is not account
+/// deletion or server erasure.
 class DataControlsScreen extends StatelessWidget {
   const DataControlsScreen({
     super.key,
@@ -222,21 +229,23 @@ class DataControlsScreen extends StatelessWidget {
       children: [
         ListTile(
           leading: const Icon(Icons.download_outlined),
-          title: const Text('Export my data'),
+          title: const Text('Export summary (preview)'),
           subtitle: Text(auditEntry('export').honestLabel),
           onTap: () {
             final summary = localSummary();
             showDialog<void>(
               context: context,
               builder: (dialog) => AlertDialog(
-                title: const Text('Data on this device'),
+                title: const Text('Export summary (preview)'),
                 content: Text(
                   [
+                    'Preview counts from this device only:',
                     for (final e in summary.entries) '${e.key}: ${e.value}',
                     '',
-                    'This is a counts-only summary from this device. '
-                        'A full server export is not available yet, '
-                        'and no message text is included.',
+                    'This preview creates no file and includes no '
+                        'message text. Server export is not '
+                        'available yet — there is no export '
+                        'contract in this build.',
                   ].join('\n'),
                 ),
                 actions: [
@@ -258,11 +267,11 @@ class DataControlsScreen extends StatelessWidget {
               context,
               title: 'Delete account?',
               body:
-                  'Account deletion is not available in this build: '
-                  'there is no verified identity or published '
-                  'deletion operation yet. Continuing deletes '
-                  'nothing — your account and messages stay as '
-                  'they are.',
+                  'Account deletion is not available yet in this '
+                  'preview build: there is no verified identity '
+                  'or published deletion contract/operation yet. '
+                  'Continuing deletes nothing — your account and '
+                  'messages stay as they are.',
               confirmLabel: 'I understand',
             );
             if (ok && context.mounted) {
@@ -284,7 +293,8 @@ class DataControlsScreen extends StatelessWidget {
             onDeleteLocalData == null
                 ? 'Not available from this screen in this build'
                 : 'Removes local preview data from this device only; '
-                      'your account is not deleted',
+                      'your account is not deleted and nothing is '
+                      'erased from a server',
           ),
           onTap: onDeleteLocalData == null
               ? null
@@ -294,19 +304,35 @@ class DataControlsScreen extends StatelessWidget {
                     title: 'Delete data on this device?',
                     body:
                         'Local preview data on this device will be '
-                        'removed. This does not delete your account '
-                        'or anything on a server.',
+                        'removed. This local purge does not delete '
+                        'your account or erase anything on a server.',
                     confirmLabel: 'Delete local data',
                   );
-                  if (ok && context.mounted) {
+                  if (!ok || !context.mounted) return;
+                  try {
                     await onDeleteLocalData!();
+                  } catch (_) {
+                    // Honest failure: never show the success
+                    // message unless the wipe actually completed.
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
-                          content: Text('Local data deleted from this device.'),
+                          content: Text(
+                            'Deleting local data failed — it may '
+                            'still be on this device. Your account '
+                            'was not deleted.',
+                          ),
                         ),
                       );
                     }
+                    return;
+                  }
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Local data deleted from this device.'),
+                      ),
+                    );
                   }
                 },
         ),

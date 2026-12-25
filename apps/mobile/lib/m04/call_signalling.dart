@@ -21,6 +21,13 @@ import '../core/network.dart';
 
 const maxCallSignalPayloadBytes = 16 * 1024;
 
+/// MA44: published `call_signal_poll` page maximum. A raw list
+/// longer than this is a contract violation and is rejected
+/// whole (before parsing any payload) rather than truncated:
+/// truncation would silently drop signals the server believes
+/// it delivered and advance past them.
+const maxCallSignalsPerPoll = 50;
+
 enum CallSignalKind { offer, answer, ice }
 
 extension CallSignalKindWire on CallSignalKind {
@@ -129,7 +136,7 @@ class BackendCallSignallingRepository {
       if (after > 0) 'after': after,
     }, idempotent: true);
     final list = raw is Map ? raw['signals'] : raw;
-    if (list is! List) {
+    if (list is! List || list.length > maxCallSignalsPerPoll) {
       throw const CallSignallingUnavailable('Malformed signal poll response');
     }
     final bySeq = <int, CallSignal>{};

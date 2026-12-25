@@ -462,6 +462,23 @@ class MultiRoomController extends ChangeNotifier {
   /// honest UI surfacing.
   String? lastWriteErrorCode;
 
+  /// MA44: surfaced when a draft exceeds the per-draft cap.
+  /// The prior draft is kept; nothing is truncated.
+  String? draftNotice;
+  static const draftTooLongLabel =
+      'Draft is too long (4000 characters max) — '
+      'your previous draft was kept, nothing was truncated.';
+
+  /// MA45: durable keys the last purge could not verify gone
+  /// (empty = verified clean / nothing to purge). Surfaced
+  /// honestly instead of claiming a wipe that did not happen.
+  List<String> purgeFailures = const [];
+
+  /// MA45: after a purge, stray persist/restore calls must not
+  /// resurrect purged state. Cleared by an account switch or a
+  /// successful inbox load (new signed-in activity).
+  bool _localPurged = false;
+
   /// MA37 MLS-suspended UX copy. The contract error is
   /// `unavailable` (no invented code); distinguishing a
   /// suspended group from generic unavailability is only
@@ -577,7 +594,7 @@ class MultiRoomController extends ChangeNotifier {
   /// in-memory state and never crash the UI.
   Future<void> persistLocal() {
     final store = localStore;
-    if (store == null || isRevoked) return Future.value();
+    if (store == null || isRevoked || _localPurged) return Future.value();
     final account = _accountId;
     final snapshot = _snapshot();
     _persistChain = _persistChain.then((_) async {
@@ -608,7 +625,7 @@ class MultiRoomController extends ChangeNotifier {
   /// the MA01b rule is preserved by _applyRoomSync).
   Future<void> restoreLocal() async {
     final store = localStore;
-    if (store == null || isRevoked || _disposed) return;
+    if (store == null || isRevoked || _disposed || _localPurged) return;
     final generation = _generation;
     final account = _accountId;
     await _persistChain;
@@ -641,6 +658,9 @@ class MultiRoomController extends ChangeNotifier {
         ? draftEntries.length - DraftStore.defaultMaxEntries
         : 0;
     for (final e in draftEntries.skip(draftSkip)) {
+      // MA44: oversized persisted drafts are dropped, never
+      // truncated or resurrected (storage restore also filters).
+      if (DraftStore.isOversized(e.value)) continue;
       a.drafts[e.key] = e.value;
       DraftVault.set(_accountId, e.key, e.value);
     }
@@ -691,38 +711,65 @@ class MultiRoomController extends ChangeNotifier {
     _touch();
   }
 
-  /// Logout: wipe this account's durable namespace + in-memory
-  /// state. Other accounts' stored data is untouched.
-  Future<void> _wipe(String account) {
+  /// MA45 purge-by-default helpers. The durable purge is
+  /// chained after any already-queued persist (persist-chain
+  /// ordering preserved), so a queued save can never land
+  /// after the purge and resurrect purged data; [_localPurged]
+  /// blocks new persists/restores until fresh signed-in
+  /// activity. Failures are recorded in [purgeFailures].
+  Future<void> _chainPurge(Future<List<String>> Function() purge) {
     _persistChain = _persistChain.then((_) async {
-      await localStore?.wipeAccount(account);
+      try {
+        purgeFailures = await purge();
+      } catch (_) {
+        purgeFailures = const ['<purge failed>'];
+      }
     });
     return _persistChain;
   }
 
+  Future<void> _purgeDurableAll() => _chainPurge(
+    () async => await localStore?.purgeAllNamespaces() ?? const [],
+  );
+
+  void _resetScalars() {
+    droppedWrongRoom = 0;
+    droppedDuplicates = 0;
+    _inFlight.clear();
+    lastSyncedAt = null;
+    restoredFromLocal = false;
+    storageRecoveredFromCorruption = false;
+    persistFailed = false;
+    cursorResetRooms.clear();
+    coreGateUnavailable = false;
+    lastWriteErrorCode = null;
+    draftNotice = null;
+    diagnosticsLog.clear();
+  }
+
+  /// MA45: purge ALL accounts from memory (not just the
+  /// current one) — no isolated retention across sign-out,
+  /// revocation or clear-local-data.
+  void _purgeAllMemory() {
+    for (final state in _accounts.values) {
+      state.clearSensitive();
+    }
+    _accounts.clear();
+    DraftVault.clearAll();
+    _resetScalars();
+    _localPurged = true;
+  }
+
+  /// Logout: purge every account's in-memory + durable state.
   Future<void> logoutLocal() async {
     _generation++;
     stopForegroundSync();
-    final account = _accountId;
-    DraftVault.clearAccount(account);
-    _a.clearSensitive();
-    _accounts.remove(account);
-    lastSyncedAt = null;
-    restoredFromLocal = false;
-    persistFailed = false;
-    cursorResetRooms.clear();
-    // MA41: diagnostics + error/gate state are per-account
-    // too — the diagnostics contract requires clearing on
-    // logout/switch, but no caller did.
-    coreGateUnavailable = false;
-    lastWriteErrorCode = null;
-    diagnosticsLog.clear();
+    _purgeAllMemory();
     _setState(ConnectedState.unknown);
-    await _wipe(account);
+    await _purgeDurableAll();
   }
 
-  /// Clear-local-data setting: same wipe as logout, without
-  /// changing sign-in state.
+  /// Clear-local-data setting: same purge-all as logout.
   Future<void> clearLocalData() => logoutLocal();
 
   String get accountId => _accountId;
@@ -760,26 +807,38 @@ class MultiRoomController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// Switch the active account. The previous account's rooms,
-  /// cursors, drafts and pending sends are not exposed; each
-  /// account keeps its own isolated in-memory state.
+  /// Switch the active account. MA45 purge-by-default: the
+  /// previous account (and any other retained account) is
+  /// purged from memory, the draft vault and durable storage,
+  /// and is NOT persisted on the way out. Switching back later
+  /// starts empty and re-syncs; nothing is retained in
+  /// isolation. Only the incoming account's own durable
+  /// namespace is restored.
   Future<void> switchAccount(String accountId) async {
     if (accountId == _accountId) return;
-    _persistSoon(); // previous account's state, under its namespace
     _generation++;
     stopForegroundSync();
+    final outgoing = _accounts.keys.where((id) => id != accountId).toList();
+    if (!outgoing.contains(_accountId)) outgoing.add(_accountId);
+    for (final id in outgoing) {
+      _accounts[id]?.clearSensitive();
+    }
+    _accounts.removeWhere((id, _) => id != accountId);
+    DraftVault.clearAll();
     _accountId = accountId;
-    droppedWrongRoom = 0;
-    droppedDuplicates = 0;
-    lastSyncedAt = null;
-    restoredFromLocal = false;
-    persistFailed = false;
-    cursorResetRooms.clear();
-    coreGateUnavailable = false;
-    lastWriteErrorCode = null;
-    diagnosticsLog.clear();
+    _resetScalars();
+    _localPurged = false;
     _state = ConnectedState.unknown;
     _touch();
+    await _chainPurge(() async {
+      final store = localStore;
+      if (store == null) return const <String>[];
+      final failures = <String>[];
+      for (final id in outgoing) {
+        failures.addAll(await store.purgeAccountNamespaces(id));
+      }
+      return failures;
+    });
     // Restore only the new account's namespace; the previous
     // account's inbox/drafts/outbox are never exposed here.
     await restoreLocal();
@@ -789,8 +848,18 @@ class MultiRoomController extends ChangeNotifier {
   // store when configured; in-memory otherwise. Keyed by
   // account via _AccountState.
   String draftFor(String room) => DraftVault.get(_accountId, room);
-  void setDraft(String room, String text) {
-    DraftVault.set(_accountId, room, text);
+
+  /// MA44: returns false when [text] exceeds the per-draft
+  /// cap — the prior draft (vault + persisted map) is kept
+  /// exactly, [draftNotice] surfaces the rejection, and
+  /// nothing is silently truncated or persisted.
+  bool setDraft(String room, String text) {
+    if (!DraftVault.set(_accountId, room, text)) {
+      draftNotice = draftTooLongLabel;
+      _touch();
+      return false;
+    }
+    draftNotice = null;
     if (text.isEmpty) {
       _a.drafts.remove(room);
     } else {
@@ -805,6 +874,7 @@ class MultiRoomController extends ChangeNotifier {
     }
     _persistSoon();
     _touch();
+    return true;
   }
 
   List<Json> pendingFor(String room) =>
@@ -819,28 +889,22 @@ class MultiRoomController extends ChangeNotifier {
     _touch();
   }
 
-  /// Session gone: clear sensitive in-memory state for this
-  /// account, stop foreground sync, and never claim live.
-  void handleRevoked() {
-    if (isRevoked || _disposed) return;
+  /// Session gone: MA45 purge ALL accounts (memory + durable),
+  /// stop foreground sync, and never claim live. Returns a
+  /// future completing when the durable purge has run, so
+  /// callers/tests can await the wipe instead of racing it;
+  /// fire-and-forget callers keep working. A repeat call while
+  /// already revoked returns the in-flight purge chain.
+  Future<void> handleRevoked() {
+    if (isRevoked || _disposed) return _persistChain;
     _generation++;
     _foregroundTimer?.cancel();
     _foregroundTimer = null;
-    final account = _accountId;
-    DraftVault.clearAccount(account);
-    _a.clearSensitive();
-    _accounts.remove(account);
-    lastSyncedAt = null;
-    restoredFromLocal = false;
-    persistFailed = false;
-    cursorResetRooms.clear();
-    coreGateUnavailable = false;
-    lastWriteErrorCode = null;
-    diagnosticsLog.clear();
+    _purgeAllMemory();
     _setState(ConnectedState.revoked);
-    // Revocation stops the outbox and wipes the durable
-    // namespace (MA04); nothing queued is sent after this.
-    unawaited(_wipe(account));
+    // Revocation stops the outbox and purges every durable
+    // namespace; nothing queued is sent after this.
+    return _purgeDurableAll();
   }
 
   Future<dynamic> _call(String op, Json data) async {
@@ -923,10 +987,12 @@ class MultiRoomController extends ChangeNotifier {
   }) async {
     final a = _a;
     final request = ++_inboxRequest;
+    // MA44: published inbox limit is 1..50 with cursor paging.
+    final requestedLimit = limit.clamp(1, 50);
     dynamic result;
     try {
       result = await _call('inbox', {
-        'limit': limit.clamp(1, 50),
+        'limit': requestedLimit,
         'cursor': refresh ? null : a.inboxCursor,
       });
     } catch (e) {
@@ -950,11 +1016,12 @@ class MultiRoomController extends ChangeNotifier {
     // (partial state), and oversized pages / duplicate room
     // ids / malformed cursors were accepted.
     final rawRooms = result['rooms'] as List;
-    // Page cap is a DoS bound, not the contract limit
-    // (existing UI tests load 120-room pages; whether
-    // the server may exceed the requested limit is a
-    // contract question for Muse 1).
-    if (rawRooms.length > 500 || !isValidPageCursor(result['nextCursor'])) {
+    // MA44 (Muse 1): a page longer than the clamped requested
+    // limit is a contract violation — fail closed with
+    // bad_response BEFORE any mutation, keeping prior rooms,
+    // drafts and inbox cursor exactly as they were.
+    if (rawRooms.length > requestedLimit ||
+        !isValidPageCursor(result['nextCursor'])) {
       throw const ConnectedFailure('bad_response');
     }
     final summaries = <ConnectedRoomSummary>[];
@@ -1012,6 +1079,7 @@ class MultiRoomController extends ChangeNotifier {
     final next = result['nextCursor'];
     a.inboxCursor = next is String ? next : null;
     a.inboxHasMore = a.inboxCursor != null;
+    _localPurged = false; // fresh signed-in activity
     lastSyncedAt = _clock();
     restoredFromLocal = false;
     _persistSoon();
@@ -1019,9 +1087,42 @@ class MultiRoomController extends ChangeNotifier {
     return rooms;
   }
 
+  /// MA44: the only event kinds any sync/history path may
+  /// ingest (parity with history_backend's allowlist; `hidden`
+  /// is the server-redacted placeholder). An unknown kind is a
+  /// contract violation: page-level paths fail closed with
+  /// bad_response before any mutation and keep the prior
+  /// cursor; single-event ingest rejects the event. Unknown
+  /// kinds are never stored or projected.
+  static const syncEventKinds = {
+    'message',
+    'edit',
+    'delete',
+    'heart',
+    'unheart',
+    'hidden',
+  };
+
+  /// MA44 page pre-validation for `sync` responses: raw list
+  /// bounded by the requested [limit], every entry a map, and
+  /// every right-room entry's kind allowlisted. Wrong-room
+  /// entries are left for the existing drop-and-count path.
+  bool _validSyncPage(String roomId, List<dynamic> raw, int limit) {
+    if (raw.length > limit) return false;
+    for (final e in raw) {
+      if (e is! Json) return false;
+      if (e['room'] == roomId && !syncEventKinds.contains(e['kind'])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Apply one room's `sync_all` payload. Returns true when the
   /// server says more events are available (`more`).
-  bool _applyRoomSync(String roomId, Json payload) {
+  /// [limit] is the per-room limit requested for this batch;
+  /// an events list longer than it fails closed (MA44).
+  bool _applyRoomSync(String roomId, Json payload, {int limit = 100}) {
     final a = _a;
     final error = payload['error'];
     if (error is String) {
@@ -1059,7 +1160,6 @@ class MultiRoomController extends ChangeNotifier {
       a.roomErrors[roomId] = error;
       return false;
     }
-    a.roomErrors.remove(roomId);
     final summary = a.rooms[roomId];
     if (summary == null) return false;
     final rev = seqOf(payload['rev']) ?? summary.rev;
@@ -1070,6 +1170,19 @@ class MultiRoomController extends ChangeNotifier {
       return false;
     }
     if (rev < summary.rev || floor < summary.floor) return false;
+    // MA44: validate the events page BEFORE mutating rev,
+    // floor/cursor, room error or receipts. Oversized page
+    // (longer than the requested per-room limit), a non-list
+    // events field, a non-map entry, or an unknown right-room
+    // kind fails closed per-room: bad_response, prior cursor
+    // and state kept.
+    final events = payload['events'];
+    if (events != null &&
+        (events is! List || !_validSyncPage(roomId, events, limit))) {
+      a.roomErrors[roomId] = 'bad_response';
+      return false;
+    }
+    a.roomErrors.remove(roomId);
     if (floor > summary.floor) {
       // A new admission cannot inherit drafts, receipts, history or pending
       // sends. Obtain a fresh roster before allowing any further writes.
@@ -1079,14 +1192,7 @@ class MultiRoomController extends ChangeNotifier {
     }
     summary.rev = rev;
     if (floor > cursorFor(roomId)) a.cursors[roomId] = floor;
-    final events = payload['events'];
     var expected = cursorFor(roomId) + 1;
-    // MA41: per-room page is contract-bounded (limit <= 100);
-    // an oversized event/receipt list fails closed per-room.
-    if (events is List && events.length > 100) {
-      a.roomErrors[roomId] = 'bad_response';
-      return false;
-    }
     if (events is List) {
       final sorted = [
         for (final e in events)
@@ -1259,7 +1365,7 @@ class MultiRoomController extends ChangeNotifier {
             continue;
           }
           if (entry.value is Json) {
-            if (_applyRoomSync(entry.key, entry.value as Json)) {
+            if (_applyRoomSync(entry.key, entry.value as Json, limit: limit)) {
               anyMore = true;
             }
           }
@@ -1285,6 +1391,12 @@ class MultiRoomController extends ChangeNotifier {
           'limit': 100,
         });
         if (result is Json && result['events'] is List) {
+          // MA44: oversized/unknown-kind page rejected whole;
+          // prior cursor kept, sync_gap stays honest.
+          if (!_validSyncPage(roomId, result['events'] as List, 100)) {
+            _a.roomErrors[roomId] = 'bad_response';
+            continue;
+          }
           final events =
               [
                 for (final e in result['events'] as List)
@@ -1562,14 +1674,20 @@ class MultiRoomController extends ChangeNotifier {
       final firstSeq = loaded.isEmpty ? null : seqOf(loaded.first['seq']);
       if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
         try {
+          final requested = (firstSeq - summary.floor - 1).clamp(1, 100);
           final result = await _call('sync', {
             'room': room,
             'after': summary.floor,
-            'limit': (firstSeq - summary.floor - 1).clamp(1, 100),
+            'limit': requested,
           });
           if (result is Json && result['events'] is List) {
-            for (final e in result['events'] as List) {
-              if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+            // MA44: bound + kind parity before ingesting any.
+            if (!_validSyncPage(room, result['events'] as List, requested)) {
+              a.roomErrors[room] = 'bad_response';
+            } else {
+              for (final e in result['events'] as List) {
+                if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+              }
             }
           }
         } on ConnectedFailure catch (e) {
@@ -1665,6 +1783,12 @@ class MultiRoomController extends ChangeNotifier {
     final a = _a;
     if (event['room'] != room) {
       droppedWrongRoom++;
+      return false;
+    }
+    // MA44 kind parity: unknown kinds are rejected with an
+    // honest room error, never stored/projected, cursor kept.
+    if (!syncEventKinds.contains(event['kind'])) {
+      a.roomErrors[room] = 'bad_response';
       return false;
     }
     final seq = seqOf(event['seq']);
@@ -1770,6 +1894,10 @@ class MultiRoomController extends ChangeNotifier {
           event['room'] != room ||
           event['sender'] != _accountId ||
           event['clientId'] != data['clientId'] ||
+          // MA44: an ack carrying an unknown/hidden kind is
+          // not a valid confirmation of this write.
+          !syncEventKinds.contains(event['kind']) ||
+          event['kind'] == 'hidden' ||
           event['id'] is! String ||
           event['seq'] is! int ||
           (event['seq'] as int) < 1) {

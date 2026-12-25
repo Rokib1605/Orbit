@@ -107,24 +107,52 @@ class ServerAttachment {
   });
   bool get isReady => status == 'ready';
 
+  /// MA44 strict parse: bounded control-free ids, exact int
+  /// size within the server cap, kind/status allowlists from
+  /// the MB16 contract, digest format when present, and a
+  /// type-checked expiresAt (a non-string must fail closed,
+  /// never crash on a cast).
+  static const kinds = {'image', 'voice', 'file', 'video', 'audio', 'document'};
+  static const statuses = {'pending', 'ready', 'deleted'};
+
+  static bool _validId(Object? v) =>
+      v is String && v.isNotEmpty && v.length <= 128 && !hasControlChars(v);
+
   static ServerAttachment parse(Object? raw) {
-    if (raw is! Map ||
-        raw['id'] is! String ||
-        raw['room'] is! String ||
-        raw['sizeBytes'] is! num ||
-        raw['kind'] is! String ||
-        raw['status'] is! String) {
-      throw const AttachmentUnavailable('Malformed attachment response');
+    Never bad() =>
+        throw const AttachmentUnavailable('Malformed attachment response');
+    if (raw is! Map) bad();
+    final size = raw['sizeBytes'];
+    if (!_validId(raw['id']) ||
+        !_validId(raw['room']) ||
+        size is! int ||
+        size < 0 ||
+        size > serverMaxAttachmentBytes ||
+        !kinds.contains(raw['kind']) ||
+        !statuses.contains(raw['status'])) {
+      bad();
     }
+    final sha = raw['sha256'];
+    if (sha != null && (sha is! String || !_digestPattern.hasMatch(sha))) {
+      bad();
+    }
+    final expiresRaw = raw['expiresAt'];
+    DateTime? expiresAt;
+    if (expiresRaw != null) {
+      expiresAt = expiresRaw is String ? parseStrictIso8601(expiresRaw) : null;
+      if (expiresAt == null) bad();
+    }
+    final duplicate = raw['duplicate'];
+    if (duplicate != null && duplicate is! bool) bad();
     return ServerAttachment(
       id: raw['id'] as String,
       room: raw['room'] as String,
-      sizeBytes: (raw['sizeBytes'] as num).toInt(),
+      sizeBytes: size,
       kind: raw['kind'] as String,
       status: raw['status'] as String,
-      expiresAt: DateTime.tryParse(raw['expiresAt'] as String? ?? ''),
-      duplicate: raw['duplicate'] == true,
-      sha256: raw['sha256'] as String?,
+      expiresAt: expiresAt,
+      duplicate: duplicate == true,
+      sha256: sha as String?,
     );
   }
 }
@@ -236,9 +264,14 @@ class BackendAttachmentRepository {
     return att;
   }
 
+  /// MA44: list page bound. An oversized raw list is rejected
+  /// whole before parsing entries (fail closed, no partial
+  /// trust in an unbounded response).
+  static const maxListEntries = 100;
+
   Future<List<ServerAttachment>> list(String room) async {
     final result = await gateway.call('attachment_list', {'room': room});
-    if (result is! List) {
+    if (result is! List || result.length > maxListEntries) {
       throw const AttachmentUnavailable('Malformed attachment list');
     }
     return [for (final e in result) ServerAttachment.parse(e)];
@@ -254,9 +287,10 @@ class BackendAttachmentRepository {
     if (result is! Map || result['grant'] is! String) {
       throw const AttachmentUnavailable('Malformed download grant');
     }
+    final expiresRaw = result['expiresAt'];
     return DownloadGrant(
       result['grant'] as String,
-      DateTime.tryParse(result['expiresAt'] as String? ?? ''),
+      expiresRaw is String ? parseStrictIso8601(expiresRaw) : null,
     );
   }
 

@@ -329,19 +329,21 @@ void main() {
       expect(cleared, 'acct-rahim');
     });
 
-    test('logout and account switch isolation', () {
+    test('logout and account switch purge-by-default (MA45)', () {
       final s = SessionController.synthetic();
       s.switchAccount('acct-fatima');
       expect(s.sessions.single.deviceName, contains('Fatima'));
       expect(s.sessions.any((x) => x.deviceName.contains('Rahim')), isFalse);
+      // MA45: Rahim was purged on switch-away; switch-back is
+      // empty, not retained in isolation.
       s.switchAccount('acct-rahim');
-      expect(s.sessions.length, 3);
+      expect(s.sessions, isEmpty);
       s.logout();
       expect(s.state, AccountSessionState.signedOut);
       expect(s.sessions, isEmpty);
-      // Other account untouched by logout.
+      // MA45: logout purges ALL accounts, including Fatima.
       s.switchAccount('acct-fatima');
-      expect(s.sessions.length, 1);
+      expect(s.sessions, isEmpty);
     });
 
     test('recovery code validation states', () {
@@ -507,7 +509,7 @@ void main() {
       await t.pumpAndSettle();
       expect(find.textContaining('Session revoked'), findsOneWidget);
       expect(
-        find.textContaining('Sensitive in-memory state cleared'),
+        find.textContaining('Local data for all accounts was purged'),
         findsOneWidget,
       );
     });

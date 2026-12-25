@@ -12,18 +12,41 @@ import '../core/network.dart';
 /// `{provider, registered:false}`. Push payloads, when a
 /// provider lands, are wake-up only, never message content.
 ///
-/// HONESTY: client flag default off; synthetic tokens are
-/// never sent to the backend; no delivery/provider claim is
-/// made anywhere. `logout_all` deletes registrations
-/// server-side; the client also unregisters best-effort first
-/// (see AuthSessionController.onBeforeLogoutAll wiring).
+/// HONESTY (MA46): client flag `a07` default off; synthetic
+/// tokens are never sent to the backend; no delivery/provider
+/// claim is made anywhere. The raw token is sent to the
+/// server only so it can be hashed for registration — it is
+/// hash-only at rest server-side, and the client must not
+/// persist it or retain it in memory after registration
+/// completes (provider/state only; see
+/// PushRegistrationController). No dispatch exists yet.
+/// Unregister is best-effort on explicit unregister and,
+/// where wired, on sign-out / `logout_all` / revocation /
+/// account switch; a failed unregister may leave the server
+/// hash registration in place. How long that hash is
+/// retained is pending Muse 1 confirmation — do not claim a
+/// retention period.
 
 const pushBackendOffLabel =
     'Push registration is off in this build — no notifications '
     'will be delivered';
 const pushRegisteredNoDispatchLabel =
-    'Registered with the lab server. No push provider is '
-    'configured yet, so notifications will not arrive.';
+    'Registered with the lab server (token not stored on this '
+    'device). No push provider is configured yet, so '
+    'notifications will not arrive.';
+
+/// Display label once registered: the raw token itself is
+/// neither persisted nor retained, so there is nothing to
+/// mask — say so instead of showing token fragments.
+const pushTokenNotStoredLabel = 'Registered (token not stored)';
+
+/// Honest notice when local state cleared but the server did
+/// not confirm removal. Never claim the device "will not be
+/// notified" on this path.
+const pushUnregisterUnconfirmedLabel =
+    'Unregistered on this device, but the server could not '
+    'confirm removal — the previous registration may still '
+    'exist on the server.';
 
 enum PushProvider {
   fcm('fcm'),
@@ -58,6 +81,10 @@ class PushBackendUnavailable implements Exception {
   String toString() => message;
 }
 
+/// Stateless adapter: it holds no token. [register] takes the
+/// raw token transiently, sends it for server-side hashing,
+/// and retains nothing — callers must likewise discard it
+/// once the call completes.
 class BackendPushRepository {
   final AddaRpcGateway gateway;
   BackendPushRepository(this.gateway);

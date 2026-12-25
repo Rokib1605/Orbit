@@ -248,6 +248,14 @@ class AuthSessionController extends ChangeNotifier {
   /// logout_all regardless; hook failure never blocks it.
   final Future<void> Function()? onBeforeLogoutAll;
 
+  /// MA45: best-effort hook before ANY local sign-out path —
+  /// plain logout, logout_all and handleRevoked — e.g. push
+  /// unregister, which must fire while the session token is
+  /// still usable. [onBeforeLogoutAll] is kept for compat and
+  /// still fires (first) on logout_all. Hook failure never
+  /// blocks sign-out or the local purge.
+  final Future<void> Function()? onBeforeSignOut;
+
   AuthSessionPhase phase = AuthSessionPhase.unknown;
   List<BackendSession> sessions = const [];
   List<BackendDevice> devices = const [];
@@ -260,6 +268,7 @@ class AuthSessionController extends ChangeNotifier {
     DateTime Function()? now,
     this.onSensitiveStateCleared,
     this.onBeforeLogoutAll,
+    this.onBeforeSignOut,
   }) : credentials = credentials ?? InMemoryCredentialProvider(),
        _now = now ?? DateTime.now;
 
@@ -290,18 +299,34 @@ class AuthSessionController extends ChangeNotifier {
   }
 
   /// MA41: credential clearing must never abort the purge.
-  /// A vault/storage failure still runs the sensitive-state
-  /// callback and diagnostics clear (generation-guarded).
-  Future<void> _clearCredentialsAndSensitive(int generation) async {
+  /// MA45: the sensitive-state callback ALWAYS fires — the
+  /// former generation guard could skip it when a newer
+  /// operation superseded this one, leaving rooms/drafts/
+  /// outbox retained after sign-out/revocation. Purging is
+  /// idempotent and purge-by-default, so firing late is safe;
+  /// skipping is not.
+  Future<void> _clearCredentialsAndSensitive() async {
     try {
       await credentials.clear();
     } catch (_) {
       // Local sign-out proceeds; the callback below still
       // wipes rooms/drafts/outbox held by the app layer.
     }
-    if (generation != _generation) return;
     diagnosticsLog.clear();
     onSensitiveStateCleared?.call();
+  }
+
+  /// MA45: fire push-unregister hooks best-effort. Never
+  /// blocks sign-out; the local purge proceeds regardless.
+  Future<void> _runBeforeSignOutHooks({bool logoutAll = false}) async {
+    if (logoutAll) {
+      try {
+        await onBeforeLogoutAll?.call();
+      } catch (_) {}
+    }
+    try {
+      await onBeforeSignOut?.call();
+    } catch (_) {}
   }
 
   /// Restore: a stored token triggers a backend check; only a
@@ -349,14 +374,14 @@ class AuthSessionController extends ChangeNotifier {
         phase = AuthSessionPhase.authRequired;
         sessions = const [];
         devices = const [];
-        await _clearCredentialsAndSensitive(generation);
+        await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
       } else if (current.familyExpiredAt(_now()) ||
           current.accessExpiredAt(_now())) {
         phase = AuthSessionPhase.sessionExpired;
         sessions = const [];
         devices = const [];
-        await _clearCredentialsAndSensitive(generation);
+        await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
       } else {
         phase = AuthSessionPhase.signedInVerified;
@@ -375,7 +400,7 @@ class AuthSessionController extends ChangeNotifier {
       if (phase == AuthSessionPhase.revoked ||
           phase == AuthSessionPhase.authRequired) {
         sessions = const [];
-        await _clearCredentialsAndSensitive(generation);
+        await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
       }
     }
@@ -406,12 +431,24 @@ class AuthSessionController extends ChangeNotifier {
     if (repository == null || !isVerified) {
       throw ApiException.fromCode('unsupported_operation');
     }
+    final isCurrent = devices.any((d) => d.id == deviceId && d.current);
     await repository!.revokeDevice(deviceId);
+    if (isCurrent) {
+      // MA45: revoking THIS device signs it out locally as
+      // revoked (purge-by-default), exactly like a server
+      // revocation arriving — it must not keep verified state
+      // or sensitive data with a dead session.
+      await handleRevoked();
+      return;
+    }
     await refreshDevices();
   }
 
   Future<void> logout() async {
     _generation++;
+    // MA45: push unregister fires before plain logout too,
+    // while the token is still usable.
+    await _runBeforeSignOutHooks();
     try {
       await repository?.logout();
     } on ApiException catch (e) {
@@ -427,11 +464,7 @@ class AuthSessionController extends ChangeNotifier {
   /// Returns devices ended, or null when no backend repository.
   Future<int?> logoutAll() async {
     _generation++;
-    try {
-      await onBeforeLogoutAll?.call();
-    } catch (_) {
-      // Best-effort only; logout_all proceeds.
-    }
+    await _runBeforeSignOutHooks(logoutAll: true);
     int? ended;
     try {
       ended = await repository?.logoutAll();
@@ -449,14 +482,20 @@ class AuthSessionController extends ChangeNotifier {
     return ended;
   }
 
-  Future<void> handleRevoked() => _finishSignOut(AuthSessionPhase.revoked);
+  /// MA45: revocation also fires the before-sign-out hook
+  /// (best-effort; the session may already be dead server-side)
+  /// and always completes the local purge.
+  Future<void> handleRevoked() async {
+    await _runBeforeSignOutHooks();
+    await _finishSignOut(AuthSessionPhase.revoked);
+  }
 
   Future<void> _finishSignOut(AuthSessionPhase next) async {
     final generation = ++_generation;
     sessions = const [];
     devices = const [];
     phase = next;
-    await _clearCredentialsAndSensitive(generation);
+    await _clearCredentialsAndSensitive();
     if (generation != _generation) return;
     notifyListeners();
   }
@@ -497,6 +536,8 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                 'revoked. Add a second device or set up '
                 'recovery first. Nothing was changed.'
           : 'Request failed (${e.code}). Nothing was changed.';
+    } catch (_) {
+      _message = 'Request failed. Nothing was changed.';
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -627,13 +668,20 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                           _message = ended == null
                               ? 'No backend session in this build.'
                               : 'Logged out everywhere ($ended device(s)).';
-                        } on ApiException catch (e) {
-                          // MA41: local sign-out already happened;
-                          // only the server-wide part is unconfirmed.
+                        } catch (e) {
+                          // MA45: ANY failure type (API, transport,
+                          // malformed response) — local purge has
+                          // already completed; only the server-wide
+                          // part is unconfirmed. Never imply this
+                          // device is still signed in or retained.
+                          final code = e is ApiException
+                              ? e.code
+                              : 'network_unavailable';
                           _message =
-                              'Signed out on this device. The server '
-                              'could not confirm logging out other '
-                              'devices (${e.code}).';
+                              'Signed out on this device and local '
+                              'data purged. The server could not '
+                              'confirm logging out other devices '
+                              '($code).';
                         }
                       }),
                 child: const Text('Log out everywhere'),

@@ -16,6 +16,9 @@ typedef Json = Map<String, dynamic>;
 /// the whole message history. Keys: [OrbitStore.historyKey] and
 /// [OrbitStore.metaKey].
 typedef Save = Future<void> Function(String key, String data);
+
+/// MA45: persistence delete sink for purge (mirrors [Save]).
+typedef Delete = Future<void> Function(String key);
 final storeProvider = ChangeNotifierProvider<OrbitStore>(
   (_) => throw StateError('Provide an account store'),
 );
@@ -70,6 +73,10 @@ class OrbitStore extends ChangeNotifier {
   static const maxRunes = 4000;
 
   final Save? save;
+
+  /// MA45: deletes persisted keys on [purge]. Null = memory-only
+  /// purge (preview/tests without a prefs backend).
+  final Delete? onDelete;
   final String seed;
 
   /// B01–B06 network UI state. The main app has no network session,
@@ -118,6 +125,7 @@ class OrbitStore extends ChangeNotifier {
     String? saved,
     String? savedMeta,
     this.save,
+    this.onDelete,
     DateTime Function()? now,
   }) : clock = now ?? DateTime.now {
     inboxState.addListener(_inboxStateChanged);
@@ -151,6 +159,7 @@ class OrbitStore extends ChangeNotifier {
   OrbitStore.linked(PhoneInbox link)
     : seed = '',
       save = null,
+      onDelete = null,
       clock = DateTime.now {
     inboxState.addListener(_inboxStateChanged);
     _phone = link;
@@ -366,6 +375,7 @@ class OrbitStore extends ChangeNotifier {
   bool recovered = false;
   bool _disposed = false;
   bool _saving = false;
+  Future<void>? _writeFuture;
   bool _historyDirty = false;
   bool _metaDirty = false;
   final Map<String, String> _queued = {};
@@ -597,9 +607,16 @@ class OrbitStore extends ChangeNotifier {
     ...jsonDecode(encodeMeta()) as Map<String, dynamic>,
   });
 
+  bool _purged = false;
+
+  /// True after [purge] until [reset] reloads preview samples.
+  bool get purged => _purged;
+
   void flush() {
     _debounce?.cancel();
-    if (save == null) return;
+    // MA45: a debounced flush queued before purge must not
+    // re-write purged history/meta afterwards.
+    if (save == null || _purged) return;
     if (_historyDirty) {
       _queued[historyKey] = encodeHistory();
       _historyDirty = false;
@@ -608,7 +625,10 @@ class OrbitStore extends ChangeNotifier {
       _queued[metaKey] = encodeMeta();
       _metaDirty = false;
     }
-    if (_queued.isNotEmpty && !_saving) unawaited(_write());
+    if (_queued.isNotEmpty && !_saving) {
+      _writeFuture = _write();
+      unawaited(_writeFuture);
+    }
   }
 
   Future<void> _write() async {
@@ -658,10 +678,85 @@ class OrbitStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Preview sample reset (labelled as such in UI): reloads
+  /// the fictional seed. This is NOT a sign-out retention
+  /// path — logout uses [purge] first (MA45).
   void reset() {
+    _purged = false;
     _load(seed, seeded: true);
     failed = false;
     _changed(history: true);
+  }
+
+  /// MA45 purge-by-default: clear every in-memory field and
+  /// delete the persisted history/meta keys via [onDelete].
+  /// Returns keys whose deletion failed (empty = clean /
+  /// memory-only). After purge, flush is blocked so queued
+  /// writes cannot resurrect purged data; [reset] is the
+  /// explicit preview-sample reload.
+  Future<List<String>> purge() async {
+    _debounce?.cancel();
+    _tick?.cancel();
+    _tick = null;
+    _phone = null;
+    serverRooms.clear();
+    plans.clear();
+    delivery.clear();
+    queued.clear();
+    _queued.clear();
+    me = '';
+    names = {};
+    _rooms = [];
+    _messages = [];
+    _flags = {};
+    _muteUntil = {};
+    _draft = {};
+    _read = {};
+    _hearts = {};
+    _pending = {};
+    _next = 100;
+    filter = 'All';
+    search = '';
+    selectedRoomId = null;
+    navTab = 0;
+    showPreviews = true;
+    failed = false;
+    recovered = false;
+    _historyDirty = false;
+    _metaDirty = false;
+    _visibleVersion++;
+    _reindex();
+    networkUi
+      ..client = null
+      ..room = null
+      ..me = null
+      ..names = {}
+      ..peerId = null
+      ..incoming = null
+      ..online = const []
+      ..typingIds = const []
+      ..error = null;
+    inboxState.setReady();
+    _purged = true;
+    if (!_disposed) notifyListeners();
+    // Let an already in-flight write land first, then delete:
+    // otherwise it could complete after the delete and
+    // resurrect purged keys.
+    try {
+      await _writeFuture;
+    } catch (_) {}
+    final failures = <String>[];
+    final delete = onDelete;
+    if (delete != null) {
+      for (final key in [historyKey, metaKey]) {
+        try {
+          await delete(key);
+        } catch (_) {
+          failures.add(key);
+        }
+      }
+    }
+    return failures;
   }
 
   void switchTo(String uid) {

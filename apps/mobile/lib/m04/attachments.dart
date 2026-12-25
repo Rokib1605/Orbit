@@ -786,14 +786,23 @@ List<String> groupNotificationSummaries(
 // Push token lifecycle
 // ---------------------------------------------------------------------------
 
-/// Mask a push token for display; the full token is never
-/// shown in UI or logs.
+/// Display label for a push token (MA46). Raw tokens are
+/// neither persisted nor retained after registration, and no
+/// fragment of one is ever shown in UI or logs — so this
+/// reports that plainly instead of masking fragments.
 String maskPushToken(String? token) {
   if (token == null || token.isEmpty) return 'Not registered';
-  if (token.length <= 8) return '••••';
-  return '${token.substring(0, 4)}••••${token.substring(token.length - 4)}';
+  return 'Registered (token not stored)';
 }
 
+/// Token source for the preview/local path. Implementations
+/// must not persist a raw provider token in the Dart layer:
+/// a real token is passed transiently to backend
+/// registration (hash-only server-side) and then discarded
+/// by the caller (see PushRegistrationController, MA46).
+/// [unregister] deletes the client-side registration for the
+/// account; sign-out/revocation/switch hooks call it
+/// best-effort where wired.
 abstract interface class PushTokenRegistry {
   String get label;
   bool get isSynthetic;
@@ -802,8 +811,10 @@ abstract interface class PushTokenRegistry {
   Future<void> unregister(String accountId);
 }
 
-/// Synthetic token registry: issues clearly-marked fake tokens,
-/// delivers nothing.
+/// Synthetic token registry: issues clearly-marked fake
+/// tokens, delivers nothing. The in-memory map holds
+/// synthetic values only — never a raw provider token — and
+/// [unregister] removes the account's entry.
 class FakePushTokenRegistry implements PushTokenRegistry {
   final Map<String, String> _tokens = {};
   int _generation = 0;
@@ -822,6 +833,9 @@ class FakePushTokenRegistry implements PushTokenRegistry {
   String? tokenFor(String accountId) => _tokens[accountId];
 }
 
+/// Native provider token source (native side pending). The
+/// Dart layer retains and persists nothing; callers discard
+/// any returned raw token after backend registration.
 class PlatformChannelPushTokenRegistry implements PushTokenRegistry {
   static const _channel = MethodChannel('adda/push_token');
   const PlatformChannelPushTokenRegistry();
@@ -1312,7 +1326,9 @@ class _PreviewTokens implements PushTokenRegistry {
 class _NotificationSettingsScreenState
     extends State<NotificationSettingsScreen> {
   NotificationPermissionState _permission = NotificationPermissionState.unknown;
-  String? _token;
+  // MA46: registration state only — the token value itself
+  // is discarded, never retained or displayed.
+  bool _registered = false;
   String? _notice;
 
   @override
@@ -1410,11 +1426,12 @@ class _NotificationSettingsScreenState
             leading: const Icon(Icons.cloud_outlined),
             title: const Text('Push registration'),
             subtitle: Text(
-              _token == null
-                  ? widget.tokens.label
-                  : '${widget.tokens.label}\n${maskPushToken(_token)}',
+              _registered
+                  ? '${widget.tokens.label}\n'
+                        'Registered (token not stored)'
+                  : widget.tokens.label,
             ),
-            isThreeLine: _token != null,
+            isThreeLine: _registered,
           ),
           if (_notice != null)
             Padding(
@@ -1426,35 +1443,92 @@ class _NotificationSettingsScreenState
             children: [
               OutlinedButton(
                 onPressed: () async {
-                  final t = await widget.tokens.register(widget.accountId);
-                  if (mounted) {
+                  try {
+                    final t = await widget.tokens.register(widget.accountId);
+                    if (!mounted) return;
                     setState(() {
-                      _token = t;
-                      _notice =
-                          'Registered (synthetic). No push '
-                          'will be delivered.';
+                      // Token value discarded, not retained.
+                      _registered = t != null && t.isNotEmpty;
+                      _notice = !_registered
+                          ? 'Push registration is unavailable in '
+                                'this build. Nothing was registered.'
+                          : widget.tokens.isSynthetic
+                          ? 'Registered (synthetic). No push '
+                                'will be delivered.'
+                          : 'Registered on this device. Push '
+                                'delivery is not active in this '
+                                'build.';
                     });
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() {
+                        _notice =
+                            'Push registration failed. Nothing '
+                            'was registered.';
+                      });
+                    }
                   }
                 },
                 child: const Text('Register'),
               ),
               OutlinedButton(
                 onPressed: () async {
-                  final t = await widget.tokens.rotate(widget.accountId);
-                  if (mounted) setState(() => _token = t);
+                  try {
+                    final t = await widget.tokens.rotate(widget.accountId);
+                    if (!mounted) return;
+                    setState(() {
+                      _registered = t != null && t.isNotEmpty;
+                      _notice = _registered
+                          ? (widget.tokens.isSynthetic
+                                ? 'Token rotated (synthetic). No '
+                                      'push will be delivered.'
+                                : 'Token rotated (token not stored).')
+                          : 'Token rotation is unavailable in '
+                                'this build.';
+                    });
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() {
+                        _notice =
+                            'Token rotation failed. Previous '
+                            'registration kept.';
+                      });
+                    }
+                  }
                 },
                 child: const Text('Rotate token'),
               ),
               OutlinedButton(
                 onPressed: () async {
-                  await widget.tokens.unregister(widget.accountId);
-                  if (mounted) {
+                  try {
+                    await widget.tokens.unregister(widget.accountId);
+                    if (!mounted) return;
                     setState(() {
-                      _token = null;
-                      _notice =
-                          'Unregistered. Logout also '
-                          'unregisters this device.';
+                      _registered = false;
+                      // Honest current wiring (MA46): this
+                      // preview registration is synthetic, and
+                      // sign-out unregisters push only
+                      // best-effort where that hook is wired —
+                      // do not claim logout always does it.
+                      _notice = widget.tokens.isSynthetic
+                          ? 'Unregistered (preview synthetic). '
+                                'Sign-out unregisters push '
+                                'best-effort where wired; this '
+                                'preview token delivered nothing.'
+                          : 'Unregistered on this device. '
+                                'Sign-out unregisters push '
+                                'best-effort where wired.';
                     });
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() {
+                        _registered = false;
+                        _notice =
+                            'Unregister could not be confirmed — '
+                            'the previous registration may still '
+                            'exist.';
+                      });
+                    }
                   }
                 },
                 child: const Text('Unregister'),
