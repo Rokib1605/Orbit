@@ -12,14 +12,27 @@ import 'package:orbit/m04/connected.dart';
 void main() {
   String enc(String t) => base64Url.encode(utf8.encode(t)).replaceAll('=', '');
 
+  // MA37 exact full event shape.
   Json msg(int seq, {String sender = 'nila', String? clientId}) => {
     'id': 'e$seq',
     'room': 'g1',
     'seq': seq,
-    'kind': 'message',
     'sender': sender,
-    'envelope': enc('msg $seq'),
+    'deviceId': 'dev-$sender',
     'clientId': clientId ?? 'seed-$seq',
+    'rev': 1,
+    'envelope': enc('msg $seq'),
+    'reply': null,
+    'kind': 'message',
+    'target': null,
+    'at': '2026-12-25T10:00:00Z',
+  };
+
+  Json hidden(int seq) => {
+    'room': 'g1',
+    'seq': seq,
+    'rev': 1,
+    'kind': 'hidden',
   };
 
   Json page(
@@ -128,14 +141,7 @@ void main() {
     test('non-hidden event needs id; hidden redaction is accepted', () async {
       await rejects(page([msg(5)..remove('id')]));
       final r = repo(
-        (o, d) async => page(
-          [
-            {'room': 'g1', 'seq': 5, 'kind': 'hidden'},
-            msg(4),
-          ],
-          nextBefore: 4,
-          more: true,
-        ),
+        (o, d) async => page([hidden(5), msg(4)], nextBefore: 4, more: true),
       );
       final p = await r.fetch('g1', before: 6);
       expect(p.events.length, 2);
@@ -145,10 +151,20 @@ void main() {
     test('exhausted at floor / more=false / empty page', () async {
       final r = repo((o, d) async => page([msg(6)], floor: 5));
       expect((await r.fetch('g1', before: 7)).exhausted, isTrue);
-      final r2 = repo(
-        (o, d) async => page([msg(9)], nextBefore: 9, more: false),
-      );
+      final r2 = repo((o, d) async => page([msg(9)], more: false));
       expect((await r2.fetch('g1', before: 10)).exhausted, isTrue);
+    });
+
+    test('MA37 exact fields: extra/missing/wrong-type rejected', () async {
+      await rejects(page([msg(5)])..['extra'] = 1);
+      await rejects(page([msg(5)..remove('deviceId')]));
+      await rejects(page([msg(5)..['extra'] = 1]));
+      await rejects(page([msg(5)..['seq'] = 5.0]));
+      await rejects(page([msg(5)..['at'] = '2026-12-25']));
+      await rejects(page([hidden(5)..['id'] = 'leak']));
+      await rejects(page([hidden(5)..remove('rev')]));
+      await rejects(page([msg(5)], nextBefore: 5, more: false));
+      await rejects(page([msg(5)], nextBefore: 4, more: true));
     });
   });
 
@@ -383,13 +399,9 @@ void main() {
               return page(
                 [
                   {
-                    'id': 'e10',
-                    'room': 'g1',
-                    'seq': 10,
+                    ...msg(10, clientId: 'del-10'),
                     'kind': 'delete',
-                    'sender': 'nila',
                     'target': 'e5',
-                    'clientId': 'del-10',
                   },
                   msg(9),
                 ],
@@ -399,10 +411,7 @@ void main() {
               );
             }
             expect(data['before'], 9);
-            return page([
-              msg(5),
-              {'room': 'g1', 'seq': 4, 'kind': 'hidden'},
-            ], floor: 3);
+            return page([msg(5), hidden(4)], floor: 3);
           default:
             throw ConnectedFailure('unsupported_operation:$op');
         }

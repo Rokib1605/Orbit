@@ -14,20 +14,17 @@ import '../core/network.dart';
 ///   submission idempotent on `(sender, clientId)`; ordering
 ///   is the per-room integer `seq`, never timestamps.
 ///
-/// CONTRACT GAPS (for Muse 1): the published contract does not
-/// state (1) whether `history` event objects are byte-identical
-/// in shape to `sync`/`sync_all` events (assumed here, so the
-/// existing sync-event ingestion in connected.dart is reused),
-/// (2) `rev` semantics for history (roster revision at fetch
-/// time? must the client abort paging if it changes mid-walk?),
-/// (3) whether `nextBefore` equals the oldest returned seq or
-/// may skip redacted seqs, and whether it is null exactly when
-/// `more` is false, (4) error codes specific to history (e.g.
-/// `before` beyond head / below floor, non-member: assumed the
-/// shared codes `invalid_request`/`unavailable`), (5) whether
-/// edit/delete/heart events are included or only messages.
+/// MA37: exact shapes from docs/ADDA_API_CONTRACT.md on
+/// integration-next b6c034a4. Result exact {rev, floor,
+/// events, nextBefore, more}; full event exact {id, room, seq,
+/// sender, deviceId, clientId, rev, envelope, reply, kind,
+/// target, at}; hidden exact {room, seq, rev, kind:"hidden"}
+/// only. nextBefore null exactly when more is false.
+/// cursor_ahead (before > last_seq+1) is surfaced by the
+/// caller, never retried in a loop. No feature flag on the
+/// backend op; client flag below stays off until review.
 ///
-/// HONESTY: behind [HistoryBackendFlags.backendHistory]
+////// HONESTY: behind [HistoryBackendFlags.backendHistory]
 /// (default off, unreviewed). Flag off keeps the existing
 /// local-window older-message loading over already-synced
 /// events, labelled as such. A failed fetch changes nothing:
@@ -133,21 +130,59 @@ class BackendHistoryRepository {
       if (before != null) 'before': before,
       'limit': limit.clamp(1, maxLimit),
     }, idempotent: true);
-    return parsePage(raw, room: room, before: before);
+    return parsePage(
+      raw,
+      room: room,
+      before: before,
+      limit: limit.clamp(1, maxLimit),
+    );
+  }
+
+  static const _resultFields = {'rev', 'floor', 'events', 'nextBefore', 'more'};
+  static const _eventFields = {
+    'id',
+    'room',
+    'seq',
+    'sender',
+    'deviceId',
+    'clientId',
+    'rev',
+    'envelope',
+    'reply',
+    'kind',
+    'target',
+    'at',
+  };
+  static const _hiddenFields = {'room', 'seq', 'rev', 'kind'};
+
+  static bool _exactKeys(Map raw, Set<String> fields) {
+    final keys = raw.keys.map((k) => '$k').toSet();
+    return keys.length == raw.length &&
+        keys.length == fields.length &&
+        keys.containsAll(fields);
+  }
+
+  static bool _strictIso(Object? v) {
+    if (v is! String) return false;
+    final m = RegExp(
+      r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$',
+    ).firstMatch(v);
+    return m != null && DateTime.tryParse(v) != null;
   }
 
   static HistoryPage parsePage(
     Object? raw, {
     required String room,
     int? before,
+    int limit = defaultLimit,
   }) {
     HistoryBackendUnavailable bad() =>
         const HistoryBackendUnavailable('Malformed history response');
-    if (raw is! Map) throw bad();
-    int reqInt(String key) {
+    if (raw is! Map || !_exactKeys(raw, _resultFields)) throw bad();
+    int reqInt(String key, {int min = 0}) {
       final v = raw[key];
-      if (v is! num || v.toInt() != v || v < 0) throw bad();
-      return v.toInt();
+      if (v is! int || v < min) throw bad();
+      return v;
     }
 
     final rev = reqInt('rev');
@@ -157,48 +192,56 @@ class BackendHistoryRepository {
     final nextRaw = raw['nextBefore'];
     int? nextBefore;
     if (nextRaw != null) {
-      if (nextRaw is! num || nextRaw.toInt() != nextRaw || nextRaw < 0) {
-        throw bad();
-      }
-      nextBefore = nextRaw.toInt();
+      if (nextRaw is! int || nextRaw < 1) throw bad();
+      nextBefore = nextRaw;
     }
-    if (more && nextBefore == null) throw bad();
-    // The cursor must make progress, or paging would loop.
+    // Contract: nextBefore null exactly when more is false.
+    if (more != (nextBefore != null)) throw bad();
     if (before != null && nextBefore != null && nextBefore >= before) {
       throw bad();
     }
     final rawEvents = raw['events'];
-    if (rawEvents is! List) throw bad();
+    if (rawEvents is! List || rawEvents.length > limit) throw bad();
+    if (more && rawEvents.isEmpty) throw bad();
     final events = <Map<String, dynamic>>[];
     int? previousSeq;
     for (final entry in rawEvents) {
       if (entry is! Map) throw bad();
       final event = Map<String, dynamic>.from(entry);
+      final hidden = event['kind'] == 'hidden';
+      if (!_exactKeys(event, hidden ? _hiddenFields : _eventFields)) {
+        throw bad();
+      }
       if (event['room'] != room) throw bad();
-      final seqRaw = event['seq'];
-      if (seqRaw is! num || seqRaw.toInt() != seqRaw) throw bad();
-      final seq = seqRaw.toInt();
-      // Join floor: pre-join history is never returned.
+      final seq = event['seq'];
+      if (seq is! int || seq < 1) throw bad();
+      if (event['rev'] is! int || (event['rev'] as int) < 0) throw bad();
       if (seq <= floor) throw bad();
-      // `before` is exclusive.
       if (before != null && seq >= before) throw bad();
-      // Newest first, strictly descending, no duplicate seq.
       if (previousSeq != null && seq >= previousSeq) throw bad();
       previousSeq = seq;
-      final kind = event['kind'];
-      if (kind != null && kind is! String) throw bad();
-      // Server-redacted events carry only seq/room/kind, as in
-      // sync; every other event must carry its id.
-      if (kind != 'hidden') {
-        final id = event['id'];
-        if (id is! String || id.isEmpty) throw bad();
-      }
-      for (final key in ['sender', 'clientId']) {
-        final v = event[key];
-        if (v != null && v is! String) throw bad();
+      if (!hidden) {
+        for (final key in [
+          'id',
+          'sender',
+          'deviceId',
+          'clientId',
+          'envelope',
+          'kind',
+        ]) {
+          final v = event[key];
+          if (v is! String || v.isEmpty) throw bad();
+        }
+        for (final key in ['reply', 'target']) {
+          final v = event[key];
+          if (v != null && (v is! String || v.isEmpty)) throw bad();
+        }
+        if (!_strictIso(event['at'])) throw bad();
       }
       events.add(event);
     }
+    // Cursor is the oldest returned seq (next exclusive before).
+    if (more && nextBefore != events.last['seq']) throw bad();
     return HistoryPage(
       rev: rev,
       floor: floor,

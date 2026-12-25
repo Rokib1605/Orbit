@@ -259,6 +259,12 @@ class _AccountState {
   final Set<String> historyExhausted = {};
   final Map<String, String> historyErrors = {};
 
+  /// MA37: rooms where send/edit returned `unavailable` in an
+  /// MLS context (group suspended; contract error is exactly
+  /// `unavailable`, no distinct code). Draft/outbox are kept;
+  /// UI shows "sending paused", never a delivered state.
+  final Set<String> sendingPausedRooms = {};
+
   void clearSensitive() {
     order.clear();
     rooms.clear();
@@ -279,6 +285,7 @@ class _AccountState {
     historyNextBefore.clear();
     historyExhausted.clear();
     historyErrors.clear();
+    sendingPausedRooms.clear();
   }
 }
 
@@ -354,13 +361,20 @@ class MultiRoomController extends ChangeNotifier {
   int droppedWrongRoom = 0;
   int droppedDuplicates = 0;
 
-  /// MA36: raw server error code of the last failed send/edit/
-  /// delete/heart, for honest UI surfacing. No suspended-MLS
-  /// error code exists in this tree's contract surface, so the
-  /// raw code is shown rather than an invented meaning; the
-  /// draft/outbox entry is kept (bounded auto-retry, then
-  /// manual) — see MUSE2_NEXT_REPORT MA36 contract questions.
+  /// Raw server error code of the last failed write, for
+  /// honest UI surfacing.
   String? lastWriteErrorCode;
+
+  /// MA37 MLS-suspended UX copy. The contract error is
+  /// `unavailable` (no invented code); distinguishing a
+  /// suspended group from generic unavailability is only
+  /// claimed as "paused", with draft/outbox kept and bounded
+  /// retry (OutboxEntry), never a fake delivered state.
+  static const sendingPausedLabel =
+      'Sending paused — your message is kept and will retry. '
+      'It has not been delivered.';
+
+  bool isSendingPaused(String room) => _a.sendingPausedRooms.contains(room);
 
   /// MA19: clientIds with a send currently in flight, so a
   /// concurrent flush/manual retry cannot submit the same entry
@@ -1526,6 +1540,7 @@ class MultiRoomController extends ChangeNotifier {
       }
       _ingestEvent(room, event);
       lastWriteErrorCode = null;
+      _a.sendingPausedRooms.remove(room);
       if (pendingItem != null) {
         removePending(room, pendingItem['clientId'] as String);
       }
@@ -1534,6 +1549,12 @@ class MultiRoomController extends ChangeNotifier {
       return true;
     } catch (e) {
       lastWriteErrorCode = failureCodeOf(e) ?? 'unknown_error';
+      // MA37: MLS-suspended send/edit fails `unavailable`.
+      // Keep draft/outbox (below), mark paused; bounded
+      // retry applies (unavailable is not permanent).
+      if ((op == 'send' || op == 'edit') && failureCodeOf(e) == 'unavailable') {
+        _a.sendingPausedRooms.add(room);
+      }
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;
         final entry = pendingItem['outbox'];

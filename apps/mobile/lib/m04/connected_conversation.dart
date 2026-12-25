@@ -110,7 +110,9 @@ class _ConnectedConversationScreenState
         // MA36: surface the raw failure code; composer text and
         // editing state are kept so nothing typed is lost.
         final code = c.lastWriteErrorCode;
-        _notice = code == null
+        _notice = code == 'unavailable'
+            ? MultiRoomController.sendingPausedLabel
+            : code == null
             ? 'Send failed — tap Retry on the message.'
             : 'Send failed ($code) — your text is kept; '
                   'tap Retry on the message.';
@@ -320,7 +322,18 @@ class _ConnectedConversationScreenState
                     ),
                   ),
                 ),
-                if (_notice != null)
+                if (c.isSendingPaused(room))
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      MultiRoomController.sendingPausedLabel,
+                      key: const Key('ma37-sending-paused'),
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  )
+                else if (_notice != null)
                   Padding(
                     padding: const EdgeInsets.all(8),
                     child: Text(

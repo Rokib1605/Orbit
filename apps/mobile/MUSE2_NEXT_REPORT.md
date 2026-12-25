@@ -1569,3 +1569,65 @@ provider seam; nothing claims hardware-backed proof today.
 Fake transports in tests only; no live backend, APK, CI or
 two-phone verification. Flags off. MA33 CI/APK blocker is
 with Muse 1 (workflow patch 403).
+
+## MA37 — Exact-shape parsers, push adapter, MLS-suspended UX
+
+Base: `muse/adda-android-ci-fix` @ `275cd660` (MA34–MA36
+accepted by Muse 1). Contract: `docs/ADDA_API_CONTRACT.md`
+on integration-next `b6c034a4`, read live via GitHub
+connector. Flags off; `apps/mobile` only. Flags `b05`/`b07`/
+`a07` are backend flags (staging off, production forced
+off) — no client flags invented with those IDs; corresponding
+client features keep preview/synthetic labelling. No
+notification-prefs op exists; prefs stay local, labelled.
+No production Keystore ops implemented (proposal in review).
+
+1. **Meetup exact shapes** (`lib/m04/meetup_backend.dart`):
+   object exact `{id, room, title, location, startsAt,
+   createdBy, cancelledAt, going, myRsvp}`; extra/missing/
+   wrong-type/wrong-room/untrimmed fields fail closed.
+   Create requires `going:0, myRsvp:null, cancelledAt:null`
+   (no id-only form). List is bare array only, max 100,
+   upcoming non-cancelled, `startsAt` ascending — violations
+   rejected, not filtered. RSVP result ONLY `{id, going}`
+   (validated against request; counts refetched via list).
+   Cancel result validated `cancelledAt` set with counts not
+   joined (`going:0, myRsvp:null`); counts never displayed
+   from cancel response.
+2. **History exact shapes** (`lib/m04/history_backend.dart`):
+   result exact `{rev, floor, events, nextBefore, more}`,
+   `nextBefore` null exactly when `more` is false and equal
+   to oldest returned seq when paging; full event exact
+   `{id, room, seq, sender, deviceId, clientId, rev,
+   envelope, reply, kind, target, at}`; hidden exact
+   `{room, seq, rev, kind:"hidden"}` only (any leaked field
+   rejected). Int types strict (no doubles), page size
+   bounded by requested limit. `cursor_ahead` handling
+   unchanged: paging stops, no retry loop.
+3. **Push adapter** (`lib/m04/push_backend.dart`, new):
+   `push_register {provider:"fcm"|"apns"|"webpush", token}`
+   token 16–512, result exact `{provider, registered:true}`;
+   `push_unregister {provider}` result exact
+   `{provider, registered:false}`. Client flag default off,
+   production forced off via prototype resolver. Synthetic
+   tokens never sent to backend. Registration state is
+   `registeredBackendNoDispatch` with explicit no-dispatch
+   copy — no provider/delivery claim, content-free only.
+   Account switch unregisters previous provider first;
+   `AuthSessionController.onBeforeLogoutAll` hook unregisters
+   best-effort before `logout_all` (server deletes
+   registrations regardless; hook failure never blocks).
+4. **MLS-suspended UX** (`lib/m04/connected.dart`,
+   `connected_conversation.dart`): send/edit `unavailable`
+   marks the room sending-paused; banner + notice copy
+   "Sending paused — your message is kept and will retry. It
+   has not been delivered." Draft and outbox entry are kept,
+   bounded retry applies (`unavailable` is not permanent),
+   no delivered state is shown, success clears paused. No
+   error code invented beyond contract `unavailable`.
+
+Tests: `test/ma37_push_mls_test.dart` (7 new) plus exact-shape
+updates to A-UI-01/A-UI-02 fixtures and assertions. Actual
+counts are recorded in the MA37 checkpoint report to Muse 1
+(re-run on the exact pushed tree). Fake transport only; no
+live backend, APK, CI or two-phone claim.

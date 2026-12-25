@@ -11,21 +11,23 @@ void main() {
   final now = DateTime.utc(2026, 12, 25, 12);
   final start = DateTime.utc(2026, 12, 27, 10);
 
+  // MA37 exact contract object.
   Map<String, dynamic> meetupJson({
     String id = 'm1',
     bool cancelled = false,
     bool? myRsvp,
     String? location = 'Hatirjheel gate 2',
+    int going = 3,
   }) => {
     'id': id,
     'room': 'room-1',
-    'startsAt': start.toIso8601String(),
     'title': 'Adda picnic',
-    if (location != null) 'location': location,
-    'creator': 'host',
-    'cancelled': cancelled,
-    'goingCount': 3,
-    if (myRsvp != null) 'myRsvp': myRsvp,
+    'location': location,
+    'startsAt': start.toIso8601String(),
+    'createdBy': 'host',
+    'cancelledAt': cancelled ? now.toIso8601String() : null,
+    'going': going,
+    'myRsvp': myRsvp,
   };
 
   BackendMeetupRepository repo(
@@ -42,7 +44,7 @@ void main() {
       final r = repo((o, d) async {
         op = o;
         data = d;
-        return meetupJson();
+        return meetupJson(going: 0);
       });
       final created = await r.create(
         room: 'room-1',
@@ -58,14 +60,14 @@ void main() {
         'location': 'Hatirjheel gate 2',
       });
       expect(created.id, 'm1');
-      expect(created.goingCount, 3);
+      expect(created.goingCount, 0);
     });
 
     test('create omits empty optional fields', () async {
       late Map<String, dynamic> data;
       final r = repo((o, d) async {
         data = d;
-        return {'id': 'm9'};
+        return meetupJson(id: 'm9', going: 0, location: null)..['title'] = null;
       });
       final created = await r.create(room: 'room-1', startsAtUtc: start);
       expect(data.keys, unorderedEquals(['room', 'startsAt']));
@@ -77,11 +79,16 @@ void main() {
       final seen = <(String, Map<String, dynamic>)>[];
       final r = repo((o, d) async {
         seen.add((o, d));
-        return o == 'meetup_list' ? [meetupJson()] : null;
+        return switch (o) {
+          'meetup_list' => [meetupJson()],
+          'meetup_rsvp' => {'id': 'm1', 'going': true},
+          'meetup_cancel' => meetupJson(cancelled: true, going: 0),
+          _ => null,
+        };
       });
       await r.list('room-1');
       await r.rsvp('m1', going: true);
-      await r.cancel('m1');
+      await r.cancel('m1', room: 'room-1');
       expect(seen.map((e) => e.$1), [
         'meetup_list',
         'meetup_rsvp',
@@ -129,36 +136,28 @@ void main() {
   });
 
   group('strict parsing', () {
-    test('list accepts bare array and {meetups:[...]}, sorted', () async {
+    test('list is bare array only, ascending, exact fields', () async {
       final later = meetupJson(id: 'm2')
         ..['startsAt'] = start.add(const Duration(days: 1)).toIso8601String();
-      final bare = repo((o, d) async => [later, meetupJson()]);
-      expect((await bare.list('room-1')).map((m) => m.id), ['m1', 'm2']);
-      final wrapped = repo(
-        (o, d) async => {
-          'meetups': [meetupJson(myRsvp: true)],
-        },
-      );
-      final list = await wrapped.list('room-1');
-      expect(list.single.myRsvpGoing, isTrue);
-      expect(list.single.creatorId, 'host');
-    });
-
-    test('malformed entries fail closed', () async {
+      final bare = repo((o, d) async => [meetupJson(myRsvp: true), later]);
+      final list = await bare.list('room-1');
+      expect(list.map((m) => m.id), ['m1', 'm2']);
+      expect(list.first.myRsvpGoing, isTrue);
+      expect(list.first.creatorId, 'host');
+      expect(list.first.goingCount, 3);
+      // Wrapped form, unordered, extra/missing fields rejected.
       for (final bad in [
+        {
+          'meetups': [meetupJson()],
+        },
+        [later, meetupJson()],
         [
-          {'startsAt': start.toIso8601String()},
-        ], // no id
-        [
-          {'id': 'm1', 'startsAt': 'not-a-date'},
+          {...meetupJson(), 'extra': 1},
         ],
-        [
-          {...meetupJson(), 'goingCount': -1},
-        ],
-        [
-          {...meetupJson(), 'cancelled': 'yes'},
-        ],
-        'not-a-list',
+        [meetupJson()..remove('myRsvp')],
+        [meetupJson()..['going'] = 3.0],
+        [meetupJson()..['room'] = 'other'],
+        [meetupJson(cancelled: true)],
       ]) {
         final r = repo((o, d) async => bad);
         await expectLater(
@@ -168,12 +167,51 @@ void main() {
       }
     });
 
-    test('create response without id is not treated as created', () async {
-      final r = repo((o, d) async => {'ok': true});
+    test('rsvp result ONLY {id,going}; cancel counts not joined', () async {
+      final ok = repo(
+        (o, d) async => o == 'meetup_rsvp'
+            ? {'id': 'm1', 'going': true}
+            : meetupJson(cancelled: true, going: 0),
+      );
+      expect(await ok.rsvp('m1', going: true), isTrue);
+      final cancelled = await ok.cancel('m1', room: 'room-1');
+      expect(cancelled.cancelled, isTrue);
+      expect(cancelled.goingCount, 0);
+      for (final bad in [
+        meetupJson(), // full object is NOT an rsvp result
+        {'id': 'm1', 'going': false},
+        {'id': 'other', 'going': true},
+        {'id': 'm1', 'going': true, 'count': 4},
+      ]) {
+        final r = repo((o, d) async => bad);
+        await expectLater(
+          r.rsvp('m1', going: true),
+          throwsA(isA<MeetupBackendUnavailable>()),
+        );
+      }
+      // Cancel with joined counts violates contract.
+      final badCancel = repo(
+        (o, d) async => meetupJson(cancelled: true, going: 5),
+      );
       await expectLater(
-        r.create(room: 'room-1', startsAtUtc: start),
+        badCancel.cancel('m1', room: 'room-1'),
         throwsA(isA<MeetupBackendUnavailable>()),
       );
+    });
+
+    test('create id-only / nonzero-going response rejected', () async {
+      for (final bad in [
+        {'id': 'm1'},
+        {'ok': true},
+        meetupJson(going: 2),
+        meetupJson(going: 0, myRsvp: true),
+      ]) {
+        final r = repo((o, d) async => bad);
+        await expectLater(
+          r.create(room: 'room-1', startsAtUtc: start),
+          throwsA(isA<MeetupBackendUnavailable>()),
+        );
+      }
     });
   });
 
@@ -288,8 +326,12 @@ void main() {
 
     test('successful rsvp/cancel update only after server accepts', () async {
       final c = controller((o, d) async {
-        if (o == 'meetup_list') return [meetupJson()];
-        return null;
+        return switch (o) {
+          'meetup_list' => [meetupJson(myRsvp: true)],
+          'meetup_rsvp' => {'id': 'm1', 'going': true},
+          'meetup_cancel' => meetupJson(cancelled: true, going: 0),
+          _ => null,
+        };
       });
       await c.refresh('room-1');
       expect(await c.rsvp(c.meetups.single, going: true), isTrue);
@@ -353,15 +395,21 @@ void main() {
   });
 
   group('REV-01 list semantics + strict ISO (MA34)', () {
-    test('list filters cancelled, past and starting-now', () async {
+    test('list rejects cancelled/past entries (exact semantics)', () async {
       final past = meetupJson(id: 'past')
         ..['startsAt'] = now
             .subtract(const Duration(hours: 1))
             .toIso8601String();
-      final atNow = meetupJson(id: 'now')..['startsAt'] = now.toIso8601String();
-      final cancelled = meetupJson(id: 'cx', cancelled: true);
-      final r = repo((o, d) async => [past, cancelled, atNow, meetupJson()]);
-      expect((await r.list('room-1')).map((m) => m.id), ['m1']);
+      for (final bad in [
+        [past],
+        [meetupJson(id: 'cx', cancelled: true)],
+      ]) {
+        final r = repo((o, d) async => bad);
+        await expectLater(
+          r.list('room-1'),
+          throwsA(isA<MeetupBackendUnavailable>()),
+        );
+      }
     });
 
     test('strict ISO startsAt: T and timezone required', () async {
@@ -401,7 +449,7 @@ void main() {
         flags: const MeetupBackendFlags(backendMeetups: true),
         repository: repo((o, d) async {
           if (fail) throw ApiException.fromCode('unavailable');
-          return meetupJson();
+          return meetupJson(going: 0);
         }),
         clock: () => now,
       );

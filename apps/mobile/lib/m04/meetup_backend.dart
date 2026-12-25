@@ -22,13 +22,17 @@ import 'spaces.dart' show MeetupPlan, RsvpState;
 ///   past/cancelled entry never renders, and a meetup leaves
 ///   the local list once the server accepts its cancellation.
 ///
-/// CONTRACT GAP (for Muse 1): the published contract does not
-/// specify the response object shape for any of these ops (field
-/// names for id/creator/cancelled/counts/caller RSVP, or whether
-/// list returns a bare array or an object). Parsing below is
-/// strict about types for the fields it reads and fails closed
-/// on malformed entries, but the exact field names need Muse 1
-/// confirmation before this is enabled against a live backend.
+/// MA37: exact shapes from docs/ADDA_API_CONTRACT.md on
+/// integration-next b6c034a4. Meetup object exact fields
+/// {id, room, title, location, startsAt, createdBy,
+/// cancelledAt, going, myRsvp}; list is a bare array (upcoming,
+/// non-cancelled, startsAt ascending, max 100); rsvp result is
+/// ONLY {id, going}; cancel result is a meetup object with
+/// cancelledAt set but going/myRsvp NOT joined (0/null).
+/// Extra/missing/wrong-type fields fail closed. Flag b05 is a
+/// backend flag (staging off, production forced off); title/
+/// location are server-readable plaintext — preview/synthetic
+/// labelling stays, never E2EE.
 ///
 /// HONESTY: behind [MeetupBackendFlags.backendMeetups] (default
 /// off, unreviewed). Local synthetic meetups stay labelled
@@ -107,7 +111,8 @@ class BackendMeetup {
   final String? title;
   final String? location;
   final String? creatorId;
-  final bool cancelled;
+  final DateTime? cancelledAtUtc;
+  bool get cancelled => cancelledAtUtc != null;
 
   /// RSVP counts as reported by the server; null when absent.
   final int? goingCount;
@@ -122,13 +127,14 @@ class BackendMeetup {
     this.title,
     this.location,
     this.creatorId,
-    this.cancelled = false,
+    this.cancelledAtUtc,
     this.goingCount,
     this.myRsvpGoing,
   });
 
   BackendMeetup copyWith({
     bool? cancelled,
+    DateTime? cancelledAtUtc,
     bool? myRsvpGoing,
     int? goingCount,
   }) => BackendMeetup(
@@ -138,65 +144,84 @@ class BackendMeetup {
     title: title,
     location: location,
     creatorId: creatorId,
-    cancelled: cancelled ?? this.cancelled,
+    cancelledAtUtc:
+        cancelledAtUtc ??
+        (cancelled == true
+            ? (this.cancelledAtUtc ?? startsAtUtc)
+            : cancelled == false
+            ? null
+            : this.cancelledAtUtc),
     goingCount: goingCount ?? this.goingCount,
     myRsvpGoing: myRsvpGoing ?? this.myRsvpGoing,
   );
 
-  /// Strict parse: wrong types fail closed instead of being
-  /// coerced into a plausible-looking meetup.
+  /// MA37 exact-shape parse: exactly the contract fields,
+  /// exact types, room must match the requested room,
+  /// title/location trimmed-or-null within limits, going a
+  /// non-negative int count, myRsvp bool|null. Anything else
+  /// fails closed.
+  static const exactFields = {
+    'id',
+    'room',
+    'title',
+    'location',
+    'startsAt',
+    'createdBy',
+    'cancelledAt',
+    'going',
+    'myRsvp',
+  };
+
   static BackendMeetup parse(Object? raw, {required String room}) {
-    if (raw is! Map) {
-      throw const MeetupBackendUnavailable('Malformed meetup entry');
+    MeetupBackendUnavailable bad() =>
+        const MeetupBackendUnavailable('Malformed meetup entry');
+    if (raw is! Map) throw bad();
+    final keys = raw.keys.map((k) => '$k').toSet();
+    if (keys.length != raw.length ||
+        keys.length != exactFields.length ||
+        !keys.containsAll(exactFields)) {
+      throw bad();
     }
-    final id = raw['id'];
+    String reqId(String key) {
+      final v = raw[key];
+      if (v is! String || v.isEmpty || v.trim() != v) throw bad();
+      return v;
+    }
+
+    String? optTrimmed(String key, int max) {
+      final v = raw[key];
+      if (v == null) return null;
+      if (v is! String || v.trim() != v || v.length > max) throw bad();
+      return v;
+    }
+
+    if (raw['room'] != room) throw bad();
     final startsAt = raw['startsAt'];
     final parsedStart = startsAt is String
         ? parseStrictIsoStartsAt(startsAt)
         : null;
-    if (id is! String || id.isEmpty || parsedStart == null) {
-      throw const MeetupBackendUnavailable('Malformed meetup entry');
+    if (parsedStart == null) throw bad();
+    final cancelledRaw = raw['cancelledAt'];
+    DateTime? cancelledAt;
+    if (cancelledRaw != null) {
+      if (cancelledRaw is! String) throw bad();
+      cancelledAt = parseStrictIsoStartsAt(cancelledRaw);
+      if (cancelledAt == null) throw bad();
     }
-    String? optString(String key) {
-      final v = raw[key];
-      if (v == null) return null;
-      if (v is! String) {
-        throw const MeetupBackendUnavailable('Malformed meetup entry');
-      }
-      return v;
-    }
-
-    bool? optBool(String key) {
-      final v = raw[key];
-      if (v == null) return null;
-      if (v is! bool) {
-        throw const MeetupBackendUnavailable('Malformed meetup entry');
-      }
-      return v;
-    }
-
-    int? optCount(String key) {
-      final v = raw[key];
-      if (v == null) return null;
-      if (v is! num || v.toInt() != v || v < 0) {
-        throw const MeetupBackendUnavailable('Malformed meetup entry');
-      }
-      return v.toInt();
-    }
-
-    // Caller RSVP: accept a bool `myRsvp`/`going`, or a nested
-    // counts object is NOT guessed at (contract gap above).
-    final myRsvp = optBool('myRsvp') ?? optBool('going');
+    final going = raw['going'];
+    if (going is! int || going < 0) throw bad();
+    final myRsvp = raw['myRsvp'];
+    if (myRsvp != null && myRsvp is! bool) throw bad();
     return BackendMeetup(
-      id: id,
-      room: optString('room') ?? room,
+      id: reqId('id'),
+      room: room,
       startsAtUtc: parsedStart.toUtc(),
-      title: optString('title'),
-      location: optString('location'),
-      creatorId: optString('creator') ?? optString('creatorId'),
-      cancelled: optBool('cancelled') ?? false,
-      goingCount: optCount('goingCount'),
-      myRsvpGoing: myRsvp,
+      title: optTrimmed('title', 120),
+      location: optTrimmed('location', 200),
+      creatorId: reqId('createdBy'),
+      cancelledAtUtc: cancelledAt?.toUtc(),
+      goingCount: going,
+      myRsvpGoing: myRsvp as bool?,
     );
   }
 }
@@ -287,27 +312,19 @@ class BackendMeetupRepository {
       if (t != null && t.isNotEmpty) 'title': t,
       if (loc != null && loc.isNotEmpty) 'location': loc,
     });
-    // Response shape is a contract gap: accept a full meetup
-    // object, or an object carrying only the new id (the rest
-    // echoes what the caller just sent — not invented server
-    // state). Anything else fails closed: we do not claim a
-    // meetup exists without a server-issued id.
-    if (raw is Map && raw['startsAt'] != null) {
-      return BackendMeetup.parse(raw, room: room);
-    }
-    if (raw is Map && raw['id'] is String && (raw['id'] as String).isNotEmpty) {
-      return BackendMeetup(
-        id: raw['id'] as String,
-        room: room,
-        startsAtUtc: start,
-        title: (t == null || t.isEmpty) ? null : t,
-        location: (loc == null || loc.isEmpty) ? null : loc,
+    // MA37 exact: full meetup object, going:0, myRsvp:null,
+    // cancelledAt:null. No id-only form is accepted.
+    final created = BackendMeetup.parse(raw, room: room);
+    if (created.goingCount != 0 ||
+        created.myRsvpGoing != null ||
+        created.cancelledAtUtc != null ||
+        created.startsAtUtc != start) {
+      throw const MeetupBackendUnavailable(
+        'Malformed meetup create response — not treating it '
+        'as created',
       );
     }
-    throw const MeetupBackendUnavailable(
-      'Meetup create response did not include a meetup id — '
-      'not treating it as created',
-    );
+    return created;
   }
 
   Future<List<BackendMeetup>> list(String room) async {
@@ -315,29 +332,54 @@ class BackendMeetupRepository {
     final raw = await gateway.call('meetup_list', {
       'room': room,
     }, idempotent: true);
-    final list = raw is Map ? raw['meetups'] : raw;
-    if (list is! List) {
+    // MA37 exact: bare array, max 100, upcoming non-cancelled,
+    // startsAt ascending. A wrapped/past/cancelled/unordered
+    // payload is a contract violation: fail closed.
+    if (raw is! List || raw.length > 100) {
       throw const MeetupBackendUnavailable('Malformed meetup list response');
     }
     final now = clock();
-    // REV-01: upcoming, non-cancelled only. Filter defensively
-    // even though the server list already has these semantics.
-    final meetups =
-        [
-            for (final entry in list) BackendMeetup.parse(entry, room: room),
-          ].where((m) => !m.cancelled && m.startsAtUtc.isAfter(now)).toList()
-          ..sort((a, b) => a.startsAtUtc.compareTo(b.startsAtUtc));
+    final meetups = [for (final e in raw) BackendMeetup.parse(e, room: room)];
+    for (var i = 0; i < meetups.length; i++) {
+      final m = meetups[i];
+      if (m.cancelled || !m.startsAtUtc.isAfter(now)) {
+        throw const MeetupBackendUnavailable('Malformed meetup list response');
+      }
+      if (i > 0 && m.startsAtUtc.isBefore(meetups[i - 1].startsAtUtc)) {
+        throw const MeetupBackendUnavailable('Malformed meetup list response');
+      }
+    }
     return meetups;
   }
 
-  Future<void> rsvp(String id, {required bool going}) async {
+  /// Result is ONLY {id, going} — exact. Counts are not in
+  /// this response; callers refetch the list for counts.
+  Future<bool> rsvp(String id, {required bool going}) async {
     _requireId(id, 'meetup id');
-    await gateway.call('meetup_rsvp', {'id': id, 'going': going});
+    final raw = await gateway.call('meetup_rsvp', {'id': id, 'going': going});
+    if (raw is! Map ||
+        raw.length != 2 ||
+        raw['id'] != id ||
+        raw['going'] != going) {
+      throw const MeetupBackendUnavailable('Malformed meetup RSVP response');
+    }
+    return going;
   }
 
-  Future<void> cancel(String id) async {
+  /// Result: meetup object with cancelledAt set, but
+  /// going/myRsvp NOT joined (always 0/null) — counts from
+  /// this response must never be displayed.
+  Future<BackendMeetup> cancel(String id, {required String room}) async {
     _requireId(id, 'meetup id');
-    await gateway.call('meetup_cancel', {'id': id});
+    final raw = await gateway.call('meetup_cancel', {'id': id});
+    final cancelled = BackendMeetup.parse(raw, room: room);
+    if (cancelled.id != id ||
+        cancelled.cancelledAtUtc == null ||
+        cancelled.goingCount != 0 ||
+        cancelled.myRsvpGoing != null) {
+      throw const MeetupBackendUnavailable('Malformed meetup cancel response');
+    }
+    return cancelled;
   }
 }
 
@@ -449,6 +491,8 @@ class MeetupBackendController extends ChangeNotifier {
     if (!enabled || m.cancelled) return false;
     try {
       await repository!.rsvp(m.id, going: going);
+      // Counts are not in the RSVP result: refetch list.
+      if (room == m.room) await refresh(m.room);
       meetups = [
         for (final x in meetups)
           if (x.id == m.id) x.copyWith(myRsvpGoing: going) else x,
@@ -466,7 +510,7 @@ class MeetupBackendController extends ChangeNotifier {
   Future<bool> cancel(BackendMeetup m) async {
     if (!enabled || m.cancelled) return false;
     try {
-      await repository!.cancel(m.id);
+      await repository!.cancel(m.id, room: m.room);
       // REV-01 server list semantics: cancelled meetups are
       // not listed, so it leaves the local list too (it does
       // not stay behind marked cancelled).

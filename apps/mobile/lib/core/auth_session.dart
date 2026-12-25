@@ -216,6 +216,11 @@ class AuthSessionController extends ChangeNotifier {
   final DateTime Function() _now;
   final void Function()? onSensitiveStateCleared;
 
+  /// MA37: best-effort hook before `logout_all` (e.g. push
+  /// unregister). Server deletes push registrations on
+  /// logout_all regardless; hook failure never blocks it.
+  final Future<void> Function()? onBeforeLogoutAll;
+
   AuthSessionPhase phase = AuthSessionPhase.unknown;
   List<BackendSession> sessions = const [];
   List<BackendDevice> devices = const [];
@@ -227,6 +232,7 @@ class AuthSessionController extends ChangeNotifier {
     CredentialProvider? credentials,
     DateTime Function()? now,
     this.onSensitiveStateCleared,
+    this.onBeforeLogoutAll,
   }) : credentials = credentials ?? InMemoryCredentialProvider(),
        _now = now ?? DateTime.now;
 
@@ -355,6 +361,11 @@ class AuthSessionController extends ChangeNotifier {
   /// Returns devices ended, or null when no backend repository.
   Future<int?> logoutAll() async {
     _generation++;
+    try {
+      await onBeforeLogoutAll?.call();
+    } catch (_) {
+      // Best-effort only; logout_all proceeds.
+    }
     int? ended;
     try {
       ended = await repository?.logoutAll();
