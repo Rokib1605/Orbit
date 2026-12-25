@@ -1,6 +1,5 @@
 // Transport-neutral v1 dispatch. No listener, token issuance endpoint,
 // provider integration or production crypto in this module.
-import { createHash } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 import { featureFlags } from "./flags.mjs";
 
@@ -8,7 +7,7 @@ const statuses = new Map(Object.entries({
   invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
   invite_unavailable: 409, roster_changed: 409, cursor_ahead: 409,
   id_conflict: 409, room_conflict: 409, room_full: 409, invite_limit: 429, rate_limited: 429,
-  unsupported_version: 400, unsupported_operation: 400,
+  unsupported_version: 400, unsupported_operation: 400, last_device: 409,
 }));
 const reject=(code)=>{throw new NetworkFailure(code);};
 const exact=(data,keys)=>data && typeof data==="object" && !Array.isArray(data) &&
@@ -105,20 +104,48 @@ export function rpc(session, flags = featureFlags()) {
     meetup_create: 10, poll_create: 10, poll_vote: 60,
     mls_key_package_claim: 20, mls_key_package_register: 20, mls_commit: 20,
     attachment_grant: 30, attachment_grant_redeem: 30, attachment_reserve: 30,
+    // B1: previously unrate-limited ops (lock-holding read/remove,
+    // poll/meetup/schedule/chat-pref reads and mutations).
+    read: 120, remove: 20, poll_get: 60, poll_close: 20, poll_convert: 20,
+    meetup_list: 60, meetup_rsvp: 60, meetup_cancel: 20,
+    schedule_reschedule: 20, schedule_cancel: 20, schedule_list: 60,
+    chat_pref_list: 60, saved_set: 60, saved_list: 60, typing_clear: 60,
+    block: 20, unblock: 20, transfer_owner: 20, devices: 60,
+    device_rename: 20, logout_all: 10, sessions_list: 60, scope: 120,
+    attachment_list: 60, attachment_complete: 30, attachment_remove: 30,
+    push_register: 20, push_unregister: 20, mls_state: 60,
+    mls_group_create: 10, mls_welcome_queue: 30, mls_welcome_claim: 60,
+    mls_key_package_status: 60, mls_commit_fetch: 60,
+    call_accept: 30, call_decline: 30, call_cancel: 30,
+    call_hangup: 30, call_reconnect: 30, availability_set: 60,
+    availability_clear: 60, availability_friends: 60,
   }));
   const buckets = new Map();
   // Key buckets by resolved account+device so refresh-token rotation
-  // cannot reset limits; unauthenticated garbage falls back to a
-  // token-hash bucket (handler still returns the auth error).
+  // cannot reset limits. REV-03 review B3: unauthenticated garbage
+  // must NOT get per-token buckets — 10k distinct junk tokens filled
+  // the bucket map and locked out every fresh legitimate identity.
+  // Garbage shares ONE bucket per op (high ceiling, bounds DB scope
+  // lookups); it can never consume an authenticated identity's bucket
+  // or grow the map.
   const rateCheck = async (access, op) => {
     const limit = limits.get(op);
     if (!limit || typeof access !== "string") return;
-    let identity = "tok:" + createHash("sha256").update(access).digest("hex");
+    let identity = null;
     try {
       const principal = await session.scope(access);
       if (principal?.accountId && principal?.deviceId)
         identity = principal.accountId + ":" + principal.deviceId;
     } catch { /* auth failure is reported by the handler */ }
+    if (!identity) {
+      const key = op + ":unauthenticated";
+      const now = Date.now();
+      const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
+      if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+      buckets.set(key, bucket);
+      if (++bucket.count > 6000) reject("rate_limited");
+      return;
+    }
     const key = op + ":" + identity;
     const now = Date.now();
     const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
@@ -182,8 +209,9 @@ export function rpc(session, flags = featureFlags()) {
           !Array.isArray(request.data) &&
           Object.keys(request.data).every(k => allowed.includes(k))))
         reject("invalid_request");
-      await rateCheck(access, request.op);
+      // Flags before rateCheck: disabled ops cost no bucket/DB lookup.
       if(!flags.opEnabled(request.op)) reject("unavailable");
+      await rateCheck(access, request.op);
       const result = await handler(access,request.data);
       count(request.op, "ok");
       return {status:200,body:{version:1,result}};

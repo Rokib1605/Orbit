@@ -3,7 +3,7 @@
 // instead of silently falling back to lab defaults. Secrets are
 // validated for presence/shape only and never logged or returned.
 import { schemaVersion } from "./database.mjs";
-import { featureFlags } from "./flags.mjs";
+import { parseFlags, PROTOTYPE_FEATURES } from "./flags.mjs";
 
 const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const MODES = ["lab", "staging", "production"];
@@ -15,14 +15,26 @@ export function loadConfig(env = process.env) {
   const deployed = mode !== "lab";
 
   const databaseUrl = env.DATABASE_URL ?? "";
-  if (deployed) {
+  // A13 (REV-03 review): lab must never point at a remote database
+  // (prototype flags default on in lab); deployed remote databases
+  // require TLS verify-full or an explicit operator acknowledgement
+  // for a private-network hop. Disposable local staging is exempt.
+  if (databaseUrl) {
     const db = URL.parse(databaseUrl);
     if (!db?.hostname || !["postgres:", "postgresql:"].includes(db.protocol) ||
         db.pathname.length < 2 || db.searchParams.has("host") || db.searchParams.has("hostaddr"))
       errors.push("DATABASE_URL must specify a PostgreSQL host and database");
-    else if (localHosts.has(db.hostname) &&
+    else if (!deployed && !localHosts.has(db.hostname))
+      errors.push("lab mode refuses a remote DATABASE_URL (use staging with synthetic-data ack)");
+    else if (deployed && localHosts.has(db.hostname) &&
         (mode !== "staging" || env.ADDA_ALLOW_LOCAL_DB !== "1"))
       errors.push("Local databases require explicit disposable staging mode");
+    else if (deployed && !localHosts.has(db.hostname) &&
+        db.searchParams.get("sslmode") !== "verify-full" &&
+        env.ADDA_DB_TLS_ACK !== "1")
+      errors.push("remote DATABASE_URL requires sslmode=verify-full (or ADDA_DB_TLS_ACK=1 for a private-network hop)");
+  } else if (deployed) {
+    errors.push("DATABASE_URL must specify a PostgreSQL host and database");
   }
 
   const port = Number(env.PORT ?? 4184);
@@ -42,25 +54,69 @@ export function loadConfig(env = process.env) {
       errors.push("OIDC_ISSUER must be an https URL outside lab mode");
     if (!oidc.clientId) errors.push("OIDC_CLIENT_ID is required outside lab mode");
     if (!oidc.hasSecret) errors.push("OIDC_CLIENT_SECRET is required outside lab mode");
+    else if ((env.OIDC_CLIENT_SECRET ?? "").length < 16)
+      errors.push("OIDC_CLIENT_SECRET must be at least 16 characters outside lab mode");
     const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
     if (redirect?.protocol !== "https:" || redirect.username ||
         redirect.password || redirect.search || redirect.hash)
       errors.push("OIDC_REDIRECT_URI must be a fixed https URL outside lab mode");
   }
 
+  // REV-03 IdP selection (gate decision: Zitadel primary, Logto
+  // fallback; docs/ADDA_GATE_DECISIONS.md + docs/staging/
+  // zitadel.env.template). Naming a real IdP tightens validation:
+  // placeholder issuers are refused and production requires the
+  // Android App Links host so the OIDC redirect cannot silently
+  // fall back to a hijackable custom scheme. No tenant, domain or
+  // credential is invented here; owner supplies them.
+  const idp = env.ADDA_IDP ?? "";
+  const appLinkHost = env.ADDA_APP_LINK_HOST ?? "";
+  if (idp && !["zitadel", "logto"].includes(idp))
+    errors.push("ADDA_IDP must be zitadel|logto when set");
+  if (appLinkHost && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(appLinkHost))
+    errors.push("ADDA_APP_LINK_HOST must be a bare hostname (no scheme, port or path)");
+  if (deployed && idp) {
+    const issuer = URL.parse(oidc.issuer);
+    if (issuer && (issuer.hostname.endsWith(".invalid") ||
+        localHosts.has(issuer.hostname)))
+      errors.push("OIDC_ISSUER must be the real IdP issuer when ADDA_IDP is set (no placeholder/localhost)");
+    const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
+    if (appLinkHost && redirect && redirect.hostname !== appLinkHost)
+      errors.push("OIDC_REDIRECT_URI host must equal ADDA_APP_LINK_HOST");
+    if (mode === "production" && !appLinkHost)
+      errors.push("ADDA_APP_LINK_HOST is required in production when ADDA_IDP is set");
+  }
+
   const flags = env.ADDA_FLAGS ?? "";
-  if (deployed && featureFlags(flags, "lab").enabled("a05"))
+  // A5/X1: one strict parser shared with flags.mjs. Malformed or
+  // unknown tokens are a startup error, never silently ignored, so
+  // config and runtime cannot disagree about what is enabled.
+  let parsedFlags = new Map();
+  try { parsedFlags = parseFlags(flags); }
+  catch (e) { errors.push(e.message); }
+  if (deployed && parsedFlags.get("a05") === true)
     errors.push("a05 (MLS) must stay off until CP02 gates pass");
-  const prototypeOn = ["b01","b03","b05","b06","b07","a07"].some(f =>
-    flags.split(",").some(part => part.replace(/\s/g, "") === f + ":on"));
+  const prototypeOn = PROTOTYPE_FEATURES.some(f => parsedFlags.get(f) === true);
   if (mode === "production" && prototypeOn)
     errors.push("prototype features must stay off in production until promoted");
-  // REV-02 plaintext promotion blocker: polls/meetups (b05) and call
-  // signalling (b03) carry server-readable fields. Staging opt-in is
-  // synthetic-data only and must be acknowledged explicitly, so a
-  // staging host can never silently accumulate real plaintext.
-  if (mode === "staging" && prototypeOn && env.ADDA_SYNTHETIC_DATA !== "1")
-    errors.push("prototype features in staging require ADDA_SYNTHETIC_DATA=1 (synthetic data only; polls/meetups are plaintext)");
+  // REV-02 plaintext promotion blocker + X1 core gate: prototype
+  // opt-in and core content ops in staging are synthetic-data only
+  // and must be acknowledged explicitly, so a staging host can
+  // never silently accumulate real plaintext. Production core is
+  // hard-off in flags.mjs until MLS+IdP promotion.
+  if (mode === "staging" && (prototypeOn || parsedFlags.get("core") === true) &&
+      env.ADDA_SYNTHETIC_DATA !== "1")
+    errors.push("prototype/core features in staging require ADDA_SYNTHETIC_DATA=1 (synthetic data only; polls/meetups/core envelopes are plaintext until CP02)");
+  if (mode === "production" && parsedFlags.get("core") === true)
+    errors.push("core content ops are hard-off in production until MLS+IdP gates pass (X1)");
+
+  // A4 registration policy: closed by default outside lab. "open"
+  // or an allowlist must be chosen explicitly by the owner.
+  const registration = env.ADDA_REGISTRATION ?? (deployed ? "closed" : "open");
+  if (!["closed", "open", "allowlist"].includes(registration))
+    errors.push("ADDA_REGISTRATION must be closed|open|allowlist");
+  if (registration === "allowlist" && !(env.ADDA_REGISTRATION_ALLOWLIST ?? "").trim())
+    errors.push("ADDA_REGISTRATION=allowlist requires ADDA_REGISTRATION_ALLOWLIST");
 
   const logLevel = env.ADDA_LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(logLevel))
@@ -72,7 +128,8 @@ export function loadConfig(env = process.env) {
     err.errors = errors;
     throw err;
   }
-  const config = { mode, deployed, port, oidc, flags, logLevel };
+  const config = { mode, deployed, port, oidc, flags, logLevel,
+    idp: idp || null, appLinkHost: appLinkHost || null, registration };
   // Avoid returning credentials from JSON.stringify or console.log.
   return Object.defineProperty(config, "databaseUrl", { value: databaseUrl });
 }

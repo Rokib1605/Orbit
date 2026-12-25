@@ -35,7 +35,10 @@ export function attachments(database, resolve, clock = Date.now) {
       Number.isSafeInteger(data.sizeBytes) &&
       data.sizeBytes > 0 && data.sizeBytes <= 25 * 1024 * 1024 &&
       ["image", "voice", "file", "video", "audio", "document"].includes(data.kind) &&
-      (data.sha256 === undefined || /^[A-Za-z0-9_-]{43}$/.test(data.sha256)));
+      // C3 (REV-03 review): digest is required and immutable at
+      // reserve, so complete() verifies against a pre-committed
+      // digest instead of accepting any self-asserted value.
+      /^[A-Za-z0-9_-]{43}$/.test(data.sha256 ?? ""));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // Serialize reservations even across distinct rooms on this account.
@@ -50,8 +53,7 @@ export function attachments(database, resolve, clock = Date.now) {
         check(existing.room_id === data.room &&
           Number(existing.size_bytes) === data.sizeBytes &&
           existing.kind === data.kind &&
-          (data.sha256 === undefined || existing.sha256 === null ||
-            existing.sha256 === data.sha256), "id_conflict");
+          existing.sha256 === data.sha256, "id_conflict");
         check(existing.roster_revision === revision && existing.expires_at > now &&
           ["pending", "ready"].includes(existing.status), "unavailable");
         return { ...view(existing), duplicate: true };
@@ -74,7 +76,7 @@ export function attachments(database, resolve, clock = Date.now) {
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [randomUUID(), principal.accountId, data.room, data.blobRef,
          data.sizeBytes, data.kind,
-         new Date(+now + 30 * 24 * 3600_000), revision, data.sha256 ?? null]);
+         new Date(+now + 30 * 24 * 3600_000), revision, data.sha256]);
       return { ...view(row), duplicate: false };
     });
   }
@@ -91,8 +93,7 @@ export function attachments(database, resolve, clock = Date.now) {
         "SELECT room_id,sha256 FROM orbit_attachments WHERE id=$1 AND account_id=$2",
         [data.id, principal.accountId]);
       check(pending, "unavailable");
-      check(pending.sha256 === null || pending.sha256 === data.sha256,
-        "id_conflict");
+      check(pending.sha256 === data.sha256, "id_conflict");
       const revision = await member(db, principal, pending.room_id);
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
@@ -141,6 +142,11 @@ export function attachments(database, resolve, clock = Date.now) {
       check(row, "unavailable");
       const revision = await member(db, principal, row.room_id);
       check(revision === row.roster_revision, "unavailable");
+      // REV-03: serialize grant issuance per account (same lock as
+      // reserve) so concurrent grants cannot both read the live
+      // count below the cap and exceed it.
+      await db.query("SELECT id FROM orbit_accounts WHERE id=$1 FOR NO KEY UPDATE",
+        [principal.accountId]);
       // REV-02 grant cap + hygiene: at most 20 live unredeemed
       // grants per device; expired/redeemed rows are pruned here so
       // the grants table cannot grow without bound.

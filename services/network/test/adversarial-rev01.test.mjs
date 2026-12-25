@@ -6,7 +6,7 @@ import { loadConfig } from "../config.mjs";
 
 const deployed = (mode, flags) => ({
   ADDA_MODE: mode, ADDA_FLAGS: flags,
-  DATABASE_URL: "postgres://adda:secret@db.example.com:5432/adda",
+  DATABASE_URL: "postgres://adda:secret@db.example.com:5432/adda?sslmode=verify-full",
   OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "adda",
   OIDC_CLIENT_SECRET: "x".repeat(32),
   OIDC_REDIRECT_URI: "https://app.example.com/callback",

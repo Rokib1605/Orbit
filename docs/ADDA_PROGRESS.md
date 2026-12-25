@@ -221,3 +221,59 @@ found vs Muse 2's assumed shapes. Muse 2 MA34/MA35 local work
 reconciling onto f8a65b8b + MA33; awaiting its MA33 push SHA +
 workflow patch landed-vs-403. Integration-next REV-02 head
 f44c1c05; backend-next REV-02 sync in same batch.
+
+## REV-03 + independent review batch (2026-12-26, Muse 1)
+
+Heads before: integration-next `b6c034a4`, backend-next `74e3fa03`,
+android ci-fix `086378c7` → `275cd660` (MA34–MA36, Muse 2),
+PR #7 branch `1cfd0ff9`, main `30c7815f` untouched. PR #8 opened
+(ci-fix → PR #7 branch, linear ancestry verified) to trigger CI/APK;
+merge approval expired once, re-requested with MA34–36 head.
+Full suite (embedded PGlite): **117 tests, 115 pass, 0 fail,
+2 skipped** (baseline 100/98/0/2). No CI/APK evidence yet.
+
+Own REV-03 fixes: MLS claim serialization + audit ledger incl.
+last-resort (migration 027), register stock pruning, welcome-grace
+cleanup + grant/audit pruning, attachment grant-cap serialization,
+stale call-state expiry (accepted/connecting/reconnecting 120 s,
+connected 4 h) + offer/answer cap 4, relationships/enrollment/
+device-approval scoped locks (docs/ADDA_LOCK_ORDERING.md),
+synthetic object-store adapter (digest-bound, production-refused),
+synthetic push transport (wake-up fields only), Zitadel config
+validation + template, OpenMLS spike workflow patch-ready file,
+compose YAML parse-verified only (Docker absent).
+
+Independent review (12 blocker/30 staging/30 hardening) fixed:
+X1 core content gate in code (production hard-off, staging
+synthetic-ack), A5 strict shared flag parser, A6 fail-closed
+registry, A13 lab-remote-DB/TLS/secret floor, A1 refresh flood,
+B3 unauthenticated bucket exhaustion, B1 membership pre-check +
+missing rate limits, B2 trio history, A3 last-device revoke
+refused (`last_device`), A4 registration closed by default,
+A2 pending caps, A14 fixture guard, C1 mandatory credential
+thumbprint + claim binding fields, C2 sender-bound in-txn
+assertSendAllowed, C3 attachment digest required/immutable,
+C-F1 foreign add authority, C-F6 call invite rate, C-F9 push
+token uniqueness/account binding (migration 028), B-F1 replay
+across roster change, B-F7 per-account dedup, A9 inflight cap +
+readyz cache, A10 device cap.
+Deferred with severity in review doc: A7 last-seen deadlock
+(real-PG repro), A8 O(n²) graph checks, A10 session caps,
+A11 bearer binding decision, A12 audit trail, B-F2 sync_all
+amplification, B-F3 blocked receipts, B-F4/B-F5 meetup/poll
+plaintext+retention, B-F6 scheduled retention, B-F8 reminders
+wiring, B-F9 edit/delete compaction, C2/C4 byte-endpoint/push
+vault gates, C-F2..F5, C-F7/F8/F10/F11, hardening list.
+Pilot verdict stands: no real-content pilot until IdP + MLS/CP02;
+synthetic staging blockers A1/B3/B1/A2/A3/B2 now landed.
+
+MA34–MA36 review (read-only): meetup/history/welcome defects for
+MA37 — meetup parser reads `creator/cancelled/goingCount` and
+parses `going` as bool (backend: `createdBy/cancelledAt/going`
+count; throws when `myRsvp` null); welcome claim expects
+`{welcomes:[...]}` (backend: bare array, dedupe by `id`);
+Keystore thumbprint is RFC7638 JWK, not SHA-256(SPKI). Contract
+answers published in ADDA_API_CONTRACT.md. Progress unchanged:
+overall 78, backend 90, Android ~80, integration ~65,
+security/E2EE ~55, deployment ~40 — headline moves only with
+CI green + APK + integration verified.

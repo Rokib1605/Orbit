@@ -1,4 +1,4 @@
-import {generateKeyPairSync, sign} from "node:crypto";
+import {generateKeyPairSync, sign, randomUUID as uuid} from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {testDatabase} from "./database-fixture.mjs";
@@ -29,6 +29,11 @@ test("signed OIDC and device possession bind a single account, reject key swaps 
   await denied(login(A,"Nila"));
   const other=await login(B,"Nila");
   assert.notEqual((await s.devices(other.access))[0].id,id);
+  // A3: seed a second active device so revocation is allowed.
+  await db.transaction(async c=>{
+    const [{accountId}]=await c.query("SELECT account_id AS \"accountId\" FROM orbit_devices WHERE id=$1",[id]).then(r=>r.rows);
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[uuid(),accountId]);
+  });
   await s.revokeDevice(first.access,id);
   await denied(login(A,"Rokib"));
   await denied(login(phone(),"Rokib"));
@@ -181,10 +186,15 @@ test("approval cannot survive source logout or revocation; parallel QR requests 
   await s.revokeDevice(active.access,revoked);
   await denied(auth.claimDevice(c.id,C.sign(c.claimChallenge)));
   const d=await approve(active.access,D);
+  // A3: seed a second active device so revocation is allowed.
+  const acct=(await s.scope(active.access)).accountId;
+  await db.transaction(async c=>{
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[uuid(),acct]);
+  });
   await s.revokeDevice(active.access,(await s.scope(active.access)).deviceId);
   await denied(auth.claimDevice(d.id,D.sign(d.claimChallenge)));
   await denied(startPairing(auth,C,"Farhan")); // all trusted devices revoked: no bypass
-  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,2);
+  assert.equal((await db.transaction(c=>c.query("SELECT id FROM orbit_devices"))).rows.length,3);
 });
 
 test("enrollment rolls back account and device if session issuance fails",async t=>{

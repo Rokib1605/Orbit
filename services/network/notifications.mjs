@@ -24,8 +24,8 @@ export function notificationDispatcher({ database, pushTokens, provider,
   clock = Date.now, maxAttempts = 5 } = {}) {
   check(provider && typeof provider.send === "function");
   check(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10);
-  const seen = new Map(); // account + kind + dedup key -> expiresAt
-  const retries = []; // per-target retry jobs
+  const seen = new Map(); // dedupKey -> expiresAt
+  const retries = []; // {accountId, dedupKey, kind, attempt, nextAt}
 
   async function muted(accountId, roomId) {
     if (!roomId || !database) return false;
@@ -37,67 +37,54 @@ export function notificationDispatcher({ database, pushTokens, provider,
     });
   }
 
-  // Keep the retry bound to the individual failed device/provider.
-  // A retry must neither redeliver to successful targets nor bypass a
-  // conversation mute, and the dedup key is scoped to the recipient.
-  const maxPending = 10000;
-  async function attempt(target, job) {
-    try {
-      const result = await provider.send({ deviceId: target.deviceId,
-        provider: target.provider, kind: job.kind, dedupKey: job.dedupKey });
-      if (result?.expired) return "expired";
-      if (result?.ok === true) return "sent";
-      throw new Error("unconfirmed provider response");
-    } catch {
-      return "retry";
-    }
-  }
-
   async function dispatch(accountId, dedupKey, kind, roomId = null) {
     check(typeof accountId === "string" && typeof dedupKey === "string" &&
       dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind));
     const now = clock();
+    // B-F7: dedup is per account+kind (key=event id fanned out to
+    // all members must notify each), and a muted dispatch must not
+    // burn the dedup key for after unmute.
+    const seenKey = accountId + ":" + kind + ":" + dedupKey;
     for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
-    const key = JSON.stringify([accountId, dedupKey, kind]);
-    if (seen.has(key)) return { sent: 0, duplicate: true };
-    check(seen.size < maxPending, "rate_limited");
-    seen.set(key, now + 3600_000);
+    if (seen.size > 10000) seen.delete(seen.keys().next().value);
+    if (seen.has(seenKey)) return { sent: 0, duplicate: true };
     if (await muted(accountId, roomId))
       return { sent: 0, muted: true };
+    seen.set(seenKey, now + 3600_000);
     const targets = await pushTokens.targets(accountId);
     let sent = 0, expired = 0;
     for (const target of targets) {
-      const job = { accountId, dedupKey, kind, roomId, target,
-        attempt: 1, nextAt: now + 60_000 };
-      const result = await attempt(target, job);
-      if (result === "expired") expired++;
-      else if (result === "sent") sent++;
-      else if (retries.length < maxPending) retries.push(job);
+      try {
+        const result = await provider.send({ deviceId: target.deviceId,
+          provider: target.provider, kind, dedupKey });
+        if (result?.expired) expired++;
+        else sent++;
+      } catch {
+        if (retries.length < 1000)
+          retries.push({ accountId, dedupKey, kind, roomId, attempt: 1,
+            nextAt: now + 60_000 });
+      }
     }
     return { sent, expired, targets: targets.length };
   }
 
+  // Retry transient failures with bounded exponential backoff.
   async function runRetries() {
     const now = clock();
     let attempted = 0, dropped = 0;
-    // Remove due jobs synchronously before awaiting provider calls, so
-    // concurrent ticks cannot claim the same jobs.
-    const due = [];
-    for (let i = retries.length - 1; i >= 0; i--)
-      if (retries[i].nextAt <= now) due.push(...retries.splice(i, 1));
-    for (const job of due) {
-      if (job.attempt >= maxAttempts || await muted(job.accountId, job.roomId)) {
-        dropped++; continue;
-      }
-      const targets = await pushTokens.targets(job.accountId);
-      const target = targets.find(t => t.deviceId === job.target.deviceId &&
-        t.provider === job.target.provider);
-      if (!target) { dropped++; continue; }
+    for (let i = retries.length - 1; i >= 0; i--) {
+      const job = retries[i];
+      if (job.nextAt > now) continue;
+      retries.splice(i, 1);
+      if (job.attempt >= maxAttempts) { dropped++; continue; }
       attempted++;
-      const result = await attempt(target, job);
-      if (result === "retry" && retries.length < maxPending) {
-        retries.push({...job, attempt: job.attempt + 1,
-          nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt)});
+      seen.delete(job.accountId + ":" + job.kind + ":" + job.dedupKey);
+      const before = retries.length;
+      await dispatch(job.accountId, job.dedupKey, job.kind, job.roomId ?? null);
+      // dispatch re-queues at attempt 1 on failure; restore count.
+      for (let j = before; j < retries.length; j++) {
+        retries[j].attempt = job.attempt + 1;
+        retries[j].nextAt = now + Math.min(3600_000, 60_000 * 2 ** job.attempt);
       }
     }
     return { attempted, dropped, pending: retries.length };
@@ -105,4 +92,33 @@ export function notificationDispatcher({ database, pushTokens, provider,
 
   return { dispatch, runRetries,
     pendingRetries: () => retries.length };
+}
+
+// REV-03 synthetic push transport for lab/synthetic staging tests.
+// Implements the provider boundary above with no FCM/APNs/WebPush
+// credentials and no network. It accepts wake-up fields ONLY: any
+// content-bearing field (title/body/sender/data/...) is refused, so
+// tests prove the no-private-preview rule by construction. The log
+// is bounded; expiredDevices simulates provider token expiry.
+export function syntheticPushProvider({ expiredDevices = [],
+  maxLog = 1000 } = {}) {
+  const expired = new Set(expiredDevices);
+  const log = [];
+  return {
+    synthetic: true,
+    log,
+    async send(message = {}) {
+      const keys = Object.keys(message).sort();
+      check(JSON.stringify(keys) ===
+        JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
+        typeof message.deviceId === "string" && message.deviceId.length > 0 &&
+        ["fcm", "apns", "webpush"].includes(message.provider) &&
+        KINDS.includes(message.kind) &&
+        typeof message.dedupKey === "string" &&
+        message.dedupKey.length >= 1 && message.dedupKey.length <= 128);
+      log.push({ ...message });
+      if (log.length > maxLog) log.splice(0, log.length - maxLog);
+      return expired.has(message.deviceId) ? { expired: true } : { ok: true };
+    },
+  };
 }

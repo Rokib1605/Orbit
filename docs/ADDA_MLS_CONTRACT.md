@@ -159,3 +159,36 @@ Flag `a05` remains default off outside lab; no cryptography added.
 - **Welcome claim grace:** `mls_welcome_claim` redelivers a welcome
   for 10 minutes after first claim (crash safety). Clients MUST
   dedupe by welcome `id` and persist before the grace expires.
+
+## REV-03 changes (2026-12-25, Muse 1 project head)
+
+Flag `a05` remains default off outside lab; no cryptography added.
+- **Last-resort claims count:** every key-package claim, including
+  reusable last-resort claims, is written to the claim-audit ledger
+  (migration 027) and counts toward the 10/target + 50/total per
+  24h drain caps (`rate_limited`). Clients must not poll-claim
+  last-resort packages; claim once per group add.
+- **Claim serialization:** concurrent claims by one account are
+  serialized server-side; caps hold across the claimer's devices.
+- **Welcome grace vs cleanup:** claimed welcomes are retained for
+  the full 10-minute redelivery grace even if the cleanup worker
+  runs; dedupe by welcome `id` still required.
+- **Stock hygiene:** registration prunes the device's expired
+  packages and consumptions older than 7 days; stock/replenish
+  semantics unchanged.
+
+## REV-03 independent-review changes (2026-12-25, Muse 1)
+
+- **C1 credential binding mandatory:** `mls_key_package_register`
+  REQUIRES `credentialThumbprint` matching the enrolled device key
+  (`invalid_request` if absent, `unavailable` if mismatched).
+  Claim results now include `credentialThumbprint` and
+  `ciphersuite`; clients MUST reject a package whose internal
+  credential/suite does not match these binding fields / 0x0001.
+- **C-F1 add authority:** adding another account's device (incl.
+  re-adding a removed one) requires room owner or a roster device
+  of that same account (`unavailable` otherwise). Android UI must
+  not offer foreign-device add to non-owners.
+- **C2 send assert:** server-internal `assertSendAllowed` is now
+  sender-bound and in-transaction; no client shape change. Core
+  send remains gated per X1 until CP02.

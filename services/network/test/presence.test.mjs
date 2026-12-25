@@ -64,22 +64,20 @@ test("typing visible to group+direct members, hidden presence, expiry", async (t
 });
 
 test("device revocation kills typing and presence immediately", async (t) => {
-  const { people, group, s, tokens } = await setup(t);
+  const { db, people, group, s, tokens } = await setup(t);
   const [a, b] = tokens;
   await s.presence.setPresence(a, { visible: true });
   await s.presence.setTyping(a, { room: group });
-  // A second device session for A revokes A's first device.
-  const device2 = uuid();
-  await s.devices(a); // sanity
-  const db2 = people[0];
-  // Insert second device directly, issue, revoke first.
-  // (testDatabase handle is internal; use sessions device list + revoke via a)
+  // A3: second active device so this is not a last-device revoke.
+  await db.transaction(async (c) => {
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [uuid(), people[0].accountId]);
+  });
   await s.revokeDevice(a, people[0].deviceId);
   await assert.rejects(s.presence.setTyping(a, { room: group }),
     (e) => e.code === "sign_in");
   const state = await s.presence.roomState(b, { room: group });
   assert.deepEqual(state.typing, []);
-  void device2; void db2;
 });
 
 test("two devices: logout/revoke of one preserves the other; block hides", async (t) => {
