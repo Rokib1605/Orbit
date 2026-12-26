@@ -266,7 +266,9 @@ try {
   assert.equal(events[0].reply,original.id);
   console.log("PASS swipe reply points to the correct server message");
   peer({op:"heart",message:events[0].id,rev:1,active:true});
-  await find("incoming heart",/♥ 1/);
+  // MA67 intentionally hides the visual glyph from Android accessibility.
+  // Match the actual message and its announced reaction count in one node.
+  await find("incoming heart on sent reply",/(?:text|content-desc)="[^"]*\borbitandroid\b[^"]*\b1 heart\b/);
   publish("OrbitAnswer");
   await find("live reply",/OrbitAnswer/);
   await capture("conversation");
