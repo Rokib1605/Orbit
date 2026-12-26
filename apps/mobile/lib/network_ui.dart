@@ -107,6 +107,88 @@ String? _boundedDisplayName(String? name) {
   return trimmed;
 }
 
+/// MA113: bounds for direct assignment to the scheduled
+/// lists, mirroring the MA98 online/typing treatment and
+/// the MA107 cap/dedupe/shape pattern. Previously
+/// `scheduledJobs`/`scheduledIntents` were plain public
+/// mutable fields: any caller (or a buggy/hostile
+/// projection assigned wholesale) could install an
+/// unbounded, duplicated or malformed list that the
+/// scheduled screen then rendered and retry then walked.
+/// Assignment now shape-filters (fail closed: malformed
+/// entries drop, never coerce), de-duplicates by id in
+/// first-seen order and caps; the getters expose an
+/// unmodifiable list so `.add` cannot bypass the setter.
+///
+/// Job cap matches the refresh page bound (500); intent
+/// cap matches [maxPendingScheduled], the bound
+/// scheduleMessage enforces when queueing.
+const int maxScheduledJobsListed = 500;
+const int maxScheduledIntentsListed = maxPendingScheduled;
+
+/// Scheduled text shape: non-blank, at most the 4000-rune
+/// composer cap, no control characters other than the
+/// whitespace a typed message legitimately contains.
+bool _scheduledTextOk(String? text) {
+  if (text == null || text.trim().isEmpty || text.length > 16384) {
+    return false;
+  }
+  var runes = 0;
+  for (final r in text.runes) {
+    if (++runes > 4000) return false;
+    if ((r < 0x20 && r != 0x09 && r != 0x0a && r != 0x0d) ||
+        (r >= 0x7f && r <= 0x9f)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _scheduledJobOk(ScheduledJob job) =>
+    _wireIdOk(job.id) &&
+    _wireIdOk(job.room) &&
+    job.sendAt.year >= 2000 &&
+    job.sendAt.year <= 2100 &&
+    // Server statuses match the fromJson shape; the one
+    // local-preview status is exact-match only.
+    (job.status == 'pending (local preview)' ||
+        RegExp(r'^[a-z][a-z0-9_ -]{0,63}$').hasMatch(job.status)) &&
+    (job.text == null || _scheduledTextOk(job.text));
+
+bool _scheduledIntentOk(ScheduledIntent intent) =>
+    _wireIdOk(intent.clientId) &&
+    _wireIdOk(intent.room) &&
+    _scheduledTextOk(intent.text) &&
+    intent.sendAtUtc.year >= 2000 &&
+    intent.sendAtUtc.year <= 2100 &&
+    (intent.reply == null || _wireIdOk(intent.reply)) &&
+    intent.attempts >= 0 &&
+    intent.attempts <= 100000;
+
+List<ScheduledJob> _boundedScheduledJobs(Iterable<ScheduledJob> jobs) {
+  final seen = <String>{};
+  final out = <ScheduledJob>[];
+  for (final job in jobs) {
+    if (out.length >= maxScheduledJobsListed) break;
+    if (!_scheduledJobOk(job) || !seen.add(job.id)) continue;
+    out.add(job);
+  }
+  return List.unmodifiable(out);
+}
+
+List<ScheduledIntent> _boundedScheduledIntents(
+  Iterable<ScheduledIntent> intents,
+) {
+  final seen = <String>{};
+  final out = <ScheduledIntent>[];
+  for (final intent in intents) {
+    if (out.length >= maxScheduledIntentsListed) break;
+    if (!_scheduledIntentOk(intent) || !seen.add(intent.clientId)) continue;
+    out.add(intent);
+  }
+  return List.unmodifiable(out);
+}
+
 /// One pending scheduled message. Server jobs never include the
 /// envelope/text, so [text] is only set for local-preview jobs.
 class ScheduledJob {
@@ -685,9 +767,27 @@ class NetworkUiController extends ChangeNotifier {
       _notify();
       return true;
     }
+    // MA115: hiding stops the heartbeat and flips the flag
+    // BEFORE the await. Previously a heartbeat tick landing
+    // during `setPresence(visible: false)` still saw
+    // presenceVisible == true and could send
+    // `visible: true` after the hide, resurrecting presence
+    // (and flaking the heartbeat test under load). On
+    // failure the visible state + heartbeat are restored,
+    // so a failed hide never claims hidden.
+    final wasVisible = presenceVisible;
+    if (!visible) {
+      presenceVisible = false;
+      _heartbeat?.cancel();
+      _heartbeat = null;
+    }
     try {
       await c.setPresence(visible: visible);
     } catch (e) {
+      if (!visible && wasVisible && client == c && !_disposed) {
+        presenceVisible = true;
+        _startHeartbeat(c);
+      }
       _setError(e);
       return false;
     }
@@ -695,20 +795,23 @@ class NetworkUiController extends ChangeNotifier {
     error = null;
     _heartbeat?.cancel();
     _heartbeat = null;
-    if (visible) {
-      _heartbeat = Timer.periodic(heartbeatInterval, (_) async {
-        // MA53: never heartbeat presence for a superseded
-        // client/account or after opting out.
-        if (_disposed || client != c || !presenceVisible) return;
-        try {
-          await c.setPresence(visible: true);
-        } catch (e) {
-          if (client == c) _setError(e);
-        }
-      });
-    }
+    if (visible) _startHeartbeat(c);
     _notify();
     return true;
+  }
+
+  void _startHeartbeat(NetworkClient c) {
+    _heartbeat?.cancel();
+    _heartbeat = Timer.periodic(heartbeatInterval, (_) async {
+      // MA53: never heartbeat presence for a superseded
+      // client/account or after opting out.
+      if (_disposed || client != c || !presenceVisible) return;
+      try {
+        await c.setPresence(visible: true);
+      } catch (e) {
+        if (client == c) _setError(e);
+      }
+    });
   }
 
   /// Composer hook: throttled `typing_set` while text is non-empty
@@ -752,7 +855,13 @@ class NetworkUiController extends ChangeNotifier {
 
   // ---- B06 scheduled messages (experimental) ----
 
-  List<ScheduledJob> scheduledJobs = [];
+  List<ScheduledJob> _scheduledJobs = const [];
+
+  /// MA113: bounded on every assignment (see
+  /// [_boundedScheduledJobs]); unmodifiable to readers.
+  List<ScheduledJob> get scheduledJobs => _scheduledJobs;
+  set scheduledJobs(List<ScheduledJob> jobs) =>
+      _scheduledJobs = _boundedScheduledJobs(jobs);
 
   /// Schedule [text] for [sendAt]. The envelope is base64Url-encoded
   /// UTF-8 — base64 encoding, not encryption. Returns false (and
@@ -849,7 +958,12 @@ class NetworkUiController extends ChangeNotifier {
   }
 
   /// Offline-queued schedule intents (this phone only).
-  List<ScheduledIntent> scheduledIntents = [];
+  /// MA113: bounded on every assignment (see
+  /// [_boundedScheduledIntents]); unmodifiable to readers.
+  List<ScheduledIntent> _scheduledIntents = const [];
+  List<ScheduledIntent> get scheduledIntents => _scheduledIntents;
+  set scheduledIntents(List<ScheduledIntent> intents) =>
+      _scheduledIntents = _boundedScheduledIntents(intents);
 
   /// Retry queued intents after reconnect. Stale intents
   /// (time passed while offline) are dropped with an honest

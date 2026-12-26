@@ -55,13 +55,14 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
         shrinkWrap: true,
         children: [
           ListTile(
+            minTileHeight: 48,
             title: Text(
               groupMembersLabel('title', bangla: bangla),
               style: bold,
             ),
           ),
           ListTile(
-            dense: true,
+            minTileHeight: 48,
             subtitle: Text(
               groupMembersLabel(
                 owner == s.me ? 'youAreOwner' : 'onlyOwnerRemove',
@@ -71,6 +72,7 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
           ),
           for (final uid in r.members)
             ListTile(
+              minTileHeight: 48,
               leading: portrait(s.avatar(uid)),
               title: Text(
                 s.names[uid] ?? groupMembersLabel('member', bangla: bangla),
@@ -85,6 +87,9 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
               ),
               trailing: uid != owner && (uid == s.me || owner == s.me)
                   ? TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
                       onPressed: () {
                         Navigator.pop(panel);
                         remove(uid);
@@ -201,6 +206,7 @@ List<Widget> linkedSpaces(BuildContext context, OrbitStore s) => [
     ),
   for (final plan in s.plans.values) ...[
     ListTile(
+      minTileHeight: 48,
       contentPadding: EdgeInsets.zero,
       title: line(s.title(s.room(plan.room)!), bold),
       trailing: const Icon(Icons.chevron_right),
@@ -282,12 +288,17 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(dhakaTime(when), style: small),
+            // MA116: same BN Dhaka-time label as the plan card.
+            Text(
+              linkedPlanDhakaTimeLabel(dhakaTime(when), bangla: bangla),
+              style: small,
+            ),
             TextField(
               autofocus: true,
               maxLength: 80,
               decoration: InputDecoration(
                 labelText: linkedSpacesLabel('meetupName', bangla: bangla),
+                constraints: const BoxConstraints(minHeight: 48),
               ),
               onChanged: (v) => update(() => name = v),
             ),
@@ -295,10 +306,12 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
         ),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(c),
             child: Text(context.tr('cancel')),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: validTitle(name)
                 ? () => Navigator.pop(c, name.trim())
                 : null,

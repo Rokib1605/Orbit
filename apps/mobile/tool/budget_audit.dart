@@ -7,6 +7,12 @@
 // FPS, cold start, memory, battery or APK size — those need a
 // device/emulator and a release build, and are listed as
 // unverified in the audit doc.
+//
+// MA111: this is a CLI reporting tool; print is its output
+// channel. Bare `flutter analyze` (CI scope, incl. tool/)
+// failed on 21 avoid_print infos here while `analyze lib
+// test` stayed clean — ignore for this file only, never lib.
+// ignore_for_file: avoid_print
 import 'dart:io';
 
 class Stat {
@@ -83,7 +89,9 @@ void main() {
   }
 
   print('assets:');
-  for (final f in Directory('assets').listSync(recursive: true).whereType<File>()) {
+  for (final f in Directory(
+    'assets',
+  ).listSync(recursive: true).whereType<File>()) {
     print('  ${f.lengthSync()} B  ${f.path}');
   }
   print('pubspec.yaml: ${File('pubspec.yaml').lengthSync()} B');
@@ -94,13 +102,19 @@ void main() {
   print('  BoundedLruCache:     ${countInLib(RegExp(r'BoundedLruCache'))}');
   print('  ListView.builder:    ${countInLib(RegExp(r'ListView\.builder'))}');
   print('  ListView(:           ${countInLib(RegExp(r'ListView\('))}');
-  print('  SingleChildScrollView: '
-      '${countInLib(RegExp(r'SingleChildScrollView'))}');
+  print(
+    '  SingleChildScrollView: '
+    '${countInLib(RegExp(r'SingleChildScrollView'))}',
+  );
   print('  CustomPaint:         ${countInLib(RegExp(r'CustomPaint'))}');
-  print('  Image./NetworkImage: '
-      '${countInLib(RegExp(r'\bImage\.|NetworkImage|AssetImage'))}');
-  print('  AnimationController: '
-      '${countInLib(RegExp(r'AnimationController'))}');
+  print(
+    '  Image./NetworkImage: '
+    '${countInLib(RegExp(r'\bImage\.|NetworkImage|AssetImage'))}',
+  );
+  print(
+    '  AnimationController: '
+    '${countInLib(RegExp(r'AnimationController'))}',
+  );
   print('  RepaintBoundary:     ${countInLib(RegExp(r'RepaintBoundary'))}');
   print('  deferred imports:    ${countInLib(RegExp(r'\bdeferred\b'))}');
 }

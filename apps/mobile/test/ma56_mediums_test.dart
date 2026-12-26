@@ -188,7 +188,11 @@ void main() {
 
     test('malformed room leaves last complete state intact', () {
       final inbox = PhoneInbox(
-        {'session': '123e4567-e89b-42d3-a456-426614174000', 'uid': 'me', 'alias': 'Rokib'},
+        {
+          'session': '123e4567-e89b-42d3-a456-426614174000',
+          'uid': 'me',
+          'alias': 'Rokib',
+        },
         (_) async => throw StateError('offline'),
         (_) async {},
         () {},

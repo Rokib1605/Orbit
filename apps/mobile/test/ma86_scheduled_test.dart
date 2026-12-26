@@ -243,7 +243,8 @@ void main() {
       final c = NetworkUiController(clock: () => now);
       addTearDown(c.dispose);
       for (var i = 0; i < maxPendingScheduled; i++) {
-        c.scheduledJobs.add(
+        c.scheduledJobs = [
+          ...c.scheduledJobs,
           ScheduledJob(
             id: 'j$i',
             room: 'r',
@@ -251,7 +252,7 @@ void main() {
             status: 'pending (local preview)',
             text: 'x',
           ),
-        );
+        ];
       }
       final later = now.add(const Duration(days: 2));
       expect(await c.rescheduleJob('j0', later), isTrue);

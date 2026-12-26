@@ -58,7 +58,14 @@ enum BackendFlag {
 /// gated feature is off/preview.
 class FlagMirror {
   final AddaEnvironment environment;
-  final Set<BackendFlag> requested;
+  final Set<BackendFlag> _requested;
+
+  /// MA114: unmodifiable view — mutating the returned set
+  /// must not turn a gated flag on after construction.
+  /// (Const constructor kept for const call sites; pass a
+  /// const set, as existing callers do, so the backing set
+  /// cannot be mutated through a retained reference either.)
+  Set<BackendFlag> get requested => Set.unmodifiable(_requested);
 
   /// Staging synthetic-data acknowledgement mirror
   /// (`ADDA_SYNTHETIC_DATA=1`). Without it, staging `core`
@@ -67,9 +74,9 @@ class FlagMirror {
 
   const FlagMirror({
     this.environment = AddaEnvironment.lab,
-    this.requested = const {},
+    Set<BackendFlag> requested = const {},
     this.syntheticAck = false,
-  });
+  }) : _requested = requested;
 
   /// Default build: lab, nothing opted in, everything gated
   /// is preview/synthetic.

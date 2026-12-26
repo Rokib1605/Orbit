@@ -127,8 +127,16 @@ class MlsKeyPackage {
 
 class MlsCommitResult {
   final String commitBlob;
-  final Map<String, String> welcomesByDevice;
-  const MlsCommitResult(this.commitBlob, {this.welcomesByDevice = const {}});
+  final Map<String, String> _welcomesByDevice;
+
+  /// MA114: unmodifiable view — welcome blobs cannot be
+  /// injected/swapped after the commit result is produced.
+  Map<String, String> get welcomesByDevice =>
+      Map.unmodifiable(_welcomesByDevice);
+  const MlsCommitResult(
+    this.commitBlob, {
+    Map<String, String> welcomesByDevice = const {},
+  }) : _welcomesByDevice = welcomesByDevice;
 }
 
 class MlsGroupState {
@@ -136,7 +144,11 @@ class MlsGroupState {
   final int epoch;
   final String rosterHash;
   final bool suspended;
-  final List<String> memberDeviceIds;
+  final List<String> _memberDeviceIds;
+
+  /// MA114: unmodifiable view — the roster cannot be
+  /// edited after the state is recorded.
+  List<String> get memberDeviceIds => List.unmodifiable(_memberDeviceIds);
   final int pendingRekeys;
 
   /// REV-04 roster hiding: `mls_state` returns the full roster
@@ -156,11 +168,11 @@ class MlsGroupState {
     required this.epoch,
     required this.rosterHash,
     required this.suspended,
-    required this.memberDeviceIds,
+    required List<String> memberDeviceIds,
     required this.pendingRekeys,
     this.rosterVisible = true,
     this.reset = false,
-  });
+  }) : _memberDeviceIds = memberDeviceIds;
 }
 
 /// The reviewed-library boundary. A real implementation wraps
@@ -249,8 +261,13 @@ class UnavailableMlsEngine implements MlsEngine {
 /// production sends stay off).
 class FakeMlsEngine implements MlsEngine {
   int _counter = 0;
-  final Set<String> groups = {};
-  final Map<String, int> epochs = {};
+  final Set<String> _groups = {};
+  final Map<String, int> _epochs = {};
+
+  /// MA114: unmodifiable views; fake group/epoch state
+  /// changes only through the engine operations.
+  Set<String> get groups => Set.unmodifiable(_groups);
+  Map<String, int> get epochs => Map.unmodifiable(_epochs);
   bool credentialReady = false;
 
   @override
@@ -313,11 +330,11 @@ class FakeMlsEngine implements MlsEngine {
   @override
   Future<void> createGroup(String room) async {
     _requireRoom(room);
-    if (groups.length >= maxGroups && !groups.contains(room)) {
+    if (_groups.length >= maxGroups && !_groups.contains(room)) {
       throw const MlsUnavailable('synthetic fake group cap reached');
     }
-    groups.add(room);
-    epochs[room] = 0;
+    _groups.add(room);
+    _epochs[room] = 0;
   }
 
   @override
@@ -340,7 +357,7 @@ class FakeMlsEngine implements MlsEngine {
         throw const MlsDecryptFailure('invalid_key_package');
       }
     }
-    epochs[room] = (epochs[room] ?? 0) + 1;
+    _epochs[room] = (_epochs[room] ?? 0) + 1;
     return MlsCommitResult(
       _blob('commit', room),
       welcomesByDevice: {
@@ -361,7 +378,7 @@ class FakeMlsEngine implements MlsEngine {
         deviceIds.toSet().length != deviceIds.length) {
       throw const MlsUnavailable('invalid or duplicate device ids');
     }
-    epochs[room] = (epochs[room] ?? 0) + 1;
+    _epochs[room] = (_epochs[room] ?? 0) + 1;
     return MlsCommitResult(_blob('commit', room));
   }
 
@@ -369,14 +386,14 @@ class FakeMlsEngine implements MlsEngine {
   Future<void> processWelcome(String room, String w, int epoch) async {
     _requireRoom(room);
     _requireEpoch(epoch);
-    if (groups.length >= maxGroups && !groups.contains(room)) {
+    if (_groups.length >= maxGroups && !_groups.contains(room)) {
       throw const MlsUnavailable('synthetic fake group cap reached');
     }
     if (!isValidMlsBlob(w)) {
       throw const MlsDecryptFailure('invalid_welcome');
     }
-    groups.add(room);
-    epochs[room] = epoch;
+    _groups.add(room);
+    _epochs[room] = epoch;
   }
 
   @override
@@ -386,7 +403,7 @@ class FakeMlsEngine implements MlsEngine {
     if (!isValidMlsBlob(c)) {
       throw const MlsDecryptFailure('invalid_commit');
     }
-    epochs[room] = epochFrom + 1;
+    _epochs[room] = epochFrom + 1;
   }
 
   @override
@@ -423,8 +440,8 @@ class FakeMlsEngine implements MlsEngine {
   @override
   Future<void> wipeGroup(String room) async {
     _requireRoom(room);
-    groups.remove(room);
-    epochs.remove(room);
+    _groups.remove(room);
+    _epochs.remove(room);
   }
 }
 
@@ -672,8 +689,12 @@ extension MlsReadinessBlockerLabel on MlsReadinessBlocker {
 }
 
 class MlsPrepReadiness {
-  final List<MlsReadinessBlocker> blockers;
-  const MlsPrepReadiness(this.blockers);
+  final List<MlsReadinessBlocker> _blockers;
+
+  /// MA114: unmodifiable view — blockers cannot be
+  /// cleared to make readiness read ready.
+  List<MlsReadinessBlocker> get blockers => List.unmodifiable(_blockers);
+  const MlsPrepReadiness(this._blockers);
 
   /// Ready only with zero blockers. Even then this is a
   /// checklist result, not an E2EE claim for any room —
@@ -1118,7 +1139,14 @@ class MlsCoordinator {
   /// per room in this session, plus the last honest notice.
   /// Flag-off/lab only like the rest of MLS; a removal is
   /// recorded only after the server accepts the commit.
-  final Map<String, List<String>> removedDevicesByRoom = {};
+  final Map<String, List<String>> _removedDevicesByRoom = {};
+
+  /// MA114: unmodifiable view (inner lists too); removal
+  /// records change only via [removeMembers].
+  Map<String, List<String>> get removedDevicesByRoom => Map.unmodifiable({
+    for (final e in _removedDevicesByRoom.entries)
+      e.key: List<String>.unmodifiable(e.value),
+  });
   // MA104: retained removal facts, rendered at display time
   // (a finished English sentence captured at removal time
   // could not re-render after a language switch).
@@ -1166,7 +1194,10 @@ class MlsCoordinator {
       for (final d in group.memberDeviceIds)
         if (!deviceIds.contains(d)) d,
     ], expectedEpoch: group.epoch + 1);
-    removedDevicesByRoom[room] = [...?removedDevicesByRoom[room], ...deviceIds];
+    _removedDevicesByRoom[room] = [
+      ...?_removedDevicesByRoom[room],
+      ...deviceIds,
+    ];
     _lastRemoval = (count: deviceIds.length, epoch: next.epoch);
     return next;
   }

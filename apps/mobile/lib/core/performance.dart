@@ -56,6 +56,23 @@ void configureImageCacheBounds() {
   cache.maximumSizeBytes = imageCacheMaxBytes;
 }
 
+/// MA115: median of timing samples for perf regression
+/// guards. A single Stopwatch run on a loaded CI/VM host
+/// can spike (GC, scheduler) and flip a ratio assertion
+/// either way; the median of several runs rejects those
+/// outliers without changing the threshold being asserted.
+/// Throws on empty input rather than inventing a sample;
+/// does not mutate [samples].
+double medianValue(List<num> samples) {
+  if (samples.isEmpty) {
+    throw ArgumentError.value(samples, 'samples', 'must not be empty');
+  }
+  final sorted = [...samples]..sort();
+  final mid = sorted.length ~/ 2;
+  if (sorted.length.isOdd) return sorted[mid].toDouble();
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 /// Small bounded LRU cache for memory-sensitive derived data
 /// (e.g. decoded thumbnails/metadata). Insertion beyond
 /// [maxEntries] evicts the least-recently-used entry; [get]

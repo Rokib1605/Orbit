@@ -426,7 +426,14 @@ class SettingsScreen extends StatelessWidget {
                     'On — local preference; push delivery not active yet',
                     'চালু — লোকাল পছন্দ; পুশ ডেলিভারি এখনো সক্রিয় নয়',
                   )
-                : chrome(context, 'Off', 'বন্ধ'),
+                // MA118: the off state keeps the same local /
+                // push-not-active qualifier as the on state.
+                : chrome(
+                    context,
+                    'Off — local preference; push delivery not '
+                        'active yet',
+                    'বন্ধ — লোকাল পছন্দ; পুশ ডেলিভারি এখনো সক্রিয় নয়',
+                  ),
           ),
           value: prefs.notifications,
           onChanged: (v) => prefs.update(() => prefs.notifications = v),
@@ -437,24 +444,34 @@ class SettingsScreen extends StatelessWidget {
           subtitle: '${prefs.language} · ${context.tr('languageWorking')}',
           onTap: () => showModalBottomSheet<void>(
             context: context,
-            builder: (sheet) => Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final lang in ['English', 'বাংলা', 'English + বাংলা'])
-                  ListTile(
-                    // MA67: current language is announced as
-                    // selected, not only shown with a check icon.
-                    selected: prefs.language == lang,
-                    title: Text(lang),
-                    trailing: prefs.language == lang
-                        ? const Icon(Icons.check, color: OrbitColors.mintDeep)
-                        : null,
-                    onTap: () {
-                      prefs.update(() => prefs.language = lang);
-                      Navigator.pop(sheet);
-                    },
-                  ),
-              ],
+            // MA117: scrollable + safe-area so the sheet fits
+            // 360x720 at 2.5x; rows stay >=48dp.
+            builder: (sheet) => SafeArea(
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final lang in ['English', 'বাংলা', 'English + বাংলা'])
+                      ListTile(
+                        minTileHeight: 48,
+                        // MA67: current language is announced as
+                        // selected, not only shown with a check icon.
+                        selected: prefs.language == lang,
+                        title: Text(lang),
+                        trailing: prefs.language == lang
+                            ? const Icon(
+                                Icons.check,
+                                color: OrbitColors.mintDeep,
+                              )
+                            : null,
+                        onTap: () {
+                          prefs.update(() => prefs.language = lang);
+                          Navigator.pop(sheet);
+                        },
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -469,8 +486,14 @@ class SettingsScreen extends StatelessWidget {
                 )
               : chrome(
                   context,
-                  'Presence, last seen, typing, read receipts',
-                  'উপস্থিতি, শেষ দেখা, টাইপিং, পড়ার রসিদ',
+                  // MA118: enforced on this device only; no
+                  // server-enforcement claim (see settings audit).
+                  'Presence, last seen, typing, read receipts — '
+                      'on this device; server enforcement arrives '
+                      'with verified accounts',
+                  'উপস্থিতি, শেষ দেখা, টাইপিং, পড়ার রসিদ — এই '
+                      'ডিভাইসে; সার্ভার কার্যকরকরণ যাচাই করা '
+                      'অ্যাকাউন্টের সঙ্গে আসবে',
                 ),
           onTap:
               onPrivacy ??
@@ -563,6 +586,7 @@ class SettingsScreen extends StatelessWidget {
         ),
         const Divider(height: 32),
         ListTile(
+          minTileHeight: 48,
           contentPadding: EdgeInsets.zero,
           leading: const CircleAvatar(
             backgroundColor: Color(0x33ffb89f),

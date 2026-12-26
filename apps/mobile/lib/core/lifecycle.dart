@@ -46,7 +46,11 @@ class LifecycleCoordinator extends ChangeNotifier {
   int shedCount = 0;
 
   Map<String, bool> _permissions = {};
-  final List<String> revokedPermissions = [];
+  final List<String> _revokedPermissions = [];
+
+  /// MA114: unmodifiable view; revocation state changes
+  /// only through the permission recheck.
+  List<String> get revokedPermissions => List.unmodifiable(_revokedPermissions);
 
   Future<void> handle(AppLifecycleState state) async {
     lastState = state;
@@ -94,11 +98,11 @@ class LifecycleCoordinator extends ChangeNotifier {
     if (current == null) return;
     for (final e in current.entries) {
       if (_permissions[e.key] == true && !e.value) {
-        if (!revokedPermissions.contains(e.key)) {
-          revokedPermissions.add(e.key);
+        if (!_revokedPermissions.contains(e.key)) {
+          _revokedPermissions.add(e.key);
         }
       }
-      if (e.value) revokedPermissions.remove(e.key);
+      if (e.value) _revokedPermissions.remove(e.key);
     }
     _permissions = current;
   }

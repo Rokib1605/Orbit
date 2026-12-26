@@ -174,19 +174,35 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
   Future<void> disconnect(PhoneInbox s) async {
     final approved = await showDialog<bool>(
       context: context,
+      // MA116: dialog copy picked at display time (EN
+      // unchanged); MA117: scrollable + >=48dp actions at
+      // 360x720 / 2.5x. MA118: queued != delivered, said plainly.
       builder: (ctx) => AlertDialog(
-        title: const Text('Disconnect phone?'),
-        content: const Text(
-          'This clears your queued messages. You will need another code to reconnect.',
+        scrollable: true,
+        title: Text(
+          chrome(ctx, 'Disconnect phone?', 'ফোনের সংযোগ বিচ্ছিন্ন করবেন?'),
+        ),
+        content: Text(
+          chrome(
+            ctx,
+            'This clears your queued messages. Queued messages '
+                'will not be delivered. You will need another '
+                'code to reconnect.',
+            'এটি আপনার সারিতে থাকা বার্তা মুছে ফেলবে। সারিতে '
+                'থাকা বার্তা পৌঁছাবে না। আবার যুক্ত হতে আরেকটি '
+                'কোড লাগবে।',
+          ),
         ),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Keep linked'),
+            child: Text(chrome(ctx, 'Keep linked', 'যুক্ত রাখুন')),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Disconnect'),
+            child: Text(chrome(ctx, 'Disconnect', 'সংযোগ বিচ্ছিন্ন করুন')),
           ),
         ],
       ),
@@ -220,30 +236,75 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
               shrinkWrap: true,
               padding: const EdgeInsets.all(20),
               children: [
-                Text('New chat', style: Theme.of(ctx).textTheme.headlineSmall),
+                // MA116/117/118: EN/BN at display time, heading
+                // semantics, paired-test qualifier stated here
+                // too (not only on the friends screen).
+                Semantics(
+                  header: true,
+                  child: Text(
+                    chrome(ctx, 'New chat', 'নতুন চ্যাট'),
+                    style: Theme.of(ctx).textTheme.headlineSmall,
+                  ),
+                ),
                 const SizedBox(height: 10),
                 Text(
+                  chrome(
+                    ctx,
+                    'Paired test account · fictional friends only. '
+                        'Messages are unencrypted.',
+                    'যুক্ত পরীক্ষামূলক অ্যাকাউন্ট · শুধু কাল্পনিক '
+                        'বন্ধু। বার্তা এনক্রিপ্ট করা নয়।',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
                   people.isEmpty
-                      ? 'Add friends in Profile → Manage friends first.'
-                      : 'Select one friend for a direct chat or several for a group.',
+                      ? chrome(
+                          ctx,
+                          'Add friends in Profile → Manage friends first.',
+                          'আগে প্রোফাইল → বন্ধুদের পরিচালনা করুন-এ '
+                              'বন্ধু যোগ করুন।',
+                        )
+                      : chrome(
+                          ctx,
+                          'Select one friend for a direct chat or '
+                              'several for a group.',
+                          'সরাসরি চ্যাটের জন্য একজন বন্ধু বা গ্রুপের '
+                              'জন্য কয়েকজন বাছুন।',
+                        ),
                 ),
                 for (final p in people)
-                  CheckboxListTile(
-                    title: Text(p['alias']),
-                    value: picked.contains(p['id']),
-                    onChanged: (v) => update(() {
-                      if (v == true) {
-                        picked.add(p['id']);
-                      } else {
-                        picked.remove(p['id']);
-                      }
-                    }),
-                  ),
+                  if (p['id'] is String)
+                    CheckboxListTile(
+                      // MA116: a missing/blank alias renders a
+                      // generic label; the raw id is never shown.
+                      title: Text(
+                        p['alias'] is String &&
+                                (p['alias'] as String).trim().isNotEmpty
+                            ? (p['alias'] as String).trim()
+                            : chrome(ctx, 'Friend', 'বন্ধু'),
+                      ),
+                      value: picked.contains(p['id']),
+                      onChanged: (v) => update(() {
+                        if (v == true) {
+                          picked.add(p['id']);
+                        } else {
+                          picked.remove(p['id']);
+                        }
+                      }),
+                    ),
                 FilledButton(
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   onPressed: picked.isEmpty
                       ? null
                       : () => Navigator.pop(ctx, true),
-                  child: Text(picked.length > 1 ? 'Start group' : 'Start chat'),
+                  child: Text(
+                    picked.length > 1
+                        ? chrome(ctx, 'Start group', 'গ্রুপ শুরু করুন')
+                        : chrome(ctx, 'Start chat', 'চ্যাট শুরু করুন'),
+                  ),
                 ),
               ],
             ),
@@ -271,7 +332,12 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
   }
 
   Widget pairing() => Scaffold(
-    appBar: AppBar(title: const Text('Adda   /   Alpha 1', style: bold)),
+    appBar: AppBar(
+      title: Text(
+        chrome(context, 'Adda   /   Alpha 1', 'Adda   /   আলফা ১'),
+        style: bold,
+      ),
+    ),
     body: SafeArea(
       child: ListView(
         padding: const EdgeInsets.all(24),
@@ -286,13 +352,23 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 22),
-          const Text(
-            'Link your phone',
-            style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800),
+          Semantics(
+            header: true,
+            child: Text(
+              chrome(context, 'Link your phone', 'আপনার ফোন যুক্ত করুন'),
+              style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800),
+            ),
           ),
           const SizedBox(height: 8),
-          const Text(
-            'Connect to your laptop with USB forwarding. On the laptop, open Devices → Android → Generate phone code.',
+          Text(
+            chrome(
+              context,
+              'Connect to your laptop with USB forwarding. On the '
+                  'laptop, open Devices → Android → Generate phone code.',
+              'USB ফরওয়ার্ডিং দিয়ে আপনার ল্যাপটপে যুক্ত হোন। '
+                  'ল্যাপটপে ডিভাইস → অ্যান্ড্রয়েড → ফোনের কোড '
+                  'তৈরি করুন খুলুন।',
+            ),
           ),
           const SizedBox(height: 24),
           TextField(
@@ -301,10 +377,15 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
             enableSuggestions: false,
             textCapitalization: TextCapitalization.characters,
             maxLength: 24,
-            decoration: const InputDecoration(
-              labelText: 'Phone pairing code',
+            decoration: InputDecoration(
+              labelText: chrome(
+                context,
+                'Phone pairing code',
+                'ফোন যুক্ত করার কোড',
+              ),
               hintText: 'XXXX XXXX XXXX XXXX',
               counterText: '',
+              constraints: const BoxConstraints(minHeight: 48),
             ),
             onSubmitted: (_) => link(),
           ),
@@ -313,7 +394,11 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
             onPressed: busy ? null : link,
             icon: const Icon(Icons.link),
             style: FilledButton.styleFrom(minimumSize: const Size(48, 52)),
-            label: Text(busy ? 'Linking…' : 'Link phone'),
+            label: Text(
+              busy
+                  ? chrome(context, 'Linking…', 'যুক্ত হচ্ছে…')
+                  : chrome(context, 'Link phone', 'ফোন যুক্ত করুন'),
+            ),
           ),
           if (errorCode != null)
             Padding(
@@ -327,8 +412,16 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
               ),
             ),
           const SizedBox(height: 24),
-          const Text(
-            'Local test only · Use fictional data. Messages and saved queues are unencrypted. Links last up to one hour.',
+          Text(
+            chrome(
+              context,
+              'Local test only · Use fictional data. Messages and '
+                  'saved queues are unencrypted. Links last up to '
+                  'one hour.',
+              'শুধু লোকাল পরীক্ষা · কাল্পনিক তথ্য ব্যবহার করুন। '
+                  'বার্তা ও সংরক্ষিত সারি এনক্রিপ্ট করা নয়। সংযোগ '
+                  'সর্বোচ্চ এক ঘণ্টা থাকে।',
+            ),
             style: small,
           ),
         ],

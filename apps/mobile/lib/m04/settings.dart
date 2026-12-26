@@ -227,6 +227,7 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
           const SizedBox(height: 12),
           if (blocked.isEmpty)
             ListTile(
+              minTileHeight: 48,
               leading: const Icon(Icons.block_outlined),
               title: Text(
                 chrome(context, 'No one is blocked', 'কেউ ব্লক করা নেই'),
@@ -619,6 +620,7 @@ class HelpAboutScreen extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.info_outline),
           title: const Text('Adda'),
           subtitle: Text(
@@ -630,6 +632,7 @@ class HelpAboutScreen extends StatelessWidget {
           ),
         ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.verified_user_outlined),
           title: Text(chrome(context, 'Identity', 'পরিচয়')),
           subtitle: Text(
@@ -643,6 +646,7 @@ class HelpAboutScreen extends StatelessWidget {
           ),
         ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.lock_outline),
           title: Text(chrome(context, 'Encryption', 'এনক্রিপশন')),
           subtitle: Text(
@@ -653,6 +657,7 @@ class HelpAboutScreen extends StatelessWidget {
           ),
         ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.notifications_outlined),
           title: Text(context.tr('notifications')),
           // MA73: audit table stays the English source of truth;
@@ -682,6 +687,7 @@ class HelpAboutScreen extends StatelessWidget {
             onTap: onDiagnostics,
           ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.support_agent_outlined),
           title: Text(chrome(context, 'Get help', 'সাহায্য নিন')),
           subtitle: Text(

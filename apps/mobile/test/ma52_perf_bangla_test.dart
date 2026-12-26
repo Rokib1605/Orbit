@@ -196,23 +196,46 @@ void main() {
         savedMeta: jsonEncode({'me': 'rokib', 'read': <String, int>{}}),
         now: () => now,
       );
-      int timeUs(void Function() body, int n) {
+      double timeUsPerOp(void Function() body, int n) {
         final sw = Stopwatch()..start();
         for (var i = 0; i < n; i++) {
           body();
         }
-        return sw.elapsedMicroseconds;
+        return sw.elapsedMicroseconds / n;
       }
 
-      final cold = timeUs(() {
+      // MA115: median of 5 interleaved runs (alternating
+      // order; warm 10x iterations, per-op). Threshold
+      // unchanged: warm must still be >5x cheaper.
+      void coldBody() {
         s.shedDerivedCaches();
         s.totalUnread;
-      }, 20);
+      }
+
+      expect(s.totalUnread, 50 * 200); // warm-up + value
+      final coldSamples = <double>[];
+      final warmSamples = <double>[];
+      for (var run = 0; run < 5; run++) {
+        if (run.isEven) {
+          coldSamples.add(timeUsPerOp(coldBody, 20));
+          s.totalUnread;
+          warmSamples.add(timeUsPerOp(() => s.totalUnread, 200));
+        } else {
+          s.totalUnread;
+          warmSamples.add(timeUsPerOp(() => s.totalUnread, 200));
+          coldSamples.add(timeUsPerOp(coldBody, 20));
+        }
+      }
       expect(s.totalUnread, 50 * 200);
-      final warm = timeUs(() => s.totalUnread, 20);
+      final cold = medianValue(coldSamples);
+      final warm = medianValue(warmSamples);
       // ignore: avoid_print
-      print('MA52 totalUnread 50x200: cold20=${cold}us warm20=${warm}us');
-      expect(warm * 5, lessThan(cold)); // generous bound
+      print(
+        'MA52 totalUnread 50x200: cold/op median=${cold}us '
+        'warm/op median=${warm}us '
+        '(cold=$coldSamples warm=$warmSamples)',
+      );
+      expect(warm * 5, lessThan(cold)); // generous bound, unchanged
     });
 
     test('draft typing never notifies; repeats are no-ops', () async {

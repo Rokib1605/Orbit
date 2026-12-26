@@ -204,10 +204,11 @@ class DiagnosticsSnapshot {
     required this.generatedAt,
     required this.connectionState,
     required this.environment,
-    required this.counts,
-    required this.events,
+    required Map<String, int> counts,
+    required List<DiagnosticEvent> events,
     this.lastSyncAgeSeconds,
-  });
+  }) : _counts = counts,
+       _events = events;
 
   final String appVersion;
   final DateTime generatedAt;
@@ -220,8 +221,14 @@ class DiagnosticsSnapshot {
   final String environment;
 
   /// Aggregate counts: conversations, unread, outbox queued...
-  final Map<String, int> counts;
-  final List<DiagnosticEvent> events;
+  /// MA114: unmodifiable views — a snapshot is immutable;
+  /// mutating the returned collections must not rewrite
+  /// what a later export contains. (Const constructor
+  /// kept; export paths additionally allowlist/clamp.)
+  final Map<String, int> _counts;
+  Map<String, int> get counts => Map.unmodifiable(_counts);
+  final List<DiagnosticEvent> _events;
+  List<DiagnosticEvent> get events => List.unmodifiable(_events);
   final int? lastSyncAgeSeconds;
 
   // MA41: appVersion and count keys are caller-supplied

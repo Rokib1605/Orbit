@@ -59,7 +59,9 @@ void main() {
         'unavailable':
             'This feature is not available right now (it may be switched '
             'off on the server). Nothing was sent.',
-        'offline': 'You are offline. Messages will send when you reconnect.',
+        'offline':
+            'You are offline. Queued messages are not delivered '
+            'yet; they will retry when you reconnect.',
         'sign_in': 'Your session has ended. Sign in again to continue.',
         'busy': 'Busy right now. Please try again in a moment.',
         'queue_full': 'Queue full. Sync or discard an older draft.',

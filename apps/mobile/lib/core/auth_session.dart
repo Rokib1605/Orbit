@@ -296,8 +296,19 @@ class AuthSessionController extends ChangeNotifier {
   final void Function()? onClearPendingDeepLinks;
 
   AuthSessionPhase phase = AuthSessionPhase.unknown;
-  List<BackendSession> sessions = const [];
-  List<BackendDevice> devices = const [];
+
+  // MA114: sessions/devices are account-scoped state; a
+  // caller holding the assigned list must not be able to
+  // inject/remove entries behind the controller (or keep
+  // mutating it after sign-out cleared the field).
+  // Assignment copies into an unmodifiable list.
+  List<BackendSession> _sessions = const [];
+  List<BackendSession> get sessions => _sessions;
+  set sessions(List<BackendSession> value) =>
+      _sessions = List.unmodifiable(value);
+  List<BackendDevice> _devices = const [];
+  List<BackendDevice> get devices => _devices;
+  set devices(List<BackendDevice> value) => _devices = List.unmodifiable(value);
   String? lastErrorCode;
   int _generation = 0;
 

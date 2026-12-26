@@ -77,7 +77,12 @@ class ZitadelOidcConfig {
   final String issuer;
   final String clientId;
   final String redirectUri;
-  final List<String> scopes;
+  final List<String> _scopes;
+
+  /// MA114: unmodifiable view; scopes cannot be widened
+  /// after validation by mutating the returned list.
+  /// (Const constructor kept; pass a const list.)
+  List<String> get scopes => List.unmodifiable(_scopes);
   final String codeChallengeMethod;
   final String responseType;
 
@@ -85,10 +90,10 @@ class ZitadelOidcConfig {
     required this.issuer,
     required this.clientId,
     required this.redirectUri,
-    this.scopes = const ['openid', 'profile', 'email'],
+    List<String> scopes = const ['openid', 'profile', 'email'],
     this.codeChallengeMethod = 'S256',
     this.responseType = 'code',
-  });
+  }) : _scopes = scopes;
 
   IdpConfigValidation validate() => validateZitadelOidcConfig(this);
 
@@ -103,8 +108,12 @@ class ZitadelOidcConfig {
 }
 
 class IdpConfigValidation {
-  final List<IdpConfigIssue> issues;
-  const IdpConfigValidation(this.issues);
+  final List<IdpConfigIssue> _issues;
+
+  /// MA114: unmodifiable view — issues cannot be cleared
+  /// to make an invalid config read valid.
+  List<IdpConfigIssue> get issues => List.unmodifiable(_issues);
+  const IdpConfigValidation(this._issues);
   bool get isValid => issues.isEmpty;
 }
 

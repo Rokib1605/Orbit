@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../core/network.dart' show hasControlChars;
 import '../core/secure_storage.dart' show AppLockController;
 import 'account.dart' show AddaDeepLink, DeepLinkDestination;
 import 'attachments.dart'
@@ -56,10 +57,53 @@ class NotificationDecision {
       text = null;
 }
 
+/// MA112: lock-screen bounds for sender/preview, mirroring
+/// the MA107 bounds in NotificationPrefs.notificationText.
+/// Even with both preview opt-ins, sender/preview are
+/// untrusted input (a peer controls both): oversized,
+/// control-char or bidi-override-bearing values fail closed
+/// to the content-free form instead of rendering unbounded
+/// or spoofable text on a lock screen. The raw-length caps
+/// bound the scan itself, so a multi-megabyte "preview"
+/// is rejected by length, never walked.
+const maxNotificationSenderRunes = 64;
+const maxNotificationPreviewRunes = 200;
+const _maxNotificationSenderRawLength = 1024;
+const _maxNotificationPreviewRawLength = 16384;
+
+/// Bidi embedding/override/isolate controls can visually
+/// reorder lock-screen text (spoofing who sent what);
+/// hasControlChars does not cover them.
+bool _hasBidiControls(String value) => value.runes.any(
+  (r) => (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069),
+);
+
+/// Trimmed, shape-checked, rune-capped text, or null when
+/// the input is absent/blank/oversized/malformed — callers
+/// then use their content-free fallback.
+String? _boundedNotificationText(
+  String? raw, {
+  required int maxRunes,
+  required int maxRawLength,
+}) {
+  if (raw == null || raw.length > maxRawLength) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      hasControlChars(trimmed) ||
+      _hasBidiControls(trimmed)) {
+    return null;
+  }
+  final runes = trimmed.runes;
+  if (runes.length <= maxRunes) return trimmed;
+  return '${String.fromCharCodes(runes.take(maxRunes))}…';
+}
+
 /// Decide whether a notification may be shown, and with what
 /// text. [previewsAllowed] must already combine the
 /// notification-preview opt-in with the chat-list preview
-/// setting; either one off means content-free.
+/// setting; either one off means content-free. MA112:
+/// sender/preview are bounded/shape-filtered even when
+/// previews are allowed (see [_boundedNotificationText]).
 NotificationDecision decideNotification({
   required NotificationKind kind,
   required NotificationPrefs prefs,
@@ -105,19 +149,36 @@ NotificationDecision decideNotification({
       NotificationSuppression.quietHours,
     );
   }
-  final who = (sender == null || sender.isEmpty) ? 'Someone' : sender;
+  // MA112: only bounded sender/preview may reach the text;
+  // anything malformed falls back content-free. When
+  // previews are off the inputs are not even inspected.
+  final who = previewsAllowed
+      ? (_boundedNotificationText(
+              sender,
+              maxRunes: maxNotificationSenderRunes,
+              maxRawLength: _maxNotificationSenderRawLength,
+            ) ??
+            'Someone')
+      : 'Someone';
+  final boundedPreview = previewsAllowed
+      ? _boundedNotificationText(
+          preview,
+          maxRunes: maxNotificationPreviewRunes,
+          maxRawLength: _maxNotificationPreviewRawLength,
+        )
+      : null;
   final text = switch (kind) {
     NotificationKind.message =>
       !previewsAllowed
           ? 'New message in Adda'
-          : (preview == null || preview.isEmpty
+          : (boundedPreview == null
                 ? '$who sent a message'
-                : '$who: $preview'),
+                : '$who: $boundedPreview'),
     NotificationKind.call =>
       previewsAllowed ? 'Incoming call from $who' : 'Incoming Adda call',
     NotificationKind.meetup =>
-      previewsAllowed && preview != null && preview.isNotEmpty
-          ? 'Meetup reminder: $preview'
+      boundedPreview != null
+          ? 'Meetup reminder: $boundedPreview'
           : 'You have a meetup coming up in Adda',
     NotificationKind.reminder => 'Reminder from Adda',
   };

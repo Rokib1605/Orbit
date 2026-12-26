@@ -111,14 +111,15 @@ void main() {
       );
       expect(c.error, contains('future'));
       for (var i = 0; i < maxPendingScheduled; i++) {
-        c.scheduledJobs.add(
+        c.scheduledJobs = [
+          ...c.scheduledJobs,
           ScheduledJob(
             id: 'j$i',
             room: 'r',
             sendAt: now.add(const Duration(days: 1)),
             status: 'pending',
           ),
-        );
+        ];
       }
       expect(
         await c.scheduleMessage(

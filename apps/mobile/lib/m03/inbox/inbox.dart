@@ -339,8 +339,13 @@ class ConnectionBanner extends StatelessWidget {
               offline
                   ? chrome(
                       context,
-                      'You are offline. Messages will send when you reconnect.',
-                      'আপনি অফলাইন। আবার সংযোগ হলে বার্তা পাঠানো হবে।',
+                      // MA118: queued is not delivered; retry on
+                      // reconnect is not a delivery promise.
+                      'You are offline. Queued messages are not '
+                          'delivered yet; they will retry when you '
+                          'reconnect.',
+                      'আপনি অফলাইন। সারিতে থাকা বার্তা এখনো '
+                          'পৌঁছায়নি; আবার সংযোগ হলে আবার চেষ্টা হবে।',
                     )
                   : chrome(context, 'Reconnecting…', 'আবার সংযোগ হচ্ছে…'),
             ),

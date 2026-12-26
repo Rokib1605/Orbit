@@ -517,7 +517,11 @@ void main() {
       ]);
       expect(stops[_indexOf(stops, 'Welcome to Adda')].isHeader, isTrue);
       expect(stops[_indexOf(stops, 'English')].isSelected, isTrue);
-      final disabled = stops[_indexOf(stops, 'Verified provider — not configured in this build')];
+      final disabled =
+          stops[_indexOf(
+            stops,
+            'Verified provider — not configured in this build',
+          )];
       expect(disabled.isButton, isTrue);
       expect(disabled.isEnabled, isFalse);
 

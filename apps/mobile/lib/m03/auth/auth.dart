@@ -425,6 +425,7 @@ class _AuthFlowState extends State<AuthFlow> {
         helperMaxLines: 3,
         suffixIcon: obscure
             ? IconButton(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                 tooltip: _showSecret
                     ? _t('Hide password', 'পাসওয়ার্ড লুকান')
                     : _t('Show password', 'পাসওয়ার্ড দেখান'),
@@ -455,6 +456,10 @@ class _AuthFlowState extends State<AuthFlow> {
                 children: [
                   if (_step != _Step.welcome)
                     IconButton(
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
                       tooltip: _t('Back', 'পেছনে'),
                       onPressed: _busy
                           ? null
