@@ -34,6 +34,21 @@ export function sessions(database, clock = Date.now) {
     const access = token(), refresh = token();
     return { access, refresh, accessUntil: new Date(Math.min(at+accessMs,deadline)), expiresAt: new Date(deadline) };
   }
+  // Every account-wide session/device mutation takes the same advisory
+  // lock before acquiring any session/device row locks. Token discovery
+  // is only a non-locking hint; resolve still authenticates under lock.
+  async function lockAccount(db, accountId) {
+    await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
+      [accountId]);
+  }
+  async function lockAccessAccount(db, access) {
+    if (!valid(access)) denied();
+    const hint = await one(db, `SELECT account_id FROM orbit_sessions
+      WHERE access_hash=$1 AND ended_at IS NULL`, [hash(access)]);
+    if (!hint) denied();
+    await lockAccount(db, hint.account_id);
+    return hint.account_id;
+  }
   async function activeDevice(db, account, device) {
     return one(db,`SELECT id FROM orbit_devices
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,[device,account]);
@@ -50,7 +65,11 @@ export function sessions(database, clock = Date.now) {
     return database.transaction(async db => {
       const account = await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
         [verified.issuer,verified.subject]);
-      if (!account || !await activeDevice(db,account.id,verified.deviceId)) denied();
+      if (!account) denied();
+      // A count/update followed by INSERT is not a concurrency boundary.
+      // Serialize issuance with other issuers and account-wide mutations.
+      await lockAccount(db, account.id);
+      if (!await activeDevice(db,account.id,verified.deviceId)) denied();
       const at=clock(), p=pair(at,at+familyMs), id=randomUUID();
       // A10: cap live session families per device (5). Issuing a
       // sixth ends the oldest family instead of accumulating
@@ -68,31 +87,32 @@ export function sessions(database, clock = Date.now) {
     });
   }
 
-  async function resolve(db, access) {
+  async function resolve(db, access, recordActivity = true) {
     if (!valid(access)) denied();
     const a = await one(db,`SELECT id,account_id,device_id,access_until,expires_at
       FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR SHARE`,[hash(access)]);
     const at=clock();
     if (!a || +a.access_until<=at || +a.expires_at<=at ||
         !await activeDevice(db,a.account_id,a.device_id)) denied();
-    // Device activity for the trusted-device list, throttled to one
-    // write per minute per device. Timestamp only, no IP/location.
-    // A7: this UPDATE runs while the txn holds FOR SHARE on the
-    // device row (activeDevice). Concurrent resolves of one device
-    // each held SHARE and each tried to upgrade via UPDATE —
-    // deadlock (40P01) on real PostgreSQL, invisible on embedded
-    // PGlite's serialized transactions. Best-effort instead: only
-    // the txn that wins a non-blocking advisory try-lock updates;
-    // others skip (their SHARE locks release at commit, so the
-    // winner's UPDATE cannot cycle). Hash collisions only skip an
-    // occasional activity write.
-    const {rows:[gate]} = await db.query(
-      "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
-      [a.device_id]);
-    if (gate.locked)
-      await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
-        AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
-        [a.device_id,new Date(at)]);
+    // Best-effort activity is not an auth prerequisite. A contender
+    // must never wait to upgrade the device row while holding a
+    // session SHARE lock: issue/rotate/logout can hold other rows.
+    // SKIP LOCKED avoids the upgrade cycle; the next ordinary request
+    // can record activity. Account-wide mutations skip this write
+    // altogether so they cannot hold an upgraded device while waiting
+    // to update multiple sessions.
+    if (recordActivity) {
+      const {rows:[gate]} = await db.query(
+        "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
+        [a.device_id]);
+      if (gate.locked) {
+        const stale = await one(db, `SELECT id FROM orbit_devices WHERE id=$1
+          AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')
+          FOR NO KEY UPDATE SKIP LOCKED`, [a.device_id,new Date(at)]);
+        if (stale) await db.query("UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1",
+          [a.device_id,new Date(at)]);
+      }
+    }
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
@@ -164,19 +184,14 @@ export function sessions(database, clock = Date.now) {
 
   async function deviceMutation(access,work) {
     return database.transaction(async db=>{
-      // REV-02: account-scoped advisory lock instead of one global
-      // device lock. Resolve first to learn the account, lock that
-      // account's key, then re-resolve so a session revoked while
-      // waiting cannot act. Same-account device mutations still
-      // serialize (no cross-device revoke deadlock); other accounts
-      // proceed in parallel. REV-03: enrollment/device-approval use
-      // scoped identity/thumbprint locks and take this same
-      // account-device lock in claim/review/decide; see
-      // docs/ADDA_LOCK_ORDERING.md for the global order.
-      const first=await resolve(db,access);
-      await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
-        [first.accountId]);
-      const principal=await resolve(db,access);
+      // Do not resolve (and hold SHARE locks) before waiting for
+      // the account lock. Two devices revoking each other otherwise
+      // form an account-lock/device-row cycle. The unlocked hint
+      // is never authority; verify the token and active device after
+      // acquiring the account lock.
+      const accountId = await lockAccessAccount(db, access);
+      const principal=await resolve(db,access,false);
+      if (principal.accountId !== accountId) denied();
       return work(db,principal);
     });
   }
@@ -253,7 +268,9 @@ export function sessions(database, clock = Date.now) {
   async function logoutAll(access) {
     let principal, deviceIds=[];
     await database.transaction(async db=>{
-      principal=await resolve(db,access);
+      const accountId = await lockAccessAccount(db, access);
+      principal=await resolve(db,access,false);
+      if (principal.accountId !== accountId) denied();
       const {rows}=await db.query(`UPDATE orbit_sessions
         SET ended_at=$2,access_hash=NULL
         WHERE account_id=$1 AND ended_at IS NULL RETURNING device_id`,

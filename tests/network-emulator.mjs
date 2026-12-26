@@ -51,10 +51,20 @@ test("Android 14 direct conversation over adb reverse",async t=>{
       await c.query("INSERT INTO orbit_accounts VALUES($1,'lab',$2)",[id,id]);
       await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,id]);
     });
-    const {access}=await s.issue({issuer:"lab",subject:id,deviceId});
-    return {id,deviceId,access};
+    const pair=await s.issue({issuer:"lab",subject:id,deviceId});
+    return {id,deviceId,...pair};
   }
   const phone=await account(), peer=await account(), room=uuid();
+  // The last-device guard must hold even in a disposable lab.
+  await assert.rejects(s.revokeDevice(phone.access,phone.deviceId),
+    e=>e.code==="last_device");
+  const controllerId=uuid();
+  // Synthetic second device, provisioned only in the isolated test DB.
+  // This is NOT a real OIDC/Keystore enrollment ceremony.
+  await db.transaction(c=>
+    c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [controllerId,phone.id]));
+  const controller=await s.issue({issuer:"lab",subject:phone.id,deviceId:controllerId});
   await s.relationships.accept(peer.access,(await s.relationships.invite(phone.access)).code);
   await s.relationships.create(phone.access,{room,members:[peer.id]});
   await s.delivery.send(peer.access,{room,rev:1,clientId:uuid(),
@@ -106,10 +116,17 @@ test("Android 14 direct conversation over adb reverse",async t=>{
     assert.equal((await s.calls.state(peer.access,{id:signal.id})).endReason,"declined");
     await find("Close",true);
     console.log("PASS incoming call signal and decline");
-    await s.revokeDevice(phone.access,phone.deviceId);
+    await s.revokeDevice(controller.access,phone.deviceId);
     // Foreground polling must clear the revoked session without a tap.
     await find("Session ended");
-    console.log("PASS device revocation clears Android session");
+    await assert.rejects(s.scope(phone.access),e=>e.code==="sign_in");
+    await assert.rejects(s.rotate(phone.refresh),e=>e.code==="sign_in");
+    assert.equal((await s.scope(controller.access)).deviceId,controllerId);
+    assert.equal((await s.scope(peer.access)).deviceId,peer.deviceId);
+    await assert.rejects(s.revokeDevice(controller.access,controllerId),
+      e=>e.code==="last_device");
+    assert.equal((await s.scope(controller.access)).deviceId,controllerId);
+    console.log("PASS device revocation clears Android session; remaining device and last-device safeguard survive");
   } finally {
     await shell("pm","clear",app).catch(()=>{});
     await adb("reverse","--remove","tcp:4197").catch(()=>{});

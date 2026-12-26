@@ -18,9 +18,9 @@ async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clo
     // thumbprint lock (246187105), always in that order. First
     // registration races only against the same identity or the
     // same device key; unrelated enrollments proceed in parallel.
-    // Revocation takes the account-device lock (246187103,hashtext)
-    // then the device row; bindDevice holds no account lock and
-    // takes the device row FOR SHARE below, so no cycle exists.
+    // Existing accounts take the account-device lock before the
+    // device row, matching issue/revoke/logout_all. New accounts are
+    // isolated by the identity lock until their first transaction commits.
     await db.query("SELECT pg_advisory_xact_lock(246187104, hashtext($1))",
       [issuer.length + ":" + issuer + subject]);
     await db.query("SELECT pg_advisory_xact_lock(246187105, hashtext($1))",
@@ -28,6 +28,8 @@ async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clo
     requireProof(clock() < deadline);
     const account = await single(db,
       "SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2", [issuer,subject]);
+    if (account) await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
+      [account.id]);
     const binding = await single(db,
       `SELECT d.id,d.account_id,d.revoked_at FROM orbit_device_keys k
        JOIN orbit_devices d ON d.id=k.device_id WHERE k.thumbprint=$1 FOR SHARE`, [thumbprint]);

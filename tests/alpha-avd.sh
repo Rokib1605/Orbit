@@ -18,10 +18,18 @@ if [[ ! -e /dev/kvm ]]; then
   exit 1
 fi
 sudo chown "$(id -un)" /dev/kvm || sudo chmod 666 /dev/kvm
-emulator -accel-check || true
-# Accept licenses up front; an unaccepted license makes
-# sdkmanager --install prompt/fail, previously hidden by >/dev/null.
+# Accept licenses before installing missing SDK components. Some
+# runner images do not put the emulator binary on PATH until installed.
+command -v sdkmanager >/dev/null || { echo "FATAL: sdkmanager absent" >&2; exit 1; }
 yes | sdkmanager --licenses >/dev/null 2>&1 || true
+if ! command -v emulator >/dev/null || ! command -v adb >/dev/null; then
+  sdkmanager --install "emulator" "platform-tools" >"$RUNNER_TEMP/sdk-tools.log" 2>&1 ||
+    { tail -20 "$RUNNER_TEMP/sdk-tools.log"; exit 1; }
+  hash -r
+fi
+command -v emulator >/dev/null && command -v adb >/dev/null ||
+  { echo "FATAL: emulator or adb absent after SDK setup" >&2; exit 1; }
+emulator -accel-check || { echo "FATAL: emulator acceleration unavailable" >&2; exit 1; }
 if ! sdkmanager --install "$image" >"$RUNNER_TEMP/sdkmanager.log" 2>&1 || [[ ! -d "$ANDROID_HOME/system-images/android-34/default/x86_64" ]]; then
   tail -20 "$RUNNER_TEMP/sdkmanager.log" || true
   image="system-images;android-34;google_apis;x86_64"
@@ -58,6 +66,7 @@ for i in {1..150}; do
     # Artifact evidence: the APK under test must be in cwd (the
     # download-artifact step drops it at the workspace root).
     ls -l ORBIT-*.apk SHA256SUMS 2>&1 || { echo "FATAL: APK artifact missing from workspace root"; ls -la; exit 1; }
+    sha256sum -c SHA256SUMS
     adb shell wm size | grep -F '720x1500' || adb shell wm size 720x1500
     adb shell wm density | grep -F 280 || adb shell wm density 280
     adb shell settings put system screen_off_timeout 1800000

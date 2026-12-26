@@ -14,17 +14,20 @@ real-PostgreSQL CI should add a parallel lock test before scale-up.
 |---|---|---|---|
 | 246187101 | — (single bigint) | migrate() | migration serialization |
 | 246187102 | hashtext(accountId) | relationships | friend/block/room graph, per account, sorted |
-| 246187103 | hashtext(accountId) | sessions.deviceMutation, device-approval review/decide/claim | one account's device set |
+| 246187103 | hashtext(accountId) | sessions.issue/deviceMutation/logoutAll, enrollment of an existing account, device-approval review/decide/claim | one account's device set and session-family mutations |
 | 246187104 | hashtext(len(issuer):issuer+subject) | enrollment bindDevice, device-approval request/claim | one IdP identity |
 | 246187105 | hashtext(thumbprint) | enrollment bindDevice, device-approval request/claim | one device key |
+| 246187106 | hashtext(deviceId) | sessions.resolve (try-lock only) | best-effort throttled activity |
 
 ## Global order
 
 1. Identity lock (246187104), then thumbprint lock (246187105),
-   then account-device lock (246187103). Enrollment bindDevice
-   takes 104→105 only; device-approval claim takes 104→105→103;
-   request takes 104→105; review/decide take 103 only;
-   rename/revoke take 103 only. No path takes 103 then 104/105.
+   then account-device lock (246187103). Existing-account enrollment
+   and device-approval claim take 104→105→103 before device row locks;
+   new-account issuance takes 103 inside the identity transaction.
+   Request takes 104→105; review/decide take 103 only.
+   Issue, rename/revoke and logout-all take 103 before session/device
+   row locks. No path takes 103 then 104/105.
 2. Graph account locks (246187102) in sorted account-id order,
    covering every account whose friend/block state the op reads
    (invite: issuer; accept/block/unblock/transfer: pair; create:
@@ -67,3 +70,21 @@ real-PostgreSQL CI should add a parallel lock test before scale-up.
 Deferred: delivery per-room locks and scheduled/worker locks were
 already scoped; a real-PostgreSQL parallel deadlock test is owed
 in CI (no Docker/PostgreSQL on the Muse 1 machine).
+
+## Independent review correction (2026-12-26)
+
+The original resolve-before-account-lock approach could retain row SHARE
+locks while waiting on another device mutation, forming a cross-device
+revoke cycle. Use an unlocked token-hash/account hint, acquire 103, then
+reauthenticate under lock; the hint never authorizes an operation. Issue
+and logout-all use the same account lock. This serializes enforcement of
+the five-live-family cap with concurrent issuers; no schema change.
+
+Ordinary authenticated activity uses advisory try-lock 106, followed by
+a conditional device row `FOR NO KEY UPDATE SKIP LOCKED` before writing.
+Never block upgrading the activity row while holding session SHARE locks.
+Account-wide mutations suppress this nonessential activity write.
+
+Regression coverage is in `services/network/test/session-concurrency.test.mjs`.
+Embedded tests verify outcomes but cannot establish real concurrency;
+real PostgreSQL CI is required before accepting this change.
