@@ -242,3 +242,25 @@ test("claimed device binding rolls back when session issuance fails",async t=>{
   const b=await auth.claimDevice(again.id,B.sign(again.claimChallenge));
   assert.equal((await s.devices(b.access)).length,2);
 });
+
+test("concurrent enrollment begins obey the per-device-key cap", async () => {
+  const p=phone();
+  let now=Date.now();
+  const auth=await enrollment({}, {fixture:true,clock:()=>now});
+  const attempts=await Promise.allSettled(Array.from({length:12},(_,i)=>auth.begin(p.spki,"Rokib","source-"+i)));
+  assert.equal(attempts.filter(r=>r.status==="fulfilled").length,3);
+  assert.ok(attempts.filter(r=>r.status==="rejected").every(r=>r.reason.code==="sign_in"));
+  // Expired pending ceremonies release the cap.
+  now+=300_001;
+  assert.ok((await auth.begin(p.spki,"Rokib","fresh")).handle);
+});
+
+test("concurrent enrollment begins obey source cap and release failed reservations", async () => {
+  const auth=await enrollment({}, {fixture:true});
+  await denied(auth.begin("bad","Rokib","same-source"));
+  await denied(auth.begin(phone().spki,"unknown-sample","same-source"));
+  const attempts=await Promise.allSettled(Array.from({length:20},()=>auth.begin(phone().spki,"Rokib","same-source")));
+  assert.equal(attempts.filter(r=>r.status==="fulfilled").length,10);
+  assert.ok(attempts.filter(r=>r.status==="rejected").every(r=>r.reason.code==="sign_in"));
+  assert.ok((await auth.begin(phone().spki,"Rokib","other-source")).handle);
+});
