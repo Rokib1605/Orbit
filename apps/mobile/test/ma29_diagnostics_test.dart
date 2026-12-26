@@ -115,17 +115,17 @@ blob aGVsbG8tdGhpcy1pcy1hLXZlcnktbG9uZy1ibG9iLXZhbHVlLTEyMzQ1Njc4OTA=
       await tester.pumpWidget(
         MaterialApp(home: DiagnosticsScreen(snapshotBuilder: () => snapshot)),
       );
-      expect(find.text('Safe to share'), findsOneWidget);
+      expect(find.text('Check before sharing'), findsOneWidget);
       expect(
         find.textContaining('Nothing is sent automatically'),
         findsOneWidget,
       );
       expect(find.textContaining('"conversations": 2'), findsOneWidget);
       expect(find.text('Copy diagnostics'), findsOneWidget);
+      expect(find.textContaining('Crash reporting'), findsOneWidget);
       await tester.drag(find.byType(ListView), const Offset(0, -600));
       await tester.pumpAndSettle();
       expect(find.textContaining('Not available yet'), findsOneWidget);
-      expect(find.textContaining('Crash reporting'), findsOneWidget);
     });
 
     testWidgets('help screen wires diagnostics only when provided', (

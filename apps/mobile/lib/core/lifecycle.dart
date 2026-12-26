@@ -137,9 +137,27 @@ class SyncConstraints {
   /// less often; message sending is never blocked by this.
   int get pollMultiplier => constrained ? 4 : 1;
 
-  String get label => constrained
-      ? 'Battery/data saver detected — background sync is less frequent. Sending still works.'
-      : 'Background sync uses normal intervals.';
+  /// MA109: no background sync exists in this build; only
+  /// foreground polling in the preview/lab. Copy must not
+  /// imply a background sync service.
+  String labelFor({bool bangla = false}) {
+    if (bangla) {
+      return constrained
+          ? 'ব্যাটারি/ডেটা সেভার ধরা পড়েছে — প্রিভিউতে সামনের '
+                'পোলিং কম ঘন ঘন হবে, ব্যাকগ্রাউন্ড সিঙ্ক নেই। '
+                'পাঠানো এখনো কাজ করে।'
+          : 'প্রিভিউতে সামনের পোলিং স্বাভাবিক ব্যবধানে চলে; '
+                'ব্যাকগ্রাউন্ড সিঙ্ক নেই।';
+    }
+    return constrained
+        ? 'Battery/data saver detected — foreground polling '
+              'in this preview is less frequent; no background '
+              'sync. Sending still works.'
+        : 'Foreground polling in this preview uses normal '
+              'intervals; no background sync.';
+  }
+
+  String get label => labelFor();
 }
 
 /// Navigation restore snapshot for process-death recovery.
@@ -181,10 +199,19 @@ class NavRestore {
     final at = raw['at'];
     if (account != accountId) return null;
     if (tab is! int || tab < 0 || tab > maxTab) return null;
-    if (room != null && (room is! String || !roomExists(room))) {
+    if (room != null &&
+        (room is! String ||
+            room.isEmpty ||
+            room.length > 128 ||
+            room.trim() != room ||
+            !roomExists(room))) {
       return null;
     }
     if (at is! int) return null;
+    // MA68: bound before constructing — an extreme epoch
+    // throws RangeError instead of failing safe to null.
+    final nowMs = now.millisecondsSinceEpoch;
+    if (at > nowMs || at < nowMs - maxAge.inMilliseconds) return null;
     final savedAt = DateTime.fromMillisecondsSinceEpoch(at);
     if (now.difference(savedAt) > maxAge || savedAt.isAfter(now)) {
       return null;

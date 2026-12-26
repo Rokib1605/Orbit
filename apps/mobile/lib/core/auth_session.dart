@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import 'diagnostics.dart' show diagnosticsLog;
+import 'l10n.dart';
 import 'network.dart';
 
 /// MA14 — authentication session layer.
@@ -58,22 +61,47 @@ class BackendSession {
     if (raw is! Map) throw ApiException.fromCode('bad_response');
     DateTime ts(String key) {
       final v = raw[key];
-      final parsed = v is String ? DateTime.tryParse(v) : null;
+      // MA41: strict ISO only; DateTime.tryParse normalizes
+      // overflow dates, which could move an expiry boundary.
+      final parsed = v is String ? parseStrictIso8601(v) : null;
       if (parsed == null) throw ApiException.fromCode('bad_response');
       return parsed;
     }
 
     final id = raw['id'];
     final deviceId = raw['deviceId'];
-    if (id is! String || id.isEmpty || deviceId is! String) {
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 128 ||
+        hasControlChars(id) ||
+        deviceId is! String ||
+        deviceId.isEmpty ||
+        deviceId.length > 128 ||
+        hasControlChars(deviceId)) {
+      throw ApiException.fromCode('bad_response');
+    }
+    if (raw['current'] != null && raw['current'] is! bool) {
+      throw ApiException.fromCode('bad_response');
+    }
+    final createdAt = ts('createdAt');
+    final accessUntil = ts('accessUntil');
+    final expiresAt = ts('expiresAt');
+    // MA68: a corrupt session with out-of-order or
+    // far-future timestamps (e.g. family expiry in year
+    // 9999) must not restore as verified indefinitely.
+    // Contract lifetimes are minutes/hours; a generous
+    // one-year bound still rejects sentinel expiries.
+    if (accessUntil.isBefore(createdAt) ||
+        expiresAt.isBefore(createdAt) ||
+        expiresAt.difference(createdAt) > const Duration(days: 366)) {
       throw ApiException.fromCode('bad_response');
     }
     return BackendSession(
       id: id,
       deviceId: deviceId,
-      createdAt: ts('createdAt'),
-      accessUntil: ts('accessUntil'),
-      expiresAt: ts('expiresAt'),
+      createdAt: createdAt,
+      accessUntil: accessUntil,
+      expiresAt: expiresAt,
       current: raw['current'] == true,
     );
   }
@@ -103,17 +131,26 @@ class BackendDevice {
   factory BackendDevice.parse(Object? raw) {
     if (raw is! Map) throw ApiException.fromCode('bad_response');
     final id = raw['id'] ?? raw['deviceId'];
-    if (id is! String || id.isEmpty) {
+    if (id is! String || id.isEmpty || id.length > 128 || hasControlChars(id)) {
       throw ApiException.fromCode('bad_response');
     }
     DateTime? ts(String key) {
       final v = raw[key];
-      return v is String ? DateTime.tryParse(v) : null;
+      if (v == null) return null;
+      // MA41: a present-but-malformed timestamp fails closed
+      // instead of silently becoming "never seen".
+      final parsed = v is String ? parseStrictIso8601(v) : null;
+      if (parsed == null) throw ApiException.fromCode('bad_response');
+      return parsed;
     }
 
     String? str(String key) {
       final v = raw[key];
-      return v is String && v.isNotEmpty ? v : null;
+      if (v == null) return null;
+      if (v is! String || v.length > 256 || hasControlChars(v)) {
+        throw ApiException.fromCode('bad_response');
+      }
+      return v.isEmpty ? null : v;
     }
 
     return BackendDevice(
@@ -143,15 +180,31 @@ class BackendAuthRepository {
 
   Future<List<BackendSession>> sessionsList() async {
     final result = await gateway.call('sessions_list', const {});
-    if (result is! List) throw ApiException.fromCode('bad_response');
-    return result.map(BackendSession.parse).toList();
+    if (result is! List || result.length > 100) {
+      throw ApiException.fromCode('bad_response');
+    }
+    final sessions = result.map(BackendSession.parse).toList();
+    // MA68: duplicate ids or more than one "current" session
+    // is malformed — picking the first current could verify
+    // on a stale/expired entry while a second claims current.
+    if (sessions.map((s) => s.id).toSet().length != sessions.length ||
+        sessions.where((s) => s.current).length > 1) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return sessions;
   }
 
   Future<List<BackendDevice>> devices() async {
     final result = await gateway.call('devices', const {});
     final list = result is Map ? result['devices'] : result;
-    if (list is! List) throw ApiException.fromCode('bad_response');
-    return list.map(BackendDevice.parse).toList();
+    if (list is! List || list.length > 100) {
+      throw ApiException.fromCode('bad_response');
+    }
+    final devices = list.map(BackendDevice.parse).toList();
+    if (devices.map((d) => d.id).toSet().length != devices.length) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return devices;
   }
 
   /// Ends this session only (`logout`, exact empty data).
@@ -164,8 +217,12 @@ class BackendAuthRepository {
   Future<int> logoutAll() async {
     final result = await gateway.call('logout_all', const {});
     final ended = result is Map ? result['ended'] : null;
-    if (ended is! num) throw ApiException.fromCode('bad_response');
-    return ended.toInt();
+    // MA41: exact non-negative int; a double/negative/huge
+    // count is malformed, never saturated into a claim.
+    if (ended is! int || ended < 0 || ended > 100000) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return ended;
   }
 
   /// Rename a device. Exact contract data `{id, label}`; the
@@ -201,7 +258,7 @@ class BackendAuthRepository {
     if (result is! Map ||
         result['id'] != deviceId ||
         result['revokedAt'] is! String ||
-        DateTime.tryParse(result['revokedAt'] as String) == null) {
+        parseStrictIso8601(result['revokedAt'] as String) == null) {
       throw ApiException.fromCode('bad_response');
     }
   }
@@ -221,6 +278,23 @@ class AuthSessionController extends ChangeNotifier {
   /// logout_all regardless; hook failure never blocks it.
   final Future<void> Function()? onBeforeLogoutAll;
 
+  /// MA45: best-effort hook before ANY local sign-out path —
+  /// plain logout, logout_all and handleRevoked — e.g. push
+  /// unregister, which must fire while the session token is
+  /// still usable. [onBeforeLogoutAll] is kept for compat and
+  /// still fires (first) on logout_all. Hook failure never
+  /// blocks sign-out or the local purge.
+  final Future<void> Function()? onBeforeSignOut;
+
+  /// MA105: clears any held pending deep link / notification
+  /// route (LockSafeRouter/LockSafeAccountLinkRouter
+  /// `clearPending`). Fired first on every sign-out path —
+  /// logout, logout_all, revocation, corrupt/revoked restore
+  /// and preview switch — so a held item cannot survive into
+  /// the next session or resurrect on switch-back. A throwing
+  /// callback never blocks the purge (fail-closed).
+  final void Function()? onClearPendingDeepLinks;
+
   AuthSessionPhase phase = AuthSessionPhase.unknown;
   List<BackendSession> sessions = const [];
   List<BackendDevice> devices = const [];
@@ -233,6 +307,8 @@ class AuthSessionController extends ChangeNotifier {
     DateTime Function()? now,
     this.onSensitiveStateCleared,
     this.onBeforeLogoutAll,
+    this.onBeforeSignOut,
+    this.onClearPendingDeepLinks,
   }) : credentials = credentials ?? InMemoryCredentialProvider(),
        _now = now ?? DateTime.now;
 
@@ -241,24 +317,113 @@ class AuthSessionController extends ChangeNotifier {
 
   bool get isVerified => phase == AuthSessionPhase.signedInVerified;
 
-  String get label => switch (phase) {
-    AuthSessionPhase.unknown => 'Sign-in state unknown',
-    AuthSessionPhase.restoring => 'Checking session…',
-    AuthSessionPhase.signedOut => 'Signed out',
-    AuthSessionPhase.previewOnly => 'Preview sign-in — not verified identity',
-    AuthSessionPhase.authRequired => 'Sign-in required',
-    AuthSessionPhase.signedInVerified => 'Signed in (verified by server)',
-    AuthSessionPhase.sessionExpired => 'Session expired — sign in again',
-    AuthSessionPhase.revoked => 'Session revoked — signed out',
-    AuthSessionPhase.unavailable => 'Sign-in service unavailable',
+  String get label => labelFor();
+
+  /// MA104: phase label in the chrome language, picked at
+  /// display time. English is byte-identical; the
+  /// not-verified-identity boundary stays in both languages.
+  String labelFor({bool bangla = false}) => switch (phase) {
+    AuthSessionPhase.unknown => chromeFor(
+      bangla,
+      'Sign-in state unknown',
+      'সাইন-ইনের অবস্থা অজানা',
+    ),
+    AuthSessionPhase.restoring => chromeFor(
+      bangla,
+      'Checking session…',
+      'সেশন যাচাই হচ্ছে…',
+    ),
+    AuthSessionPhase.signedOut => chromeFor(
+      bangla,
+      'Signed out',
+      'সাইন আউট করা হয়েছে',
+    ),
+    AuthSessionPhase.previewOnly => chromeFor(
+      bangla,
+      'Preview sign-in — not verified identity',
+      'প্রিভিউ সাইন-ইন — যাচাই করা পরিচয় নয়',
+    ),
+    AuthSessionPhase.authRequired => chromeFor(
+      bangla,
+      'Sign-in required',
+      'সাইন ইন প্রয়োজন',
+    ),
+    // MA65: a current lab server session is not verified
+    // identity (no IdP configured) — do not label it verified.
+    AuthSessionPhase.signedInVerified => chromeFor(
+      bangla,
+      'Signed in (server session — not verified identity)',
+      'সাইন ইন করা (সার্ভার সেশন — যাচাই করা পরিচয় নয়)',
+    ),
+    AuthSessionPhase.sessionExpired => chromeFor(
+      bangla,
+      'Session expired — sign in again',
+      'সেশনের মেয়াদ শেষ — আবার সাইন ইন করুন',
+    ),
+    AuthSessionPhase.revoked => chromeFor(
+      bangla,
+      'Session revoked — signed out',
+      'সেশন বাতিল — সাইন আউট করা হয়েছে',
+    ),
+    AuthSessionPhase.unavailable => chromeFor(
+      bangla,
+      'Sign-in service unavailable',
+      'সাইন-ইন পরিষেবা পাওয়া যাচ্ছে না',
+    ),
   };
 
   void markPreviewOnly() {
+    _clearPendingDeepLinks();
     _generation++;
     phase = AuthSessionPhase.previewOnly;
     sessions = const [];
     devices = const [];
+    diagnosticsLog.clear();
     notifyListeners();
+  }
+
+  /// MA41: credential clearing must never abort the purge.
+  /// MA45: the sensitive-state callback ALWAYS fires — the
+  /// former generation guard could skip it when a newer
+  /// operation superseded this one, leaving rooms/drafts/
+  /// outbox retained after sign-out/revocation. Purging is
+  /// idempotent and purge-by-default, so firing late is safe;
+  /// skipping is not.
+  /// MA105: fail-closed pending-link clear; never throws.
+  void _clearPendingDeepLinks() {
+    try {
+      onClearPendingDeepLinks?.call();
+    } catch (_) {
+      // Clearing must not abort sign-out/purge.
+    }
+  }
+
+  Future<void> _clearCredentialsAndSensitive() async {
+    // MA105: held deep links die before credentials/purge,
+    // on every path that reaches here (logout, logout_all,
+    // revocation, corrupt/revoked/expired restore).
+    _clearPendingDeepLinks();
+    try {
+      await credentials.clear();
+    } catch (_) {
+      // Local sign-out proceeds; the callback below still
+      // wipes rooms/drafts/outbox held by the app layer.
+    }
+    diagnosticsLog.clear();
+    onSensitiveStateCleared?.call();
+  }
+
+  /// MA45: fire push-unregister hooks best-effort. Never
+  /// blocks sign-out; the local purge proceeds regardless.
+  Future<void> _runBeforeSignOutHooks({bool logoutAll = false}) async {
+    if (logoutAll) {
+      try {
+        await onBeforeLogoutAll?.call();
+      } catch (_) {}
+    }
+    try {
+      await onBeforeSignOut?.call();
+    } catch (_) {}
   }
 
   /// Restore: a stored token triggers a backend check; only a
@@ -267,8 +432,38 @@ class AuthSessionController extends ChangeNotifier {
   /// or preview, never verified.
   Future<void> restore() async {
     final generation = ++_generation;
-    final token = await credentials.accessToken();
+    // MA41: drop any previous account's device list up
+    // front, before the first await.
+    devices = const [];
+    String? token;
+    try {
+      token = await credentials.accessToken();
+    } catch (_) {
+      if (generation != _generation) return;
+      phase = AuthSessionPhase.unavailable;
+      sessions = const [];
+      devices = const [];
+      notifyListeners();
+      return;
+    }
     if (generation != _generation) return;
+    if (token != null &&
+        token.isNotEmpty &&
+        (token.length > 8192 ||
+            token.trim() != token ||
+            hasControlChars(token) ||
+            token.contains(RegExp(r'\s')))) {
+      // MA68: a corrupt stored token (oversized/control/
+      // whitespace residue) is cleared with sensitive state
+      // and never sent to the backend as a credential.
+      phase = AuthSessionPhase.authRequired;
+      sessions = const [];
+      devices = const [];
+      lastErrorCode = 'bad_response';
+      await _clearCredentialsAndSensitive();
+      if (generation == _generation) notifyListeners();
+      return;
+    }
     if (repository == null || token == null || token.isEmpty) {
       phase = AuthSessionPhase.signedOut;
       sessions = const [];
@@ -277,6 +472,9 @@ class AuthSessionController extends ChangeNotifier {
       return;
     }
     phase = AuthSessionPhase.restoring;
+    // MA41: a previous account's device list must not render
+    // under this restore, whatever its outcome.
+    devices = const [];
     notifyListeners();
     try {
       final list = await repository!.sessionsList();
@@ -284,17 +482,21 @@ class AuthSessionController extends ChangeNotifier {
       final current = list.where((s) => s.current).firstOrNull;
       sessions = list;
       if (current == null) {
+        // MA41: server says this session is not current —
+        // purge credentials/sensitive state exactly like the
+        // revoked/authRequired error path, never retain them.
         phase = AuthSessionPhase.authRequired;
         sessions = const [];
         devices = const [];
+        await _clearCredentialsAndSensitive();
+        if (generation != _generation) return;
       } else if (current.familyExpiredAt(_now()) ||
           current.accessExpiredAt(_now())) {
         phase = AuthSessionPhase.sessionExpired;
         sessions = const [];
         devices = const [];
-        await credentials.clear();
+        await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
-        onSensitiveStateCleared?.call();
       } else {
         phase = AuthSessionPhase.signedInVerified;
       }
@@ -312,10 +514,20 @@ class AuthSessionController extends ChangeNotifier {
       if (phase == AuthSessionPhase.revoked ||
           phase == AuthSessionPhase.authRequired) {
         sessions = const [];
-        await credentials.clear();
+        await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
-        onSensitiveStateCleared?.call();
       }
+    } catch (_) {
+      // MA68: any non-API failure during restore (transport,
+      // parse, callback) fails safe to unavailable with no
+      // session/device residue — never a crash and never
+      // verified state. Credentials are kept: the failure
+      // may be transient, unlike a malformed token above.
+      if (generation != _generation) return;
+      lastErrorCode = 'network_unavailable';
+      sessions = const [];
+      devices = const [];
+      phase = AuthSessionPhase.unavailable;
     }
     if (generation == _generation) notifyListeners();
   }
@@ -344,16 +556,32 @@ class AuthSessionController extends ChangeNotifier {
     if (repository == null || !isVerified) {
       throw ApiException.fromCode('unsupported_operation');
     }
+    final isCurrent = devices.any((d) => d.id == deviceId && d.current);
     await repository!.revokeDevice(deviceId);
+    if (isCurrent) {
+      // MA45: revoking THIS device signs it out locally as
+      // revoked (purge-by-default), exactly like a server
+      // revocation arriving — it must not keep verified state
+      // or sensitive data with a dead session.
+      await handleRevoked();
+      return;
+    }
     await refreshDevices();
   }
 
   Future<void> logout() async {
     _generation++;
+    // MA45: push unregister fires before plain logout too,
+    // while the token is still usable.
+    await _runBeforeSignOutHooks();
     try {
       await repository?.logout();
     } on ApiException catch (e) {
       lastErrorCode = e.code; // local sign-out still proceeds
+    } catch (_) {
+      // MA41: even a non-API transport failure must not keep
+      // local credentials/sensitive state alive.
+      lastErrorCode = 'network_unavailable';
     }
     await _finishSignOut(AuthSessionPhase.signedOut);
   }
@@ -361,32 +589,39 @@ class AuthSessionController extends ChangeNotifier {
   /// Returns devices ended, or null when no backend repository.
   Future<int?> logoutAll() async {
     _generation++;
-    try {
-      await onBeforeLogoutAll?.call();
-    } catch (_) {
-      // Best-effort only; logout_all proceeds.
-    }
+    await _runBeforeSignOutHooks(logoutAll: true);
     int? ended;
     try {
       ended = await repository?.logoutAll();
-    } on ApiException catch (e) {
-      lastErrorCode = e.code;
+    } catch (e) {
+      // MA41: the user asked to log out everywhere. If the
+      // server cannot confirm, other devices may stay signed
+      // in (surfaced by rethrowing) — but THIS device must
+      // not retain verified state, credentials or sensitive
+      // data, matching logout() semantics.
+      lastErrorCode = e is ApiException ? e.code : 'network_unavailable';
+      await _finishSignOut(AuthSessionPhase.signedOut);
       rethrow;
     }
     await _finishSignOut(AuthSessionPhase.signedOut);
     return ended;
   }
 
-  Future<void> handleRevoked() => _finishSignOut(AuthSessionPhase.revoked);
+  /// MA45: revocation also fires the before-sign-out hook
+  /// (best-effort; the session may already be dead server-side)
+  /// and always completes the local purge.
+  Future<void> handleRevoked() async {
+    await _runBeforeSignOutHooks();
+    await _finishSignOut(AuthSessionPhase.revoked);
+  }
 
   Future<void> _finishSignOut(AuthSessionPhase next) async {
     final generation = ++_generation;
     sessions = const [];
     devices = const [];
     phase = next;
-    await credentials.clear();
+    await _clearCredentialsAndSensitive();
     if (generation != _generation) return;
-    onSensitiveStateCleared?.call();
     notifyListeners();
   }
 
@@ -410,17 +645,71 @@ class BackendSessionsPanel extends StatefulWidget {
 
 class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
   bool _busy = false;
-  String? _message;
+  // MA104: retained outcome key (+ bounded count), rendered
+  // at display time; raw error codes/text are never echoed.
+  String? _messageKey;
+  int? _messageCount;
+
+  String _messageText(bool bangla) => switch (_messageKey) {
+    'lastDevice' => chromeFor(
+      bangla,
+      'This is the last active device, so it cannot be '
+          'revoked. Add a second device or set up '
+          'recovery first. Nothing was changed.',
+      'এটি শেষ সক্রিয় ডিভাইস, তাই বাতিল করা যায় না। '
+          'দ্বিতীয় ডিভাইস যোগ করুন বা আগে পুনরুদ্ধার '
+          'সেট আপ করুন। কিছু বদলানো হয়নি।',
+    ),
+    'renamed' => chromeFor(
+      bangla,
+      'Device renamed.',
+      'ডিভাইসের নাম বদলানো হয়েছে।',
+    ),
+    'revoked' => chromeFor(
+      bangla,
+      'Device revoked.',
+      'ডিভাইস বাতিল করা হয়েছে।',
+    ),
+    'noBackend' => chromeFor(
+      bangla,
+      'No backend session in this build.',
+      'এই বিল্ডে ব্যাকএন্ড সেশন নেই।',
+    ),
+    'loggedOutEverywhere' => chromeFor(
+      bangla,
+      'Logged out everywhere (${_messageCount ?? 0} device(s)).',
+      'সব জায়গা থেকে লগ আউট হয়েছে '
+          '(${bnDigits('${_messageCount ?? 0}')}টি ডিভাইস)।',
+    ),
+    'logoutUnconfirmed' => chromeFor(
+      bangla,
+      'Signed out on this device and local '
+          'data purged. The server could not '
+          'confirm logging out other devices.',
+      'এই ডিভাইস থেকে সাইন আউট হয়েছে এবং লোকাল '
+          'ডেটা মুছে ফেলা হয়েছে। সার্ভার অন্য ডিভাইস '
+          'থেকে লগ আউট নিশ্চিত করতে পারেনি।',
+    ),
+    _ => chromeFor(
+      bangla,
+      'Request failed. Nothing was changed.',
+      'অনুরোধ ব্যর্থ হয়েছে। কিছু বদলানো হয়নি।',
+    ),
+  };
 
   Future<void> _run(Future<void> Function() action) async {
     setState(() {
       _busy = true;
-      _message = null;
+      _messageKey = null;
+      _messageCount = null;
     });
     try {
       await action();
     } on ApiException catch (e) {
-      _message = 'Request failed (${e.code}). Nothing was changed.';
+      // REV-03 A3: last active device cannot be revoked.
+      _messageKey = e.code == 'last_device' ? 'lastDevice' : 'failed';
+    } catch (_) {
+      _messageKey = 'failed';
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -431,21 +720,25 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
     final label = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Rename device'),
+        title: Text(
+          chrome(dialogContext, 'Rename device', 'ডিভাইসের নাম বদলান'),
+        ),
         content: TextField(
           key: const Key('ma36-rename-field'),
           controller: controller,
           maxLength: 64,
-          decoration: const InputDecoration(labelText: 'Device label'),
+          decoration: InputDecoration(
+            labelText: chrome(dialogContext, 'Device label', 'ডিভাইসের লেবেল'),
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
+            child: Text(chrome(dialogContext, 'Cancel', 'বাতিল করুন')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, controller.text),
-            child: const Text('Rename'),
+            child: Text(chrome(dialogContext, 'Rename', 'নাম বদলান')),
           ),
         ],
       ),
@@ -454,24 +747,33 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
     if (label == null || !mounted) return;
     await _run(() async {
       await widget.controller.renameDevice(d.id, label);
-      _message = 'Device renamed.';
+      _messageKey = 'renamed';
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final bangla = context.appLanguage.usesBanglaChrome;
     return ListenableBuilder(
       listenable: c,
       builder: (context, _) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(c.label, style: const TextStyle(fontWeight: FontWeight.w800)),
+          Text(
+            c.labelFor(bangla: bangla),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
           const SizedBox(height: 6),
-          const Text(
-            'Sessions and devices come from the server '
-            '(sessions_list / devices). No token material is shown.',
-            style: TextStyle(fontSize: 12.5),
+          Text(
+            chrome(
+              context,
+              'Sessions and devices come from the server '
+                  '(sessions_list / devices). No token material is shown.',
+              'সেশন ও ডিভাইস সার্ভার থেকে আসে '
+                  '(sessions_list / devices)। কোনো টোকেন দেখানো হয় না।',
+            ),
+            style: const TextStyle(fontSize: 12.5),
           ),
           const SizedBox(height: 10),
           if (c.phase == AuthSessionPhase.restoring)
@@ -482,25 +784,47 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
               leading: Icon(
                 s.current ? Icons.phone_android : Icons.devices_outlined,
               ),
-              title: Text(s.current ? 'This device' : 'Session ${s.id}'),
+              // MA104: raw session/device ids are not echoed;
+              // only current/other + expiry times render.
+              title: Text(
+                chrome(
+                  context,
+                  s.current ? 'This device' : 'Session',
+                  s.current ? 'এই ডিভাইস' : 'সেশন',
+                ),
+              ),
               subtitle: Text(
-                'Device ${s.deviceId} · access until '
-                '${s.accessUntil.toIso8601String()} · '
-                'family expires ${s.expiresAt.toIso8601String()}',
+                chrome(
+                  context,
+                  'Access until ${s.accessUntil.toIso8601String()} · '
+                      'family expires ${s.expiresAt.toIso8601String()}',
+                  'অ্যাক্সেস ${bnDigits(s.accessUntil.toIso8601String())} '
+                      'পর্যন্ত · পরিবারের মেয়াদ '
+                      '${bnDigits(s.expiresAt.toIso8601String())}',
+                ),
               ),
             ),
           for (final d in c.devices)
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.verified_user_outlined),
-              title: Text(d.label ?? 'Device ${d.id}'),
+              title: Text(d.label ?? chrome(context, 'Device', 'ডিভাইস')),
               subtitle: Text(
                 [
-                  if (d.current) 'This device',
-                  if (d.trusted) 'Trusted',
+                  if (d.current) chrome(context, 'This device', 'এই ডিভাইস'),
+                  if (d.trusted) chrome(context, 'Trusted', 'বিশ্বস্ত'),
                   if (d.lastSeenAt != null)
-                    'last seen ${d.lastSeenAt!.toIso8601String()}',
-                  if (d.shortThumbprint != null) 'key ${d.shortThumbprint}',
+                    chrome(
+                      context,
+                      'last seen ${d.lastSeenAt!.toIso8601String()}',
+                      'শেষ দেখা ${bnDigits(d.lastSeenAt!.toIso8601String())}',
+                    ),
+                  if (d.shortThumbprint != null)
+                    chrome(
+                      context,
+                      'key ${d.shortThumbprint}',
+                      'চাবি ${d.shortThumbprint}',
+                    ),
                 ].join(' · '),
               ),
               trailing: Wrap(
@@ -509,7 +833,7 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                   OutlinedButton(
                     key: Key('ma36-rename-${d.id}'),
                     onPressed: _busy ? null : () => _rename(d),
-                    child: const Text('Rename'),
+                    child: Text(chrome(context, 'Rename', 'নাম বদলান')),
                   ),
                   if (!d.current)
                     OutlinedButton(
@@ -518,40 +842,72 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                           ? null
                           : () => _run(() async {
                               await c.revokeDevice(d.id);
-                              _message = 'Device revoked.';
+                              _messageKey = 'revoked';
                             }),
-                      child: const Text('Revoke'),
+                      child: Text(chrome(context, 'Revoke', 'বাতিল করুন')),
                     ),
                 ],
               ),
             ),
-          if (_message != null) ...[const SizedBox(height: 8), Text(_message!)],
+          if (_messageKey != null) ...[
+            const SizedBox(height: 8),
+            Text(_messageText(bangla)),
+          ],
           const SizedBox(height: 10),
           Wrap(
             spacing: 8,
             children: [
               OutlinedButton(
                 onPressed: _busy ? null : () => _run(c.restore),
-                child: const Text('Refresh sessions'),
+                child: Text(
+                  chrome(context, 'Refresh sessions', 'সেশন রিফ্রেশ করুন'),
+                ),
               ),
               OutlinedButton(
                 onPressed: _busy ? null : () => _run(c.refreshDevices),
-                child: const Text('Refresh devices'),
+                child: Text(
+                  chrome(context, 'Refresh devices', 'ডিভাইস রিফ্রেশ করুন'),
+                ),
               ),
               OutlinedButton(
                 onPressed: _busy ? null : () => _run(c.logout),
-                child: const Text('Log out this device'),
+                child: Text(
+                  chrome(
+                    context,
+                    'Log out this device',
+                    'এই ডিভাইস থেকে লগ আউট করুন',
+                  ),
+                ),
               ),
               FilledButton(
                 onPressed: _busy
                     ? null
                     : () => _run(() async {
-                        final ended = await c.logoutAll();
-                        _message = ended == null
-                            ? 'No backend session in this build.'
-                            : 'Logged out everywhere ($ended device(s)).';
+                        try {
+                          final ended = await c.logoutAll();
+                          if (ended == null) {
+                            _messageKey = 'noBackend';
+                          } else {
+                            _messageKey = 'loggedOutEverywhere';
+                            _messageCount = ended.clamp(0, 1000000);
+                          }
+                        } catch (e) {
+                          // MA45: ANY failure type (API, transport,
+                          // malformed response) — local purge has
+                          // already completed; only the server-wide
+                          // part is unconfirmed. Never imply this
+                          // device is still signed in or retained.
+                          // MA62: generic only, no raw code.
+                          _messageKey = 'logoutUnconfirmed';
+                        }
                       }),
-                child: const Text('Log out everywhere'),
+                child: Text(
+                  chrome(
+                    context,
+                    'Log out everywhere',
+                    'সব জায়গা থেকে লগ আউট করুন',
+                  ),
+                ),
               ),
             ],
           ),

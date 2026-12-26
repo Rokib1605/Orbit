@@ -5,7 +5,7 @@
 // the RPC/refresh HTTP adapter and runs the worker tick; it does
 // not perform enrollment (no provider ceremony here) and must not
 // be exposed publicly until identity/CP02/owner gates pass.
-import { loadConfig, logLine, readiness } from "./config.mjs";
+import { loadConfig, logLine, readiness, workerTickMs } from "./config.mjs";
 import { postgres, migrate } from "./database.mjs";
 import { sessions } from "./sessions.mjs";
 import { createNetworkServer } from "./http.mjs";
@@ -30,7 +30,7 @@ const app = createNetworkServer(session, {
 const address = await app.listen();
 console.log(logLine("info", "listening", { count: address.port }));
 
-const tickMs = Math.max(1000, Number(process.env.ADDA_WORKER_TICK_MS ?? 5000));
+const tickMs = workerTickMs(process.env); // REV-05: NaN-safe, clamped
 const timer = setInterval(() => {
   session.workers.runOnce({}).catch(() =>
     console.error(logLine("error", "worker_tick_failed")));

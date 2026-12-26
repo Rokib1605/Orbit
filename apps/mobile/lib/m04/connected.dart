@@ -6,7 +6,10 @@ import 'package:flutter/foundation.dart';
 import 'package:orbit_network_contract/client.dart';
 
 import '../core/draft_vault.dart';
-import '../core/network.dart' show AddaRpcGateway;
+import '../core/feature_flags.dart';
+import '../core/diagnostics.dart' show diagnosticsLog;
+import '../core/network.dart'
+    show AddaRpcGateway, hasControlChars, isValidPageCursor, parseStrictIso8601;
 import 'history_backend.dart';
 import 'inbox_state.dart';
 
@@ -22,6 +25,8 @@ export 'history_backend.dart'
         localHistoryLabel;
 
 export '../core/draft_vault.dart' show DraftStore, DraftVault;
+export '../core/feature_flags.dart'
+    show BackendFlag, CoreGate, FlagMirror, parseFlagSpec;
 import 'storage.dart';
 
 /// MA01b — connected multi-room layer (Android side).
@@ -85,7 +90,11 @@ enum ConnectedState { unknown, live, offline, error, revoked }
 /// a production MLS client must derive previews from verified
 /// decrypted events (contract note).
 String? decodeEnvelopePreview(Object? envelope) {
-  if (envelope is! String || envelope.isEmpty) return null;
+  // MA41: bound before decoding — an oversized envelope must
+  // not become an unbounded allocation on the sync path.
+  if (envelope is! String || envelope.isEmpty || envelope.length > 65536) {
+    return null;
+  }
   try {
     return utf8.decode(base64Url.decode(base64Url.normalize(envelope)));
   } catch (_) {
@@ -133,24 +142,64 @@ class ConnectedRoomSummary {
   bool get isGroup => kind == 'group';
   bool mutedAt(DateTime now) => muteUntil != null && muteUntil!.isAfter(now);
 
+  /// MA41: validating parse. Wrong types, negative/huge
+  /// counters, unknown kinds, control-char ids and malformed
+  /// timestamps throw [FormatException] instead of crashing
+  /// with a cast error or coercing into plausible state.
+  /// Callers decide: inbox fails closed, local restore skips
+  /// the corrupt room.
   factory ConnectedRoomSummary.fromJson(Json j) {
+    Never bad() => throw const FormatException('malformed room summary');
+    String reqId(Object? v) {
+      if (v is! String || v.isEmpty || v.length > 128 || hasControlChars(v)) {
+        bad();
+      }
+      return v;
+    }
+
+    String? optId(Object? v) => v == null ? null : reqId(v);
+    int reqCount(Object? v) {
+      if (v == null) return 0;
+      if (v is! int || v < 0) bad();
+      return v;
+    }
+
+    bool reqBool(Object? v) {
+      if (v == null) return false;
+      if (v is! bool) bad();
+      return v;
+    }
+
+    final kind = j['kind'] ?? 'direct';
+    if (kind != 'direct' && kind != 'group') bad();
+    final rawMembers = j['members'] ?? const [];
+    // MA107: duplicate member ids inflate the member count
+    // and group/direct shape — malformed, not deduped away.
+    if (rawMembers is! List ||
+        rawMembers.length > 4096 ||
+        rawMembers.toSet().length != rawMembers.length) {
+      bad();
+    }
+    final muteRaw = j['muteUntil'];
+    DateTime? muteUntil;
+    if (muteRaw != null) {
+      muteUntil = muteRaw is String
+          ? parseStrictIso8601(muteRaw)?.toLocal()
+          : null;
+      if (muteUntil == null) bad();
+    }
     final s = ConnectedRoomSummary(
-      room: j['room'] as String,
-      kind: j['kind'] as String? ?? 'direct',
-      owner: j['owner'] as String?,
-      rev: (j['rev'] as num?)?.toInt() ?? 0,
-      seq: (j['seq'] as num?)?.toInt() ?? 0,
-      floor: (j['floor'] as num?)?.toInt() ?? 0,
-      members: [
-        for (final m in (j['members'] as List? ?? const []))
-          if (m is String) m,
-      ],
-      unread: (j['unread'] as num?)?.toInt() ?? 0,
-      pinned: j['pinned'] == true,
-      archived: j['archived'] == true,
-      muteUntil: j['muteUntil'] is String
-          ? DateTime.tryParse(j['muteUntil'] as String)
-          : null,
+      room: reqId(j['room']),
+      kind: kind as String,
+      owner: optId(j['owner']),
+      rev: reqCount(j['rev']),
+      seq: reqCount(j['seq']),
+      floor: reqCount(j['floor']),
+      members: [for (final m in rawMembers) reqId(m)],
+      unread: reqCount(j['unread']),
+      pinned: reqBool(j['pinned']),
+      archived: reqBool(j['archived']),
+      muteUntil: muteUntil,
     );
     s.applyLastMessage(j['lastMessage']);
     return s;
@@ -160,7 +209,7 @@ class ConnectedRoomSummary {
   /// appear here (contract); a null lastMessage clears the preview.
   void applyLastMessage(Object? raw) {
     previewStale = false;
-    if (raw is! Json) {
+    if (raw == null) {
       lastMessageId = null;
       lastMessageSeq = null;
       lastMessageSender = null;
@@ -168,13 +217,36 @@ class ConnectedRoomSummary {
       previewText = null;
       return;
     }
-    lastMessageId = raw['id'] as String?;
-    lastMessageSeq = (raw['seq'] as num?)?.toInt();
-    lastMessageSender = raw['sender'] as String?;
-    lastMessageAt = raw['at'] is String
-        ? DateTime.tryParse(raw['at'] as String)
-        : null;
-    previewText = decodeEnvelopePreview(raw['envelope']);
+    if (raw is! Json) {
+      throw const FormatException('malformed lastMessage');
+    }
+    String? optId(Object? v) {
+      if (v == null) return null;
+      if (v is! String || v.isEmpty || v.length > 128 || hasControlChars(v)) {
+        throw const FormatException('malformed lastMessage');
+      }
+      return v;
+    }
+
+    final seq = raw['seq'];
+    if (seq != null && (seq is! int || seq < 0)) {
+      throw const FormatException('malformed lastMessage');
+    }
+    final atRaw = raw['at'];
+    DateTime? at;
+    if (atRaw != null) {
+      at = atRaw is String ? parseStrictIso8601(atRaw)?.toLocal() : null;
+      if (at == null) throw const FormatException('malformed lastMessage');
+    }
+    final envelope = raw['envelope'];
+    if (envelope != null && (envelope is! String || envelope.length > 65536)) {
+      throw const FormatException('malformed lastMessage');
+    }
+    lastMessageId = optId(raw['id']);
+    lastMessageSeq = seq as int?;
+    lastMessageSender = optId(raw['sender']);
+    lastMessageAt = at;
+    previewText = decodeEnvelopePreview(envelope);
   }
 
   /// Wire-shaped JSON for MA04 local persistence (synthetic
@@ -191,14 +263,14 @@ class ConnectedRoomSummary {
     'unread': unread,
     'pinned': pinned,
     'archived': archived,
-    'muteUntil': muteUntil?.toIso8601String(),
+    'muteUntil': muteUntil?.toUtc().toIso8601String(),
     'lastMessage': lastMessageId == null
         ? null
         : {
             'id': lastMessageId,
             'seq': lastMessageSeq,
             'sender': lastMessageSender,
-            'at': lastMessageAt?.toIso8601String(),
+            'at': lastMessageAt?.toUtc().toIso8601String(),
             'envelope': previewText == null
                 ? null
                 : encodeEnvelope(previewText!),
@@ -334,6 +406,11 @@ String newClientId() {
 String encodeEnvelope(String text) =>
     base64Url.encode(utf8.encode(text)).replaceAll('=', '');
 
+/// MA41: wire seq/rev/floor values must be non-negative
+/// ints. A string/double/negative yields null (fail closed)
+/// instead of a cast crash or silent truncation.
+int? seqOf(Object? v) => v is int && v >= 0 ? v : null;
+
 class MultiRoomController extends ChangeNotifier {
   final ConnectedRpc _rpc;
 
@@ -342,12 +419,40 @@ class MultiRoomController extends ChangeNotifier {
   /// `nextBefore` cursor; when off, the existing local-window
   /// behaviour over already-synced events is kept and labelled.
   final HistoryBackendFlags historyFlags;
+
+  /// MA38 REV-03 flag mirror (b01/b03/b05/b06/b07/a07/a05/
+  /// core). Default: everything opt-in off, production
+  /// forced off. Drives X1 core-gate labelling/preservation.
+  final FlagMirror flagMirror;
+
+  /// MA38: a core content op returned `unavailable` while
+  /// the X1 core gate is off in the mirror. Rooms, drafts
+  /// and outbox are preserved (never forgotten as if access
+  /// was lost); account ops remain available.
+  bool coreGateUnavailable = false;
+
+  bool get coreGated => !flagMirror.coreEnabled;
+  String get coreGateLabel => flagMirror.coreGateLabel;
   final BackendHistoryRepository? _historyRepository;
 
   /// MA04 durable local store (synthetic data only until CP02
   /// encryption lands). Null = in-memory only (preview/tests).
   final AccountLocalStore? localStore;
   final DateTime Function() _clock;
+
+  /// MA42: jitter source for outbox retry backoff, returning a
+  /// value in [0, 1). Injectable so retry timing is
+  /// deterministic in tests; production uses [Random].
+  final double Function() _jitterSource;
+
+  /// MA42: bound on one write submission. A transport that
+  /// never answers must not leave an entry in flight forever:
+  /// on timeout the entry stays queued (code `timeout`, same
+  /// clientId) for bounded retry — never marked sent/delivered
+  /// without a server ack. A late ack is ignored; the retry or
+  /// a sync echo dedupes by clientId. Backstop for transports
+  /// without their own timeout (the MA13 gateway has one).
+  final Duration sendTimeout;
   String _accountId;
   final Map<String, _AccountState> _accounts = {};
   ConnectedState _state = ConnectedState.unknown;
@@ -364,6 +469,32 @@ class MultiRoomController extends ChangeNotifier {
   /// Raw server error code of the last failed write, for
   /// honest UI surfacing.
   String? lastWriteErrorCode;
+
+  /// MA71: clientId of the most recent sendMessage that was
+  /// captured into the offline outbox without being delivered
+  /// (queued behind a predecessor, or the write failed with a
+  /// queued retry entry). Lets the composer clear its text —
+  /// the pending bubble owns it now — instead of inviting a
+  /// duplicate resend, while still labelling it not delivered.
+  /// Null when the last send was delivered or rejected outright.
+  String? lastQueuedClientId;
+
+  /// MA44: surfaced when a draft exceeds the per-draft cap.
+  /// The prior draft is kept; nothing is truncated.
+  String? draftNotice;
+  static const draftTooLongLabel =
+      'Draft is too long (4000 characters max) — '
+      'your previous draft was kept, nothing was truncated.';
+
+  /// MA45: durable keys the last purge could not verify gone
+  /// (empty = verified clean / nothing to purge). Surfaced
+  /// honestly instead of claiming a wipe that did not happen.
+  List<String> purgeFailures = const [];
+
+  /// MA45: after a purge, stray persist/restore calls must not
+  /// resurrect purged state. Cleared by an account switch or a
+  /// successful inbox load (new signed-in activity).
+  bool _localPurged = false;
 
   /// MA37 MLS-suspended UX copy. The contract error is
   /// `unavailable` (no invented code); distinguishing a
@@ -390,16 +521,29 @@ class MultiRoomController extends ChangeNotifier {
   /// authoritative; pending outbox entries are kept).
   final Set<String> cursorResetRooms = {};
 
+  /// MA105: clears held pending deep links/routes
+  /// (PendingDeepLinkRegistry.clearAll). Fired first on
+  /// account switch, logout/clear-local-data and revocation,
+  /// before memory/durable purge, so a held item cannot
+  /// survive even if the durable purge fails. A throwing
+  /// callback never blocks the purge (fail-closed).
+  final void Function()? onClearPendingDeepLinks;
+
   MultiRoomController({
     required ConnectedRpc rpc,
     required String accountId,
     this.localStore,
+    this.onClearPendingDeepLinks,
     DateTime Function()? clock,
+    double Function()? jitterSource,
+    this.sendTimeout = const Duration(seconds: 30),
     this.historyFlags = const HistoryBackendFlags(),
+    this.flagMirror = FlagMirror.defaults,
     BackendHistoryRepository? historyRepository,
   }) : _rpc = rpc,
        _accountId = accountId,
        _clock = clock ?? DateTime.now,
+       _jitterSource = jitterSource ?? Random().nextDouble,
        _historyRepository = historyRepository;
 
   bool get backendHistoryEnabled => historyFlags.effectiveBackendHistory;
@@ -415,11 +559,21 @@ class MultiRoomController extends ChangeNotifier {
     NetworkClient client, {
     required String accountId,
     AccountLocalStore? localStore,
+    void Function()? onClearPendingDeepLinks,
   }) => MultiRoomController(
     rpc: rpcFromNetworkClient(client),
     accountId: accountId,
     localStore: localStore,
+    onClearPendingDeepLinks: onClearPendingDeepLinks,
   );
+
+  void _clearPendingDeepLinks() {
+    try {
+      onClearPendingDeepLinks?.call();
+    } catch (_) {
+      // Clearing must not abort switch/logout/purge.
+    }
+  }
 
   /// Last successful sync/inbox round-trip (persisted), for
   /// honest offline "last synced" labelling.
@@ -430,11 +584,23 @@ class MultiRoomController extends ChangeNotifier {
   bool restoredFromLocal = false;
   bool storageRecoveredFromCorruption = false;
 
-  List<OutboxEntry> get outboxEntries => [
-    for (final items in _a.pending.values)
-      for (final item in items)
-        if (item['outbox'] is OutboxEntry) item['outbox'] as OutboxEntry,
-  ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  List<OutboxEntry> get outboxEntries {
+    final entries = [
+      for (final items in _a.pending.values)
+        for (final item in items)
+          if (item['outbox'] is OutboxEntry) item['outbox'] as OutboxEntry,
+    ];
+    // MA59: stable order. Dart's List.sort is not stable, so
+    // entries created in the same clock instant could flush
+    // out of creation order; queue position breaks ties.
+    final indexed = [for (var i = 0; i < entries.length; i++) (i, entries[i])]
+      ..sort((a, b) {
+        final byTime = a.$2.createdAt.compareTo(b.$2.createdAt);
+        return byTime != 0 ? byTime : a.$1.compareTo(b.$1);
+      });
+    return [for (final e in indexed) e.$2];
+  }
+
   int get queuedCount =>
       outboxEntries.where((e) => e.state == OutboxState.queued).length;
   int get failedOutboxCount =>
@@ -456,9 +622,8 @@ class MultiRoomController extends ChangeNotifier {
         for (final e in a.eventsById.entries)
           e.key:
               (e.value.values.toList()..sort(
-                    (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-                      (y['seq'] as num?)?.toInt() ?? 0,
-                    ),
+                    (x, y) =>
+                        (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0),
                   ))
                   .reversed
                   .take(200)
@@ -477,7 +642,7 @@ class MultiRoomController extends ChangeNotifier {
   /// in-memory state and never crash the UI.
   Future<void> persistLocal() {
     final store = localStore;
-    if (store == null || isRevoked) return Future.value();
+    if (store == null || isRevoked || _localPurged) return Future.value();
     final account = _accountId;
     final snapshot = _snapshot();
     _persistChain = _persistChain.then((_) async {
@@ -508,12 +673,24 @@ class MultiRoomController extends ChangeNotifier {
   /// the MA01b rule is preserved by _applyRoomSync).
   Future<void> restoreLocal() async {
     final store = localStore;
-    if (store == null || isRevoked || _disposed) return;
+    if (store == null || isRevoked || _disposed || _localPurged) return;
     final generation = _generation;
     final account = _accountId;
     await _persistChain;
     if (_disposed || generation != _generation) return;
-    final load = await store.load(account);
+    final LocalStoreLoad load;
+    try {
+      load = await store.load(account);
+    } catch (_) {
+      // MA68: restore must never crash the launch path.
+      // Prior sensitive state is cleared, recovery labelled.
+      if (_disposed || generation != _generation) return;
+      _a.clearSensitive();
+      storageRecoveredFromCorruption = true;
+      restoredFromLocal = false;
+      _touch();
+      return;
+    }
     if (_disposed || generation != _generation) return;
     storageRecoveredFromCorruption = load.recoveredFromCorruption;
     final state = load.state;
@@ -521,21 +698,47 @@ class MultiRoomController extends ChangeNotifier {
     a.clearSensitive();
     for (final raw in state.rooms) {
       if (raw['room'] is! String) continue;
-      final summary = ConnectedRoomSummary.fromJson(raw);
+      // MA41: a corrupt persisted summary is skipped, never
+      // a restore crash and never coerced state.
+      final ConnectedRoomSummary summary;
+      try {
+        summary = ConnectedRoomSummary.fromJson(raw);
+      } on FormatException {
+        continue;
+      }
       a.rooms[summary.room] = summary;
-      a.order.add(summary.room);
+      if (!a.order.contains(summary.room)) a.order.add(summary.room);
     }
     a.cursors.addAll(state.cursors);
     a.privateReadThrough.addAll(state.privateReadThrough);
-    for (final e in state.drafts.entries) {
+    // MA42: restore at most the shared draft bound (newest
+    // last), matching DraftStore eviction.
+    final draftEntries = state.drafts.entries.toList();
+    final draftSkip = draftEntries.length > DraftStore.defaultMaxEntries
+        ? draftEntries.length - DraftStore.defaultMaxEntries
+        : 0;
+    for (final e in draftEntries.skip(draftSkip)) {
+      // MA44: oversized persisted drafts are dropped, never
+      // truncated or resurrected (storage restore also filters).
+      if (DraftStore.isOversized(e.value)) continue;
       a.drafts[e.key] = e.value;
       DraftVault.set(_accountId, e.key, e.value);
     }
+    // MA42: clientIds the restored events already confirm as
+    // accepted by the server. A crash between ack and the
+    // next snapshot must not resurrect them as queued sends.
+    final confirmedClientIds = <String>{
+      for (final events in state.events.values)
+        for (final e in events)
+          if (e['sender'] == account && e['clientId'] is String)
+            e['clientId'] as String,
+    };
     final seenClientIds = <String>{};
     for (final entry in state.outbox) {
       // MA19: a duplicated persisted entry (crash mid-write,
       // older build) must not become two sends; first wins.
-      if (!seenClientIds.add(entry.clientId)) {
+      if (!seenClientIds.add(entry.clientId) ||
+          confirmedClientIds.contains(entry.clientId)) {
         droppedDuplicates++;
         continue;
       }
@@ -554,10 +757,19 @@ class MultiRoomController extends ChangeNotifier {
       final byId = a.eventsById.putIfAbsent(e.key, () => {});
       final seqs = a.seqs.putIfAbsent(e.key, () => {});
       for (final event in e.value) {
-        if (event['id'] is String && event['seq'] is num) {
-          byId[event['id'] as String] = Map<String, dynamic>.from(event);
-          seqs.add((event['seq'] as num).toInt());
-        }
+        final seq = seqOf(event['seq']);
+        if (seq == null) continue;
+        // MA68: REV-04 hidden stubs have no id; key them by
+        // seq so the placeholder and seq continuity survive
+        // restore instead of being silently dropped.
+        final key = event['id'] is String
+            ? event['id'] as String
+            : event['kind'] == 'hidden'
+            ? 'hidden:$seq'
+            : null;
+        if (key == null) continue;
+        byId[key] = Map<String, dynamic>.from(event);
+        seqs.add(seq);
       }
     }
     lastSyncedAt = state.lastSyncedAt;
@@ -568,32 +780,66 @@ class MultiRoomController extends ChangeNotifier {
     _touch();
   }
 
-  /// Logout: wipe this account's durable namespace + in-memory
-  /// state. Other accounts' stored data is untouched.
-  Future<void> _wipe(String account) {
+  /// MA45 purge-by-default helpers. The durable purge is
+  /// chained after any already-queued persist (persist-chain
+  /// ordering preserved), so a queued save can never land
+  /// after the purge and resurrect purged data; [_localPurged]
+  /// blocks new persists/restores until fresh signed-in
+  /// activity. Failures are recorded in [purgeFailures].
+  Future<void> _chainPurge(Future<List<String>> Function() purge) {
     _persistChain = _persistChain.then((_) async {
-      await localStore?.wipeAccount(account);
+      try {
+        purgeFailures = await purge();
+      } catch (_) {
+        purgeFailures = const ['<purge failed>'];
+      }
     });
     return _persistChain;
   }
 
-  Future<void> logoutLocal() async {
-    _generation++;
-    stopForegroundSync();
-    final account = _accountId;
-    DraftVault.clearAccount(account);
-    _a.clearSensitive();
-    _accounts.remove(account);
+  Future<void> _purgeDurableAll() => _chainPurge(
+    () async => await localStore?.purgeAllNamespaces() ?? const [],
+  );
+
+  void _resetScalars() {
+    droppedWrongRoom = 0;
+    droppedDuplicates = 0;
+    _inFlight.clear();
     lastSyncedAt = null;
     restoredFromLocal = false;
+    storageRecoveredFromCorruption = false;
     persistFailed = false;
     cursorResetRooms.clear();
-    _setState(ConnectedState.unknown);
-    await _wipe(account);
+    coreGateUnavailable = false;
+    lastWriteErrorCode = null;
+    draftNotice = null;
+    diagnosticsLog.clear();
   }
 
-  /// Clear-local-data setting: same wipe as logout, without
-  /// changing sign-in state.
+  /// MA45: purge ALL accounts from memory (not just the
+  /// current one) — no isolated retention across sign-out,
+  /// revocation or clear-local-data.
+  void _purgeAllMemory() {
+    for (final state in _accounts.values) {
+      state.clearSensitive();
+    }
+    _accounts.clear();
+    DraftVault.clearAll();
+    _resetScalars();
+    _localPurged = true;
+  }
+
+  /// Logout: purge every account's in-memory + durable state.
+  Future<void> logoutLocal() async {
+    _clearPendingDeepLinks();
+    _generation++;
+    stopForegroundSync();
+    _purgeAllMemory();
+    _setState(ConnectedState.unknown);
+    await _purgeDurableAll();
+  }
+
+  /// Clear-local-data setting: same purge-all as logout.
   Future<void> clearLocalData() => logoutLocal();
 
   String get accountId => _accountId;
@@ -613,11 +859,7 @@ class MultiRoomController extends ChangeNotifier {
   bool get inboxHasMore => _a.inboxHasMore;
   List<Json> eventsFor(String room) {
     final list = (_a.eventsById[room]?.values.toList() ?? <Json>[])
-      ..sort(
-        (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-          (y['seq'] as num?)?.toInt() ?? 0,
-        ),
-      );
+      ..sort((x, y) => (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0));
     return List.unmodifiable(list);
   }
 
@@ -631,27 +873,71 @@ class MultiRoomController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// MA48: bumped on every state mutation signal; keys the
+  /// [messagesFor] projection cache.
+  int _projectionVersion = 0;
+  int _batchDepth = 0;
+  bool _notifyPending = false;
+
   void _touch() {
-    if (!_disposed) notifyListeners();
+    _projectionVersion++;
+    if (_disposed) return;
+    // MA48: inside a synchronous batch (sync page apply) many
+    // ingests each signalled a rebuild; coalesce to one notify
+    // at batch end. State reads mid-batch are unaffected.
+    if (_batchDepth > 0) {
+      _notifyPending = true;
+      return;
+    }
+    notifyListeners();
   }
 
-  /// Switch the active account. The previous account's rooms,
-  /// cursors, drafts and pending sends are not exposed; each
-  /// account keeps its own isolated in-memory state.
+  T _batched<T>(T Function() body) {
+    _batchDepth++;
+    try {
+      return body();
+    } finally {
+      _batchDepth--;
+      if (_batchDepth == 0 && _notifyPending) {
+        _notifyPending = false;
+        if (!_disposed) notifyListeners();
+      }
+    }
+  }
+
+  /// Switch the active account. MA45 purge-by-default: the
+  /// previous account (and any other retained account) is
+  /// purged from memory, the draft vault and durable storage,
+  /// and is NOT persisted on the way out. Switching back later
+  /// starts empty and re-syncs; nothing is retained in
+  /// isolation. Only the incoming account's own durable
+  /// namespace is restored.
   Future<void> switchAccount(String accountId) async {
     if (accountId == _accountId) return;
-    _persistSoon(); // previous account's state, under its namespace
+    _clearPendingDeepLinks();
     _generation++;
     stopForegroundSync();
+    final outgoing = _accounts.keys.where((id) => id != accountId).toList();
+    if (!outgoing.contains(_accountId)) outgoing.add(_accountId);
+    for (final id in outgoing) {
+      _accounts[id]?.clearSensitive();
+    }
+    _accounts.removeWhere((id, _) => id != accountId);
+    DraftVault.clearAll();
     _accountId = accountId;
-    droppedWrongRoom = 0;
-    droppedDuplicates = 0;
-    lastSyncedAt = null;
-    restoredFromLocal = false;
-    persistFailed = false;
-    cursorResetRooms.clear();
+    _resetScalars();
+    _localPurged = false;
     _state = ConnectedState.unknown;
     _touch();
+    await _chainPurge(() async {
+      final store = localStore;
+      if (store == null) return const <String>[];
+      final failures = <String>[];
+      for (final id in outgoing) {
+        failures.addAll(await store.purgeAccountNamespaces(id));
+      }
+      return failures;
+    });
     // Restore only the new account's namespace; the previous
     // account's inbox/drafts/outbox are never exposed here.
     await restoreLocal();
@@ -661,15 +947,33 @@ class MultiRoomController extends ChangeNotifier {
   // store when configured; in-memory otherwise. Keyed by
   // account via _AccountState.
   String draftFor(String room) => DraftVault.get(_accountId, room);
-  void setDraft(String room, String text) {
-    DraftVault.set(_accountId, room, text);
+
+  /// MA44: returns false when [text] exceeds the per-draft
+  /// cap — the prior draft (vault + persisted map) is kept
+  /// exactly, [draftNotice] surfaces the rejection, and
+  /// nothing is silently truncated or persisted.
+  bool setDraft(String room, String text) {
+    if (!DraftVault.set(_accountId, room, text)) {
+      draftNotice = draftTooLongLabel;
+      _touch();
+      return false;
+    }
+    draftNotice = null;
     if (text.isEmpty) {
       _a.drafts.remove(room);
     } else {
+      // MA42: persisted drafts share DraftStore's bound and
+      // least-recently-written eviction, so durable state
+      // cannot grow past the in-session cap.
+      _a.drafts.remove(room);
       _a.drafts[room] = text;
+      while (_a.drafts.length > DraftStore.defaultMaxEntries) {
+        _a.drafts.remove(_a.drafts.keys.first);
+      }
     }
     _persistSoon();
     _touch();
+    return true;
   }
 
   List<Json> pendingFor(String room) =>
@@ -684,25 +988,25 @@ class MultiRoomController extends ChangeNotifier {
     _touch();
   }
 
-  /// Session gone: clear sensitive in-memory state for this
-  /// account, stop foreground sync, and never claim live.
-  void handleRevoked() {
-    if (isRevoked || _disposed) return;
+  /// Session gone: MA45 purge ALL accounts (memory + durable),
+  /// stop foreground sync, and never claim live. Returns a
+  /// future completing when the durable purge has run, so
+  /// callers/tests can await the wipe instead of racing it;
+  /// fire-and-forget callers keep working. A repeat call while
+  /// already revoked returns the in-flight purge chain.
+  Future<void> handleRevoked() {
+    // MA105: clear even on a repeat revocation call — a
+    // link held after the first purge must not survive.
+    _clearPendingDeepLinks();
+    if (isRevoked || _disposed) return _persistChain;
     _generation++;
     _foregroundTimer?.cancel();
     _foregroundTimer = null;
-    final account = _accountId;
-    DraftVault.clearAccount(account);
-    _a.clearSensitive();
-    _accounts.remove(account);
-    lastSyncedAt = null;
-    restoredFromLocal = false;
-    persistFailed = false;
-    cursorResetRooms.clear();
+    _purgeAllMemory();
     _setState(ConnectedState.revoked);
-    // Revocation stops the outbox and wipes the durable
-    // namespace (MA04); nothing queued is sent after this.
-    unawaited(_wipe(account));
+    // Revocation stops the outbox and purges every durable
+    // namespace; nothing queued is sent after this.
+    return _purgeDurableAll();
   }
 
   Future<dynamic> _call(String op, Json data) async {
@@ -785,21 +1089,63 @@ class MultiRoomController extends ChangeNotifier {
   }) async {
     final a = _a;
     final request = ++_inboxRequest;
-    final result = await _call('inbox', {
-      'limit': limit.clamp(1, 50),
-      'cursor': refresh ? null : a.inboxCursor,
-    });
+    // MA44: published inbox limit is 1..50 with cursor paging.
+    final requestedLimit = limit.clamp(1, 50);
+    dynamic result;
+    try {
+      result = await _call('inbox', {
+        'limit': requestedLimit,
+        'cursor': refresh ? null : a.inboxCursor,
+      });
+    } catch (e) {
+      if (flagMirror.coreGateBlocksContent &&
+          failureCodeOf(e) == 'unavailable') {
+        // MA38 X1: inbox is content-gated; keep local rooms,
+        // drafts and outbox exactly as they are.
+        coreGateUnavailable = true;
+        _touch();
+        return rooms;
+      }
+      rethrow;
+    }
     if (request != _inboxRequest) return rooms;
     if (result is! Json || result['rooms'] is! List) {
       throw const ConnectedFailure('bad_response');
     }
+    // MA41: validate the WHOLE page before mutating any
+    // state. Previously a malformed entry mid-page threw a
+    // cast error after refresh had already forgotten rooms
+    // (partial state), and oversized pages / duplicate room
+    // ids / malformed cursors were accepted.
+    final rawRooms = result['rooms'] as List;
+    // MA44 (Muse 1): a page longer than the clamped requested
+    // limit is a contract violation — fail closed with
+    // bad_response BEFORE any mutation, keeping prior rooms,
+    // drafts and inbox cursor exactly as they were.
+    if (rawRooms.length > requestedLimit ||
+        !isValidPageCursor(result['nextCursor'])) {
+      throw const ConnectedFailure('bad_response');
+    }
+    final summaries = <ConnectedRoomSummary>[];
+    final seenRooms = <String>{};
+    for (final raw in rawRooms) {
+      if (raw is! Json) throw const ConnectedFailure('bad_response');
+      final ConnectedRoomSummary summary;
+      try {
+        summary = ConnectedRoomSummary.fromJson(raw);
+      } on FormatException {
+        throw const ConnectedFailure('bad_response');
+      }
+      if (!seenRooms.add(summary.room)) {
+        throw const ConnectedFailure('bad_response');
+      }
+      summaries.add(summary);
+    }
+    coreGateUnavailable = false;
     if (refresh) {
       // Authoritative first page: drop rooms the server no longer
       // lists (e.g. blocked direct rooms are excluded).
-      final fresh = <String>{
-        for (final raw in result['rooms'] as List)
-          if (raw is Json && raw['room'] is String) raw['room'] as String,
-      };
+      final fresh = seenRooms;
       for (final id in a.order.toList()) {
         if (!fresh.contains(id)) {
           if (result['nextCursor'] == null) {
@@ -812,9 +1158,7 @@ class MultiRoomController extends ChangeNotifier {
       }
       a.order.clear();
     }
-    for (final raw in result['rooms'] as List) {
-      if (raw is! Json || raw['room'] is! String) continue;
-      final summary = ConnectedRoomSummary.fromJson(raw);
+    for (final summary in summaries) {
       final prior = a.rooms[summary.room];
       if (prior != null &&
           (summary.rev < prior.rev || summary.seq < prior.seq)) {
@@ -837,6 +1181,7 @@ class MultiRoomController extends ChangeNotifier {
     final next = result['nextCursor'];
     a.inboxCursor = next is String ? next : null;
     a.inboxHasMore = a.inboxCursor != null;
+    _localPurged = false; // fresh signed-in activity
     lastSyncedAt = _clock();
     restoredFromLocal = false;
     _persistSoon();
@@ -844,13 +1189,54 @@ class MultiRoomController extends ChangeNotifier {
     return rooms;
   }
 
+  /// MA44: the only event kinds any sync/history path may
+  /// ingest (parity with history_backend's allowlist; `hidden`
+  /// is the server-redacted placeholder). An unknown kind is a
+  /// contract violation: page-level paths fail closed with
+  /// bad_response before any mutation and keep the prior
+  /// cursor; single-event ingest rejects the event. Unknown
+  /// kinds are never stored or projected.
+  static const syncEventKinds = {
+    'message',
+    'edit',
+    'delete',
+    'heart',
+    'unheart',
+    'hidden',
+  };
+
+  /// MA44 page pre-validation for `sync` responses: raw list
+  /// bounded by the requested [limit], every entry a map, and
+  /// every right-room entry's kind allowlisted. Wrong-room
+  /// entries are left for the existing drop-and-count path.
+  bool _validSyncPage(String roomId, List<dynamic> raw, int limit) {
+    if (raw.length > limit) return false;
+    for (final e in raw) {
+      if (e is! Json) return false;
+      if (e['room'] == roomId && !syncEventKinds.contains(e['kind'])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Apply one room's `sync_all` payload. Returns true when the
   /// server says more events are available (`more`).
-  bool _applyRoomSync(String roomId, Json payload) {
+  /// [limit] is the per-room limit requested for this batch;
+  /// an events list longer than it fails closed (MA44).
+  bool _applyRoomSync(String roomId, Json payload, {int limit = 100}) {
     final a = _a;
     final error = payload['error'];
     if (error is String) {
       // Per-room errors do not fail the whole call (contract).
+      if (error == 'unavailable' && flagMirror.coreGateBlocksContent) {
+        // MA38 X1 core gate: content ops are unavailable by
+        // gate, not by access loss. Preserve room, draft and
+        // outbox; label preview. Account ops still work.
+        coreGateUnavailable = true;
+        a.roomErrors[roomId] = 'unavailable';
+        return false;
+      }
       if (error == 'unavailable') _forgetRoom(roomId);
       if (error == 'cursor_ahead') {
         // MA19 conflict recovery: local cursor is beyond the
@@ -876,12 +1262,29 @@ class MultiRoomController extends ChangeNotifier {
       a.roomErrors[roomId] = error;
       return false;
     }
-    a.roomErrors.remove(roomId);
     final summary = a.rooms[roomId];
     if (summary == null) return false;
-    final rev = (payload['rev'] as num?)?.toInt() ?? summary.rev;
-    final floor = (payload['floor'] as num?)?.toInt() ?? summary.floor;
+    final rev = seqOf(payload['rev']) ?? summary.rev;
+    final floor = seqOf(payload['floor']) ?? summary.floor;
+    if ((payload['rev'] != null && seqOf(payload['rev']) == null) ||
+        (payload['floor'] != null && seqOf(payload['floor']) == null)) {
+      a.roomErrors[roomId] = 'bad_response';
+      return false;
+    }
     if (rev < summary.rev || floor < summary.floor) return false;
+    // MA44: validate the events page BEFORE mutating rev,
+    // floor/cursor, room error or receipts. Oversized page
+    // (longer than the requested per-room limit), a non-list
+    // events field, a non-map entry, or an unknown right-room
+    // kind fails closed per-room: bad_response, prior cursor
+    // and state kept.
+    final events = payload['events'];
+    if (events != null &&
+        (events is! List || !_validSyncPage(roomId, events, limit))) {
+      a.roomErrors[roomId] = 'bad_response';
+      return false;
+    }
+    a.roomErrors.remove(roomId);
     if (floor > summary.floor) {
       // A new admission cannot inherit drafts, receipts, history or pending
       // sends. Obtain a fresh roster before allowing any further writes.
@@ -891,18 +1294,12 @@ class MultiRoomController extends ChangeNotifier {
     }
     summary.rev = rev;
     if (floor > cursorFor(roomId)) a.cursors[roomId] = floor;
-    final events = payload['events'];
     var expected = cursorFor(roomId) + 1;
     if (events is List) {
-      final sorted =
-          [
-            for (final e in events)
-              if (e is Json) e,
-          ]..sort(
-            (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-              (y['seq'] as num?)?.toInt() ?? 0,
-            ),
-          );
+      final sorted = [
+        for (final e in events)
+          if (e is Json) e,
+      ]..sort((x, y) => (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0));
       for (final event in sorted) {
         // Wrong-room protection: an event is only ever applied to
         // the room it claims, and only when that matches the
@@ -911,7 +1308,7 @@ class MultiRoomController extends ChangeNotifier {
           droppedWrongRoom++;
           continue;
         }
-        final seq = (event['seq'] as num?)?.toInt();
+        final seq = seqOf(event['seq']);
         // A server-redacted event has only a sequence and room.
         // Advance over it without manufacturing a message or exposing history.
         if (seq == expected && event['kind'] == 'hidden') {
@@ -926,12 +1323,51 @@ class MultiRoomController extends ChangeNotifier {
         }
         final byId = a.eventsById.putIfAbsent(roomId, () => {});
         final seqs = a.seqs.putIfAbsent(roomId, () => {});
-        if (seq == expected && byId[id]?['seq'] == seq) {
+        if (seq == expected &&
+            event['sender'] is String &&
+            event['clientId'] is String &&
+            byId.values.any(
+              (e) =>
+                  e['sender'] == event['sender'] &&
+                  e['clientId'] == event['clientId'],
+            )) {
+          // MA59: the same (sender, clientId) submission
+          // replayed under a new id/seq is still one message
+          // (the _ingestEvent rule). Drop the replay but
+          // advance over its seq slot so continuity is kept.
+          if (event['sender'] == _accountId) {
+            removePending(roomId, event['clientId'] as String);
+          }
+          expected++;
+          droppedDuplicates++;
+          continue;
+        }
+        if (seq == expected && seqs.contains(seq)) {
+          // MA42: this seq was already ingested ahead of the
+          // cursor (history fetch, send ack, or restored
+          // events), possibly under a different id. Advance
+          // over it instead of stalling the room on a false
+          // gap; the server copy is authoritative, so it
+          // replaces any stale local copy of that seq.
+          if (!byId.containsKey(id)) {
+            byId.removeWhere((_, e) => (e['seq'] as num?)?.toInt() == seq);
+            byId[id] = Map<String, dynamic>.from(event);
+            if (event['sender'] == _accountId && event['clientId'] is String) {
+              removePending(roomId, event['clientId'] as String);
+            }
+            _applyEventToSummary(roomId, event);
+          }
           expected++;
           droppedDuplicates++;
           continue;
         }
         if (byId.containsKey(id) || seqs.contains(seq) || seq < expected) {
+          // MA42: a duplicate echo of my own send still
+          // confirms it — clear any pending copy so the outbox
+          // entry is not resent after the server accepted it.
+          if (event['sender'] == _accountId && event['clientId'] is String) {
+            removePending(roomId, event['clientId'] as String);
+          }
           droppedDuplicates++;
           continue;
         }
@@ -949,7 +1385,7 @@ class MultiRoomController extends ChangeNotifier {
         _applyEventToSummary(roomId, event);
       }
     }
-    final next = (payload['next'] as num?)?.toInt();
+    final next = seqOf(payload['next']);
     // Advance only over contiguously applied events; never trust a
     // `next` that jumps over a gap we refused to apply.
     final appliedThrough = expected - 1;
@@ -963,11 +1399,19 @@ class MultiRoomController extends ChangeNotifier {
     // Public receipts (server-enforced privacy). Private progress
     // is tracked separately and never merged into this map.
     final receipts = payload['receipts'];
-    if (receipts is List) {
+    if (receipts is List && receipts.length <= 4096) {
       final map = a.publicReceipts[roomId] = <String, int>{};
       for (final r in receipts) {
-        if (r is Json && r['accountId'] is String && r['through'] is num) {
-          final through = (r['through'] as num).toInt();
+        // MA107: receipt ids are account ids — shape-filter
+        // so a huge/control-char id cannot enter the map or
+        // inflate the public read count.
+        if (r is Json &&
+            r['accountId'] is String &&
+            (r['accountId'] as String).isNotEmpty &&
+            (r['accountId'] as String).length <= 128 &&
+            !hasControlChars(r['accountId'] as String) &&
+            seqOf(r['through']) != null) {
+          final through = seqOf(r['through'])!;
           final prev = map[r['accountId'] as String] ?? 0;
           if (through > prev) map[r['accountId'] as String] = through;
         }
@@ -979,7 +1423,7 @@ class MultiRoomController extends ChangeNotifier {
   void _applyEventToSummary(String roomId, Json event) {
     final summary = _a.rooms[roomId];
     if (summary == null) return;
-    final seq = (event['seq'] as num?)?.toInt() ?? 0;
+    final seq = seqOf(event['seq']) ?? 0;
     // The inbox already accounts for its snapshot. Catch-up should
     // populate history without counting the same message twice.
     if (seq <= summary.seq) return;
@@ -1048,9 +1492,11 @@ class MultiRoomController extends ChangeNotifier {
             continue;
           }
           if (entry.value is Json) {
-            if (_applyRoomSync(entry.key, entry.value as Json)) {
-              anyMore = true;
-            }
+            final applied = _batched(
+              () =>
+                  _applyRoomSync(entry.key, entry.value as Json, limit: limit),
+            );
+            if (applied) anyMore = true;
           }
         }
         // MA19 partial-sync recovery: persist each applied batch
@@ -1074,20 +1520,32 @@ class MultiRoomController extends ChangeNotifier {
           'limit': 100,
         });
         if (result is Json && result['events'] is List) {
+          // MA44: oversized/unknown-kind page rejected whole;
+          // prior cursor kept, sync_gap stays honest.
+          if (!_validSyncPage(roomId, result['events'] as List, 100)) {
+            _a.roomErrors[roomId] = 'bad_response';
+            continue;
+          }
           final events =
               [
                 for (final e in result['events'] as List)
                   if (e is Json) e,
               ]..sort(
-                (x, y) => ((x['seq'] as num?)?.toInt() ?? 0).compareTo(
-                  (y['seq'] as num?)?.toInt() ?? 0,
-                ),
+                (x, y) =>
+                    (seqOf(x['seq']) ?? 0).compareTo(seqOf(y['seq']) ?? 0),
               );
           var expected = cursorFor(roomId) + 1;
           for (final e in events) {
-            final seq = (e['seq'] as num?)?.toInt();
+            final seq = seqOf(e['seq']);
             if (seq == null || seq < expected) continue;
             if (seq > expected) break; // still gapped: stop honestly
+            if (e['room'] != roomId) {
+              // MA59: a wrong-room event (including a redacted
+              // stub, which carries no id to check) must never
+              // advance this room's cursor over a missing seq.
+              droppedWrongRoom++;
+              continue;
+            }
             if (e['kind'] == 'hidden') {
               // Server-redacted: placeholder only, invent nothing.
               _ingestEvent(roomId, e, advanceCursor: false);
@@ -1095,14 +1553,19 @@ class MultiRoomController extends ChangeNotifier {
               expected = seq + 1;
             } else if (_ingestEvent(roomId, e)) {
               expected = seq + 1;
-            } else if (seq == cursorFor(roomId)) {
-              expected = seq + 1; // duplicate already applied
+            } else if (e['room'] == roomId &&
+                e['id'] is String &&
+                (seq == cursorFor(roomId) || seq == expected)) {
+              // MA42: duplicate already applied locally (maybe
+              // ahead of the cursor) — advance over it; a
+              // wrong-room event never advances the cursor.
+              if (seq == expected) _a.cursors[roomId] = seq;
+              expected = seq + 1;
             }
           }
           if (cursorFor(roomId) >= expected - 1 &&
               events.isNotEmpty &&
-              ((events.last['seq'] as num?)?.toInt() ?? 0) <=
-                  cursorFor(roomId)) {
+              (seqOf(events.last['seq']) ?? 0) <= cursorFor(roomId)) {
             _a.roomErrors.remove(roomId);
           }
         }
@@ -1156,16 +1619,26 @@ class MultiRoomController extends ChangeNotifier {
 
   /// Foreground periodic sync. Stopped on dispose/revoke; the
   /// caller owns lifecycle (pause in background).
+  bool _foregroundSyncInFlight = false;
+
   void startForegroundSync(Duration interval) {
     stopForegroundSync();
-    _foregroundTimer = Timer.periodic(interval, (_) {
-      if (!_disposed && !isRevoked) {
-        unawaited(
-          syncAll().catchError((Object _) {
-            // State already reflects offline/revoked.
-          }),
-        );
-      }
+    // MA48: floor the poll interval (entry-level battery/radio)
+    // and never overlap syncs — a slow round-trip must not pile
+    // up concurrent sync_all calls behind the timer.
+    final effective = interval < const Duration(seconds: 5)
+        ? const Duration(seconds: 5)
+        : interval;
+    _foregroundTimer = Timer.periodic(effective, (_) {
+      if (_disposed || isRevoked || _foregroundSyncInFlight) return;
+      _foregroundSyncInFlight = true;
+      unawaited(
+        syncAll()
+            .catchError((Object _) {
+              // State already reflects offline/revoked.
+            })
+            .whenComplete(() => _foregroundSyncInFlight = false),
+      );
     });
   }
 
@@ -1207,23 +1680,52 @@ class MultiRoomController extends ChangeNotifier {
   /// edit / delete / heart / unheart), oldest first, plus pending
   /// optimistic sends at the end. [window] limits to the latest N
   /// projected messages for history pagination.
+  /// MA48: bounded projection cache (<=8 rooms). Re-projecting
+  /// re-sorts all events and re-decodes every envelope on each
+  /// build; keyed by _projectionVersion so any mutation signal
+  /// invalidates exactly. Returned lists are unmodifiable and
+  /// message objects are shared until the next mutation.
+  final Map<String, (int, String, int?, List<ConnectedMessage>)>
+  _projectionCache = {};
+
   List<ConnectedMessage> messagesFor(String room, {int? window}) {
+    final effectiveWindow = window ?? _a.historyWindow[room];
+    final hit = _projectionCache[room];
+    if (hit != null &&
+        hit.$1 == _projectionVersion &&
+        hit.$2 == _accountId &&
+        hit.$3 == effectiveWindow) {
+      return hit.$4;
+    }
+    final result = _projectMessages(room, effectiveWindow);
+    if (_projectionCache.length >= 8) _projectionCache.clear();
+    _projectionCache[room] = (
+      _projectionVersion,
+      _accountId,
+      effectiveWindow,
+      result,
+    );
+    return result;
+  }
+
+  List<ConnectedMessage> _projectMessages(String room, int? window) {
     final byId = <String, ConnectedMessage>{};
     for (final e in eventsFor(room)) {
       final kind = e['kind'];
       if (kind == 'hidden') {
-        final seq = (e['seq'] as num?)?.toInt() ?? 0;
+        final seq = seqOf(e['seq']) ?? 0;
         byId['hidden:$seq'] = ConnectedMessage(
           id: 'hidden:$seq',
           seq: seq,
           sender: '',
-          text: 'Message unavailable (redacted)',
+          // MA38: hidden-history divider, not a message.
+          text: '— Earlier message hidden —',
         )..redacted = true;
       } else if (kind == 'message') {
         final id = e['id'] as String;
         byId[id] = ConnectedMessage(
           id: id,
-          seq: (e['seq'] as num?)?.toInt() ?? 0,
+          seq: seqOf(e['seq']) ?? 0,
           sender: e['sender'] as String? ?? '',
           text: decodeEnvelopePreview(e['envelope']),
           replyTo: e['reply'] as String?,
@@ -1241,10 +1743,21 @@ class MultiRoomController extends ChangeNotifier {
         }
       } else if (kind == 'heart' || kind == 'unheart') {
         final m = byId[e['target']];
-        if (m != null && !m.deleted) {
-          kind == 'heart'
-              ? m.hearts.add(e['sender'] as String? ?? '')
-              : m.hearts.remove(e['sender']);
+        final sender = e['sender'];
+        // MA107: a missing/malformed sender is not a reaction
+        // (previously '' counted as a heart), and the set is
+        // capped at the member bound.
+        if (m != null &&
+            !m.deleted &&
+            sender is String &&
+            sender.isNotEmpty &&
+            sender.length <= 128 &&
+            !hasControlChars(sender)) {
+          if (kind == 'heart') {
+            if (m.hearts.length < 4096) m.hearts.add(sender);
+          } else {
+            m.hearts.remove(sender);
+          }
         }
       }
     }
@@ -1267,9 +1780,10 @@ class MultiRoomController extends ChangeNotifier {
               (p['outbox'] as OutboxEntry).state == OutboxState.queued,
       );
     }
-    final w = window ?? _a.historyWindow[room];
-    if (w != null && list.length > w) return list.sublist(list.length - w);
-    return list;
+    if (window != null && list.length > window) {
+      return List.unmodifiable(list.sublist(list.length - window));
+    }
+    return List.unmodifiable(list);
   }
 
   bool _hasLocalOlder(String room) {
@@ -1292,7 +1806,7 @@ class MultiRoomController extends ChangeNotifier {
     if (summary == null) return false;
     final loaded = eventsFor(room);
     if (loaded.isEmpty) return summary.seq > summary.floor;
-    final firstSeq = (loaded.first['seq'] as num?)?.toInt();
+    final firstSeq = seqOf(loaded.first['seq']);
     return firstSeq != null && firstSeq > summary.floor + 1;
   }
 
@@ -1343,19 +1857,23 @@ class MultiRoomController extends ChangeNotifier {
     if (!backendHistoryEnabled) {
       final loaded = eventsFor(room);
       final summary = a.rooms[room];
-      final firstSeq = loaded.isEmpty
-          ? null
-          : (loaded.first['seq'] as num?)?.toInt();
+      final firstSeq = loaded.isEmpty ? null : seqOf(loaded.first['seq']);
       if (summary != null && firstSeq != null && firstSeq > summary.floor + 1) {
         try {
+          final requested = (firstSeq - summary.floor - 1).clamp(1, 100);
           final result = await _call('sync', {
             'room': room,
             'after': summary.floor,
-            'limit': (firstSeq - summary.floor - 1).clamp(1, 100),
+            'limit': requested,
           });
           if (result is Json && result['events'] is List) {
-            for (final e in result['events'] as List) {
-              if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+            // MA44: bound + kind parity before ingesting any.
+            if (!_validSyncPage(room, result['events'] as List, requested)) {
+              a.roomErrors[room] = 'bad_response';
+            } else {
+              for (final e in result['events'] as List) {
+                if (e is Json) _ingestEvent(room, e, advanceCursor: false);
+              }
             }
           }
         } on ConnectedFailure catch (e) {
@@ -1381,9 +1899,7 @@ class MultiRoomController extends ChangeNotifier {
       return false;
     }
     final loaded = eventsFor(room);
-    final firstSeq = loaded.isEmpty
-        ? null
-        : (loaded.first['seq'] as num?)?.toInt();
+    final firstSeq = loaded.isEmpty ? null : seqOf(loaded.first['seq']);
     final before = a.historyNextBefore[room] ?? firstSeq;
     if (before != null && before <= summary.floor + 1) {
       a.historyExhausted.add(room);
@@ -1455,7 +1971,13 @@ class MultiRoomController extends ChangeNotifier {
       droppedWrongRoom++;
       return false;
     }
-    final seq = (event['seq'] as num?)?.toInt();
+    // MA44 kind parity: unknown kinds are rejected with an
+    // honest room error, never stored/projected, cursor kept.
+    if (!syncEventKinds.contains(event['kind'])) {
+      a.roomErrors[room] = 'bad_response';
+      return false;
+    }
+    final seq = seqOf(event['seq']);
     if (seq == null) return false;
     // REV-02: redacted hidden events are stored as placeholders
     // (seq only, no content) so the thread renders the redaction
@@ -1494,6 +2016,31 @@ class MultiRoomController extends ChangeNotifier {
     return true;
   }
 
+  /// MA42: [_call] bounded by [sendTimeout] for write ops.
+  /// Handlers stay attached to the underlying future, so a
+  /// late success/failure after the timeout is observed (and
+  /// session revocation inside [_call] still applies) but
+  /// never resurrects the timed-out submission as sent.
+  Future<dynamic> _callWrite(String op, Json data) {
+    final completer = Completer<dynamic>();
+    final timer = Timer(sendTimeout, () {
+      if (!completer.isCompleted) {
+        completer.completeError(const ConnectedFailure('timeout'));
+      }
+    });
+    _call(op, data).then(
+      (value) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.complete(value);
+      },
+      onError: (Object e, StackTrace st) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.completeError(e, st);
+      },
+    );
+    return completer.future;
+  }
+
   /// MA19: server rejections automatic retry cannot fix.
   /// `unavailable` is deliberately NOT here: existing transports
   /// also surface it for offline, and per-room unavailability is
@@ -1523,7 +2070,7 @@ class MultiRoomController extends ChangeNotifier {
       final membership = _a.rooms[room];
       if (membership == null) return false;
       final revision = membership.rev;
-      final result = await _call(op, data);
+      final result = await _callWrite(op, data);
       if (!identical(membership, _a.rooms[room]) ||
           membership.rev != revision) {
         return false;
@@ -1533,6 +2080,10 @@ class MultiRoomController extends ChangeNotifier {
           event['room'] != room ||
           event['sender'] != _accountId ||
           event['clientId'] != data['clientId'] ||
+          // MA44: an ack carrying an unknown/hidden kind is
+          // not a valid confirmation of this write.
+          !syncEventKinds.contains(event['kind']) ||
+          event['kind'] == 'hidden' ||
           event['id'] is! String ||
           event['seq'] is! int ||
           (event['seq'] as int) < 1) {
@@ -1541,6 +2092,7 @@ class MultiRoomController extends ChangeNotifier {
       _ingestEvent(room, event);
       lastWriteErrorCode = null;
       _a.sendingPausedRooms.remove(room);
+      coreGateUnavailable = false;
       if (pendingItem != null) {
         removePending(room, pendingItem['clientId'] as String);
       }
@@ -1554,6 +2106,9 @@ class MultiRoomController extends ChangeNotifier {
       // retry applies (unavailable is not permanent).
       if ((op == 'send' || op == 'edit') && failureCodeOf(e) == 'unavailable') {
         _a.sendingPausedRooms.add(room);
+        if (flagMirror.coreGateBlocksContent) {
+          coreGateUnavailable = true;
+        }
       }
       if (pendingItem != null && !isSessionFailure(e)) {
         pendingItem['failed'] = true;
@@ -1569,7 +2124,7 @@ class MultiRoomController extends ChangeNotifier {
             minDelay: code == 'rate_limited'
                 ? const Duration(seconds: 30)
                 : null,
-            jitter: Random().nextDouble() * 0.25,
+            jitter: _jitterSource().clamp(0.0, 1.0) * 0.25,
           );
         }
         _persistSoon();
@@ -1582,6 +2137,23 @@ class MultiRoomController extends ChangeNotifier {
     }
   }
 
+  /// MA59: a queued (not exhausted/failed) outbox entry ahead
+  /// of [beforeClientId] in [room] — or any queued entry when
+  /// [beforeClientId] is null. A later send/retry must not
+  /// overtake it, or per-room order inverts once it lands.
+  bool _hasQueuedPredecessor(String room, {String? beforeClientId}) {
+    for (final p in _a.pending[room] ?? const <Json>[]) {
+      if (beforeClientId != null && p['clientId'] == beforeClientId) {
+        return false;
+      }
+      final entry = p['outbox'];
+      if (entry is OutboxEntry && entry.state == OutboxState.queued) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Send with a stable client message ID. The pending bubble is
   /// shown immediately; failure keeps it (failed, retryable with
   /// the SAME clientId, so the server dedupes). Returns success.
@@ -1591,58 +2163,117 @@ class MultiRoomController extends ChangeNotifier {
     String? replyTo,
     String? clientId,
   }) async {
-    if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
-    final id = clientId ?? newClientId();
-    // MA19: same clientId already queued/in flight — never create
-    // a second outbox entry for one message.
-    if ((_a.pending[room] ?? const <Json>[]).any((p) => p['clientId'] == id)) {
+    // MA71: controller-level composer validation — empty/
+    // whitespace and over-cap text must never enter the
+    // offline outbox or reach the wire, whoever the caller is.
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || trimmed.runes.length > DraftStore.maxDraftRunes) {
       return false;
     }
+    text = trimmed;
+    lastQueuedClientId = null;
+    if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
+    final id = clientId ?? newClientId();
+    bool duplicate() =>
+        (_a.pending[room] ?? const <Json>[]).any((p) => p['clientId'] == id);
+    // MA19: same clientId already queued/in flight — never create
+    // a second outbox entry for one message.
+    if (duplicate()) return false;
     // MA19 queue-full: reject the new send honestly (caller shows
     // the failure); existing queued messages are kept.
     if (outboxFull) {
       _touch();
       return false;
     }
-    final entry = OutboxEntry(
-      clientId: id,
-      room: room,
-      revision: _revFor(room),
-      envelope: encodeEnvelope(text),
-      replyTo: replyTo,
-      createdAt: _clock(),
-    );
-    final item = <String, dynamic>{
+    Json newItem() => <String, dynamic>{
       'clientId': id,
       'text': text,
       'reply': replyTo,
       'failed': false,
-      'outbox': entry,
+      'outbox': OutboxEntry(
+        clientId: id,
+        room: room,
+        revision: _revFor(room),
+        envelope: encodeEnvelope(text),
+        replyTo: replyTo,
+        createdAt: _clock(),
+      ),
     };
+    if (_hasQueuedPredecessor(room)) {
+      // MA59: due predecessors get their ordered flush first
+      // (liveness); if one is still queued afterwards (backoff
+      // not due, in flight, or failed again), this send queues
+      // behind it unattempted instead of leapfrogging it.
+      final generation = _generation;
+      await flushOutbox();
+      if (generation != _generation ||
+          isRevoked ||
+          _disposed ||
+          !_a.rooms.containsKey(room)) {
+        return false;
+      }
+      if (duplicate() || outboxFull) {
+        _touch();
+        return false;
+      }
+      if (_hasQueuedPredecessor(room)) {
+        addPending(room, newItem());
+        lastQueuedClientId = id;
+        _persistSoon();
+        _touch();
+        return false;
+      }
+    }
+    final item = newItem();
     addPending(room, item);
     _persistSoon();
-    return _writeOp('send', room, {
+    final ok = await _writeOp('send', room, {
       'room': room,
       'rev': _revFor(room),
       'clientId': id,
       'envelope': encodeEnvelope(text),
       if (replyTo != null) 'reply': replyTo,
     }, pendingItem: item);
+    if (!ok) {
+      final entry = item['outbox'];
+      if (entry is OutboxEntry && entry.state == OutboxState.queued) {
+        lastQueuedClientId = id;
+      }
+    }
+    return ok;
   }
 
   /// Retry a failed pending send reusing its clientId.
   Future<bool> retryPending(String room, String clientId) async {
-    final item = (_a.pending[room] ?? const <Json>[])
+    Json? findItem() => (_a.pending[room] ?? const <Json>[])
         .where((p) => p['clientId'] == clientId)
         .firstOrNull;
+    var item = findItem();
     if (item == null) return false;
-    item['failed'] = false;
+    if (_hasQueuedPredecessor(room, beforeClientId: clientId)) {
+      // MA59: same no-overtake rule as sendMessage. Due
+      // predecessors flush in order first (which may send this
+      // entry too); a still-queued predecessor refuses the
+      // retry without touching this entry's attempts/state.
+      final generation = _generation;
+      await flushOutbox();
+      if (generation != _generation || isRevoked || _disposed) {
+        return false; // account changed/revoked mid-flush: not sent
+      }
+      item = findItem();
+      if (item == null) return true; // sent by the ordered flush
+      if (_hasQueuedPredecessor(room, beforeClientId: clientId)) {
+        _touch();
+        return false;
+      }
+    }
     final entry = item['outbox'];
     if (entry is! OutboxEntry || !_sameRoster(entry)) {
       item['failed'] = true;
       _touch();
       return false;
     }
+    item['failed'] = false;
     entry.resetForManualRetry();
     _touch();
     return _writeOp('send', room, {
@@ -1727,14 +2358,20 @@ class MultiRoomController extends ChangeNotifier {
           .where((p) => p['clientId'] == entry.clientId)
           .firstOrNull;
 
-  Future<bool> editMessage(String room, String target, String text) =>
-      _writeOp('edit', room, {
-        'room': room,
-        'rev': _revFor(room),
-        'clientId': newClientId(),
-        'envelope': encodeEnvelope(text),
-        'target': target,
-      });
+  Future<bool> editMessage(String room, String target, String text) {
+    // MA71: same empty/over-cap guard as sendMessage.
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || trimmed.runes.length > DraftStore.maxDraftRunes) {
+      return Future.value(false);
+    }
+    return _writeOp('edit', room, {
+      'room': room,
+      'rev': _revFor(room),
+      'clientId': newClientId(),
+      'envelope': encodeEnvelope(trimmed),
+      'target': target,
+    });
+  }
 
   Future<bool> deleteMessage(String room, String target) =>
       _writeOp('delete', room, {
@@ -1782,17 +2419,44 @@ class MultiRoomController extends ChangeNotifier {
   bool canManageGroup(String room) => _a.rooms[room]?.owner == _accountId;
   bool isOwner(String room, String member) => _a.rooms[room]?.owner == member;
 
-  void _applyMembershipResult(String room, dynamic result) {
+  /// MA107: validate the whole roster before mutating. The
+  /// old filter kept any string list of any size (duplicates,
+  /// control-char ids, a rev rollback) and the op still
+  /// reported success. Malformed = keep prior roster/owner/
+  /// rev and report failure via [_membershipOp].
+  bool _applyMembershipResult(String room, dynamic result) {
     final summary = _a.rooms[room];
-    if (summary == null || result is! Json) return;
-    if (result['members'] is List) {
-      summary.members = [
-        for (final m in result['members'] as List)
-          if (m is String) m,
-      ];
+    if (summary == null || result is! Json) return false;
+    bool idOk(Object? v) =>
+        v is String &&
+        v.isNotEmpty &&
+        v.length <= 128 &&
+        v.trim() == v &&
+        !hasControlChars(v);
+    List<String>? members;
+    if (result.containsKey('members')) {
+      final raw = result['members'];
+      if (raw is! List ||
+          raw.length > 4096 ||
+          raw.any((m) => !idOk(m)) ||
+          raw.toSet().length != raw.length) {
+        return false;
+      }
+      members = raw.cast<String>().toList();
     }
+    if (result.containsKey('owner') &&
+        result['owner'] != null &&
+        !idOk(result['owner'])) {
+      return false;
+    }
+    final rev = seqOf(result['rev']);
+    if (result.containsKey('rev') && (rev == null || rev < summary.rev)) {
+      return false;
+    }
+    if (members != null) summary.members = members;
     if (result['owner'] is String) summary.owner = result['owner'] as String;
-    if (result['rev'] is num) summary.rev = (result['rev'] as num).toInt();
+    if (rev != null) summary.rev = rev;
+    return true;
   }
 
   Future<bool> _membershipOp(String op, String room, Json data) async {
@@ -1806,7 +2470,11 @@ class MultiRoomController extends ChangeNotifier {
         _forgetRoom(room);
       } else {
         _inboxRequest++;
-        _applyMembershipResult(room, result);
+        if (!_applyMembershipResult(room, result)) {
+          _a.roomErrors[room] = 'bad_response';
+          _touch();
+          return false;
+        }
         // The remove operation replies with {rev, closed}, unlike
         // add_member and transfer_owner, which return a full roster.
         final summary = _a.rooms[room];
@@ -1857,34 +2525,63 @@ class MultiRoomController extends ChangeNotifier {
   List<String> get blockedIds => List.unmodifiable(_a.blockedIds);
   String aliasFor(String id) => _a.aliases[id] ?? id;
 
+  /// MA107: friends/blocked lists are capped, deduped and
+  /// shape-filtered; an oversized list keeps the prior list
+  /// (fail closed) instead of replacing it with a truncated
+  /// subset that could unblock someone. Blocked wins over
+  /// friends when a payload lists an id in both.
+  static const maxFriendIds = 4096;
+
   void _applyFriends(dynamic result) {
     if (result is! Json) return;
-    List<String> ids(Object? raw) => [
-      for (final e in (raw as List? ?? const []))
-        if (e is String)
-          e
-        else if (e is Json && e['id'] is String)
-          e['id'] as String,
-    ];
-    for (final key in ['friends', 'blocked']) {
+    bool idOk(Object? v) =>
+        v is String &&
+        v.isNotEmpty &&
+        v.length <= 128 &&
+        v.trim() == v &&
+        !hasControlChars(v);
+    // Returns null when the key is absent or oversized
+    // (prior list stands); otherwise the bounded id list.
+    List<String>? ids(String key) {
+      if (!result.containsKey(key)) return null;
       final raw = result[key];
-      if (raw is List) {
-        for (final e in raw) {
-          if (e is Json && e['id'] is String && e['alias'] is String) {
-            _a.aliases[e['id'] as String] = e['alias'] as String;
+      if (raw is! List || raw.length > maxFriendIds) return null;
+      final out = <String>[];
+      final seen = <String>{};
+      for (final e in raw) {
+        final id = e is String
+            ? e
+            : e is Json && e['id'] is String
+            ? e['id'] as String
+            : null;
+        if (idOk(id) && seen.add(id!)) out.add(id);
+        if (e is Json && idOk(e['id'])) {
+          final alias = e['alias'];
+          if (alias is String &&
+              alias.trim().isNotEmpty &&
+              alias.length <= 256 &&
+              !hasControlChars(alias) &&
+              _a.aliases.length < maxFriendIds) {
+            _a.aliases[e['id'] as String] = alias;
           }
         }
       }
+      return out;
     }
-    if (result.containsKey('friends')) {
-      _a.friendIds
-        ..clear()
-        ..addAll(ids(result['friends']));
-    }
-    if (result.containsKey('blocked')) {
+
+    final blocked = ids('blocked');
+    if (blocked != null) {
       _a.blockedIds
         ..clear()
-        ..addAll(ids(result['blocked']));
+        ..addAll(blocked);
+    }
+    final friends = ids('friends');
+    if (friends != null) {
+      _a.friendIds
+        ..clear()
+        ..addAll(friends.where((id) => !_a.blockedIds.contains(id)));
+    } else if (blocked != null) {
+      _a.friendIds.removeWhere(_a.blockedIds.contains);
     }
   }
 
@@ -1970,19 +2667,31 @@ class MultiRoomController extends ChangeNotifier {
   Future<bool> syncChatPrefs() async {
     try {
       final result = await _call('chat_pref_list', {});
-      if (result is List) {
-        for (final raw in result) {
-          if (raw is! Json || raw['room'] is! String) continue;
-          final summary = _a.rooms[raw['room'] as String];
-          if (summary == null) continue;
-          if (raw['pinned'] is bool) summary.pinned = raw['pinned'] as bool;
-          if (raw['archived'] is bool) {
-            summary.archived = raw['archived'] as bool;
-          }
-          summary.muteUntil = raw['muteUntil'] is String
-              ? DateTime.tryParse(raw['muteUntil'] as String)
+      // MA107: an oversized/non-list page applies nothing
+      // and reports failure; entries are deduped by room,
+      // wrong-typed fields are skipped (not coerced), and a
+      // malformed muteUntil never clears/sets a mute.
+      if (result is! List || result.length > 1000) return false;
+      final seenRooms = <String>{};
+      for (final raw in result) {
+        if (raw is! Json || raw['room'] is! String) continue;
+        if (!seenRooms.add(raw['room'] as String)) continue;
+        final summary = _a.rooms[raw['room'] as String];
+        if (summary == null) continue;
+        if (raw['pinned'] != null && raw['pinned'] is! bool) continue;
+        if (raw['archived'] != null && raw['archived'] is! bool) continue;
+        DateTime? muteUntil;
+        if (raw.containsKey('muteUntil') && raw['muteUntil'] != null) {
+          muteUntil = raw['muteUntil'] is String
+              ? parseStrictIso8601(raw['muteUntil'] as String)?.toLocal()
               : null;
+          if (muteUntil == null) continue;
         }
+        if (raw['pinned'] is bool) summary.pinned = raw['pinned'] as bool;
+        if (raw['archived'] is bool) {
+          summary.archived = raw['archived'] as bool;
+        }
+        if (raw.containsKey('muteUntil')) summary.muteUntil = muteUntil;
       }
       _touch();
       return true;

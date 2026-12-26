@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../chrome_l10n.dart';
+import '../../core/l10n.dart';
 import '../auth/auth.dart';
 import '../components/design.dart';
 import '../onboarding/onboarding.dart';
@@ -34,35 +36,48 @@ class ProfileHeader extends StatelessWidget {
     ),
     child: Row(
       children: [
-        avatar,
+        // MA67: one header announcement; avatar decorative.
+        ExcludeSemantics(child: avatar),
         const SizedBox(width: 16),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                displayName,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                ),
+          child: Semantics(
+            container: true,
+            header: true,
+            label:
+                '$displayName, @$username'
+                '${bio != null && bio!.isNotEmpty ? ', $bio' : ''}',
+            child: ExcludeSemantics(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    displayName,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    '@$username',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (bio != null && bio!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(bio!),
+                  ],
+                ],
               ),
-              Text(
-                '@$username',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-              if (bio != null && bio!.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Text(bio!),
-              ],
-            ],
+            ),
           ),
         ),
         if (onEdit != null)
           IconButton.filledTonal(
-            tooltip: 'Edit profile',
+            // MA76: explicit >=48dp target (M3 default visual
+            // size is 40dp).
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            tooltip: chrome(context, 'Edit profile', 'প্রোফাইল সম্পাদনা করুন'),
             onPressed: onEdit,
             icon: const Icon(Icons.edit_outlined),
           ),
@@ -84,9 +99,22 @@ class FriendCodeCard extends StatelessWidget {
         children: [
           const OrbitLogo(size: 54),
           const SizedBox(height: 14),
-          SizedBox.square(
-            dimension: 150,
-            child: CustomPaint(painter: _QrPainter(username)),
+          // MA67: the QR pattern is an image; label it instead
+          // of leaving an unlabelled graphic in traversal.
+          Semantics(
+            container: true,
+            image: true,
+            label: chrome(
+              context,
+              'Friend code for @$username (preview)',
+              '@$username-এর বন্ধু কোড (প্রিভিউ)',
+            ),
+            child: ExcludeSemantics(
+              child: SizedBox.square(
+                dimension: 150,
+                child: CustomPaint(painter: _QrPainter(username)),
+              ),
+            ),
           ),
           const SizedBox(height: 14),
           Text(
@@ -94,10 +122,20 @@ class FriendCodeCard extends StatelessWidget {
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Friend code preview — sharing arrives with accounts.',
+          Text(
+            // MA76: the pattern only looks like a code; say so
+            // plainly — nothing is uploaded or shared.
+            chrome(
+              context,
+              'Friend code preview — not a scannable code; '
+                  'nothing is uploaded or shared. Sharing '
+                  'arrives with accounts.',
+              'বন্ধু কোডের প্রিভিউ — এটি স্ক্যান করা যায় না; '
+                  'কিছু আপলোড বা শেয়ার করা হয় না। '
+                  'অ্যাকাউন্ট এলে শেয়ার করা যাবে।',
+            ),
             textAlign: TextAlign.center,
-            style: TextStyle(color: OrbitColors.mutedDark, fontSize: 12),
+            style: const TextStyle(color: OrbitColors.mutedDark, fontSize: 12),
           ),
         ],
       ),
@@ -168,6 +206,9 @@ class SettingsTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListTile(
+    // MA76: >=48dp row; a chevron only where tapping goes
+    // somewhere (no dead-end affordance).
+    minTileHeight: 48,
     contentPadding: const EdgeInsets.symmetric(horizontal: 4),
     leading: CircleAvatar(
       backgroundColor: OrbitColors.mint.withValues(alpha: .18),
@@ -175,7 +216,8 @@ class SettingsTile extends StatelessWidget {
     ),
     title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
     subtitle: subtitle == null ? null : Text(subtitle!),
-    trailing: trailing ?? const Icon(Icons.chevron_right),
+    trailing:
+        trailing ?? (onTap == null ? null : const Icon(Icons.chevron_right)),
     onTap: onTap,
   );
 }
@@ -209,12 +251,22 @@ class SettingsScreen extends StatelessWidget {
     this.onHelpAbout,
   });
 
-  void _preview(BuildContext context, String what) {
+  // MA76: the row name is localized too — previously the
+  // English name was interpolated into the Bangla sentence.
+  void _preview(BuildContext context, String en, String bn) {
     if (onPreviewRow != null) {
       onPreviewRow!();
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$what is a preview in this build.')),
+        SnackBar(
+          content: Text(
+            chrome(
+              context,
+              '$en is a preview in this build.',
+              '$bn এই বিল্ডে একটি প্রিভিউ।',
+            ),
+          ),
+        ),
       );
     }
   }
@@ -225,27 +277,38 @@ class SettingsScreen extends StatelessWidget {
     builder: (context, _) => ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       children: [
-        const Text(
-          'Appearance',
-          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+        Semantics(
+          header: true,
+          child: Text(
+            context.tr('appearance'),
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+          ),
         ),
         const SizedBox(height: 10),
         SegmentedButton<ThemeMode>(
-          segments: const [
+          // MA49: icons drop at large text so three segments
+          // fit 360dp at 2.5x without overflow.
+          segments: [
             ButtonSegment(
               value: ThemeMode.system,
-              icon: Icon(Icons.brightness_auto),
-              label: Text('System'),
+              icon: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                  ? null
+                  : const Icon(Icons.brightness_auto),
+              label: Text(chrome(context, 'System', 'সিস্টেম')),
             ),
             ButtonSegment(
               value: ThemeMode.dark,
-              icon: Icon(Icons.dark_mode),
-              label: Text('Dark'),
+              icon: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                  ? null
+                  : const Icon(Icons.dark_mode),
+              label: Text(chrome(context, 'Dark', 'ডার্ক')),
             ),
             ButtonSegment(
               value: ThemeMode.light,
-              icon: Icon(Icons.light_mode),
-              label: Text('Light'),
+              icon: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                  ? null
+                  : const Icon(Icons.light_mode),
+              label: Text(chrome(context, 'Light', 'লাইট')),
             ),
           ],
           selected: {prefs.themeMode},
@@ -253,69 +316,125 @@ class SettingsScreen extends StatelessWidget {
               prefs.update(() => prefs.themeMode = s.first),
         ),
         const SizedBox(height: 16),
-        const Text(
-          'Accent',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        Semantics(
+          header: true,
+          child: Text(
+            chrome(context, 'Accent', 'অ্যাকসেন্ট'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
         ),
         const SizedBox(height: 4),
-        const Text(
-          'Preview variants — final Adda branding is the '
-          "owner's choice.",
-          style: TextStyle(fontSize: 12.5),
+        Text(
+          chrome(
+            context,
+            'Preview variants — final Adda branding is the '
+                "owner's choice.",
+            'প্রিভিউ ভ্যারিয়েন্ট — চূড়ান্ত Adda ব্র্যান্ডিং '
+                'মালিকের পছন্দ।',
+          ),
+          style: const TextStyle(fontSize: 12.5),
         ),
         const SizedBox(height: 10),
         SegmentedButton<AddaAccent>(
-          segments: const [
+          segments: [
             ButtonSegment(
               value: AddaAccent.mintOrbit,
-              icon: Icon(Icons.eco_outlined),
-              label: Text('Mint orbit'),
+              icon: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                  ? null
+                  : const Icon(Icons.eco_outlined),
+              label: Text(chrome(context, 'Mint orbit', 'মিন্ট অরবিট')),
             ),
             ButtonSegment(
               value: AddaAccent.lilacDusk,
-              icon: Icon(Icons.nightlight_outlined),
-              label: Text('Lilac dusk'),
+              icon: MediaQuery.textScalerOf(context).scale(1) > 1.6
+                  ? null
+                  : const Icon(Icons.nightlight_outlined),
+              label: Text(chrome(context, 'Lilac dusk', 'লাইলাক ডাস্ক')),
             ),
           ],
           selected: {prefs.accent},
           onSelectionChanged: (s) => prefs.update(() => prefs.accent = s.first),
         ),
         const SizedBox(height: 16),
-        Text('Chat text size · ${(prefs.textScale * 100).round()}%'),
-        Slider(
-          value: prefs.textScale,
-          min: .85,
-          max: 1.4,
-          divisions: 11,
-          label: '${(prefs.textScale * 100).round()}%',
-          onChanged: (v) => prefs.update(() => prefs.textScale = v),
+        Text(
+          '${context.tr('textSize')} · '
+          '${localizedDigits(context, (prefs.textScale * 100).round())}%',
+        ),
+        // MA67: slider announces what it controls, not just
+        // a bare percentage.
+        MergeSemantics(
+          child: Semantics(
+            label: context.tr('textSize'),
+            child: Slider(
+              value: prefs.textScale,
+              min: .85,
+              max: 1.4,
+              divisions: 11,
+              label:
+                  '${localizedDigits(context, (prefs.textScale * 100).round())}%',
+              semanticFormatterCallback: (v) =>
+                  '${localizedDigits(context, (v * 100).round())}%',
+              onChanged: (v) => prefs.update(() => prefs.textScale = v),
+            ),
+          ),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Reduced motion'),
-          subtitle: const Text('Follow system when off'),
-          value: prefs.reducedMotion ?? false,
+          title: Text(context.tr('reducedMotion')),
+          // MA40: report effective state; null pref follows
+          // the system setting, which may already be on.
+          subtitle: Text(
+            prefs.reducedMotion == null &&
+                    MediaQuery.disableAnimationsOf(context)
+                ? chrome(
+                    context,
+                    'On from system settings',
+                    'সিস্টেম সেটিংস থেকে চালু',
+                  )
+                : chrome(
+                    context,
+                    'Follow system when off',
+                    'বন্ধ থাকলে সিস্টেম অনুসরণ করে',
+                  ),
+          ),
+          value: prefs.reducedMotion ?? MediaQuery.disableAnimationsOf(context),
           onChanged: (v) =>
               prefs.update(() => prefs.reducedMotion = v ? true : null),
         ),
         const Divider(height: 32),
-        SettingsTile(
-          icon: Icons.notifications_outlined,
-          title: 'Notifications',
-          subtitle: prefs.notifications
-              ? 'On — local preference; push delivery not active yet'
-              : 'Off',
-          trailing: Switch(
-            value: prefs.notifications,
-            onChanged: (v) => prefs.update(() => prefs.notifications = v),
+        // MA67: SwitchListTile merges title+subtitle+toggle
+        // into one labelled switch node. SettingsTile+Switch
+        // left an unlabelled switch stop after the title stop.
+        SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          secondary: CircleAvatar(
+            backgroundColor: OrbitColors.mint.withValues(alpha: .18),
+            child: const Icon(
+              Icons.notifications_outlined,
+              color: OrbitColors.mintDeep,
+              size: 20,
+            ),
           ),
+          title: Text(
+            context.tr('notifications'),
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          subtitle: Text(
+            prefs.notifications
+                ? chrome(
+                    context,
+                    'On — local preference; push delivery not active yet',
+                    'চালু — লোকাল পছন্দ; পুশ ডেলিভারি এখনো সক্রিয় নয়',
+                  )
+                : chrome(context, 'Off', 'বন্ধ'),
+          ),
+          value: prefs.notifications,
+          onChanged: (v) => prefs.update(() => prefs.notifications = v),
         ),
         SettingsTile(
           icon: Icons.language,
-          title: 'Language',
-          subtitle:
-              '${prefs.language} · English/বাংলা app chrome; '
-              'some screens still English',
+          title: context.tr('language'),
+          subtitle: '${prefs.language} · ${context.tr('languageWorking')}',
           onTap: () => showModalBottomSheet<void>(
             context: context,
             builder: (sheet) => Column(
@@ -323,6 +442,9 @@ class SettingsScreen extends StatelessWidget {
               children: [
                 for (final lang in ['English', 'বাংলা', 'English + বাংলা'])
                   ListTile(
+                    // MA67: current language is announced as
+                    // selected, not only shown with a check icon.
+                    selected: prefs.language == lang,
                     title: Text(lang),
                     trailing: prefs.language == lang
                         ? const Icon(Icons.check, color: OrbitColors.mintDeep)
@@ -338,51 +460,106 @@ class SettingsScreen extends StatelessWidget {
         ),
         SettingsTile(
           icon: Icons.lock_outline,
-          title: 'Privacy',
+          title: context.tr('privacy'),
           subtitle: onPrivacy == null
-              ? 'Preview — arrives with accounts'
-              : 'Presence, last seen, typing, read receipts',
-          onTap: onPrivacy ?? () => _preview(context, 'Privacy settings'),
+              ? chrome(
+                  context,
+                  'Preview — arrives with accounts',
+                  'প্রিভিউ — অ্যাকাউন্টের সঙ্গে আসবে',
+                )
+              : chrome(
+                  context,
+                  'Presence, last seen, typing, read receipts',
+                  'উপস্থিতি, শেষ দেখা, টাইপিং, পড়ার রসিদ',
+                ),
+          onTap:
+              onPrivacy ??
+              () => _preview(context, 'Privacy settings', 'গোপনীয়তা সেটিংস'),
         ),
         SettingsTile(
           icon: Icons.devices_outlined,
-          title: 'Linked devices',
+          title: chrome(context, 'Linked devices', 'লিঙ্ক করা ডিভাইস'),
           subtitle: onAccountDevices == null
-              ? 'Preview'
-              : 'Sessions, signed device approval (synthetic lab)',
-          onTap: onAccountDevices ?? () => _preview(context, 'Linked devices'),
+              ? chrome(context, 'Preview', 'প্রিভিউ')
+              : chrome(
+                  context,
+                  'Sessions, signed device approval (synthetic lab)',
+                  'সেশন, সাইন করা ডিভাইস অনুমোদন (সিন্থেটিক ল্যাব)',
+                ),
+          onTap:
+              onAccountDevices ??
+              () => _preview(context, 'Linked devices', 'লিঙ্ক করা ডিভাইস'),
         ),
         SettingsTile(
           icon: Icons.block,
-          title: 'Blocked accounts',
-          subtitle: onBlocked == null ? 'Preview' : 'Blocked on this device',
-          onTap: onBlocked ?? () => _preview(context, 'Blocked accounts'),
+          title: chrome(context, 'Blocked accounts', 'ব্লক করা অ্যাকাউন্ট'),
+          subtitle: onBlocked == null
+              ? chrome(context, 'Preview', 'প্রিভিউ')
+              : chrome(
+                  context,
+                  'Blocked on this device',
+                  'এই ডিভাইসে ব্লক করা',
+                ),
+          onTap:
+              onBlocked ??
+              () =>
+                  _preview(context, 'Blocked accounts', 'ব্লক করা অ্যাকাউন্ট'),
         ),
         SettingsTile(
           icon: Icons.folder_outlined,
-          title: 'Your data',
+          title: context.tr('yourData'),
           subtitle: onDataControls == null
-              ? 'Preview'
-              : 'Export summary · delete account (not available yet)',
-          onTap: onDataControls ?? () => _preview(context, 'Your data'),
+              ? chrome(context, 'Preview', 'প্রিভিউ')
+              : chrome(
+                  context,
+                  'Backup · export summary · delete account (preview only)',
+                  'ব্যাকআপ · রপ্তানি সারাংশ · অ্যাকাউন্ট মোছা (শুধু প্রিভিউ)',
+                ),
+          onTap:
+              onDataControls ??
+              () => _preview(context, 'Your data', 'আপনার তথ্য'),
         ),
         SettingsTile(
           icon: Icons.help_outline,
-          title: 'Help & about',
+          title: context.tr('helpAbout'),
           subtitle: onHelpAbout == null
-              ? 'Preview'
-              : 'Version, identity and encryption status',
-          onTap: onHelpAbout ?? () => _preview(context, 'Help & about'),
+              ? chrome(context, 'Preview', 'প্রিভিউ')
+              : chrome(
+                  context,
+                  'Version, identity and encryption status',
+                  'সংস্করণ, পরিচয় ও এনক্রিপশনের অবস্থা',
+                ),
+          onTap:
+              onHelpAbout ??
+              () => _preview(context, 'Help & about', 'সাহায্য ও পরিচিতি'),
         ),
         SettingsTile(
           icon: Icons.manage_accounts_outlined,
-          title: 'Account management',
+          title: chrome(
+            context,
+            'Account management',
+            'অ্যাকাউন্ট ব্যবস্থাপনা',
+          ),
           subtitle: onAccountDevices == null
-              ? 'Preview sign-in — not verified identity'
-              : 'Preview sign-in — not verified identity · '
-                    'sessions and devices',
+              ? chrome(
+                  context,
+                  'Preview sign-in — not verified identity',
+                  'প্রিভিউ সাইন-ইন — যাচাই করা পরিচয় নয়',
+                )
+              : chrome(
+                  context,
+                  'Preview sign-in — not verified identity · '
+                      'sessions and devices',
+                  'প্রিভিউ সাইন-ইন — যাচাই করা পরিচয় নয় · '
+                      'সেশন ও ডিভাইস',
+                ),
           onTap:
-              onAccountDevices ?? () => _preview(context, 'Account management'),
+              onAccountDevices ??
+              () => _preview(
+                context,
+                'Account management',
+                'অ্যাকাউন্ট ব্যবস্থাপনা',
+              ),
         ),
         const Divider(height: 32),
         ListTile(
@@ -391,8 +568,8 @@ class SettingsScreen extends StatelessWidget {
             backgroundColor: Color(0x33ffb89f),
             child: Icon(Icons.logout, color: OrbitColors.coral, size: 20),
           ),
-          title: const Text(
-            'Log out',
+          title: Text(
+            chrome(context, 'Log out', 'লগ আউট'),
             style: TextStyle(
               color: OrbitColors.coral,
               fontWeight: FontWeight.w700,

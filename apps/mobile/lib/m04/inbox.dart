@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/search_text.dart';
+import '../core/l10n.dart';
 import '../m03/components/design.dart';
 import '../store.dart';
 import 'inbox_state.dart';
@@ -25,26 +28,39 @@ class MessageSearchHit {
 /// Archived rooms are included and labelled in the UI so a hit is
 /// never silently hidden; blocked direct chats stay hidden via
 /// [OrbitStore.canSee].
+///
+/// MA70: matching is normalized (Bangla NFC/NFD, ZWJ/ZWNJ,
+/// Bengali digits, case — see [normalizeForSearch]); a query
+/// that normalizes to empty matches nothing. Hidden-for-me
+/// messages and messages from senders blocked by me (shared
+/// groups included) are never returned, by text or by sender
+/// name. [roomFilter], when given, additionally restricts hits
+/// to rooms passing it — the inbox passes its active chip
+/// filter so Groups/Direct/Unread/Archived apply to the
+/// Messages section exactly as to the conversation list.
 List<MessageSearchHit> searchLocalMessages(
   OrbitStore store,
   String query, {
   int limit = 50,
+  bool Function(Room room)? roomFilter,
 }) {
-  final q = query.toLowerCase().trim();
+  final q = normalizeForSearch(query);
   if (q.isEmpty || limit <= 0) return const [];
   // MA27: bounded top-[limit] newest hits instead of collecting
   // and sorting every match (a common word can match most of a
-  // 10k-message history); sender-name lowercase is cached per
+  // 10k-message history); sender-name matching is cached per
   // search instead of recomputed per message.
   final nameCache = <String, bool>{};
   bool nameMatches(String uid) => nameCache.putIfAbsent(
     uid,
-    () => store.names[uid]?.toLowerCase().contains(q) ?? false,
+    () => searchContains(store.names[uid] ?? '', q),
   );
   final hits = <MessageSearchHit>[];
   for (final room in store.visibleRooms) {
+    if (roomFilter != null && !roomFilter(room)) continue;
     for (final m in store.messages(room.id)) {
-      if (!m.text.toLowerCase().contains(q) && !nameMatches(m.from)) {
+      if (!store.searchable(m)) continue;
+      if (!searchContains(m.text, q) && !nameMatches(m.from)) {
         continue;
       }
       // Insert keeping newest-first order, capped at [limit].
@@ -92,17 +108,40 @@ class InboxStateBanner extends StatelessWidget {
     final offline = state == InboxLoadState.offline;
     final revoked = state == InboxLoadState.revoked;
     final label = revoked
-        ? 'Session ended — this device is no longer signed in. '
-              'Sign in again to reconnect. Nothing is live.'
+        ? chrome(
+            context,
+            'Session ended — this device is no longer signed in. '
+                'Sign in again to reconnect. Nothing is live.',
+            'সেশন শেষ — এই ডিভাইস আর সাইন ইন করা নেই। '
+                'আবার সংযোগ করতে সাইন ইন করুন। কিছুই লাইভ নয়।',
+          )
         : offline
         ? connected
-              ? 'Offline — showing chats already on this phone. '
-                    'New messages will appear after reconnecting.'
-              : 'Offline (local preview) — showing sample chats '
-                    'stored on this phone.'
-        : 'Could not refresh chats. Showing what is already '
-              'on this phone.';
+              ? chrome(
+                  context,
+                  'Offline — showing chats already on this phone. '
+                      'New messages will appear after reconnecting.',
+                  'অফলাইন — এই ফোনে থাকা চ্যাট দেখানো হচ্ছে। '
+                      'আবার সংযোগ হলে নতুন বার্তা আসবে।',
+                )
+              : chrome(
+                  context,
+                  'Offline (local preview) — showing sample chats '
+                      'stored on this phone.',
+                  'অফলাইন (লোকাল প্রিভিউ) — এই ফোনে থাকা '
+                      'নমুনা চ্যাট দেখানো হচ্ছে।',
+                )
+        : chrome(
+            context,
+            'Could not refresh chats. Showing what is already '
+                'on this phone.',
+            'চ্যাট রিফ্রেশ করা যায়নি। ফোনে যা আছে তাই দেখানো হচ্ছে।',
+          );
+    // MA67: container live region; the visible copy is
+    // excluded so it is not merged in and read twice. The
+    // Retry button remains its own stop.
     return Semantics(
+      container: true,
       liveRegion: true,
       label: label,
       child: Container(
@@ -113,24 +152,40 @@ class InboxStateBanner extends StatelessWidget {
           color: OrbitColors.coral.withValues(alpha: .16),
           borderRadius: BorderRadius.circular(14),
         ),
-        child: Row(
+        // MA61: retry stacks below the message so Bangla copy at
+        // large text scale cannot overflow the row (360dp).
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              revoked
-                  ? Icons.lock_outline
-                  : offline
-                  ? Icons.cloud_off_outlined
-                  : Icons.error_outline,
-              size: 19,
-              color: OrbitColors.coral,
+            ExcludeSemantics(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    revoked
+                        ? Icons.lock_outline
+                        : offline
+                        ? Icons.cloud_off_outlined
+                        : Icons.error_outline,
+                    size: 19,
+                    color: OrbitColors.coral,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(label, style: const TextStyle(fontSize: 13)),
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(width: 10),
-            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
             if (onRetry != null)
-              TextButton.icon(
-                onPressed: onRetry,
-                icon: const Icon(Icons.refresh, size: 17),
-                label: const Text('Retry'),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: onRetry,
+                  style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                  icon: const Icon(Icons.refresh, size: 17),
+                  label: Text(chrome(context, 'Retry', 'আবার চেষ্টা করুন')),
+                ),
               ),
           ],
         ),
@@ -145,16 +200,19 @@ class InboxLoadingList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Semantics(
+    container: true,
     liveRegion: true,
-    label: 'Loading conversations',
-    child: const Column(
-      children: [
-        OrbitSkeletonRow(),
-        OrbitSkeletonRow(),
-        OrbitSkeletonRow(),
-        OrbitSkeletonRow(),
-        OrbitSkeletonRow(),
-      ],
+    label: chrome(context, 'Loading conversations', 'কথোপকথন লোড হচ্ছে'),
+    child: const ExcludeSemantics(
+      child: Column(
+        children: [
+          OrbitSkeletonRow(),
+          OrbitSkeletonRow(),
+          OrbitSkeletonRow(),
+          OrbitSkeletonRow(),
+          OrbitSkeletonRow(),
+        ],
+      ),
     ),
   );
 }
@@ -181,70 +239,104 @@ class MessageHitRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final mutedColor = Theme.of(context).colorScheme.onSurfaceVariant;
+    // MA67: container + excluded visual subtree so room,
+    // time and snippet are not read again after the label.
     return Semantics(
+      container: true,
       button: true,
-      label:
-          'Message in $roomTitle from $senderName: $snippet'
-          '${archived ? ', archived chat' : ''}',
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Icon(
-                  Icons.chat_bubble_outline,
-                  size: 18,
-                  color: mutedColor,
+      onTap: onTap,
+      label: context.appLanguage.usesBanglaChrome
+          ? '$roomTitle-এ $senderName-এর বার্তা: $snippet, $timeLabel'
+                '${archived ? ', আর্কাইভ করা চ্যাট' : ''}'
+          : 'Message in $roomTitle from $senderName: $snippet, $timeLabel'
+                '${archived ? ', archived chat' : ''}',
+      child: ExcludeSemantics(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(
+                    Icons.chat_bubble_outline,
+                    size: 18,
+                    color: mutedColor,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            roomTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14.5,
-                            ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // MA81: archived + time beside the title
+                      // overflowed 360dp at 2.5x text (both
+                      // languages); at large text they stack
+                      // under the title instead.
+                      if (MediaQuery.textScalerOf(context).scale(1) > 1.6) ...[
+                        Text(
+                          roomTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 14.5,
                           ),
                         ),
-                        if (archived)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 6),
-                            child: Text(
-                              'Archived',
-                              style: TextStyle(fontSize: 11, color: mutedColor),
-                            ),
-                          ),
                         Text(
-                          timeLabel,
+                          archived
+                              ? '${context.tr('archived')} · $timeLabel'
+                              : timeLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 12, color: mutedColor),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$senderName: $snippet',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13.5, color: mutedColor),
-                    ),
-                  ],
+                      ] else
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                roomTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14.5,
+                                ),
+                              ),
+                            ),
+                            if (archived)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: Text(
+                                  context.tr('archived'),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: mutedColor,
+                                  ),
+                                ),
+                              ),
+                            Text(
+                              timeLabel,
+                              style: TextStyle(fontSize: 12, color: mutedColor),
+                            ),
+                          ],
+                        ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '$senderName: $snippet',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13.5, color: mutedColor),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

@@ -62,12 +62,15 @@ class FakeMlsServer {
       case 'mls_welcome_claim':
         final out = List.of(welcomes);
         welcomes.clear();
-        return {
-          'welcomes': [
-            for (final w in out)
-              {'room': w['room'], 'epoch': w['epoch'], 'welcome': w['welcome']},
-          ],
-        };
+        return [
+          for (final (i, w) in out.indexed)
+            {
+              'id': 'welcome-$i-${w['room']}',
+              'room': w['room'],
+              'epoch': w['epoch'],
+              'welcome': w['welcome'],
+            },
+        ];
       case 'mls_commit_fetch':
         final after = data['afterEpoch'] as int;
         return {
@@ -293,7 +296,10 @@ void main() {
     () async {
       final blobs = InMemoryStorageBackend();
       final store = KeystoreMlsStateStore(blobs);
-      expect(store.isKeystoreBacked, isTrue);
+      // MA96: was isTrue — dishonest while native side is
+      // pending; backed is claimed only after a native
+      // wrap/unwrap actually succeeds.
+      expect(store.isKeystoreBacked, isFalse);
       await expectLater(
         store.save('a1', 'r1', 'epoch-secret'),
         throwsA(isA<MlsUnavailable>()),

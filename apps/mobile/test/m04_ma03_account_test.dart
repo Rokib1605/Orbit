@@ -329,19 +329,21 @@ void main() {
       expect(cleared, 'acct-rahim');
     });
 
-    test('logout and account switch isolation', () {
+    test('logout and account switch purge-by-default (MA45)', () {
       final s = SessionController.synthetic();
       s.switchAccount('acct-fatima');
       expect(s.sessions.single.deviceName, contains('Fatima'));
       expect(s.sessions.any((x) => x.deviceName.contains('Rahim')), isFalse);
+      // MA45: Rahim was purged on switch-away; switch-back is
+      // empty, not retained in isolation.
       s.switchAccount('acct-rahim');
-      expect(s.sessions.length, 3);
+      expect(s.sessions, isEmpty);
       s.logout();
       expect(s.state, AccountSessionState.signedOut);
       expect(s.sessions, isEmpty);
-      // Other account untouched by logout.
+      // MA45: logout purges ALL accounts, including Fatima.
       s.switchAccount('acct-fatima');
-      expect(s.sessions.length, 1);
+      expect(s.sessions, isEmpty);
     });
 
     test('recovery code validation states', () {
@@ -402,21 +404,21 @@ void main() {
       await t.tap(find.text('Create account'));
       await t.pumpAndSettle();
       await t.enterText(find.byType(TextField).at(0), 'not-an-email');
-      await t.tap(find.text('Send verification code'));
+      await t.tap(find.text('Continue with preview code'));
       await t.pumpAndSettle();
       expect(find.text('Enter a valid email address'), findsOneWidget);
       await t.enterText(find.byType(TextField).at(0), 'rahim@example.com');
       await t.enterText(find.byType(TextField).at(1), '1712345678');
       await t.enterText(find.byType(TextField).at(2), 'longenough');
-      await t.tap(find.text('Send verification code'));
+      await t.tap(find.text('Continue with preview code'));
       await t.pumpAndSettle();
-      expect(find.text('Verify it is you'), findsOneWidget);
+      expect(find.text('Enter preview code'), findsOneWidget);
       await t.enterText(find.byType(TextField).first, '000000');
-      await t.tap(find.text('Verify'));
+      await t.tap(find.text('Check preview code'));
       await t.pumpAndSettle();
       expect(find.textContaining('expired'), findsWidgets);
       await t.enterText(find.byType(TextField).first, '123456');
-      await t.tap(find.text('Verify'));
+      await t.tap(find.text('Check preview code'));
       await t.pumpAndSettle();
       expect(find.text('Choose your username'), findsOneWidget);
       await t.enterText(find.byType(TextField).first, 'rokib');
@@ -494,7 +496,8 @@ void main() {
       await t.tap(find.text('Check recovery code'));
       await t.pumpAndSettle();
       expect(find.textContaining('no account was restored'), findsOneWidget);
-      await scrollTo(t, find.text('Passkey'), -300);
+      await scrollTo(t, find.text('Try'), -100);
+      await t.pumpAndSettle();
       await t.tap(find.text('Try'));
       await t.pumpAndSettle();
       expect(find.textContaining('No credential was used'), findsOneWidget);
@@ -507,7 +510,7 @@ void main() {
       await t.pumpAndSettle();
       expect(find.textContaining('Session revoked'), findsOneWidget);
       expect(
-        find.textContaining('Sensitive in-memory state cleared'),
+        find.textContaining('Local data for all accounts was purged'),
         findsOneWidget,
       );
     });

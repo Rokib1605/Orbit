@@ -54,7 +54,7 @@ void main() {
   testWidgets('privacy defaults hidden: last seen nobody', (tester) async {
     await pump(tester, const AdvancedPrivacyScreen());
     expect(find.text('Nobody'), findsOneWidget);
-    expect(find.textContaining('appear offline'), findsOneWidget);
+    expect(find.textContaining('hidden in preview'), findsOneWidget);
   });
 
   testWidgets('blocked list unblocks only after confirm', (tester) async {
@@ -87,10 +87,11 @@ void main() {
       tester,
       DataControlsScreen(localSummary: () => {'Conversations': 3}),
     );
-    await tester.tap(find.text('Export my data'));
+    await tester.tap(find.text('Export summary (preview)'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Conversations: 3'), findsOneWidget);
     expect(find.textContaining('no message text'), findsOneWidget);
+    expect(find.textContaining('creates no file'), findsOneWidget);
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete account'));

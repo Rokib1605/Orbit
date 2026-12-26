@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import 'call_signalling.dart';
 import 'voice.dart';
 
@@ -17,11 +19,73 @@ export 'call_signalling.dart';
 /// described as fully functional until a reviewed WebRTC
 /// dependency, Muse 1 signalling/TURN contracts and physical-
 /// device tests land. See MA09_INTEGRATION.md.
+// MA82: byte-identical to chrome_l10n callMediaHonestyLabel;
+// encryption stays its own scaffold line below.
 const callMediaLabel =
-    'Signalling only — no audio/video media in this build. '
-    'Camera is off unless you explicitly allow it.';
+    'Signalling only — no audio/video media and no TURN in '
+    'this build. Camera and microphone are off by default; '
+    'camera needs your explicit consent.';
 const callSyntheticLabel = 'Synthetic demo — no media is flowing';
 const callEncryptionLabel = 'Call encryption is not active in this build';
+// MA75: Bangla forms of the honest-boundary labels above; the
+// synthetic call surfaces were English-only in Bangla chrome.
+const callMediaLabelBn =
+    'শুধু সিগন্যালিং — এই বিল্ডে অডিও/ভিডিও মিডিয়া ও TURN নেই। '
+    'ক্যামেরা ও মাইক্রোফোন ডিফল্টভাবে বন্ধ; '
+    'ক্যামেরার জন্য আপনার স্পষ্ট সম্মতি লাগবে।';
+const callSyntheticLabelBn = 'কৃত্রিম ডেমো — কোনো মিডিয়া যাচ্ছে না';
+const callEncryptionLabelBn = 'এই বিল্ডে কল এনক্রিপশন সক্রিয় নয়';
+
+/// MA75: display-time Bangla for the controller's stored English
+/// fallback/error notes (MA61 pattern: copy is chosen when the
+/// widget builds, so a language switch re-renders). Covers every
+/// note the controller currently assigns; an unknown note renders
+/// generic honest Bangla rather than leaking English chrome.
+String _callNoteBn(String en) => switch (en) {
+  // MA82: "audio-only" implied audio was flowing; none is.
+  'Camera stays off — explicit consent was not given. '
+      'No audio/video media is flowing.' =>
+    'ক্যামেরা বন্ধ থাকবে — স্পষ্ট সম্মতি দেওয়া হয়নি। '
+        'কোনো অডিও/ভিডিও মিডিয়া যাচ্ছে না।',
+  'Camera permission denied — camera stays off and no '
+      'audio/video media is flowing. '
+      'You can allow camera access in system settings.' =>
+    'ক্যামেরার অনুমতি দেওয়া হয়নি — ক্যামেরা বন্ধ থাকবে এবং '
+        'কোনো অডিও/ভিডিও মিডিয়া যাচ্ছে না। '
+        'সিস্টেম সেটিংসে ক্যামেরার অনুমতি দিতে পারেন।',
+  'Answered without video — your camera is off and no '
+      'audio/video media is flowing.' =>
+    'ভিডিও ছাড়া উত্তর দেওয়া হয়েছে — আপনার ক্যামেরা বন্ধ এবং '
+        'কোনো অডিও/ভিডিও মিডিয়া যাচ্ছে না।',
+  'Poor connection (synthetic stats) — camera turned '
+      'off in this preview; no audio/video media is flowing.' =>
+    'দুর্বল সংযোগ (কৃত্রিম পরিসংখ্যান) — এই প্রিভিউতে ক্যামেরা '
+        'বন্ধ করা হয়েছে; কোনো অডিও/ভিডিও মিডিয়া যাচ্ছে না।',
+  'Picture-in-picture is not available in this build.' =>
+    'এই বিল্ডে পিকচার-ইন-পিকচার পাওয়া যাচ্ছে না।',
+  'Reconnect was not confirmed by the server yet.' =>
+    'সার্ভার এখনো পুনঃসংযোগ নিশ্চিত করেনি।',
+  'Microphone permission denied — the call was not placed. '
+      'Allow microphone access in system settings to call.' =>
+    'মাইক্রোফোনের অনুমতি দেওয়া হয়নি — কল করা হয়নি। '
+        'কল করতে সিস্টেম সেটিংসে মাইক্রোফোনের অনুমতি দিন।',
+  'Microphone permission denied — the call was not answered.' =>
+    'মাইক্রোফোনের অনুমতি দেওয়া হয়নি — কলের উত্তর দেওয়া হয়নি।',
+  'Could not reach the signalling server — '
+      'the call was not placed.' =>
+    'সিগন্যালিং সার্ভারে পৌঁছানো যায়নি — কল করা হয়নি।',
+  'No media transport is available in this '
+      'build — signalling connected, but no audio/video can flow.' =>
+    'এই বিল্ডে কোনো মিডিয়া পরিবহন নেই — সিগন্যালিং সংযুক্ত, '
+        'কিন্তু কোনো অডিও/ভিডিও যেতে পারে না।',
+  _ when en.startsWith('Connection lost — reconnecting failed after ') =>
+    'সংযোগ বিচ্ছিন্ন — বারবার চেষ্টার পরও পুনঃসংযোগ ব্যর্থ হয়েছে।',
+  _ => 'কলের অবস্থা হালনাগাদ হয়েছে। কোনো মিডিয়া যাচ্ছে না।',
+};
+
+/// Stored controller note rendered in the current chrome language.
+String _callNote(BuildContext context, String en) =>
+    chrome(context, en, _callNoteBn(en));
 
 enum CallPhase {
   idle,
@@ -52,11 +116,30 @@ enum AudioRoute { earpiece, speaker, bluetooth, wired }
 enum CallQuality { excellent, good, poor, unknown }
 
 extension CallQualityLabel on CallQuality {
-  String get label => switch (this) {
-    CallQuality.excellent => 'Excellent connection (synthetic stats)',
-    CallQuality.good => 'Good connection (synthetic stats)',
-    CallQuality.poor => 'Poor connection (synthetic stats)',
-    CallQuality.unknown => 'Connection quality unknown',
+  String get label => labelFor(bangla: false);
+
+  /// MA75: Bangla chip copy; stats stay labelled synthetic.
+  String labelFor({required bool bangla}) => switch (this) {
+    CallQuality.excellent => chromeFor(
+      bangla,
+      'Excellent connection (synthetic stats)',
+      'চমৎকার সংযোগ (কৃত্রিম পরিসংখ্যান)',
+    ),
+    CallQuality.good => chromeFor(
+      bangla,
+      'Good connection (synthetic stats)',
+      'ভালো সংযোগ (কৃত্রিম পরিসংখ্যান)',
+    ),
+    CallQuality.poor => chromeFor(
+      bangla,
+      'Poor connection (synthetic stats)',
+      'দুর্বল সংযোগ (কৃত্রিম পরিসংখ্যান)',
+    ),
+    CallQuality.unknown => chromeFor(
+      bangla,
+      'Connection quality unknown (synthetic stats)',
+      'সংযোগের মান অজানা (কৃত্রিম পরিসংখ্যান)',
+    ),
   };
 }
 
@@ -157,7 +240,9 @@ abstract interface class CallMediaTransport {
 class FakeCallMediaTransport implements CallMediaTransport {
   int startCount = 0;
   int releaseCount = 0;
-  bool muted = false;
+  // MA82: microphone off by default, like the camera; only an
+  // explicit unmute flips synthetic state (no audio flows).
+  bool muted = true;
   bool cameraEnabled = false;
   int cameraSwitches = 0;
   bool _released = false;
@@ -170,8 +255,10 @@ class FakeCallMediaTransport implements CallMediaTransport {
     startCount++;
     _released = false;
     // Even for video calls the synthetic camera starts off; only
-    // an explicit consent path may flip cameraEnabled.
+    // an explicit consent path may flip cameraEnabled. The
+    // microphone likewise starts muted/off.
     cameraEnabled = false;
+    muted = true;
   }
 
   @override
@@ -185,7 +272,7 @@ class FakeCallMediaTransport implements CallMediaTransport {
     releaseCount++;
     _released = true;
     cameraEnabled = false;
-    muted = false;
+    muted = true;
   }
 }
 
@@ -365,15 +452,35 @@ class CallHistoryEntry {
   bool get missed =>
       direction == CallDirection.incoming &&
       (reason == CallEndReason.missed || reason == CallEndReason.timeout);
-  String get label {
-    final kind = video ? 'Video' : 'Voice';
-    final dir = direction == CallDirection.incoming ? 'Incoming' : 'Outgoing';
+  String get label => labelFor(bangla: false);
+
+  /// MA75: Bangla history row; the raw enum name (e.g. `missed`)
+  /// was shown verbatim in both languages.
+  String labelFor({required bool bangla}) {
+    String pick(String en, String bn) => chromeFor(bangla, en, bn);
+    final kind = video ? pick('Video', 'ভিডিও') : pick('Voice', 'ভয়েস');
+    final dir = direction == CallDirection.incoming
+        ? pick('Incoming', 'ইনকামিং')
+        : pick('Outgoing', 'বহির্গামী');
+    final reasonLabel = switch (reason) {
+      CallEndReason.completed => pick('completed', 'সম্পন্ন'),
+      CallEndReason.declined => pick('declined', 'প্রত্যাখ্যাত'),
+      CallEndReason.busy => pick('busy', 'ব্যস্ত'),
+      CallEndReason.timeout => pick('timed out', 'সময় শেষ'),
+      CallEndReason.noAnswer => pick('no answer', 'উত্তর নেই'),
+      CallEndReason.cancelled => pick('cancelled', 'বাতিল'),
+      CallEndReason.failed => pick('failed', 'ব্যর্থ'),
+      CallEndReason.glare => pick('both called at once', 'একই সময়ে কল'),
+      CallEndReason.remoteEnded => pick('ended by them', 'তিনি শেষ করেছেন'),
+      CallEndReason.missed => pick('missed', 'মিসড'),
+    };
     final mins = duration.inMinutes;
     final secs = duration.inSeconds % 60;
-    final dur = duration == Duration.zero
+    var dur = duration == Duration.zero
         ? ''
         : ' · $mins:${secs.toString().padLeft(2, '0')}';
-    return '$kind · $dir · ${reason.name}$dur';
+    if (bangla) dur = bnDigits(dur);
+    return '$kind · $dir · $reasonLabel$dur';
   }
 }
 
@@ -447,7 +554,7 @@ class CallController extends ChangeNotifier {
   String peerName = '';
   bool videoRequested = false;
   bool isGroup = false;
-  bool muted = false;
+  bool muted = true; // MA82: mic off by default
   bool onHold = false;
   bool cameraOn = false;
   bool cameraConsentGiven = false;
@@ -473,6 +580,10 @@ class CallController extends ChangeNotifier {
   bool _historyRecorded = false;
   bool _disposed = false;
   int _seq = 0;
+  // MA53: bumped per call lifecycle so an in-flight op for a
+  // superseded call (even reusing the same call id) is
+  // discarded instead of applied to the new call.
+  int _callGeneration = 0;
 
   bool get isActive =>
       phase == CallPhase.outgoingRinging ||
@@ -505,27 +616,65 @@ class CallController extends ChangeNotifier {
     return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
   }
 
-  String get statusLabel => switch (phase) {
-    CallPhase.idle => 'No call',
-    CallPhase.outgoingRinging => 'Ringing…',
-    CallPhase.incomingRinging =>
-      'Incoming ${videoRequested ? 'video ' : ''}call',
-    CallPhase.connecting => 'Connecting (signalling only)…',
-    CallPhase.connected =>
-      'Connected (signalling only — no audio or video is flowing)',
-    CallPhase.reconnecting =>
-      'Reconnecting… attempt $reconnectAttempts of $maxReconnectAttempts',
-    CallPhase.ended => switch (endReason) {
-      CallEndReason.declined => 'Call declined',
-      CallEndReason.busy => 'Busy — they are on another call',
-      CallEndReason.timeout || CallEndReason.noAnswer => 'No answer',
-      CallEndReason.cancelled => 'Call cancelled',
-      CallEndReason.missed => 'Missed call',
-      CallEndReason.glare => 'Call ended (both sides called at once)',
-      _ => 'Call ended',
-    },
-    CallPhase.failed => errorMessage ?? 'Call failed',
-  };
+  String get statusLabel => statusLabelFor(bangla: false);
+
+  /// MA75: Bangla status copy chosen at display time; English is
+  /// byte-identical to the previous [statusLabel]. A failed call's
+  /// stored English error goes through [_callNoteBn], never raw.
+  String statusLabelFor({required bool bangla}) {
+    String pick(String en, String bn) => chromeFor(bangla, en, bn);
+    return switch (phase) {
+      CallPhase.idle => pick('No call', 'কোনো কল নেই'),
+      CallPhase.outgoingRinging => pick('Ringing…', 'রিং হচ্ছে…'),
+      CallPhase.incomingRinging => pick(
+        'Incoming ${videoRequested ? 'video ' : ''}call',
+        'আগত ${videoRequested ? 'ভিডিও ' : ''}কল',
+      ),
+      CallPhase.connecting => pick(
+        'Connecting (signalling only)…',
+        'সংযোগ হচ্ছে (শুধু সিগন্যালিং)…',
+      ),
+      CallPhase.connected => pick(
+        'Connected (signalling only — no audio or video is flowing)',
+        'সংযুক্ত (শুধু সিগন্যালিং — কোনো অডিও বা ভিডিও যাচ্ছে না)',
+      ),
+      CallPhase.reconnecting => pick(
+        'Reconnecting… attempt $reconnectAttempts of '
+            '$maxReconnectAttempts',
+        'পুনঃসংযোগ হচ্ছে… চেষ্টা '
+            '${bnDigits('$reconnectAttempts')} / '
+            '${bnDigits('$maxReconnectAttempts')}',
+      ),
+      CallPhase.ended => switch (endReason) {
+        CallEndReason.declined => pick(
+          'Call declined',
+          'কল প্রত্যাখ্যান করা হয়েছে',
+        ),
+        CallEndReason.busy => pick(
+          'Busy — they are on another call',
+          'ব্যস্ত — তিনি অন্য কলে আছেন',
+        ),
+        CallEndReason.timeout ||
+        CallEndReason.noAnswer => pick('No answer', 'উত্তর নেই'),
+        CallEndReason.cancelled => pick(
+          'Call cancelled',
+          'কল বাতিল করা হয়েছে',
+        ),
+        CallEndReason.missed => pick('Missed call', 'মিসড কল'),
+        CallEndReason.glare => pick(
+          'Call ended (both sides called at once)',
+          'কল শেষ হয়েছে (দুই পক্ষই একই সময়ে কল করেছিল)',
+        ),
+        _ => pick('Call ended', 'কল শেষ হয়েছে'),
+      },
+      CallPhase.failed =>
+        errorMessage == null
+            ? pick('Call failed', 'কল ব্যর্থ হয়েছে')
+            : bangla
+            ? _callNoteBn(errorMessage!)
+            : errorMessage!,
+    };
+  }
 
   void _set(CallPhase next) {
     phase = next;
@@ -547,7 +696,7 @@ class CallController extends ChangeNotifier {
       cameraOn = false;
       fallbackNote =
           'Camera stays off — explicit consent was not given. '
-          'Continuing audio-only.';
+          'No audio/video media is flowing.';
       audioOnlyFallback = videoRequested;
       notifyListeners();
       return false;
@@ -561,7 +710,8 @@ class CallController extends ChangeNotifier {
       cameraOn = false;
       audioOnlyFallback = true;
       fallbackNote =
-          'Camera permission denied — continuing audio-only. '
+          'Camera permission denied — camera stays off and no '
+          'audio/video media is flowing. '
           'You can allow camera access in system settings.';
       notifyListeners();
       return false;
@@ -606,6 +756,7 @@ class CallController extends ChangeNotifier {
     videoRequested = video;
     isGroup = group;
     cameraOn = false;
+    muted = true;
     cameraConsentGiven = false;
     audioOnlyFallback = false;
     fallbackNote = null;
@@ -618,9 +769,10 @@ class CallController extends ChangeNotifier {
     minimised = false;
     signalCursor = 0;
     signalNote = null;
+    _callGeneration++;
     participants
       ..clear()
-      ..add(CallParticipant(id: 'self', name: 'You', isSelf: true))
+      ..add(CallParticipant(id: 'self', name: 'You', isSelf: true, muted: true))
       ..addAll(
         roster.isEmpty
             ? [CallParticipant(id: peerId, name: name)]
@@ -678,6 +830,7 @@ class CallController extends ChangeNotifier {
     videoRequested = video;
     isGroup = group;
     cameraOn = false;
+    muted = true;
     cameraConsentGiven = false;
     audioOnlyFallback = false;
     fallbackNote = null;
@@ -689,9 +842,10 @@ class CallController extends ChangeNotifier {
     minimised = false;
     signalCursor = 0;
     signalNote = null;
+    _callGeneration++;
     participants
       ..clear()
-      ..add(CallParticipant(id: 'self', name: 'You', isSelf: true))
+      ..add(CallParticipant(id: 'self', name: 'You', isSelf: true, muted: true))
       ..addAll(
         roster.isEmpty
             ? [CallParticipant(id: 'caller', name: callerName)]
@@ -749,7 +903,9 @@ class CallController extends ChangeNotifier {
       await enableCamera(consent: cameraConsent);
     } else if (videoRequested) {
       audioOnlyFallback = true;
-      fallbackNote = 'Answered audio-only — your camera is off.';
+      fallbackNote =
+          'Answered without video — your camera is off and no '
+          'audio/video media is flowing.';
     }
     _connectedAt = _now();
     _set(CallPhase.connected);
@@ -757,13 +913,20 @@ class CallController extends ChangeNotifier {
 
   Future<void> decline() async {
     if (phase != CallPhase.incomingRinging || callId == null) return;
-    await signalling.decline(callId!);
+    try {
+      await signalling.decline(callId!);
+    } catch (_) {
+      // MA53: local end proceeds even if signalling fails;
+      // the call must not stay ringing with media held.
+    }
     await _finish(CallEndReason.declined, CallDirection.incoming);
   }
 
   Future<void> cancel() async {
     if (phase != CallPhase.outgoingRinging || callId == null) return;
-    await signalling.cancel(callId!);
+    try {
+      await signalling.cancel(callId!);
+    } catch (_) {}
     await _finish(CallEndReason.cancelled, CallDirection.outgoing);
   }
 
@@ -772,7 +935,9 @@ class CallController extends ChangeNotifier {
     final direction = _incomingFlag
         ? CallDirection.incoming
         : CallDirection.outgoing;
-    await signalling.end(callId!, forAll: forAll && isGroup);
+    try {
+      await signalling.end(callId!, forAll: forAll && isGroup);
+    } catch (_) {}
     await _finish(CallEndReason.completed, direction);
   }
 
@@ -853,8 +1018,12 @@ class CallController extends ChangeNotifier {
     if (repo == null || callId == null || !_signalPhaseAllowed) return false;
     if (kind == CallSignalKind.offer && _incomingFlag) return false;
     if (kind == CallSignalKind.answer && !_incomingFlag) return false;
-    await repo.sendSignal(callId!, kind, payload);
-    return true;
+    final generation = _callGeneration;
+    final sentCallId = callId!;
+    await repo.sendSignal(sentCallId, kind, payload);
+    return generation == _callGeneration &&
+        callId == sentCallId &&
+        _signalPhaseAllowed;
   }
 
   /// Max signals processed from one poll (MA36 defensive cap).
@@ -872,11 +1041,26 @@ class CallController extends ChangeNotifier {
   Future<List<CallSignal>> pollSignals() async {
     final repo = signalRepository;
     if (repo == null || callId == null || !_signalPhaseAllowed) return [];
-    final signals = await repo.pollSignals(callId!, after: signalCursor);
+    final polledCallId = callId!;
+    final generation = _callGeneration;
+    final page = await repo.pollSignalsPage(polledCallId, after: signalCursor);
+    final signals = page.signals;
+    // REV-04: signal queues are deleted at call end and bound to the
+    // accepting device; a poll completing after end (or for a
+    // superseded call) is discarded, never surfaced.
+    if (generation != _callGeneration ||
+        callId != polledCallId ||
+        !_signalPhaseAllowed) {
+      return [];
+    }
     final processed = signals.length > maxSignalsPerPoll
         ? signals.sublist(0, maxSignalsPerPoll)
         : signals;
-    if (processed.isNotEmpty && processed.last.seq > signalCursor) {
+    if (processed.length == signals.length) {
+      // MA62: server cursor authoritative (filtered seqs
+      // included) once every returned signal was processed.
+      if (page.nextCursor > signalCursor) signalCursor = page.nextCursor;
+    } else if (processed.isNotEmpty && processed.last.seq > signalCursor) {
       signalCursor = processed.last.seq;
     }
     return processed;
@@ -915,7 +1099,8 @@ class CallController extends ChangeNotifier {
       await disableCamera();
       audioOnlyFallback = true;
       fallbackNote =
-          'Poor connection — switched to audio-only to keep the call going.';
+          'Poor connection (synthetic stats) — camera turned '
+          'off in this preview; no audio/video media is flowing.';
     }
     notifyListeners();
   }
@@ -931,12 +1116,21 @@ class CallController extends ChangeNotifier {
     if (phase != CallPhase.reconnecting) return;
     final repo = signalRepository;
     if (repo != null && callId != null) {
+      final generation = _callGeneration;
       try {
         await repo.reconnect(callId!);
       } catch (_) {
+        if (generation != _callGeneration || phase != CallPhase.reconnecting) {
+          return;
+        }
         signalNote = 'Reconnect was not confirmed by the server yet.';
         notifyListeners();
         return; // stay reconnecting; tick backoff continues
+      }
+      // MA53: ended/superseded while reconnecting — never
+      // resurrect an ended call to connected.
+      if (generation != _callGeneration || phase != CallPhase.reconnecting) {
+        return;
       }
     }
     reconnectAttempts = 0;
@@ -1004,7 +1198,12 @@ class CallController extends ChangeNotifier {
   }) async {
     endReason = reason;
     _endedAt = _now();
+    _callGeneration++;
+    // REV-04: clear local signal cursor/state at call end.
+    signalCursor = 0;
+    signalNote = null;
     cameraOn = false;
+    muted = true;
     onHold = false;
     await media.release();
     await audioFocus.abandonFocus();
@@ -1083,12 +1282,25 @@ Widget _roundCallAction({
         foregroundColor: Colors.white,
         shape: const CircleBorder(),
         padding: const EdgeInsets.all(18),
+        // 26dp icon + 36dp padding = 62dp target (>= 48dp).
+        minimumSize: const Size.square(62),
       ),
       onPressed: onPressed,
       child: Icon(icon, size: 26, semanticLabel: label),
     ),
     const SizedBox(height: 6),
-    ExcludeSemantics(child: Text(label, style: const TextStyle(fontSize: 12))),
+    // MA75: long Bangla labels at 2.5x must wrap inside the Wrap
+    // item (as in call_screen MA53), not overflow the screen.
+    ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 140),
+      child: ExcludeSemantics(
+        child: Text(
+          label,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 12),
+        ),
+      ),
+    ),
   ],
 );
 
@@ -1097,42 +1309,96 @@ class _CallScaffold extends StatelessWidget {
   final Widget child;
   const _CallScaffold({required this.controller, required this.child});
   @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              controller.peerName,
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 6),
-            Text(controller.statusLabel, textAlign: TextAlign.center),
-            if (controller.isConnected) ...[
-              const SizedBox(height: 4),
+  Widget build(BuildContext context) {
+    final bangla = context.appLanguage.usesBanglaChrome;
+    return Scaffold(
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               Text(
-                controller.durationLabel,
+                controller.peerName.isEmpty
+                    ? chrome(context, 'Unknown caller', 'অজানা কলার')
+                    : controller.peerName,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  fontSize: 28,
+                  fontWeight: FontWeight.bold,
                 ),
               ),
+              const SizedBox(height: 6),
+              // MA75: status changes (ringing -> connected/ended/
+              // failed) are announced without moving focus. The
+              // per-second duration below is deliberately NOT a
+              // live region.
+              Semantics(
+                container: true,
+                liveRegion: true,
+                label: controller.statusLabelFor(bangla: bangla),
+                child: ExcludeSemantics(
+                  child: Text(
+                    controller.statusLabelFor(bangla: bangla),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+              if (controller.isConnected) ...[
+                const SizedBox(height: 4),
+                Semantics(
+                  container: true,
+                  label: chrome(
+                    context,
+                    'Call duration ${controller.durationLabel}',
+                    'কলের সময়কাল ${bnDigits(controller.durationLabel)}',
+                  ),
+                  child: ExcludeSemantics(
+                    child: Text(
+                      bangla
+                          ? bnDigits(controller.durationLabel)
+                          : controller.durationLabel,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              child,
+              const SizedBox(height: 20),
+              Text(
+                chrome(context, callSyntheticLabel, callSyntheticLabelBn),
+                textAlign: TextAlign.center,
+              ),
+              Text(
+                callMediaHonestyLabel(bangla: bangla),
+                textAlign: TextAlign.center,
+              ),
+              Text(
+                chrome(context, callEncryptionLabel, callEncryptionLabelBn),
+                textAlign: TextAlign.center,
+              ),
             ],
-            const SizedBox(height: 16),
-            child,
-            const SizedBox(height: 20),
-            const Text(callSyntheticLabel, textAlign: TextAlign.center),
-            const Text(callMediaLabel, textAlign: TextAlign.center),
-            const Text(callEncryptionLabel, textAlign: TextAlign.center),
-          ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
+
+/// MA75: fallback/error note as a live region so a camera/mic
+/// permission outcome is announced when it appears.
+Widget _fallbackNote(BuildContext context, String note) => Semantics(
+  container: true,
+  liveRegion: true,
+  label: _callNote(context, note),
+  child: ExcludeSemantics(
+    child: Text(_callNote(context, note), textAlign: TextAlign.center),
+  ),
+);
 
 class IncomingCallExperience extends StatefulWidget {
   final CallController controller;
@@ -1170,11 +1436,14 @@ class _IncomingCallExperienceState extends State<IncomingCallExperience> {
       controller: c,
       child: Column(
         children: [
-          CircleAvatar(
-            radius: 48,
-            child: Text(
-              c.peerName.isEmpty ? '?' : c.peerName.characters.first,
-              style: const TextStyle(fontSize: 36),
+          // Decorative initial; the name above is the announcement.
+          ExcludeSemantics(
+            child: CircleAvatar(
+              radius: 48,
+              child: Text(
+                c.peerName.isEmpty ? '?' : c.peerName.characters.first,
+                style: const TextStyle(fontSize: 36),
+              ),
             ),
           ),
           if (c.videoRequested && ringing) ...[
@@ -1182,17 +1451,31 @@ class _IncomingCallExperienceState extends State<IncomingCallExperience> {
             CheckboxListTile(
               value: _consent,
               onChanged: (v) => setState(() => _consent = v ?? false),
-              title: const Text('Allow my camera for this video call'),
-              subtitle: const Text(
-                'Camera is off by default. Answering with video '
-                'requires this explicit consent.',
+              title: Text(
+                chrome(
+                  context,
+                  'Allow my camera for this video call',
+                  'এই ভিডিও কলের জন্য আমার ক্যামেরা অনুমোদন করুন',
+                ),
+              ),
+              subtitle: Text(
+                chrome(
+                  context,
+                  'Camera and microphone are off by default. '
+                      'Answering with video requires this explicit '
+                      'consent. No audio is sent and no video is '
+                      'sent in this build.',
+                  'ক্যামেরা ও মাইক্রোফোন ডিফল্টভাবে বন্ধ। ভিডিওতে '
+                      'উত্তর দিতে এই স্পষ্ট সম্মতি লাগবে। এই বিল্ডে '
+                      'কোনো অডিও পাঠানো হয় না, কোনো ভিডিও পাঠানো হয় না।',
+                ),
               ),
               controlAffinity: ListTileControlAffinity.leading,
             ),
           ],
           if (c.fallbackNote != null) ...[
             const SizedBox(height: 8),
-            Text(c.fallbackNote!, textAlign: TextAlign.center),
+            _fallbackNote(context, c.fallbackNote!),
           ],
           const SizedBox(height: 24),
           if (ringing)
@@ -1203,20 +1486,20 @@ class _IncomingCallExperienceState extends State<IncomingCallExperience> {
               children: [
                 _roundCallAction(
                   icon: Icons.call_end,
-                  label: 'Decline',
+                  label: chrome(context, 'Decline', 'প্রত্যাখ্যান করুন'),
                   background: const Color(0xffc62828),
                   onPressed: () => c.decline(),
                 ),
                 _roundCallAction(
                   icon: Icons.call,
-                  label: 'Answer audio',
+                  label: chrome(context, 'Answer audio', 'অডিওতে উত্তর দিন'),
                   background: const Color(0xff2e7d32),
                   onPressed: () => c.answer(),
                 ),
                 if (c.videoRequested)
                   _roundCallAction(
                     icon: Icons.videocam_outlined,
-                    label: 'Answer video',
+                    label: chrome(context, 'Answer video', 'ভিডিওতে উত্তর দিন'),
                     background: const Color(0xff1565c0),
                     onPressed: _consent
                         ? () => c.answer(withVideo: true, cameraConsent: true)
@@ -1227,37 +1510,55 @@ class _IncomingCallExperienceState extends State<IncomingCallExperience> {
           else if (c.isConnected)
             _roundCallAction(
               icon: Icons.call_end,
-              label: 'End call',
+              label: chrome(context, 'End call', 'কল শেষ করুন'),
               background: const Color(0xffc62828),
               onPressed: () => c.endCall(),
             )
           else
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
               onPressed: () => Navigator.pop(context),
-              child: const Text('Close'),
+              child: Text(chrome(context, 'Close', 'বন্ধ করুন')),
             ),
           const SizedBox(height: 16),
           Wrap(
             alignment: WrapAlignment.center,
             spacing: 8,
+            runSpacing: 8,
             children: [
               TextButton.icon(
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                 onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Block is available from the chat profile'),
+                  SnackBar(
+                    content: Text(
+                      chrome(
+                        context,
+                        'Block is available from the chat profile',
+                        'চ্যাট প্রোফাইল থেকে ব্লক করা যাবে',
+                      ),
+                    ),
                   ),
                 ),
                 icon: const Icon(Icons.block_outlined),
-                label: const Text('Block'),
+                label: Text(chrome(context, 'Block', 'ব্লক করুন')),
               ),
               TextButton.icon(
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                 onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Report (prototype — nothing was sent)'),
+                  SnackBar(
+                    content: Text(
+                      chrome(
+                        context,
+                        'Report (prototype — nothing was sent)',
+                        'রিপোর্ট (প্রোটোটাইপ — কিছু পাঠানো হয়নি)',
+                      ),
+                    ),
                   ),
                 ),
                 icon: const Icon(Icons.flag_outlined),
-                label: const Text('Report (prototype)'),
+                label: Text(
+                  chrome(context, 'Report (prototype)', 'রিপোর্ট (প্রোটোটাইপ)'),
+                ),
               ),
             ],
           ),
@@ -1304,20 +1605,38 @@ class _InCallExperienceState extends State<InCallExperience> {
         await showDialog<bool>(
           context: context,
           builder: (d) => AlertDialog(
-            title: const Text('Turn on your camera?'),
-            content: const Text(
-              'Your camera is off by default. In this build no '
-              'video is sent — this only changes synthetic state.',
+            scrollable: true,
+            title: Text(
+              chrome(context, 'Turn on your camera?', 'ক্যামেরা চালু করবেন?'),
+            ),
+            content: Text(
+              chrome(
+                context,
+                'Your camera and microphone are off by default. In '
+                    'this build no audio/video is sent — this only '
+                    'changes synthetic state.',
+                'আপনার ক্যামেরা ও মাইক্রোফোন ডিফল্টভাবে বন্ধ। এই '
+                    'বিল্ডে কোনো অডিও/ভিডিও পাঠানো হয় না — এটি শুধু '
+                    'কৃত্রিম অবস্থা বদলায়।',
+              ),
             ),
             actions: [
               TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                 autofocus: true,
                 onPressed: () => Navigator.pop(d, false),
-                child: const Text('No'),
+                child: Text(chrome(context, 'No', 'না')),
               ),
               FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
                 onPressed: () => Navigator.pop(d, true),
-                child: const Text('Yes, allow camera'),
+                child: Text(
+                  chrome(
+                    context,
+                    'Yes, allow camera',
+                    'হ্যাঁ, ক্যামেরা অনুমোদন করুন',
+                  ),
+                ),
               ),
             ],
           ),
@@ -1329,6 +1648,7 @@ class _InCallExperienceState extends State<InCallExperience> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final bangla = context.appLanguage.usesBanglaChrome;
     return _CallScaffold(
       controller: c,
       child: Column(
@@ -1337,21 +1657,33 @@ class _InCallExperienceState extends State<InCallExperience> {
             Card(
               color: colors.errorContainer,
               child: ListTile(
-                leading: const Icon(Icons.signal_wifi_off_outlined),
-                title: Text(c.statusLabel),
-                subtitle: const Text(
-                  'Your place in the call is kept while we retry.',
+                leading: const ExcludeSemantics(
+                  child: Icon(Icons.signal_wifi_off_outlined),
+                ),
+                title: Text(c.statusLabelFor(bangla: bangla)),
+                subtitle: Text(
+                  chrome(
+                    context,
+                    'Retrying signalling — reconnect is not '
+                        'confirmed yet and no audio/video media '
+                        'is flowing.',
+                    'সিগন্যালিং আবার চেষ্টা হচ্ছে — পুনঃসংযোগ এখনো '
+                        'নিশ্চিত নয় এবং কোনো অডিও/ভিডিও মিডিয়া '
+                        'যাচ্ছে না।',
+                  ),
                 ),
               ),
             ),
           if (c.videoRequested || c.isGroup)
             _VideoLayout(controller: c)
           else
-            CircleAvatar(
-              radius: 48,
-              child: Text(
-                c.peerName.isEmpty ? '?' : c.peerName.characters.first,
-                style: const TextStyle(fontSize: 36),
+            ExcludeSemantics(
+              child: CircleAvatar(
+                radius: 48,
+                child: Text(
+                  c.peerName.isEmpty ? '?' : c.peerName.characters.first,
+                  style: const TextStyle(fontSize: 36),
+                ),
               ),
             ),
           const SizedBox(height: 12),
@@ -1362,7 +1694,7 @@ class _InCallExperienceState extends State<InCallExperience> {
             children: [
               Chip(
                 avatar: const Icon(Icons.network_check_outlined, size: 18),
-                label: Text(c.quality.label),
+                label: Text(c.quality.labelFor(bangla: bangla)),
               ),
               Chip(
                 avatar: Icon(
@@ -1372,24 +1704,52 @@ class _InCallExperienceState extends State<InCallExperience> {
                   size: 18,
                 ),
                 label: Text(
-                  c.cameraOn ? 'Camera on (synthetic)' : 'Camera off',
+                  c.cameraOn
+                      ? chrome(
+                          context,
+                          'Camera on (synthetic)',
+                          'ক্যামেরা চালু (কৃত্রিম)',
+                        )
+                      : chrome(context, 'Camera off', 'ক্যামেরা বন্ধ'),
+                ),
+              ),
+              Chip(
+                avatar: Icon(
+                  c.muted ? Icons.mic_off_outlined : Icons.mic_outlined,
+                  size: 18,
+                ),
+                label: Text(
+                  c.muted
+                      ? chrome(context, 'Microphone off', 'মাইক্রোফোন বন্ধ')
+                      : chrome(
+                          context,
+                          'Microphone on (synthetic)',
+                          'মাইক্রোফোন চালু (কৃত্রিম)',
+                        ),
                 ),
               ),
               if (c.audioOnlyFallback)
-                const Chip(
-                  avatar: Icon(Icons.headset_mic_outlined, size: 18),
-                  label: Text('Audio-only'),
+                Chip(
+                  avatar: const Icon(Icons.headset_mic_outlined, size: 18),
+                  // MA82: not "audio-only" — no audio flows either.
+                  label: Text(
+                    chrome(
+                      context,
+                      'Video off (signalling only)',
+                      'ভিডিও বন্ধ (শুধু সিগন্যালিং)',
+                    ),
+                  ),
                 ),
               if (c.onHold)
-                const Chip(
-                  avatar: Icon(Icons.pause_circle_outline, size: 18),
-                  label: Text('On hold'),
+                Chip(
+                  avatar: const Icon(Icons.pause_circle_outline, size: 18),
+                  label: Text(chrome(context, 'On hold', 'হোল্ডে আছে')),
                 ),
             ],
           ),
           if (c.fallbackNote != null) ...[
             const SizedBox(height: 8),
-            Text(c.fallbackNote!, textAlign: TextAlign.center),
+            _fallbackNote(context, c.fallbackNote!),
           ],
           const SizedBox(height: 20),
           if (c.isActive)
@@ -1400,7 +1760,9 @@ class _InCallExperienceState extends State<InCallExperience> {
               children: [
                 _roundCallAction(
                   icon: c.muted ? Icons.mic_off_outlined : Icons.mic_outlined,
-                  label: c.muted ? 'Unmute' : 'Mute',
+                  label: c.muted
+                      ? chrome(context, 'Unmute', 'নীরবতা তুলুন')
+                      : chrome(context, 'Mute', 'নীরব করুন'),
                   background: colors.primary,
                   onPressed: () => c.setMuted(!c.muted),
                 ),
@@ -1409,10 +1771,18 @@ class _InCallExperienceState extends State<InCallExperience> {
                       ? Icons.volume_up_outlined
                       : Icons.hearing_outlined,
                   label: switch (c.route) {
-                    AudioRoute.earpiece => 'Earpiece',
-                    AudioRoute.speaker => 'Speaker',
-                    AudioRoute.bluetooth => 'Bluetooth',
-                    AudioRoute.wired => 'Wired',
+                    AudioRoute.earpiece => chrome(
+                      context,
+                      'Earpiece',
+                      'ইয়ারপিস',
+                    ),
+                    AudioRoute.speaker => chrome(context, 'Speaker', 'স্পিকার'),
+                    AudioRoute.bluetooth => chrome(
+                      context,
+                      'Bluetooth',
+                      'ব্লুটুথ',
+                    ),
+                    AudioRoute.wired => chrome(context, 'Wired', 'তারযুক্ত'),
                   },
                   background: colors.primary,
                   onPressed: c.cycleRoute,
@@ -1421,13 +1791,15 @@ class _InCallExperienceState extends State<InCallExperience> {
                   icon: c.cameraOn
                       ? Icons.videocam_off_outlined
                       : Icons.videocam_outlined,
-                  label: c.cameraOn ? 'Camera off' : 'Camera on',
+                  label: c.cameraOn
+                      ? chrome(context, 'Camera off', 'ক্যামেরা বন্ধ করুন')
+                      : chrome(context, 'Camera on', 'ক্যামেরা চালু করুন'),
                   background: colors.primary,
                   onPressed: _toggleCamera,
                 ),
                 _roundCallAction(
                   icon: Icons.cameraswitch_outlined,
-                  label: 'Switch camera',
+                  label: chrome(context, 'Switch camera', 'ক্যামেরা বদলান'),
                   background: colors.primary,
                   onPressed: c.cameraOn ? () => c.switchCamera() : null,
                 ),
@@ -1435,22 +1807,29 @@ class _InCallExperienceState extends State<InCallExperience> {
                   icon: c.onHold
                       ? Icons.play_arrow_outlined
                       : Icons.pause_outlined,
-                  label: c.onHold ? 'Resume' : 'Hold',
+                  label: c.onHold
+                      ? chrome(context, 'Resume', 'আবার শুরু করুন')
+                      : chrome(context, 'Hold', 'হোল্ড করুন'),
                   background: colors.primary,
                   onPressed: () => c.setHold(!c.onHold),
                 ),
                 _roundCallAction(
                   icon: Icons.picture_in_picture_alt_outlined,
-                  label: 'Minimise',
+                  label: chrome(context, 'Minimise', 'ছোট করুন'),
                   background: colors.primary,
                   onPressed: () async {
                     final ok = await c.minimise();
                     if (!ok && context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
+                        SnackBar(
                           content: Text(
-                            'Picture-in-picture is not available '
-                            'in this build',
+                            chrome(
+                              context,
+                              'Picture-in-picture is not available '
+                                  'in this build',
+                              'এই বিল্ডে পিকচার-ইন-পিকচার পাওয়া '
+                                  'যাচ্ছে না',
+                            ),
                           ),
                         ),
                       );
@@ -1459,25 +1838,44 @@ class _InCallExperienceState extends State<InCallExperience> {
                 ),
                 _roundCallAction(
                   icon: Icons.dialpad_outlined,
-                  label: 'Keypad (prototype)',
+                  label: chrome(
+                    context,
+                    'Keypad (prototype)',
+                    'কিপ্যাড (প্রোটোটাইপ)',
+                  ),
                   background: colors.primary,
                   onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Keypad is a prototype in this build'),
+                    SnackBar(
+                      content: Text(
+                        chrome(
+                          context,
+                          'Keypad is a prototype in this build',
+                          'এই বিল্ডে কিপ্যাড একটি প্রোটোটাইপ',
+                        ),
+                      ),
                     ),
                   ),
                 ),
                 _roundCallAction(
                   icon: Icons.person_add_outlined,
-                  label: 'Add (prototype)',
+                  label: chrome(
+                    context,
+                    'Add (prototype)',
+                    'যোগ করুন (প্রোটোটাইপ)',
+                  ),
                   background: colors.primary,
                   onPressed: () {
                     c.addParticipantPrototype();
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
+                      SnackBar(
                         content: Text(
-                          'Adding people mid-call is a prototype — '
-                          'nobody was added',
+                          chrome(
+                            context,
+                            'Adding people mid-call is a prototype — '
+                                'nobody was added',
+                            'কলের মাঝে লোক যোগ করা একটি প্রোটোটাইপ — '
+                                'কাউকে যোগ করা হয়নি',
+                          ),
                         ),
                       ),
                     );
@@ -1485,14 +1883,16 @@ class _InCallExperienceState extends State<InCallExperience> {
                 ),
                 _roundCallAction(
                   icon: Icons.call_end,
-                  label: c.isGroup ? 'Leave call' : 'End call',
+                  label: c.isGroup
+                      ? chrome(context, 'Leave call', 'কল ছেড়ে যান')
+                      : chrome(context, 'End call', 'কল শেষ করুন'),
                   background: const Color(0xffc62828),
                   onPressed: () => c.endCall(),
                 ),
                 if (c.isGroup)
                   _roundCallAction(
                     icon: Icons.call_end_outlined,
-                    label: 'End for all',
+                    label: chrome(context, 'End for all', 'সবার জন্য শেষ করুন'),
                     background: const Color(0xff6a1b1b),
                     onPressed: () => c.endCall(forAll: true),
                   ),
@@ -1500,8 +1900,9 @@ class _InCallExperienceState extends State<InCallExperience> {
             )
           else
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
               onPressed: () => Navigator.pop(context),
-              child: const Text('Close'),
+              child: Text(chrome(context, 'Close', 'বন্ধ করুন')),
             ),
         ],
       ),
@@ -1515,14 +1916,18 @@ class _VideoLayout extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.6;
     final others = controller.participants.where((p) => !p.isSelf).toList();
     return Column(
       children: [
         Stack(
           children: [
             Container(
-              height: 220,
+              // MA75: min-height, not fixed — at 2.5x the stage
+              // copy grows instead of overflowing a 220dp box.
+              constraints: const BoxConstraints(minHeight: 220),
               width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 128),
               decoration: BoxDecoration(
                 color: colors.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(16),
@@ -1532,15 +1937,22 @@ class _VideoLayout extends StatelessWidget {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      Icons.videocam_off_outlined,
-                      size: 40,
-                      color: colors.onSurfaceVariant,
+                    ExcludeSemantics(
+                      child: Icon(
+                        Icons.videocam_off_outlined,
+                        size: 40,
+                        color: colors.onSurfaceVariant,
+                      ),
                     ),
                     const SizedBox(height: 8),
-                    const Text('No video feed'),
                     Text(
-                      controller.peerName,
+                      chrome(context, 'No video feed', 'কোনো ভিডিও ফিড নেই'),
+                    ),
+                    Text(
+                      controller.peerName.isEmpty
+                          ? chrome(context, 'Unknown caller', 'অজানা কলার')
+                          : controller.peerName,
+                      textAlign: TextAlign.center,
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ],
@@ -1550,30 +1962,53 @@ class _VideoLayout extends StatelessWidget {
             Positioned(
               right: 12,
               bottom: 12,
-              child: Container(
-                width: 84,
-                height: 112,
-                decoration: BoxDecoration(
-                  color: colors.surface,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: colors.outline),
-                ),
-                child: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        controller.cameraOn
-                            ? Icons.videocam_outlined
-                            : Icons.videocam_off_outlined,
-                        size: 24,
+              child: Semantics(
+                container: true,
+                label: controller.cameraOn
+                    ? chrome(
+                        context,
+                        'Your preview (synthetic, no video sent)',
+                        'আপনার প্রিভিউ (কৃত্রিম, কোনো ভিডিও পাঠানো হয় না)',
+                      )
+                    : chrome(
+                        context,
+                        'Your preview, camera off',
+                        'আপনার প্রিভিউ, ক্যামেরা বন্ধ',
                       ),
-                      Text(
-                        controller.cameraOn ? 'You (synthetic)' : 'You · off',
-                        style: const TextStyle(fontSize: 11),
-                        textAlign: TextAlign.center,
+                child: ExcludeSemantics(
+                  child: Container(
+                    width: largeText ? 112 : 84,
+                    constraints: const BoxConstraints(minHeight: 112),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: colors.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: colors.outline),
+                    ),
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            controller.cameraOn
+                                ? Icons.videocam_outlined
+                                : Icons.videocam_off_outlined,
+                            size: 24,
+                          ),
+                          Text(
+                            controller.cameraOn
+                                ? chrome(
+                                    context,
+                                    'You (synthetic)',
+                                    'আপনি (কৃত্রিম)',
+                                  )
+                                : chrome(context, 'You · off', 'আপনি · বন্ধ'),
+                            style: const TextStyle(fontSize: 11),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -1583,65 +2018,104 @@ class _VideoLayout extends StatelessWidget {
         if (controller.isGroup) ...[
           const SizedBox(height: 12),
           Text(
-            'Participants (${controller.participants.length} of '
-            '${CallController.maxGroupParticipants} max)',
+            chrome(
+              context,
+              'Participants (${controller.participants.length} of '
+                  '${CallController.maxGroupParticipants} max)',
+              'অংশগ্রহণকারী (${bnDigits('${controller.participants.length}')} / '
+                  'সর্বোচ্চ ${bnDigits('${CallController.maxGroupParticipants}')})',
+            ),
+            textAlign: TextAlign.center,
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 8),
           GridView.count(
-            crossAxisCount: 3,
+            // MA75: 2 columns at large text so names/state fit
+            // their tiles at 360dp / 2.5x instead of overflowing.
+            crossAxisCount: largeText ? 2 : 3,
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
             mainAxisSpacing: 8,
             crossAxisSpacing: 8,
-            childAspectRatio: 0.95,
+            childAspectRatio: largeText ? 0.78 : 0.95,
             children: [
               for (final p in controller.participants)
-                Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: p.speaking
-                          ? colors.primary
-                          : colors.outlineVariant,
-                      width: p.speaking ? 2.5 : 1,
-                    ),
-                  ),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      CircleAvatar(
-                        child: Text(
-                          p.name.isEmpty ? '?' : p.name.characters.first,
+                Semantics(
+                  container: true,
+                  // MA75: one stop per friend; muted/speaking/
+                  // organizer were icon-only (star/mic) before.
+                  label: [
+                    p.isSelf
+                        ? chrome(context, 'You', 'আপনি')
+                        : p.name.isEmpty
+                        ? chrome(context, 'Unknown', 'অজানা')
+                        : p.name,
+                    if (p.isOrganizer) chrome(context, 'organizer', 'আয়োজক'),
+                    if (p.muted) chrome(context, 'muted', 'নীরব'),
+                    if (p.speaking) chrome(context, 'speaking', 'কথা বলছেন'),
+                    if (!p.cameraOn)
+                      chrome(context, 'camera off', 'ক্যামেরা বন্ধ'),
+                  ].join(', '),
+                  child: ExcludeSemantics(
+                    child: Container(
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: p.speaking
+                              ? colors.primary
+                              : colors.outlineVariant,
+                          width: p.speaking ? 2.5 : 1,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        p.isSelf ? 'You' : p.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      Row(
+                      child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          if (p.muted)
-                            const Icon(Icons.mic_off_outlined, size: 14),
+                          CircleAvatar(
+                            child: Text(
+                              p.name.isEmpty ? '?' : p.name.characters.first,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            p.isSelf ? chrome(context, 'You', 'আপনি') : p.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              if (p.muted)
+                                const Icon(Icons.mic_off_outlined, size: 14),
+                              if (p.speaking)
+                                const Icon(Icons.graphic_eq_outlined, size: 14),
+                              if (p.isOrganizer)
+                                const Icon(Icons.star_outline, size: 14),
+                            ],
+                          ),
                           if (p.speaking)
-                            const Icon(Icons.graphic_eq_outlined, size: 14),
-                          if (p.isOrganizer)
-                            const Icon(Icons.star_outline, size: 14),
+                            Text(
+                              chrome(context, 'Speaking', 'কথা বলছেন'),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 10),
+                            ),
                         ],
                       ),
-                      if (p.speaking)
-                        const Text('Speaking', style: TextStyle(fontSize: 10)),
-                    ],
+                    ),
                   ),
                 ),
             ],
           ),
           if (others.isEmpty)
-            const Text('Waiting for others to join (signalling only)'),
+            Text(
+              chrome(
+                context,
+                'Waiting for others to join (signalling only)',
+                'অন্যরা যোগ দেওয়ার অপেক্ষায় (শুধু সিগন্যালিং)',
+              ),
+              textAlign: TextAlign.center,
+            ),
         ],
       ],
     );
@@ -1655,11 +2129,11 @@ class CallHistoryScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: const Text('Call history'),
+      title: Text(chrome(context, 'Call history', 'কলের ইতিহাস')),
       actions: [
         IconButton(
           icon: const Icon(Icons.delete_outline),
-          tooltip: 'Clear history',
+          tooltip: chrome(context, 'Clear history', 'ইতিহাস মুছুন'),
           onPressed: store.entries.isEmpty ? null : store.clear,
         ),
       ],
@@ -1667,14 +2141,33 @@ class CallHistoryScreen extends StatelessWidget {
     body: AnimatedBuilder(
       animation: store,
       builder: (context, _) {
+        final bangla = context.appLanguage.usesBanglaChrome;
         if (store.entries.isEmpty) {
-          return const Center(
+          return Center(
             child: Padding(
-              padding: EdgeInsets.all(24),
-              child: Text(
-                'No calls yet. Call history stays on this device '
-                'in this build.',
-                textAlign: TextAlign.center,
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(
+                      Icons.call_outlined,
+                      size: 40,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    chrome(
+                      context,
+                      'No calls yet. Call history stays on this device '
+                          'in this build.',
+                      'এখনো কোনো কল নেই। এই বিল্ডে কলের ইতিহাস এই '
+                          'ডিভাইসেই থাকে।',
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
               ),
             ),
           );
@@ -1683,20 +2176,31 @@ class CallHistoryScreen extends StatelessWidget {
           itemCount: store.entries.length,
           itemBuilder: (context, i) {
             final e = store.entries[i];
+            // MA82: a recorded empty peer is stored as 'Unknown';
+            // never leak that English chrome in Bangla.
+            final peerLabel = e.peerName.isEmpty || e.peerName == 'Unknown'
+                ? chrome(context, 'Unknown', 'অজানা')
+                : e.peerName;
             return ListTile(
-              leading: Icon(
-                e.missed
-                    ? Icons.call_missed_outlined
-                    : e.direction == CallDirection.incoming
-                    ? Icons.call_received_outlined
-                    : Icons.call_made_outlined,
-                color: e.missed ? Theme.of(context).colorScheme.error : null,
+              leading: ExcludeSemantics(
+                child: Icon(
+                  e.missed
+                      ? Icons.call_missed_outlined
+                      : e.direction == CallDirection.incoming
+                      ? Icons.call_received_outlined
+                      : Icons.call_made_outlined,
+                  color: e.missed ? Theme.of(context).colorScheme.error : null,
+                ),
               ),
-              title: Text(e.peerName),
-              subtitle: Text(e.label),
+              title: Text(peerLabel),
+              subtitle: Text(e.labelFor(bangla: bangla)),
               trailing: IconButton(
                 icon: const Icon(Icons.call_outlined),
-                tooltip: 'Call back ${e.peerName}',
+                tooltip: chrome(
+                  context,
+                  'Call back $peerLabel',
+                  '$peerLabel-কে আবার কল করুন',
+                ),
                 onPressed: onCallback == null ? null : () => onCallback!(e),
               ),
             );

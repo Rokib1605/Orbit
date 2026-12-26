@@ -392,7 +392,12 @@ void main() {
       await tester.pump();
       expect(find.textContaining('Allowed (synthetic)'), findsOneWidget);
       await tester.scrollUntilVisible(find.text('Register'), 120);
+      await tester.ensureVisible(find.text('Register'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Register'));
+      await tester.pump();
+      // MA73: longer quiet-hours tile pushes the notice down.
+      await tester.scrollUntilVisible(find.textContaining('No push'), 120);
       await tester.pump();
       expect(find.textContaining('No push'), findsOneWidget);
       await tester.scrollUntilVisible(find.text('Unregister'), 120);

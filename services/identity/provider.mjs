@@ -13,9 +13,26 @@ export async function provider(fixture, env = process.env) {
   const stub = fixture
     ? await (await import("./fixture.mjs")).fixture(id, issuer)
     : null;
+  // REV-05 mock-IdP seam: plain-HTTP discovery is allowed ONLY for
+  // an explicit lab/test opt-in against a loopback issuer (the
+  // mock ceremony test). loadConfig refuses this flag in staging/
+  // production, and the check here re-verifies loopback + non-
+  // deployed mode so a mis-set env cannot downgrade a real issuer.
+  const issuerUrl = new URL(issuer);
+  const loopbackHttp =
+    env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK === "1" &&
+    !["staging", "production"].includes(env.ADDA_MODE ?? "lab") &&
+    issuerUrl.protocol === "http:" &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(issuerUrl.hostname);
   const config =
     stub?.config ??
-    (await oidc.discovery(new URL(issuer), id, env.OIDC_CLIENT_SECRET));
+    (await oidc.discovery(
+      issuerUrl,
+      id,
+      env.OIDC_CLIENT_SECRET,
+      undefined,
+      loopbackHttp ? { execute: [oidc.allowInsecureRequests] } : undefined,
+    ));
   oidc.enableNonRepudiationChecks(config);
   return {
     async begin(redirect_uri, account) {

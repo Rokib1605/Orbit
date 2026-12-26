@@ -54,7 +54,7 @@ class EnvironmentConfig {
       'lab' || 'debug' => AddaEnvironment.lab,
       'staging' => AddaEnvironment.staging,
       'production' || 'prod' => AddaEnvironment.production,
-      _ => throw FormatException('Unknown ADDA_ENV: $name'),
+      _ => throw const FormatException('Unknown ADDA_ENV value'),
     };
     final rawUrl = defines['ADDA_API_URL']?.trim();
     if (environment == AddaEnvironment.lab) {
@@ -125,9 +125,11 @@ class EnvironmentConfig {
 /// `a05`, device-approval lab) resolves through here keyed off
 /// [EnvironmentConfig]: lab/staging are opt-in (default off),
 /// production is FORCED OFF regardless of what any flag
-/// constructor requested. Flag ids `b05`/`b07`/`a07` do not
-/// exist in this tree (checked MA36); if Muse 1 adds them they
-/// must resolve through this same gate.
+/// constructor requested. MA63: backend flag ids
+/// (`b01`/`b03`/`b05`/`b06`/`b07`/`a07`/`a05`/`core`) live in
+/// `feature_flags.dart` (`FlagMirror`, stricter: `a05` lab
+/// only, staging `core` needs the synthetic ack); per-feature
+/// flag classes resolve through [prototypeEnabled] below.
 class PrototypeFlagResolver {
   final EnvironmentConfig config;
   const PrototypeFlagResolver(this.config);
@@ -135,8 +137,11 @@ class PrototypeFlagResolver {
   bool resolve(bool requested) =>
       requested && config.environment != AddaEnvironment.production;
 
+  /// MA63: [environment] can only narrow, never widen — a
+  /// production-configured resolver stays forced off even if
+  /// asked to resolve as lab/staging.
   bool resolveIn(AddaEnvironment environment, bool requested) =>
-      requested && environment != AddaEnvironment.production;
+      resolve(requested) && environment != AddaEnvironment.production;
 }
 
 /// Convenience for flag classes that carry their environment.
@@ -185,7 +190,14 @@ class ApiException implements Exception {
     _ => false,
   };
 
-  factory ApiException.fromCode(String code, {String? correlationId}) {
+  factory ApiException.fromCode(String rawCode, {String? correlationId}) {
+    // MA41: a server-supplied "code" is untrusted text that
+    // reaches UI and diagnostics. Only machine-shaped codes
+    // pass through; anything else (spaces, control chars,
+    // oversized, secret-shaped) collapses to bad_response.
+    final code = RegExp(r'^[a-z][a-z0-9_]{0,63}$').hasMatch(rawCode)
+        ? rawCode
+        : 'bad_response';
     final (kind, status) = switch (code) {
       'sign_in' => (ApiErrorKind.authRequired, 401),
       // Not in the current contract (sign_in covers expiry and
@@ -195,6 +207,7 @@ class ApiException implements Exception {
       'unavailable' => (ApiErrorKind.forbidden, 403),
       'invalid_request' || 'bad_reply' => (ApiErrorKind.validation, 400),
       'invite_unavailable' ||
+      'last_device' ||
       'roster_changed' ||
       'cursor_ahead' ||
       'id_conflict' ||
@@ -437,6 +450,44 @@ dynamic validateRpcEnvelope(Object? reply) {
   }
   return reply['result'];
 }
+
+/// MA41: strict ISO-8601 timestamp with explicit timezone.
+/// [DateTime.tryParse] alone normalizes overflow values
+/// (`2026-13-40T25:61:61+99:99` becomes a different valid
+/// date), so every component range is validated first and
+/// anything else returns null (fail closed, never guessed).
+DateTime? parseStrictIso8601(String value) {
+  final m = RegExp(
+    r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})'
+    r'(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$',
+  ).firstMatch(value);
+  if (m == null) return null;
+  final year = int.parse(m.group(1)!);
+  final month = int.parse(m.group(2)!);
+  final day = int.parse(m.group(3)!);
+  final hour = int.parse(m.group(4)!);
+  final minute = int.parse(m.group(5)!);
+  final second = m.group(6) == null ? 0 : int.parse(m.group(6)!);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  if (day < 1 || day > DateTime.utc(year, month + 1, 0).day) return null;
+  final offset = m.group(7)!;
+  if (offset != 'Z') {
+    final digits = offset.substring(1).replaceAll(':', '');
+    final offHour = int.parse(digits.substring(0, 2));
+    final offMinute = int.parse(digits.substring(2));
+    // Real-world UTC offsets span -12:00..+14:00.
+    if (offMinute > 59 || offHour * 60 + offMinute > 14 * 60) return null;
+  }
+  return DateTime.tryParse(value);
+}
+
+/// MA41: C0/C1 control characters (incl. NUL, ESC, DEL) have
+/// no place in ids, labels or tokens from the wire; they are
+/// a log/UI injection vector and fail closed at parse time.
+bool hasControlChars(String value) =>
+    value.runes.any((r) => r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f));
 
 /// Opaque pagination cursor sanity (contract: opaque, bounded).
 bool isValidPageCursor(Object? cursor) =>

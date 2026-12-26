@@ -32,36 +32,71 @@ import '../core/network.dart';
 /// or outbox messages — the error surfaces for retry.
 
 const localHistoryLabel =
-    'Older messages load from history already synced to this '
-    'device — backend history paging is off in this build';
+    'Older messages load from history already on this device '
+    '(synthetic/lab) — backend history paging is off in this build';
 const backendHistoryLabel = 'Backend history paging (lab/synthetic server)';
 const historyLoadFailedLabel =
     'Loading older messages failed — nothing changed. '
     'Tap Load older messages to retry.';
 const historyExhaustedLabel = 'Start of history reached';
 
+/// REV-04: a `hidden` stub may be a pre-join target, a
+/// compacted payload, or a blocked sender's heart/unheart.
+/// The stub carries no sender/target/reason and the client
+/// must not infer one (in particular it must not attribute
+/// the stub to a blocked person). Render only this neutral
+/// placeholder, keeping seq continuity. Blocked-pair read
+/// receipts are likewise not served; absence of a receipt is
+/// never evidence about who read or reacted.
+const historyHiddenStubLabel = 'Message unavailable';
+
+/// True only for the exact REV-04 hidden stub shape
+/// `{room, seq, rev, kind:"hidden"}` — no sender, id,
+/// envelope, target or reason fields.
+bool isHistoryHiddenStub(Map<String, dynamic> event) =>
+    event.length == 4 &&
+    event['kind'] == 'hidden' &&
+    event['room'] is String &&
+    (event['room'] as String).isNotEmpty &&
+    (event['room'] as String).length <= 128 &&
+    (event['room'] as String).trim() == event['room'] &&
+    !hasControlChars(event['room'] as String) &&
+    event['seq'] is int &&
+    (event['seq'] as int) >= 1 &&
+    event['rev'] is int &&
+    (event['rev'] as int) >= 0;
+
 class HistoryBackendFlags {
   /// Unreviewed MB14 wiring; stays off until Muse 1 confirms
   /// the contract gaps above and independent review passes.
   /// MA36: production forces it off regardless of
   /// [backendHistory] (central resolver in core/network.dart).
+  /// MA63: `history` is a `core` content op (CoreGate), so
+  /// staging additionally needs the synthetic-data
+  /// acknowledgement, mirroring `FlagMirror.core` and
+  /// `PollBackendFlags`; without it staging stays off.
   final bool backendHistory;
   final AddaEnvironment environment;
+  final bool syntheticAck;
   const HistoryBackendFlags({
     this.backendHistory = false,
     this.environment = AddaEnvironment.lab,
+    this.syntheticAck = false,
   });
 
   factory HistoryBackendFlags.forEnvironment(
     EnvironmentConfig config, {
     bool requested = false,
+    bool syntheticAck = false,
   }) => HistoryBackendFlags(
     backendHistory: requested,
     environment: config.environment,
+    syntheticAck: syntheticAck,
   );
 
   bool get effectiveBackendHistory =>
-      prototypeEnabled(environment, backendHistory);
+      prototypeEnabled(environment, backendHistory) &&
+      (environment != AddaEnvironment.staging || syntheticAck);
 }
 
 class HistoryBackendUnavailable implements Exception {
@@ -96,6 +131,11 @@ class HistoryPage {
   /// at or below [floor] are pre-join and never returned).
   bool get exhausted =>
       !more || nextBefore == null || nextBefore! <= floor + 1 || events.isEmpty;
+
+  /// REV-04 hidden stubs in this page (blocked-sender hearts,
+  /// pre-join targets, compacted payloads — indistinguishable
+  /// by design; never attribute them to a sender).
+  int get hiddenStubCount => events.where(isHistoryHiddenStub).length;
 }
 
 /// MB14 `history` op over the MA13 gateway. Exact contract
@@ -117,7 +157,10 @@ class BackendHistoryRepository {
     int? before,
     int limit = defaultLimit,
   }) async {
-    if (room.trim().isEmpty) {
+    if (room.trim().isEmpty ||
+        room.trim() != room ||
+        room.length > 128 ||
+        hasControlChars(room)) {
       throw const HistoryBackendUnavailable('Missing room');
     }
     if (before != null && before < 1) {
@@ -162,13 +205,11 @@ class BackendHistoryRepository {
         keys.containsAll(fields);
   }
 
-  static bool _strictIso(Object? v) {
-    if (v is! String) return false;
-    final m = RegExp(
-      r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$',
-    ).firstMatch(v);
-    return m != null && DateTime.tryParse(v) != null;
-  }
+  static bool _strictIso(Object? v) =>
+      // MA41: shared strict validator; the previous regex +
+      // tryParse accepted overflow dates (2026-13-40, +99:99)
+      // by normalization.
+      v is String && parseStrictIso8601(v) != null;
 
   static HistoryPage parsePage(
     Object? raw, {
@@ -178,6 +219,11 @@ class BackendHistoryRepository {
   }) {
     HistoryBackendUnavailable bad() =>
         const HistoryBackendUnavailable('Malformed history response');
+    // MA44: the published limit range is 1..100; a caller
+    // asking outside it is a programming/contract error, not
+    // something to clamp silently at parse time (fetch()
+    // already clamps before the wire). Fail closed.
+    if (limit < 1 || limit > maxLimit) throw bad();
     if (raw is! Map || !_exactKeys(raw, _resultFields)) throw bad();
     int reqInt(String key, {int min = 0}) {
       final v = raw[key];
@@ -204,6 +250,7 @@ class BackendHistoryRepository {
     if (rawEvents is! List || rawEvents.length > limit) throw bad();
     if (more && rawEvents.isEmpty) throw bad();
     final events = <Map<String, dynamic>>[];
+    final seenIds = <String>{};
     int? previousSeq;
     for (final entry in rawEvents) {
       if (entry is! Map) throw bad();
@@ -215,26 +262,47 @@ class BackendHistoryRepository {
       if (event['room'] != room) throw bad();
       final seq = event['seq'];
       if (seq is! int || seq < 1) throw bad();
-      if (event['rev'] is! int || (event['rev'] as int) < 0) throw bad();
+      if (event['rev'] is! int ||
+          (event['rev'] as int) < 0 ||
+          (event['rev'] as int) > rev) {
+        throw bad();
+      }
       if (seq <= floor) throw bad();
       if (before != null && seq >= before) throw bad();
       if (previousSeq != null && seq >= previousSeq) throw bad();
       previousSeq = seq;
       if (!hidden) {
-        for (final key in [
-          'id',
-          'sender',
-          'deviceId',
-          'clientId',
-          'envelope',
-          'kind',
-        ]) {
+        // MA41: kind allowlist (unknown kinds fail closed,
+        // never stored/projected), bounded control-free ids,
+        // bounded envelope, no duplicate event ids in a page.
+        const kinds = {'message', 'edit', 'delete', 'heart', 'unheart'};
+        if (!kinds.contains(event['kind'])) throw bad();
+        for (final key in ['id', 'sender', 'deviceId', 'clientId']) {
           final v = event[key];
-          if (v is! String || v.isEmpty) throw bad();
+          if (v is! String ||
+              v.isEmpty ||
+              v.length > 128 ||
+              hasControlChars(v)) {
+            throw bad();
+          }
         }
+        final envelope = event['envelope'];
+        if (envelope is! String ||
+            envelope.isEmpty ||
+            envelope.length > 65536 ||
+            hasControlChars(envelope)) {
+          throw bad();
+        }
+        if (!seenIds.add(event['id'] as String)) throw bad();
         for (final key in ['reply', 'target']) {
           final v = event[key];
-          if (v != null && (v is! String || v.isEmpty)) throw bad();
+          if (v != null &&
+              (v is! String ||
+                  v.isEmpty ||
+                  v.length > 128 ||
+                  hasControlChars(v))) {
+            throw bad();
+          }
         }
         if (!_strictIso(event['at'])) throw bad();
       }

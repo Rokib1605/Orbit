@@ -1,3 +1,5 @@
+import '../chrome_l10n.dart'
+    show inboxDeliveryLabel, inboxDeliverySemanticsLabel;
 import '../store.dart';
 import 'inbox_state.dart' show formatInboxTime;
 
@@ -23,6 +25,10 @@ class InboxEntry {
   final bool isDraft;
   final String? deliveryLabel;
 
+  /// MA81: TalkBack wording for [deliveryLabel] (Sent keeps
+  /// the not-yet-delivered boundary); null with no label.
+  final String? deliverySemanticsLabel;
+
   const InboxEntry({
     required this.room,
     required this.title,
@@ -35,6 +41,7 @@ class InboxEntry {
     required this.archived,
     required this.isDraft,
     required this.deliveryLabel,
+    this.deliverySemanticsLabel,
   });
 
   String get id => room.id;
@@ -43,10 +50,15 @@ class InboxEntry {
 
 /// Masked preview copy (also used for search snippets).
 const hiddenPreview = 'Preview hidden';
+const hiddenPreviewBn = 'প্রিভিউ লুকানো';
 
 /// Build entries for [rooms] (already filtered/sorted by the
 /// store) honouring the preview-privacy setting.
-List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
+List<InboxEntry> buildInboxEntries(
+  OrbitStore s,
+  List<Room> rooms, {
+  bool bangla = false,
+}) {
   final now = s.clock();
   return [
     for (final r in rooms)
@@ -55,19 +67,27 @@ List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
         final draft = s.draft(r.id);
         final isDraft = draft.isNotEmpty;
         final String preview;
-        if (!s.showPreviews) {
+        // MA70: a blocked sender's group message must not leak
+        // through the inbox preview (search already excludes
+        // it); mask it like a hidden preview. Own draft is the
+        // user's own text and stays governed by showPreviews.
+        if (!isDraft && m != null && !s.searchable(m)) {
+          preview = bangla ? hiddenPreviewBn : hiddenPreview;
+        } else if (!s.showPreviews) {
           preview = isDraft
-              ? hiddenPreview
+              ? (bangla ? hiddenPreviewBn : hiddenPreview)
               : m == null
-              ? 'Start a conversation'
-              : hiddenPreview;
+              ? (bangla ? 'কথোপকথন শুরু করুন' : 'Start a conversation')
+              : (bangla ? hiddenPreviewBn : hiddenPreview);
         } else if (isDraft) {
           preview = draft;
         } else if (m == null) {
-          preview = 'Start a conversation';
+          // MA81: was English-only when previews were shown
+          // (the hidden-preview branch already localized it).
+          preview = bangla ? 'কথোপকথন শুরু করুন' : 'Start a conversation';
         } else {
           final who = m.from == s.me
-              ? 'You: '
+              ? (bangla ? 'আপনি: ' : 'You: ')
               : r.group
               ? '${s.names[m.from] ?? m.from}: '
               : '';
@@ -77,14 +97,25 @@ List<InboxEntry> buildInboxEntries(OrbitStore s, List<Room> rooms) {
           room: r,
           title: s.title(r),
           preview: preview,
-          timeLabel: m == null ? '' : formatInboxTime(m.time, now),
+          timeLabel: m == null
+              ? ''
+              : formatInboxTime(m.time, now, bangla: bangla),
           lastActivity: m?.time,
           unread: s.unread(r.id),
           pinned: s.pinned(r.id),
           muted: s.muted(r.id),
           archived: s.archived(r.id),
           isDraft: isDraft,
-          deliveryLabel: m == null ? null : s.delivery[m.id],
+          // MA81: allowlisted + localized (unknown store
+          // strings render no claim), and suppressed beside a
+          // draft preview — the previous message's Sent/Queued
+          // state must not read as the draft's state.
+          deliveryLabel: m == null || isDraft
+              ? null
+              : inboxDeliveryLabel(s.delivery[m.id], bangla: bangla),
+          deliverySemanticsLabel: m == null || isDraft
+              ? null
+              : inboxDeliverySemanticsLabel(s.delivery[m.id], bangla: bangla),
         );
       }(),
   ];

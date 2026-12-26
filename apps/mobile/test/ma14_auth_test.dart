@@ -374,13 +374,16 @@ void main() {
         find.widgetWithText(TextField, 'Password'),
         'longenough',
       );
-      expect(find.textContaining('agree to the Terms'), findsOneWidget);
-      await tester.tap(find.text('Send verification code'));
+      expect(
+        find.textContaining('no published Terms or Privacy Policy'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Continue with preview code'));
       await tester.pump();
       await tester.pump(const Duration(seconds: 31));
     });
 
-    testWidgets('backend panel shows verified label + logout everywhere', (
+    testWidgets('backend panel shows session label + logout everywhere', (
       tester,
     ) async {
       final c = controller((op, data) async {
@@ -394,7 +397,7 @@ void main() {
           home: Scaffold(body: BackendSessionsPanel(controller: c)),
         ),
       );
-      expect(find.textContaining('verified by server'), findsOneWidget);
+      expect(find.textContaining('not verified identity'), findsOneWidget);
       expect(find.text('Log out everywhere'), findsOneWidget);
       await tester.tap(find.text('Log out everywhere'));
       await tester.pump();

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import 'attachments.dart' show NotificationPermissionState, NotificationPrefs;
 import 'notifications.dart';
 import 'spaces.dart';
@@ -37,6 +39,15 @@ extension LocationPrecisionLabel on LocationPrecision {
     LocationPrecision.approximate => 'Approximate area',
     LocationPrecision.exact => 'Exact place (attendees only)',
   };
+
+  /// MA85: Bangla form; English is [label].
+  String labelFor({bool bangla = false}) => !bangla
+      ? label
+      : switch (this) {
+          LocationPrecision.hidden => 'লুকানো',
+          LocationPrecision.approximate => 'আনুমানিক এলাকা',
+          LocationPrecision.exact => 'সঠিক জায়গা (শুধু অংশগ্রহণকারীদের জন্য)',
+        };
 }
 
 /// Host consent for sharing a meetup place. [areaLabel] is a
@@ -123,12 +134,26 @@ String buildPrivateIcs(
 
 /// FIFO waitlist order per meetup (rsvp map alone has no order).
 class Waitlist {
+  /// MA107: waitlist queues are bounded per meetup and in
+  /// total; malformed ids never join.
+  static const maxQueues = 1000;
+  static const maxPerQueue = 1000;
+
   final Map<String, List<String>> _queues = {};
   List<String> queueFor(String meetupId) =>
       List.unmodifiable(_queues[meetupId] ?? const []);
   void join(String meetupId, String userId) {
+    bool idOk(String v) =>
+        v.isNotEmpty &&
+        v.length <= 128 &&
+        v.trim() == v &&
+        !v.codeUnits.any((c) => c < 0x20 || c == 0x7f);
+    if (!idOk(meetupId) || !idOk(userId)) return;
+    if (!_queues.containsKey(meetupId) && _queues.length >= maxQueues) {
+      return;
+    }
     final q = _queues.putIfAbsent(meetupId, () => []);
-    if (!q.contains(userId)) q.add(userId);
+    if (!q.contains(userId) && q.length < maxPerQueue) q.add(userId);
   }
 
   void leave(String meetupId, String userId) =>
@@ -147,7 +172,7 @@ class Waitlist {
         (m.capacity == null || m.count(RsvpState.going) < m.capacity!)) {
       final u = q.removeAt(0);
       m.rsvps[u] = RsvpState.going;
-      m.history.add('Waitlist promoted: $u');
+      addMeetupHistory(m, 'Waitlist promoted: $u');
       promoted.add(u);
     }
     if (promoted.isNotEmpty) m.rev++;
@@ -193,6 +218,13 @@ class SafetyReport {
 }
 
 class MeetupCommunityController extends ChangeNotifier {
+  /// MA107: community collections are bounded.
+  static const maxJoinRequests = 1000;
+  static const maxReports = 1000;
+  static const maxBlocked = 4096;
+  static const maxLocationShares = 1000;
+  static const maxModeratorsPerSpace = 100;
+
   final String me;
   final DateTime Function() clock;
   final Map<String, PlaceSharing> placeSharing = {};
@@ -234,11 +266,17 @@ class MeetupCommunityController extends ChangeNotifier {
     String coarseLabel, {
     Duration ttl = const Duration(minutes: 30),
   }) {
-    if (coarseLabel.trim().isEmpty) {
+    if (coarseLabel.trim().isEmpty || coarseLabel.trim().runes.length > 200) {
       throw ArgumentError('Confirm a coarse area label first.');
     }
-    if (ttl > const Duration(hours: 2)) {
+    if (ttl <= Duration.zero || ttl > const Duration(hours: 2)) {
       throw ArgumentError('One-time shares expire within 2 hours.');
+    }
+    if (locationShares.length >= maxLocationShares) {
+      locationShares.removeWhere((s) => !s.isLiveAt(clock()));
+      if (locationShares.length >= maxLocationShares) {
+        throw StateError('Too many location shares.');
+      }
     }
     locationShares.removeWhere((s) => s.userId == me && s.meetupId == m.id);
     final s = OneTimeLocationShare(
@@ -272,6 +310,9 @@ class MeetupCommunityController extends ChangeNotifier {
         m.rsvps[userId] != RsvpState.going) {
       effective = RsvpState.waitlist;
     }
+    if (!m.rsvps.containsKey(userId) && m.rsvps.length >= 1000) {
+      throw StateError('This meetup is full.');
+    }
     m.rsvps[userId] = effective;
     m.rev++;
     if (effective == RsvpState.waitlist) {
@@ -291,6 +332,9 @@ class MeetupCommunityController extends ChangeNotifier {
 
   List<String> setCapacity(MeetupPlan m, int? capacity) {
     _requireHost(m);
+    if (capacity != null && (capacity < 1 || capacity > 100000)) {
+      throw ArgumentError('Capacity is out of range.');
+    }
     if (capacity != null && capacity < m.count(RsvpState.going)) {
       throw ArgumentError(
         'Capacity cannot go below confirmed attendees '
@@ -298,7 +342,7 @@ class MeetupCommunityController extends ChangeNotifier {
       );
     }
     m.capacity = capacity;
-    m.history.add('Capacity ${capacity ?? 'unlimited'}');
+    addMeetupHistory(m, 'Capacity ${capacity ?? 'unlimited'}');
     final promoted = waitlist.promote(m, blocked: blockedIds);
     notifyListeners();
     return promoted;
@@ -312,7 +356,7 @@ class MeetupCommunityController extends ChangeNotifier {
     m.rsvps.remove(userId);
     m.inviteeIds.remove(userId);
     waitlist.leave(m.id, userId);
-    m.history.add('Removed attendee: $userId');
+    addMeetupHistory(m, 'Removed attendee: $userId');
     m.rev++;
     final promoted = waitlist.promote(m, blocked: blockedIds);
     notifyListeners();
@@ -363,6 +407,9 @@ class MeetupCommunityController extends ChangeNotifier {
           r.state == JoinRequestState.pending,
     );
     if (existing.isNotEmpty) return existing.first;
+    if (joinRequests.length >= maxJoinRequests) {
+      throw StateError('Too many join requests.');
+    }
     final r = JoinRequest(s.id, userId);
     joinRequests.add(r);
     notifyListeners();
@@ -376,7 +423,13 @@ class MeetupCommunityController extends ChangeNotifier {
     }
     r.state = approve ? JoinRequestState.approved : JoinRequestState.denied;
     if (approve && !blockedIds.contains(r.userId)) {
-      if (!s.memberIds.contains(r.userId)) s.memberIds.add(r.userId);
+      if (!s.memberIds.contains(r.userId)) {
+        if (s.memberIds.length >= SpacesController.maxMembersPerSpace) {
+          r.state = JoinRequestState.denied;
+        } else {
+          s.memberIds.add(r.userId);
+        }
+      }
     } else if (approve) {
       r.state = JoinRequestState.denied; // blocked never admitted
     }
@@ -394,6 +447,9 @@ class MeetupCommunityController extends ChangeNotifier {
   void setModerator(Space s, String userId, bool isMod) {
     if (s.ownerId != me) throw StateError('Owner only.');
     final set = moderators.putIfAbsent(s.id, () => {});
+    if (isMod && !set.contains(userId) && set.length >= maxModeratorsPerSpace) {
+      throw StateError('Too many moderators.');
+    }
     isMod ? set.add(userId) : set.remove(userId);
     notifyListeners();
   }
@@ -405,6 +461,9 @@ class MeetupCommunityController extends ChangeNotifier {
     String? meetupId,
   }) {
     if (targetId == me) throw ArgumentError('You cannot report yourself.');
+    if (reports.length >= maxReports) {
+      throw StateError('Too many local reports.');
+    }
     final r = SafetyReport(
       id: 'report-${++_seq}',
       reporterId: me,
@@ -424,6 +483,15 @@ class MeetupCommunityController extends ChangeNotifier {
   /// never shown to them.
   void block(String userId) {
     if (userId == me) throw ArgumentError('You cannot block yourself.');
+    if (userId.isEmpty ||
+        userId.length > 128 ||
+        userId.trim() != userId ||
+        userId.codeUnits.any((c) => c < 0x20 || c == 0x7f)) {
+      throw ArgumentError('Invalid user.');
+    }
+    if (!blockedIds.contains(userId) && blockedIds.length >= maxBlocked) {
+      throw StateError('Too many blocked users.');
+    }
     blockedIds.add(userId);
     notifyListeners();
   }
@@ -481,6 +549,7 @@ class MeetupSafetyPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller, m = meetup;
+    final bangla = context.appLanguage.usesBanglaChrome;
     return AnimatedBuilder(
       animation: c,
       builder: (context, _) {
@@ -498,27 +567,45 @@ class MeetupSafetyPanel extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'Place & safety',
-                  style: TextStyle(fontWeight: FontWeight.w800),
+                Semantics(
+                  container: true,
+                  header: true,
+                  child: Text(
+                    chrome(context, 'Place & safety', 'জায়গা ও নিরাপত্তা'),
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  place == null ? 'Place hidden' : 'Place: $place',
+                  place == null
+                      ? chrome(context, 'Place hidden', 'জায়গা লুকানো')
+                      : '${chrome(context, 'Place', 'জায়গা')}: $place',
                   key: const Key('ma23-visible-place'),
                 ),
-                const Text(
-                  noContinuousLocationLabel,
-                  style: TextStyle(fontSize: 12),
+                Text(
+                  chrome(
+                    context,
+                    noContinuousLocationLabel,
+                    'আড্ডা কখনো একটানা অবস্থান অনুসরণ করে না। জায়গা '
+                    'শেয়ার একবারের জন্য, আপনার বেছে নেওয়া '
+                    'নির্ভুলতায়।',
+                  ),
+                  style: const TextStyle(fontSize: 12),
                 ),
                 if (isHost) ...[
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       for (final p in LocationPrecision.values)
                         ChoiceChip(
-                          label: Text(p.label),
+                          label: Text(p.labelFor(bangla: bangla)),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 12,
+                          ),
+                          materialTapTargetSize: MaterialTapTargetSize.padded,
                           selected: sharing.precision == p,
                           onSelected: (_) => c.setPlaceSharing(
                             m,
@@ -530,39 +617,79 @@ class MeetupSafetyPanel extends StatelessWidget {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Lock RSVPs'),
+                    title: Text(chrome(context, 'Lock RSVPs', 'উত্তর লক করুন')),
                     value: c.rsvpLocked.contains(m.id),
                     onChanged: (v) => c.setRsvpLocked(m, v),
                   ),
                 ],
                 if (c.waitlist.queueFor(m.id).isNotEmpty)
                   Text(
-                    'Waitlist: '
-                    '${c.waitlist.queueFor(m.id).map(nameOf).join(', ')}',
+                    // MA107: rendered waitlist names are capped
+                    // with an honest remainder count.
+                    '${chrome(context, 'Waitlist', 'অপেক্ষা তালিকা')}: '
+                    '${c.waitlist.queueFor(m.id).take(20).map(nameOf).join(', ')}'
+                    '${c.waitlist.queueFor(m.id).length > 20 ? chrome(context, ' and ${c.waitlist.queueFor(m.id).length - 20} more', ' এবং আরও ${localizedDigits(context, c.waitlist.queueFor(m.id).length - 20)} জন') : ''}',
                   ),
                 const SizedBox(height: 6),
-                const Text(
-                  syntheticMeetupSafetyLabel,
-                  style: TextStyle(fontSize: 12),
+                Text(
+                  chrome(
+                    context,
+                    syntheticMeetupSafetyLabel,
+                    'কৃত্রিম নিরাপত্তা ব্যবস্থা — রিপোর্ট/ব্লক শুধু '
+                    'স্থানীয়, এখনো সার্ভার মডারেশন নেই',
+                  ),
+                  style: const TextStyle(fontSize: 12),
                 ),
                 if (!isHost)
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       OutlinedButton.icon(
                         icon: const Icon(Icons.flag_outlined),
-                        label: const Text('Report host'),
+                        label: Text(
+                          chrome(
+                            context,
+                            'Report host',
+                            'আয়োজককে রিপোর্ট করুন',
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: () {
-                          c.report(
-                            m.organizerId,
-                            ReportReason.unsafeMeetup,
-                            meetupId: m.id,
-                          );
+                          try {
+                            c.report(
+                              m.organizerId,
+                              ReportReason.unsafeMeetup,
+                              meetupId: m.id,
+                            );
+                          } on StateError {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  chrome(
+                                    context,
+                                    'Report was not saved — too many '
+                                        'local reports.',
+                                    'রিপোর্ট সংরক্ষিত হয়নি — স্থানীয় '
+                                        'রিপোর্টের সংখ্যা বেশি।',
+                                  ),
+                                ),
+                              ),
+                            );
+                            return;
+                          }
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
+                            SnackBar(
                               content: Text(
-                                'Report saved locally (synthetic — '
-                                'no server moderation yet).',
+                                chrome(
+                                  context,
+                                  'Report saved locally (synthetic — '
+                                      'no server moderation yet).',
+                                  'রিপোর্ট স্থানীয়ভাবে সংরক্ষিত (কৃত্রিম — '
+                                      'এখনো সার্ভার মডারেশন নেই)।',
+                                ),
                               ),
                             ),
                           );
@@ -572,8 +699,19 @@ class MeetupSafetyPanel extends StatelessWidget {
                         icon: const Icon(Icons.block_outlined),
                         label: Text(
                           c.blockedIds.contains(m.organizerId)
-                              ? 'Unblock host'
-                              : 'Block host',
+                              ? chrome(
+                                  context,
+                                  'Unblock host',
+                                  'আয়োজকের ব্লক তুলুন',
+                                )
+                              : chrome(
+                                  context,
+                                  'Block host',
+                                  'আয়োজককে ব্লক করুন',
+                                ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 48),
                         ),
                         onPressed: () => c.blockedIds.contains(m.organizerId)
                             ? c.unblock(m.organizerId)

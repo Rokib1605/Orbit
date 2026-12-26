@@ -118,6 +118,13 @@ export function loadConfig(env = process.env) {
   if (registration === "allowlist" && !(env.ADDA_REGISTRATION_ALLOWLIST ?? "").trim())
     errors.push("ADDA_REGISTRATION=allowlist requires ADDA_REGISTRATION_ALLOWLIST");
 
+  // REV-05: the OIDC loopback-HTTP seam exists only so the mock-IdP
+  // ceremony test can run discovery/JWKS/token against 127.0.0.1.
+  // It is a startup error in any deployed mode, so it can never
+  // weaken a staging/production issuer to plain HTTP.
+  if (deployed && env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK === "1")
+    errors.push("ADDA_OIDC_ALLOW_HTTP_LOOPBACK is lab/test-only and refused outside lab mode");
+
   const logLevel = env.ADDA_LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(logLevel))
     errors.push("ADDA_LOG_LEVEL must be debug|info|warn|error");
@@ -132,6 +139,18 @@ export function loadConfig(env = process.env) {
     idp: idp || null, appLinkHost: appLinkHost || null, registration };
   // Avoid returning credentials from JSON.stringify or console.log.
   return Object.defineProperty(config, "databaseUrl", { value: databaseUrl });
+}
+
+// REV-05 hardening: ADDA_WORKER_TICK_MS=abc previously parsed to
+// NaN, Math.max(1000, NaN) is NaN, and setInterval(fn, NaN) fires
+// every ~1 ms — a self-inflicted database hammer. Parse strictly:
+// finite integer clamped to 1 s..1 h, anything else is the default.
+export function workerTickMs(env = process.env) {
+  const raw = env.ADDA_WORKER_TICK_MS;
+  if (raw === undefined || raw === "") return 5000;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 5000;
+  return Math.min(3_600_000, Math.max(1000, Math.floor(n)));
 }
 
 // Privacy-preserving structured log line: fixed fields only, never

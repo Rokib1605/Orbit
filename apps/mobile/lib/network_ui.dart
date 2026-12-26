@@ -5,6 +5,10 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:orbit_network_contract/client.dart';
 
+import 'chrome_l10n.dart';
+import 'core/l10n.dart';
+import 'core/network.dart' show hasControlChars, parseStrictIso8601;
+import 'core/performance.dart';
 import 'm04/scheduled.dart';
 
 String newUuid() {
@@ -17,7 +21,23 @@ String newUuid() {
       '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
 
-String formatWhen(DateTime d) {
+/// `26 Dec 2026, 4:05 PM`; with [bangla], Bengali month,
+/// digits and পূর্বাহ্ণ/অপরাহ্ণ (MA52). English is unchanged.
+String formatWhen(DateTime d, {bool bangla = false}) {
+  const monthsBn = [
+    'জানু',
+    'ফেব্রু',
+    'মার্চ',
+    'এপ্রি',
+    'মে',
+    'জুন',
+    'জুলা',
+    'আগ',
+    'সেপ্টে',
+    'অক্টো',
+    'নভে',
+    'ডিসে',
+  ];
   const months = [
     'Jan',
     'Feb',
@@ -36,8 +56,55 @@ String formatWhen(DateTime d) {
   final hour = local.hour % 12 == 0 ? 12 : local.hour % 12;
   final minute = local.minute.toString().padLeft(2, '0');
   final ampm = local.hour < 12 ? 'AM' : 'PM';
-  return '${local.day} ${months[local.month - 1]} ${local.year}, '
+  final label =
+      '${local.day} ${months[local.month - 1]} ${local.year}, '
       '$hour:$minute $ampm';
+  if (!bangla) return label;
+  return bnClockLabel(
+    '${local.day} ${monthsBn[local.month - 1]} ${local.year}, '
+    '$hour:$minute $ampm',
+  );
+}
+
+bool _wireIdOk(Object? v) =>
+    v is String &&
+    v.isNotEmpty &&
+    v.length <= 128 &&
+    v.trim() == v &&
+    !hasControlChars(v);
+
+/// MA98 chaos bounds for server-reported id lists. A room
+/// snapshot is untrusted input: an unbounded/duplicated/
+/// malformed typing or online list must not grow memory,
+/// rebuild cost or the typing label without limit. Lists are
+/// shape-filtered (fail closed: malformed ids drop, never
+/// coerce), de-duplicated in first-seen order and capped.
+const int maxTypingIds = 64;
+const int maxOnlineIds = 512;
+
+List<String> boundedWireIds(Iterable<String> ids, int cap) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final id in ids) {
+    if (out.length >= cap) break;
+    if (!_wireIdOk(id) || !seen.add(id)) continue;
+    out.add(id);
+  }
+  return out;
+}
+
+/// MA98: a display name is only usable in a typing label when
+/// it is short and control-free; anything else falls back
+/// instead of rendering unbounded server text.
+String? _boundedDisplayName(String? name) {
+  if (name == null) return null;
+  final trimmed = name.trim();
+  if (trimmed.isEmpty ||
+      trimmed.runes.length > 64 ||
+      hasControlChars(trimmed)) {
+    return null;
+  }
+  return trimmed;
 }
 
 /// One pending scheduled message. Server jobs never include the
@@ -56,15 +123,31 @@ class ScheduledJob {
     this.text,
   });
 
-  factory ScheduledJob.fromJson(Json j) => ScheduledJob(
-    id: j['id']?.toString() ?? '',
-    room: j['room']?.toString() ?? '',
-    sendAt:
-        DateTime.tryParse(j['sendAt']?.toString() ?? '') ??
-        DateTime.fromMillisecondsSinceEpoch(0),
-    status: j['status']?.toString() ?? 'pending',
-  );
-
+  /// MA68: strict parse. The previous `?.toString()` coercion
+  /// resurrected corrupt jobs with map-shaped ids, sentinel
+  /// statuses and epoch-0/overflow-normalized send times.
+  /// Malformed entries throw; refresh keeps the last complete
+  /// list instead of partially applying the corrupt page.
+  factory ScheduledJob.fromJson(Json j) {
+    final sendAtRaw = j['sendAt'];
+    final sendAt = sendAtRaw is String ? parseStrictIso8601(sendAtRaw) : null;
+    final status = j['status'] ?? 'pending';
+    if (!_wireIdOk(j['id']) ||
+        !_wireIdOk(j['room']) ||
+        sendAt == null ||
+        sendAt.year < 2000 ||
+        sendAt.year > 2100 ||
+        status is! String ||
+        !RegExp(r'^[a-z][a-z0-9_ -]{0,63}$').hasMatch(status)) {
+      throw const FormatException('malformed scheduled job');
+    }
+    return ScheduledJob(
+      id: j['id'] as String,
+      room: j['room'] as String,
+      sendAt: sendAt,
+      status: status,
+    );
+  }
   ScheduledJob copyWith({DateTime? sendAt}) => ScheduledJob(
     id: id,
     room: room,
@@ -91,15 +174,40 @@ class ChatPref {
     this.version = 0,
   });
 
-  factory ChatPref.fromJson(Json j) => ChatPref(
-    room: j['room']?.toString() ?? '',
-    pinned: j['pinned'] == true,
-    archived: j['archived'] == true,
-    muteUntil: DateTime.tryParse(j['muteUntil']?.toString() ?? ''),
-    readReceipts: j['readReceipts'] != false,
-    version: j['version'] is int ? j['version'] as int : 0,
-  );
-
+  /// MA68: strict parse, same rationale as ScheduledJob.
+  /// In particular an overflow muteUntil must not normalize
+  /// into a far-future mute, and a wrong-typed version must
+  /// not silently become 0 (breaking optimistic concurrency).
+  factory ChatPref.fromJson(Json j) {
+    for (final k in ['pinned', 'archived', 'readReceipts']) {
+      if (j[k] != null && j[k] is! bool) {
+        throw const FormatException('malformed chat pref');
+      }
+    }
+    final muteRaw = j['muteUntil'];
+    final muteUntil = muteRaw == null
+        ? null
+        : muteRaw is String
+        ? parseStrictIso8601(muteRaw)
+        : null;
+    final version = j['version'] ?? 0;
+    if (!_wireIdOk(j['room']) ||
+        (muteRaw != null && muteUntil == null) ||
+        (muteUntil != null &&
+            (muteUntil.year < 2000 || muteUntil.year > 2100)) ||
+        version is! int ||
+        version < 0) {
+      throw const FormatException('malformed chat pref');
+    }
+    return ChatPref(
+      room: j['room'] as String,
+      pinned: j['pinned'] == true,
+      archived: j['archived'] == true,
+      muteUntil: muteUntil,
+      readReceipts: j['readReceipts'] != false,
+      version: version,
+    );
+  }
   bool get muted => muteUntil != null && muteUntil!.isAfter(DateTime.now());
 }
 
@@ -148,7 +256,22 @@ class CallView {
 ///
 /// Presence is hidden by default: [presenceVisible] starts false and
 /// no `presence_set` call is made until the user opts in.
+///
+/// MA92 fail-closed freshness: `room_state.online` carries no
+/// per-peer timestamp, so the client stamps each snapshot on
+/// receipt and only trusts it for [onlineFreshnessWindow]. An
+/// online list with a missing, stale, or future receipt stamp
+/// never reads Online — [onlinePresenceLabel] says unknown
+/// (EN/BN) instead — even if polling stops, hangs, or the list
+/// was assigned directly without a snapshot.
 class NetworkUiController extends ChangeNotifier {
+  /// MA92: how long a received `room_state.online` snapshot may
+  /// support an Online claim. Room state polls every 4s
+  /// ([roomStatePollInterval]) and the server presence TTL is
+  /// 45s, so 15s tolerates about three missed polls while
+  /// bounding how long a dead connection can keep a peer
+  /// looking online. Inclusive: age == window is still fresh.
+  static const onlineFreshnessWindow = Duration(seconds: 15);
   NetworkClient? client;
   String? room;
   String? me;
@@ -173,7 +296,7 @@ class NetworkUiController extends ChangeNotifier {
     this.me,
     Map<String, String> names = const {},
     this.peerLabel,
-    this.pollInterval = const Duration(seconds: 3),
+    this.pollInterval = roomStatePollInterval,
     this.heartbeatInterval = const Duration(seconds: 20),
     this.typingThrottle = const Duration(seconds: 3),
     DateTime Function()? clock,
@@ -182,46 +305,201 @@ class NetworkUiController extends ChangeNotifier {
 
   bool get isLocal => client == null;
 
-  List<String> online = const [];
-  List<String> typingIds = const [];
+  /// MA52: Bangla chrome for controller-owned copy (typing
+  /// label, error banner text). Set via [configure] from the
+  /// owning screen's build; defaults to English so the
+  /// standalone Network Lab and existing tests are unchanged.
+  bool banglaChrome = false;
+
+  List<String> _online = const [];
+
+  /// MA92: when the current [online] snapshot was received
+  /// (client clock), or null when it has no freshness bound.
+  DateTime? _onlineReceivedAt;
+  Timer? _onlineExpiryTimer;
+
+  /// Ids the last `room_state` snapshot reported online. Raw
+  /// membership is not an Online claim — use [isOnline] /
+  /// [onlinePresenceLabel], which enforce the receipt bound.
+  /// Assigning directly drops any receipt stamp, so an
+  /// unbounded list can never read Online.
+  List<String> get online => _online;
+  set online(List<String> ids) {
+    // MA98: cap/dedupe/shape-filter even direct assignment.
+    _online = boundedWireIds(ids, maxOnlineIds);
+    _onlineReceivedAt = null;
+    _onlineExpiryTimer?.cancel();
+    _onlineExpiryTimer = null;
+  }
+
+  /// Receipt stamp of the current online snapshot, if bounded.
+  DateTime? get onlineReceivedAt => _onlineReceivedAt;
+
+  /// MA92: whether the online snapshot's receipt stamp lies in
+  /// `[now - onlineFreshnessWindow, now]`. Missing, stale, and
+  /// future stamps (e.g. the device clock moved backwards) all
+  /// fail closed.
+  bool get hasFreshOnlineSnapshot {
+    final at = _onlineReceivedAt;
+    if (at == null) return false;
+    final age = clock().difference(at);
+    return !age.isNegative && age <= onlineFreshnessWindow;
+  }
+
+  List<String> _typingIds = const [];
+
+  /// MA98: server-reported typists, bounded by [maxTypingIds]
+  /// on every assignment (poll, injection or direct), so a
+  /// hostile/buggy snapshot cannot inflate the label or state.
+  List<String> get typingIds => _typingIds;
+  set typingIds(List<String> ids) =>
+      _typingIds = boundedWireIds(ids, maxTypingIds);
   bool presenceVisible = false;
-  String? error;
+
+  // MA61/MA77: only the failure *code* is retained, never a
+  // finished display string, so banners (including legacy
+  // `ui.error!` readers in thread/lab) re-render in the current
+  // chrome language after a switch. A plain non-null assignment
+  // to [error] is treated as an unknown failure: the raw string
+  // (which may be server text) is discarded, never echoed.
+  String? _errorCode;
+
+  /// Display copy rendered now, in the current chrome language.
+  String? get error => _errorCode == null
+      ? null
+      : messageForCode(_errorCode!, bangla: banglaChrome);
+  set error(String? value) => _errorCode = value == null ? null : 'unknown';
+
+  String? get errorCode => _errorCode;
+
+  /// Error copy for [bangla] at display time. Unknown codes
+  /// render generic copy; raw code/server text is never shown.
+  String? displayError({bool bangla = false}) =>
+      _errorCode == null ? null : messageForCode(_errorCode!, bangla: bangla);
 
   Timer? _poll;
   Timer? _heartbeat;
+  bool _pollError = false;
+
+  /// MA53: drop every account-scoped field and stop timers.
+  /// Used on purge/logout so scheduled text, chat prefs,
+  /// presence and typing never carry to the next account.
+  void clearSessionState() {
+    // MA56: any scheduled/pref refresh still in flight for the
+    // old session must not resurrect its data after the purge.
+    _scheduledRefreshGen++;
+    _scheduledGen++;
+    _prefsRefreshGen++;
+    stopPolling();
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    client = null;
+    room = null;
+    me = null;
+    names = {};
+    peerId = null;
+    incoming = null;
+    online = const [];
+    typingIds = const [];
+    presenceVisible = false;
+    error = null;
+    _pollError = false;
+    _typingActive = false;
+    _lastTypingSent = null;
+    scheduledJobs = [];
+    scheduledIntents = [];
+    chatPrefsByRoom = {};
+  }
+
   DateTime? _lastTypingSent;
   bool _typingActive = false;
   bool _disposed = false;
 
-  bool isOnline(String? id) => id != null && online.contains(id);
+  /// MA92: Online only from a snapshot received within
+  /// [onlineFreshnessWindow]; unbounded membership is unknown,
+  /// never Online.
+  bool isOnline(String? id) =>
+      id != null && hasFreshOnlineSnapshot && _online.contains(id);
+
+  /// MA92 presence label for [id]: Online/অনলাইন from a fresh
+  /// snapshot, unknown (EN/BN) when the snapshot lists [id] but
+  /// its receipt stamp is missing/stale/future, and null when
+  /// [id] is not listed (hidden/offline stays unclaimed here;
+  /// callers keep their existing fallback copy).
+  String? onlinePresenceLabel(String? id, {bool bangla = false}) {
+    if (id == null || !_online.contains(id)) return null;
+    if (hasFreshOnlineSnapshot) {
+      return chromeFor(bangla, 'Online', 'অনলাইন');
+    }
+    return chromeFor(bangla, 'Online status unknown', 'অনলাইন অবস্থা অজানা');
+  }
+
+  /// Install a received online snapshot with its receipt stamp
+  /// and schedule a rebuild at the freshness boundary, so a
+  /// peer stops reading Online on time even if polling has
+  /// stopped or hung (MA89's expiry-rebuild pattern).
+  void _setOnlineSnapshot(List<String> ids, DateTime receivedAt) {
+    _online = boundedWireIds(ids, maxOnlineIds);
+    _onlineReceivedAt = receivedAt;
+    _onlineExpiryTimer?.cancel();
+    _onlineExpiryTimer = null;
+    if (_online.isEmpty) return;
+    final age = clock().difference(receivedAt);
+    if (age.isNegative || age > onlineFreshnessWindow) return;
+    _onlineExpiryTimer = Timer(
+      onlineFreshnessWindow - age + const Duration(milliseconds: 1),
+      () {
+        _onlineExpiryTimer = null;
+        _notify();
+      },
+    );
+  }
 
   List<String> get typingPeers =>
-      typingIds.where((id) => id != me).toList(growable: false);
+      // MA53: a duplicated id is one typist, not two people.
+      typingIds.where((id) => id != me).toSet().toList(growable: false);
 
   String? get typingLabel {
     final peers = typingPeers;
     if (peers.isEmpty) return null;
     if (peers.length == 1) {
-      final name = names[peers.single] ?? peerLabel ?? 'Someone';
-      return '$name is typing…';
+      final name =
+          _boundedDisplayName(names[peers.single]) ??
+          _boundedDisplayName(peerLabel) ??
+          chromeFor(banglaChrome, 'Someone', 'কেউ একজন');
+      return chromeFor(banglaChrome, '$name is typing…', '$name লিখছেন…');
     }
-    return '${peers.length} people are typing…';
+    return chromeFor(
+      banglaChrome,
+      '${peers.length} people are typing…',
+      '${bnDigits('${peers.length}')} জন লিখছেন…',
+    );
   }
 
   /// Point the controller at a room/account without notifying
   /// (called from build/init paths). Does not clear injected state.
-  void configure({String? room, String? me, Map<String, String>? names}) {
+  void configure({
+    String? room,
+    String? me,
+    Map<String, String>? names,
+    bool? bangla,
+  }) {
     if (room != null) this.room = room;
     if (me != null) this.me = me;
     if (names != null) this.names = Map.of(names);
+    if (bangla != null) banglaChrome = bangla;
   }
 
   /// Test/screenshot injection of server-reported room state.
+  /// MA92: stamped as received at [receivedAt] (default: now),
+  /// so injected state is bounded exactly like a real poll;
+  /// pass a stale/future [receivedAt] to pin the unknown path.
   void debugSetRoomState({
     List<String> online = const [],
     List<String> typing = const [],
+    DateTime? receivedAt,
   }) {
-    this.online = List.of(online);
+    _setOnlineSnapshot(online, receivedAt ?? clock());
     typingIds = List.of(typing);
     _notify();
   }
@@ -232,24 +510,25 @@ class NetworkUiController extends ChangeNotifier {
     _notify();
   }
 
-  static String messageForCode(String code) => switch (code) {
-    'unavailable' =>
-      'This feature is not available right now (it may be switched '
-          'off on the server). Nothing was sent.',
-    'sign_in' => 'Your session has ended. Sign in again to continue.',
-    'session_changed' => 'Your session changed. Please try again.',
-    'busy' => 'Busy right now. Please try again in a moment.',
-    'version_conflict' || 'conflict' =>
-      'This changed on another device. The latest version was reloaded.',
-    _ => 'Something went wrong ($code). Your text is kept here.',
-  };
+  static String messageForCode(String code, {bool bangla = false}) =>
+      errorCodeMessage(code, bangla: bangla);
 
-  void _setError(Object e) {
-    error = e is NetworkFailure
-        ? messageForCode(e.code)
-        : 'Something went wrong. Your text is kept here.';
-    _notify();
+  void _setError(Object e, {bool notify = true}) {
+    _pollError = false;
+    // MA77: non-coded failures are 'unknown' (generic copy at
+    // display time); the exception text is never retained.
+    _errorCode = e is NetworkFailure ? e.code : 'unknown';
+    if (notify) _notify();
   }
+
+  /// MA61/MA77: coded error retained for display-time rendering.
+  void _setErrorCode(String code) => _errorCode = code;
+
+  static String _scheduleTimeCode(ScheduleTimeError e) => switch (e) {
+    ScheduleTimeError.past => 'schedule_past',
+    ScheduleTimeError.tooSoon => 'schedule_too_soon',
+    ScheduleTimeError.tooFar => 'schedule_too_far',
+  };
 
   void _notify() {
     if (!_disposed) notifyListeners();
@@ -291,28 +570,86 @@ class NetworkUiController extends ChangeNotifier {
     if (!_disposed && client != null) startPolling();
   }
 
+  static bool _sameIds(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static bool _sameCall(CallView? a, CallView? b) =>
+      a?.id == b?.id &&
+      a?.state == b?.state &&
+      a?.endReason == b?.endReason &&
+      a?.caller == b?.caller &&
+      a?.callee == b?.callee &&
+      a?.video == b?.video;
+
   Future<void> refreshRoomState() async {
     final c = client, r = room;
     if (c == null || r == null || _refreshing || _disposed) return;
+    // MA53: snapshot the session identity; a room/account/
+    // client switch mid-poll discards the result instead of
+    // applying the old room's presence/typing/incoming (or
+    // ending the new session on the old one's sign_in).
+    final meSnapshot = me;
+    final peerSnapshot = peerId;
+    bool stale() => _disposed || client != c || room != r || me != meSnapshot;
     _refreshing = true;
+    // MA52: an unchanged poll must not rebuild listeners
+    // (the thread setStates on every notify). Snapshot the
+    // observable state and notify only on a real change;
+    // the in-flight guard above already bounds overlap.
+    final beforeOnline = online;
+    // MA92: a same-list poll that restores freshness (unknown
+    // -> Online) is a real change and must rebuild.
+    final beforeOnlineFresh = hasFreshOnlineSnapshot;
+    final beforeTyping = typingIds;
+    final beforeIncoming = incoming;
+    final beforeErrorCode = _errorCode;
     try {
+      var pollFailed = false;
       try {
         final state = await c.roomState(r);
-        online = state.online;
-        typingIds = state.typing;
+        if (stale()) return;
+        // MA92: bound the snapshot at receipt; the server
+        // sends no per-peer presence timestamp to trust.
+        _setOnlineSnapshot(state.online, clock());
+        typingIds = List.of(state.typing);
       } catch (e) {
-        online = typingIds = const [];
+        if (stale()) return;
+        // Setter drops the receipt stamp with the list.
+        online = const [];
+        typingIds = const [];
         if (e is NetworkFailure && e.code == 'sign_in') rethrow;
-        _setError(e);
+        pollFailed = true;
+        _setError(e, notify: false);
+        _pollError = true;
       }
-      if (_disposed) return;
-      if (peerId != null) {
+      if (stale()) return;
+      if (peerSnapshot != null) {
         final data = await c.incomingCall();
+        if (stale()) return;
         final call = data == null ? null : CallView.fromJson(data);
-        incoming = call?.caller == peerId && call?.callee == me ? call : null;
+        incoming = call?.caller == peerSnapshot && call?.callee == meSnapshot
+            ? call
+            : null;
       }
-      _notify();
+      if (!pollFailed && _pollError) {
+        // A successful poll clears only the poll's own error.
+        _pollError = false;
+        error = null;
+      }
+      if (!_sameIds(beforeOnline, online) ||
+          beforeOnlineFresh != hasFreshOnlineSnapshot ||
+          !_sameIds(beforeTyping, typingIds) ||
+          !_sameCall(beforeIncoming, incoming) ||
+          beforeErrorCode != _errorCode) {
+        _notify();
+      }
     } catch (e) {
+      if (stale()) return;
       incoming = null;
       if (e is NetworkFailure && e.code == 'sign_in' && !_disposed) {
         stopPolling();
@@ -360,10 +697,13 @@ class NetworkUiController extends ChangeNotifier {
     _heartbeat = null;
     if (visible) {
       _heartbeat = Timer.periodic(heartbeatInterval, (_) async {
+        // MA53: never heartbeat presence for a superseded
+        // client/account or after opting out.
+        if (_disposed || client != c || !presenceVisible) return;
         try {
           await c.setPresence(visible: true);
         } catch (e) {
-          _setError(e);
+          if (client == c) _setError(e);
         }
       });
     }
@@ -423,16 +763,19 @@ class NetworkUiController extends ChangeNotifier {
     required DateTime sendAt,
     String? reply,
   }) async {
+    if (text.trim().isEmpty || text.runes.length > 4000) {
+      _setErrorCode('scheduled_length');
+      _notify();
+      return false;
+    }
     final timeError = validateScheduleTime(sendAt, clock());
     if (timeError != null) {
-      error = scheduleTimeErrorMessage(timeError);
+      _setErrorCode(_scheduleTimeCode(timeError));
       _notify();
       return false;
     }
     if (scheduledJobs.length + scheduledIntents.length >= maxPendingScheduled) {
-      error =
-          'You already have $maxPendingScheduled scheduled '
-          'messages. Cancel one first.';
+      _setErrorCode('scheduled_limit:$maxPendingScheduled');
       _notify();
       return false;
     }
@@ -459,12 +802,21 @@ class NetworkUiController extends ChangeNotifier {
       sendAtUtc: sendAt.toUtc(),
       reply: reply,
     );
+    // MA86: a submit resolving after purge/account switch must
+    // not queue its intent into (or report success to) the new
+    // session — clearSessionState bumps _scheduledGen.
+    final gen = _scheduledGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed || gen != _scheduledGen || client != c || me != meSnapshot;
     try {
       await _submitIntent(c, intent);
+      if (stale()) return false;
       error = null;
       await refreshScheduled();
-      return true;
+      return !stale();
     } catch (e) {
+      if (stale()) return false;
       if (e is NetworkFailure &&
           (e.code == 'unavailable' || e.code == 'unsupported_operation')) {
         // Feature gated off: queueing would never succeed.
@@ -474,11 +826,9 @@ class NetworkUiController extends ChangeNotifier {
       // Offline: queue the intent on this phone
       // only. It is NOT scheduled on the server and will not
       // send while offline; retry reuses the same clientId.
-      scheduledIntents = [...scheduledIntents, intent];
-      error =
-          'Could not reach the server. Queued on this phone '
-          'only — not scheduled yet, and it will not send while '
-          'offline.';
+      scheduledIntents = [...scheduledIntents, intent]
+        ..sort((a, b) => a.sendAtUtc.compareTo(b.sendAtUtc));
+      _setErrorCode('schedule_queued_offline');
       _notify();
       return false;
     }
@@ -504,30 +854,112 @@ class NetworkUiController extends ChangeNotifier {
   /// Retry queued intents after reconnect. Stale intents
   /// (time passed while offline) are dropped with an honest
   /// error instead of firing late silently.
+  bool _retryingIntents = false;
+
   Future<void> retryScheduledIntents() async {
     final c = client;
-    if (c == null || scheduledIntents.isEmpty) return;
-    final remaining = <ScheduledIntent>[];
-    var droppedStale = false;
-    for (final intent in scheduledIntents) {
-      if (intent.isStale(clock())) {
-        droppedStale = true;
-        continue;
+    if (c == null || scheduledIntents.isEmpty || _retryingIntents) return;
+    _retryingIntents = true;
+    // MA86: generation guard — a retry resolving after
+    // purge/account switch must not resurrect the old
+    // account's intents (the old code assigned `remaining`
+    // unconditionally over clearSessionState's empty list).
+    final gen = _scheduledGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed || gen != _scheduledGen || client != c || me != meSnapshot;
+    try {
+      final snapshot = List.of(scheduledIntents);
+      final remaining = <ScheduledIntent>[];
+      var droppedStale = false;
+      for (final intent in snapshot) {
+        if (stale()) return;
+        // Cancelled/rescheduled while an earlier intent was in
+        // flight: the current list is the truth, skip it.
+        if (!scheduledIntents.any((i) => i.clientId == intent.clientId)) {
+          continue;
+        }
+        if (intent.isStale(clock())) {
+          droppedStale = true;
+          continue;
+        }
+        try {
+          await _submitIntent(c, intent);
+        } catch (_) {
+          remaining.add(intent);
+        }
       }
-      try {
-        await _submitIntent(c, intent);
-      } catch (_) {
-        remaining.add(intent);
+      if (stale()) return;
+      // Keep failures still present plus anything queued while
+      // the retry ran; never drop a newer intent.
+      final snapshotIds = snapshot.map((i) => i.clientId).toSet();
+      scheduledIntents = [
+        ...remaining.where(
+          (i) => scheduledIntents.any((j) => j.clientId == i.clientId),
+        ),
+        ...scheduledIntents.where((i) => !snapshotIds.contains(i.clientId)),
+      ]..sort((a, b) => a.sendAtUtc.compareTo(b.sendAtUtc));
+      await refreshScheduled();
+      if (stale()) return;
+      // MA77: apply after refresh so a refresh failure does not
+      // clobber the primary outcome (stale intent not sent).
+      if (droppedStale) {
+        _setErrorCode('schedule_stale_dropped');
       }
+      _notify();
+    } finally {
+      _retryingIntents = false;
     }
-    scheduledIntents = remaining;
-    if (droppedStale) {
-      error =
-          'A queued scheduled message passed its time while '
-          'offline and was not sent. Please schedule it again.';
+  }
+
+  /// Cancel an offline-queued intent. It only ever existed on
+  /// this phone, so removing it is the whole operation; an
+  /// unknown id is reported, never a silent success (MA86).
+  bool cancelScheduledIntent(String clientId) {
+    if (!scheduledIntents.any((i) => i.clientId == clientId)) {
+      _setErrorCode('schedule_not_found');
+      _notify();
+      return false;
     }
-    await refreshScheduled();
+    scheduledIntents = scheduledIntents
+        .where((i) => i.clientId != clientId)
+        .toList();
+    error = null;
     _notify();
+    return true;
+  }
+
+  /// Reschedule an offline-queued intent, keeping its clientId
+  /// so a later retry still dedupes on the server.
+  bool rescheduleScheduledIntent(String clientId, DateTime sendAt) {
+    final timeError = validateScheduleTime(sendAt, clock());
+    if (timeError != null) {
+      _setErrorCode(_scheduleTimeCode(timeError));
+      _notify();
+      return false;
+    }
+    final index = scheduledIntents.indexWhere((i) => i.clientId == clientId);
+    if (index < 0) {
+      _setErrorCode('schedule_not_found');
+      _notify();
+      return false;
+    }
+    final old = scheduledIntents[index];
+    scheduledIntents = [
+      ...scheduledIntents.take(index),
+      ScheduledIntent(
+        clientId: old.clientId,
+        room: old.room,
+        text: old.text,
+        sendAtUtc: sendAt.toUtc(),
+        reply: old.reply,
+        attempts: old.attempts,
+      ),
+      ...scheduledIntents.skip(index + 1),
+    ]..sort((a, b) => a.sendAtUtc.compareTo(b.sendAtUtc));
+    error = null;
+    _notify();
+    return true;
   }
 
   /// Edit a scheduled message. Local-preview jobs edit in
@@ -541,20 +973,27 @@ class NetworkUiController extends ChangeNotifier {
   }) async {
     final c = client;
     if (c != null) {
-      error =
-          'Server scheduled messages cannot be edited in '
-          'place (the server does not return the text). Cancel '
-          'it and schedule a new one.';
+      _setErrorCode('schedule_server_no_edit');
+      _notify();
+      return false;
+    }
+    if (text != null && (text.trim().isEmpty || text.runes.length > 4000)) {
+      _setErrorCode('scheduled_length');
       _notify();
       return false;
     }
     if (sendAt != null) {
       final timeError = validateScheduleTime(sendAt, clock());
       if (timeError != null) {
-        error = scheduleTimeErrorMessage(timeError);
+        _setErrorCode(_scheduleTimeCode(timeError));
         _notify();
         return false;
       }
+    }
+    if (!scheduledJobs.any((j) => j.id == id)) {
+      _setErrorCode('schedule_not_found');
+      _notify();
+      return false;
     }
     scheduledJobs = [
       for (final j in scheduledJobs)
@@ -573,15 +1012,54 @@ class NetworkUiController extends ChangeNotifier {
     return true;
   }
 
+  // MA56: refresh generation guards. A refresh that resolves
+  // after a newer refresh started, or after the client/account
+  // switched (incl. clearSessionState), is discarded instead
+  // of overwriting fresher state or resurrecting the previous
+  // account's jobs/prefs; its error is likewise not shown.
+  int _scheduledRefreshGen = 0;
+  int _prefsRefreshGen = 0;
+
+  /// MA86: bumped by clearSessionState so scheduled
+  /// submit/cancel/reschedule/retry work in flight for the old
+  /// session cannot write into the new one.
+  int _scheduledGen = 0;
+
   Future<void> refreshScheduled() async {
     final c = client;
     if (c == null) return;
+    // MA86: retryScheduledIntents previously had no caller in
+    // lib/, so an offline-queued intent never reached the
+    // server after reconnect. A refresh (opening the list,
+    // after schedule/cancel/reschedule) retries first; the
+    // retry refreshes the list itself, so return after it.
+    if (scheduledIntents.isNotEmpty && !_retryingIntents) {
+      await retryScheduledIntents();
+      return;
+    }
+    final gen = ++_scheduledRefreshGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed ||
+        gen != _scheduledRefreshGen ||
+        client != c ||
+        me != meSnapshot;
     try {
       final jobs = await c.scheduled();
-      scheduledJobs = [for (final j in jobs) ScheduledJob.fromJson(j)]
-        ..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+      if (stale()) return;
+      // MA68: bounded, duplicate-free page or the last
+      // complete list stands (error surfaced, no partial).
+      if (jobs.length > 500) {
+        throw const FormatException('oversized scheduled list');
+      }
+      final parsed = [for (final j in jobs) ScheduledJob.fromJson(j)];
+      if (parsed.map((j) => j.id).toSet().length != parsed.length) {
+        throw const FormatException('duplicate scheduled job');
+      }
+      scheduledJobs = parsed..sort((a, b) => a.sendAt.compareTo(b.sendAt));
       _notify();
     } catch (e) {
+      if (stale()) return;
       _setError(e);
     }
   }
@@ -589,15 +1067,33 @@ class NetworkUiController extends ChangeNotifier {
   Future<bool> cancelScheduledJob(String id) async {
     final c = client;
     if (c == null) {
+      // MA86: unknown id is not a silent success.
+      if (!scheduledJobs.any((j) => j.id == id)) {
+        _setErrorCode('schedule_not_found');
+        _notify();
+        return false;
+      }
       scheduledJobs = scheduledJobs.where((j) => j.id != id).toList();
+      error = null;
       _notify();
       return true;
     }
+    final gen = _scheduledGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed || gen != _scheduledGen || client != c || me != meSnapshot;
     try {
       await c.cancelScheduled(id);
+      if (stale()) return false;
+      // Server confirmed the cancel: drop it locally even if
+      // the refresh below fails, so the list never keeps
+      // showing a cancelled job as pending.
+      scheduledJobs = scheduledJobs.where((j) => j.id != id).toList();
+      _notify();
       await refreshScheduled();
-      return true;
+      return !stale();
     } catch (e) {
+      if (stale()) return false;
       _setError(e);
       return false;
     }
@@ -606,31 +1102,46 @@ class NetworkUiController extends ChangeNotifier {
   Future<bool> rescheduleJob(String id, DateTime sendAt) async {
     final timeError = validateScheduleTime(sendAt, clock());
     if (timeError != null) {
-      error = scheduleTimeErrorMessage(timeError);
+      _setErrorCode(_scheduleTimeCode(timeError));
       _notify();
       return false;
     }
-    if (scheduledJobs.length + scheduledIntents.length >= maxPendingScheduled) {
-      error =
-          'You already have $maxPendingScheduled scheduled '
-          'messages. Cancel one first.';
-      _notify();
-      return false;
-    }
+    // MA86: no pending-cap check here — rescheduling an
+    // existing job adds nothing, and the old check blocked
+    // rescheduling exactly when the list was full.
     final c = client;
     if (c == null) {
+      if (!scheduledJobs.any((j) => j.id == id)) {
+        _setErrorCode('schedule_not_found');
+        _notify();
+        return false;
+      }
+      scheduledJobs = [
+        for (final j in scheduledJobs)
+          j.id == id ? j.copyWith(sendAt: sendAt) : j,
+      ]..sort((a, b) => a.sendAt.compareTo(b.sendAt));
+      error = null;
+      _notify();
+      return true;
+    }
+    final gen = _scheduledGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed || gen != _scheduledGen || client != c || me != meSnapshot;
+    try {
+      await c.reschedule(id, sendAt);
+      if (stale()) return false;
+      // Server confirmed: reflect the new time even if the
+      // refresh below fails.
       scheduledJobs = [
         for (final j in scheduledJobs)
           j.id == id ? j.copyWith(sendAt: sendAt) : j,
       ]..sort((a, b) => a.sendAt.compareTo(b.sendAt));
       _notify();
-      return true;
-    }
-    try {
-      await c.reschedule(id, sendAt);
       await refreshScheduled();
-      return true;
+      return !stale();
     } catch (e) {
+      if (stale()) return false;
       _setError(e);
       return false;
     }
@@ -643,13 +1154,28 @@ class NetworkUiController extends ChangeNotifier {
   Future<void> refreshChatPrefs() async {
     final c = client;
     if (c == null) return;
+    final gen = ++_prefsRefreshGen;
+    final meSnapshot = me;
+    bool stale() =>
+        _disposed || gen != _prefsRefreshGen || client != c || me != meSnapshot;
     try {
       final prefs = await c.chatPrefs();
-      chatPrefsByRoom = {
-        for (final j in prefs) ChatPref.fromJson(j).room: ChatPref.fromJson(j),
-      };
+      if (stale()) return;
+      if (prefs.length > 1000) {
+        throw const FormatException('oversized chat pref list');
+      }
+      final parsed = <String, ChatPref>{};
+      for (final j in prefs) {
+        final pref = ChatPref.fromJson(j);
+        if (parsed.containsKey(pref.room)) {
+          throw const FormatException('duplicate chat pref');
+        }
+        parsed[pref.room] = pref;
+      }
+      chatPrefsByRoom = parsed;
       _notify();
     } catch (e) {
+      if (stale()) return;
       _setError(e);
     }
   }
@@ -678,14 +1204,18 @@ class NetworkUiController extends ChangeNotifier {
         expectedVersion: chatPrefsByRoom[room]?.version,
       );
       final pref = ChatPref.fromJson(result);
-      if (pref.room.isNotEmpty) chatPrefsByRoom[pref.room] = pref;
+      if (pref.room != room) {
+        // MA68: a pref for another room is never applied.
+        throw const FormatException('chat pref room mismatch');
+      }
+      chatPrefsByRoom[pref.room] = pref;
       error = null;
       _notify();
       return true;
     } on NetworkFailure catch (e) {
       if (e.code.contains('version') || e.code.contains('conflict')) {
         await refreshChatPrefs();
-        error = messageForCode('version_conflict');
+        _setErrorCode('version_conflict');
         _notify();
       } else {
         _setError(e);
@@ -704,6 +1234,11 @@ class NetworkUiController extends ChangeNotifier {
     if (c == null) return null;
     try {
       final view = CallView.fromJson(await c.callInvite(callee, video: video));
+      // MA53 echo: a view for another callee/video mode is
+      // not the call we placed.
+      if (view.id.isEmpty || view.callee != callee || view.video != video) {
+        throw const NetworkFailure('bad_response');
+      }
       error = null;
       _notify();
       return view;
@@ -717,9 +1252,11 @@ class NetworkUiController extends ChangeNotifier {
     final c = client;
     if (c == null) return null;
     try {
-      return CallView.fromJson(
+      final view = CallView.fromJson(
         await c.callAccept(id, cameraConsent: cameraConsent),
       );
+      if (view.id != id) throw const NetworkFailure('bad_response');
+      return view;
     } catch (e) {
       _setError(e);
       return null;
@@ -730,7 +1267,9 @@ class NetworkUiController extends ChangeNotifier {
     final c = client;
     if (c == null) return null;
     try {
-      return CallView.fromJson(await c.callDecline(id));
+      final view = CallView.fromJson(await c.callDecline(id));
+      if (view.id != id) throw const NetworkFailure('bad_response');
+      return view;
     } catch (e) {
       _setError(e);
       return null;
@@ -741,7 +1280,9 @@ class NetworkUiController extends ChangeNotifier {
     final c = client;
     if (c == null) return null;
     try {
-      return CallView.fromJson(await c.callHangup(id));
+      final view = CallView.fromJson(await c.callHangup(id));
+      if (view.id != id) throw const NetworkFailure('bad_response');
+      return view;
     } catch (e) {
       _setError(e);
       return null;
@@ -752,7 +1293,9 @@ class NetworkUiController extends ChangeNotifier {
     final c = client;
     if (c == null) return null;
     try {
-      return CallView.fromJson(await c.callState(id));
+      final view = CallView.fromJson(await c.callState(id));
+      if (view.id != id) throw const NetworkFailure('bad_response');
+      return view;
     } catch (e) {
       _setError(e);
       return null;
@@ -764,6 +1307,8 @@ class NetworkUiController extends ChangeNotifier {
     _disposed = true;
     stopPolling();
     _heartbeat?.cancel();
+    _onlineExpiryTimer?.cancel();
+    _onlineExpiryTimer = null;
     if (_typingActive && client != null && room != null) {
       _typingActive = false;
       unawaited(client!.clearTyping(room!).catchError((Object _) {}));
@@ -773,14 +1318,16 @@ class NetworkUiController extends ChangeNotifier {
 }
 
 /// Green online dot. Only rendered when the server reported the peer
-/// in `room_state.online` (hidden/expired/blocked never appear).
+/// in a fresh `room_state.online` snapshot (MA92 receipt bound;
+/// hidden/expired/blocked never appear, stale reads unknown).
 class OnlineDot extends StatelessWidget {
   final double size;
-  const OnlineDot({super.key, this.size = 12});
+  final String label;
+  const OnlineDot({super.key, this.size = 12, this.label = 'Online'});
 
   @override
   Widget build(BuildContext context) => Semantics(
-    label: 'Online',
+    label: label,
     child: Container(
       width: size,
       height: size,
@@ -799,18 +1346,29 @@ class OnlineDot extends StatelessWidget {
 class AvatarWithOnline extends StatelessWidget {
   final Widget child;
   final bool online;
+  final String onlineLabel;
   const AvatarWithOnline({
     super.key,
     required this.child,
     required this.online,
+    this.onlineLabel = 'Online',
   });
 
   @override
+  // MA67: the dot is decorative here — callers convey online
+  // state in the adjacent title/subtitle text, and a separate
+  // "Online" stop duplicated it. [onlineLabel] is retained
+  // for API compatibility.
   Widget build(BuildContext context) => Stack(
     clipBehavior: Clip.none,
     children: [
       child,
-      if (online) const Positioned(right: -1, bottom: -1, child: OnlineDot()),
+      if (online)
+        const Positioned(
+          right: -1,
+          bottom: -1,
+          child: ExcludeSemantics(child: OnlineDot()),
+        ),
     ],
   );
 }
@@ -823,22 +1381,35 @@ class TypingIndicator extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(16, 4, 16, 2),
     child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(
-          Icons.more_horiz,
-          size: 18,
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ExcludeSemantics(
+          child: Icon(
+            Icons.more_horiz,
+            size: 18,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
         const SizedBox(width: 6),
         Expanded(
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 13,
-              fontStyle: FontStyle.italic,
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
+          // MA67/MA99: typing state is announced when it
+          // appears, as one explicit live-region label (the
+          // visible text is excluded so it is not read
+          // twice), and wraps instead of ellipsising away at
+          // large text.
+          child: Semantics(
+            container: true,
+            liveRegion: true,
+            label: label,
+            child: ExcludeSemantics(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontStyle: FontStyle.italic,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
             ),
           ),
         ),
@@ -881,7 +1452,8 @@ class NetworkErrorBanner extends StatelessWidget {
         ),
         if (onDismiss != null)
           IconButton(
-            tooltip: 'Dismiss',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            tooltip: chrome(context, 'Dismiss', 'বন্ধ করুন'),
             onPressed: onDismiss,
             icon: const Icon(Icons.close, size: 18),
           ),
@@ -901,13 +1473,27 @@ class PresenceToggleTile extends StatelessWidget {
     listenable: controller,
     builder: (context, _) => SwitchListTile(
       secondary: const Icon(Icons.visibility_outlined),
-      title: const Text('Show my online status'),
+      title: Text(
+        chrome(context, 'Show my online status', 'আমার অনলাইন অবস্থা দেখান'),
+      ),
       subtitle: Text(
         controller.isLocal
-            ? 'Off by default. Local preview only — not shared with anyone.'
+            ? chrome(
+                context,
+                'Off by default. Local preview only — not shared with anyone.',
+                'ডিফল্টভাবে বন্ধ। শুধু লোকাল প্রিভিউ — কারো সঙ্গে ভাগ করা হয় না।',
+              )
             : controller.presenceVisible
-            ? 'Friends in this chat can see you are online.'
-            : 'Off by default. You appear offline until you turn this on.',
+            ? chrome(
+                context,
+                'Friends in this chat can see you are online.',
+                'এই চ্যাটের বন্ধুরা দেখতে পাবেন আপনি অনলাইনে আছেন।',
+              )
+            : chrome(
+                context,
+                'Off by default. You appear offline until you turn this on.',
+                'ডিফল্টভাবে বন্ধ। চালু না করা পর্যন্ত আপনাকে অফলাইন দেখাবে।',
+              ),
       ),
       value: controller.presenceVisible,
       onChanged: (v) => controller.setPresenceVisible(v),
@@ -930,39 +1516,82 @@ Future<DateTime?> showSchedulePicker(BuildContext context) {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 4),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
               child: Text(
-                'Schedule message (Experimental)',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                chrome(
+                  context,
+                  'Schedule message (Experimental)',
+                  'বার্তা নির্ধারণ করুন (পরীক্ষামূলক)',
+                ),
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
               child: Text(
-                'The message is stored as base64 encoding, not '
-                'encryption. Do not schedule secrets.',
-                style: TextStyle(fontSize: 13),
+                chrome(
+                  context,
+                  'The message is stored as base64 encoding, not '
+                      'encryption. Do not schedule secrets.',
+                  'বার্তাটি base64 এনকোডিং হিসেবে থাকে, এনক্রিপশন নয়। '
+                      'গোপন কিছু নির্ধারণ করবেন না।',
+                ),
+                style: const TextStyle(fontSize: 13),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Text(
+                // MA86: preset/custom times are device-local;
+                // say which zone (Dhaka only when the device
+                // zone actually is Dhaka).
+                scheduledTimeZoneLabel(
+                  offset: now.timeZoneOffset,
+                  zoneName: now.timeZoneName,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ),
+                style: const TextStyle(fontSize: 13),
               ),
             ),
             ListTile(
+              minTileHeight: 56,
               leading: const Icon(Icons.schedule),
-              title: const Text('In 1 hour'),
-              subtitle: Text(formatWhen(now.add(const Duration(hours: 1)))),
+              title: Text(chrome(context, 'In 1 hour', '১ ঘণ্টা পর')),
+              subtitle: Text(
+                formatWhen(
+                  now.add(const Duration(hours: 1)),
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ),
+              ),
               onTap: () => Navigator.pop(
                 sheetContext,
                 now.add(const Duration(hours: 1)),
               ),
             ),
             ListTile(
+              minTileHeight: 56,
               leading: const Icon(Icons.wb_sunny_outlined),
-              title: const Text('Tomorrow, 9:00 AM'),
-              subtitle: Text(formatWhen(tomorrow9)),
+              title: Text(
+                chrome(context, 'Tomorrow, 9:00 AM', 'আগামীকাল, সকাল ৯:০০'),
+              ),
+              subtitle: Text(
+                formatWhen(
+                  tomorrow9,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ),
+              ),
               onTap: () => Navigator.pop(sheetContext, tomorrow9),
             ),
             ListTile(
+              minTileHeight: 56,
               leading: const Icon(Icons.calendar_month_outlined),
-              title: const Text('Pick date & time…'),
+              title: Text(
+                chrome(context, 'Pick date & time…', 'তারিখ ও সময় বাছুন…'),
+              ),
               onTap: () async {
                 final date = await showDatePicker(
                   context: sheetContext,
@@ -999,6 +1628,13 @@ Future<DateTime?> showSchedulePicker(BuildContext context) {
 /// Pending scheduled messages (Experimental): cancel / reschedule.
 /// Server jobs show room/time/status only — the server does not
 /// return the message text, and the UI says so instead of guessing.
+///
+/// MA86: offline-queued intents are listed too (they were
+/// invisible and uncancellable before), state labels render in
+/// the current chrome language at display time, raw room ids
+/// are never shown, and cancel/reschedule are offered only in
+/// states where they can still mean something (terminal jobs
+/// get no menu; due-awaiting-dispatch gets cancel only).
 class ScheduledListScreen extends StatelessWidget {
   final NetworkUiController controller;
   final Map<String, String> roomNames;
@@ -1008,99 +1644,222 @@ class ScheduledListScreen extends StatelessWidget {
     this.roomNames = const {},
   });
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Scheduled (Experimental)'),
-      actions: [
-        if (!controller.isLocal)
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: controller.refreshScheduled,
-            icon: const Icon(Icons.refresh),
+  String _roomLabel(BuildContext context, String room) =>
+      roomNames[room] ?? chrome(context, 'Chat', 'চ্যাট');
+
+  Widget _actionsMenu(
+    BuildContext context, {
+    required bool canReschedule,
+    required VoidCallback onCancel,
+    required ValueChanged<DateTime> onReschedule,
+  }) => SizedBox(
+    width: 48,
+    height: 48,
+    child: PopupMenuButton<String>(
+      tooltip: chrome(
+        context,
+        'Scheduled message actions',
+        'নির্ধারিত বার্তার কাজ',
+      ),
+      onSelected: (action) async {
+        if (action == 'cancel') {
+          onCancel();
+        } else if (action == 'reschedule') {
+          final when = await showSchedulePicker(context);
+          if (when != null) onReschedule(when);
+        }
+      },
+      itemBuilder: (_) => [
+        if (canReschedule)
+          PopupMenuItem(
+            value: 'reschedule',
+            height: 48,
+            child: Text(chrome(context, 'Reschedule…', 'সময় বদলান…')),
           ),
+        PopupMenuItem(
+          value: 'cancel',
+          height: 48,
+          child: Text(context.tr('cancel')),
+        ),
       ],
     ),
-    body: ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        final jobs = controller.scheduledJobs;
-        return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-          children: [
-            Text(
-              controller.isLocal
-                  ? 'Local preview only — these stay on this phone and '
-                        'are not sent by a server.'
-                  : 'Stored on the server as base64 encoding, not '
-                        'encryption.',
-              style: Theme.of(context).textTheme.bodySmall,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final bangla = context.appLanguage.usesBanglaChrome;
+    final now = DateTime.now();
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          chrome(
+            context,
+            'Scheduled (Experimental)',
+            'নির্ধারিত (পরীক্ষামূলক)',
+          ),
+        ),
+        actions: [
+          if (!controller.isLocal)
+            IconButton(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              tooltip: chrome(context, 'Refresh', 'রিফ্রেশ করুন'),
+              onPressed: controller.refreshScheduled,
+              icon: const Icon(Icons.refresh),
             ),
-            if (controller.error != null) ...[
-              const SizedBox(height: 8),
-              NetworkErrorBanner(
-                message: controller.error!,
-                onDismiss: controller.clearError,
-              ),
-            ],
-            const SizedBox(height: 12),
-            if (jobs.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 48),
-                child: Column(
-                  children: [
-                    Icon(Icons.schedule, size: 44),
-                    SizedBox(height: 12),
-                    Text('No scheduled messages'),
-                    SizedBox(height: 6),
-                    Text(
-                      'Long-press the send button in a chat to schedule one.',
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                ),
-              ),
-            for (final job in jobs)
-              Card(
-                margin: const EdgeInsets.only(bottom: 10),
-                child: ListTile(
-                  leading: const Icon(Icons.schedule_send_outlined),
-                  title: Text(
-                    job.text ??
-                        'Scheduled message (text is not returned by the server)',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    '${roomNames[job.room] ?? job.room} · '
-                    '${formatWhen(job.sendAt)} · '
-                    '${scheduledStateLabel(deriveScheduledState(status: job.status, sendAt: job.sendAt, now: DateTime.now(), localPreview: controller.isLocal))}',
-                  ),
-                  trailing: PopupMenuButton<String>(
-                    tooltip: 'Scheduled message actions',
-                    onSelected: (action) async {
-                      if (action == 'cancel') {
-                        await controller.cancelScheduledJob(job.id);
-                      } else if (action == 'reschedule') {
-                        final when = await showSchedulePicker(context);
-                        if (when != null) {
-                          await controller.rescheduleJob(job.id, when);
-                        }
-                      }
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: 'reschedule',
-                        child: Text('Reschedule…'),
+        ],
+      ),
+      body: ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) {
+          final jobs = controller.scheduledJobs;
+          final intents = controller.scheduledIntents;
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              Text(
+                controller.isLocal
+                    ? chrome(
+                        context,
+                        'Local preview only — these stay on this phone and '
+                            'are not sent by a server.',
+                        'শুধু লোকাল প্রিভিউ — এগুলো এই ফোনেই থাকে, '
+                            'সার্ভার পাঠায় না।',
+                      )
+                    : chrome(
+                        context,
+                        'Stored on the server as base64 encoding, not '
+                            'encryption. Not sent until the server '
+                            'dispatches at the chosen time.',
+                        'সার্ভারে base64 এনকোডিং হিসেবে থাকে, এনক্রিপশন নয়। '
+                            'নির্ধারিত সময়ে সার্ভার না পাঠানো পর্যন্ত '
+                            'পাঠানো হয়নি।',
                       ),
-                      PopupMenuItem(value: 'cancel', child: Text('Cancel')),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                scheduledTimeZoneLabel(
+                  offset: now.timeZoneOffset,
+                  zoneName: now.timeZoneName,
+                  bangla: bangla,
+                ),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (controller.error != null) ...[
+                const SizedBox(height: 8),
+                NetworkErrorBanner(
+                  message:
+                      controller.displayError(bangla: bangla) ??
+                      controller.error!,
+                  onDismiss: controller.clearError,
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (jobs.isEmpty && intents.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 48),
+                  child: Column(
+                    children: [
+                      const Icon(Icons.schedule, size: 44),
+                      const SizedBox(height: 12),
+                      Text(
+                        chrome(
+                          context,
+                          'No scheduled messages',
+                          'কোনো নির্ধারিত বার্তা নেই',
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        chrome(
+                          context,
+                          'Long-press the send button in a chat to schedule one.',
+                          'নির্ধারণ করতে চ্যাটে পাঠান বোতামটি চেপে ধরে রাখুন।',
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
                     ],
                   ),
                 ),
-              ),
-          ],
-        );
-      },
-    ),
-  );
+              for (final intent in intents)
+                Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: ListTile(
+                    minTileHeight: 56,
+                    leading: const Icon(Icons.cloud_off_outlined),
+                    title: Text(
+                      intent.text,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${_roomLabel(context, intent.room)} · '
+                      '${formatWhen(intent.sendAtUtc, bangla: bangla)} · '
+                      '${scheduledStateLabelFor(ScheduledState.queuedOffline.name, bangla: bangla)}',
+                    ),
+                    trailing: _actionsMenu(
+                      context,
+                      canReschedule: true,
+                      onCancel: () =>
+                          controller.cancelScheduledIntent(intent.clientId),
+                      onReschedule: (when) => controller
+                          .rescheduleScheduledIntent(intent.clientId, when),
+                    ),
+                  ),
+                ),
+              for (final job in jobs)
+                Builder(
+                  builder: (context) {
+                    final state = deriveScheduledState(
+                      status: job.status,
+                      sendAt: job.sendAt,
+                      now: DateTime.now(),
+                      localPreview: controller.isLocal,
+                    );
+                    final canReschedule =
+                        state == ScheduledState.pending ||
+                        state == ScheduledState.localPreviewPending;
+                    final canCancel =
+                        canReschedule ||
+                        state == ScheduledState.dueAwaitingDispatch;
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        minTileHeight: 56,
+                        leading: const Icon(Icons.schedule_send_outlined),
+                        title: Text(
+                          job.text ??
+                              chrome(
+                                context,
+                                'Scheduled message (text is not returned by the server)',
+                                'নির্ধারিত বার্তা (সার্ভার লেখা ফেরত দেয় না)',
+                              ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          '${_roomLabel(context, job.room)} · '
+                          '${formatWhen(job.sendAt, bangla: bangla)} · '
+                          '${scheduledStateLabelFor(state.name, bangla: bangla)}',
+                        ),
+                        trailing: canCancel
+                            ? _actionsMenu(
+                                context,
+                                canReschedule: canReschedule,
+                                onCancel: () =>
+                                    controller.cancelScheduledJob(job.id),
+                                onReschedule: (when) =>
+                                    controller.rescheduleJob(job.id, when),
+                              )
+                            : null,
+                      ),
+                    );
+                  },
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 }
