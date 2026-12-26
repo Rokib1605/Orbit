@@ -1,39 +1,50 @@
 # Disposable local staging ONLY. Synthetic data, loopback ports.
+# App profile intentionally uses Linux host networking so a listener bound
+# to 127.0.0.1 stays reachable by the on-host TLS proxy, never a public bind.
 # Not a production deployment. See docs/ADDA_STAGING.md.
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     environment:
       POSTGRES_DB: adda_staging
       POSTGRES_USER: adda
       POSTGRES_PASSWORD: ${ADDA_DB_PASSWORD:?set a disposable staging password}
     ports: ["127.0.0.1:54329:5432"]
-    volumes: ["adda-staging-db:/var/lib/postgresql/data"]
+    volumes: ["adda-staging-pg17-db:/var/lib/postgresql/data"]
     mem_limit: 1g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U adda -d adda_staging"]
       interval: 5s
       timeout: 3s
       retries: 10
-  # App service is opt-in (profile) and loopback-only. Build first:
-  # docker build -t adda-network services/network
+  # Linux-only opt-in app profile. Build from repo root first:
+  # docker build -f services/network/Dockerfile -t adda-network .
+  # Do not map the app port into a bridge; the app must bind loopback.
   app:
     profiles: ["app"]
     image: adda-network
+    network_mode: host
     environment:
       ADDA_MODE: staging
       ADDA_ALLOW_LOCAL_DB: "1"
-      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@db:5432/adda_staging
+      ADDA_SYNTHETIC_DATA: "1"
+      ADDA_MIGRATE: ${ADDA_MIGRATE:-0}
+      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@127.0.0.1:54329/adda_staging
       OIDC_ISSUER: https://id.example.invalid
       OIDC_CLIENT_ID: fixture
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
       OIDC_REDIRECT_URI: https://client.example.invalid/callback
       PORT: "4184"
-    ports: ["127.0.0.1:4184:4184"]
     depends_on:
       db:
         condition: service_healthy
-    restart: unless-stopped
+    # Fail visibly instead of a restart loop with invalid config/schema.
+    restart: "no"
     mem_limit: 512m
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 35s
 volumes:
-  adda-staging-db:
+  adda-staging-pg17-db:

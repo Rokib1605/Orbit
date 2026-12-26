@@ -76,6 +76,12 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
   const approval=deviceApprovals(database,clock);
   const pending=new Map();
   let starting=0;
+  const startingBySource=new Map(), startingByKey=new Map();
+  function reserve(counts,key) {counts.set(key,(counts.get(key)??0)+1);}
+  function release(counts,key) {
+    const remaining=(counts.get(key)??1)-1;
+    if (remaining>0) counts.set(key,remaining); else counts.delete(key);
+  }
 
   // A2: per-source pending cap. Transport MUST pass a stable
   // source key (client IP at the trusted edge); default shared
@@ -84,7 +90,13 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     const now=clock();
     for (const [key,item] of pending) if (now>=item.deadline) pending.delete(key);
     requireProof(pending.size+starting<256 && (fixture || sample===undefined));
-    starting++;
+    // Reserve source capacity before the first asynchronous operation;
+    // a burst of begin() calls must not all see the same free slot.
+    requireProof(typeof source==="string" && source.length>=1 && source.length<=256 &&
+      [...pending.values()].filter(i=>i.source===source).length+
+      (startingBySource.get(source)??0)<10);
+    starting++; reserve(startingBySource,source);
+    let reservedKey=null;
     try {
       // Canonical Android-compatible DER SPKI, uncompressed P-256.
       requireProof(typeof spki==="string" && spki.length===122);
@@ -94,10 +106,11 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       const thumbprint=await calculateJwkThumbprint(key.export({format:"jwk"}));
       // One device key cannot monopolise the pending-ceremony table.
       requireProof([...pending.values()]
-        .filter(i=>i.thumbprint===thumbprint).length<3);
-      requireProof([...pending.values()]
-        .filter(i=>i.source===source).length<10);
+        .filter(i=>i.thumbprint===thumbprint).length+
+        (startingByKey.get(thumbprint)??0)<3);
+      reserve(startingByKey,thumbprint); reservedKey=thumbprint;
       const {url,proof}=await identity.begin(trusted.href,sample);
+      requireProof(clock()<now+300_000);
       const handle=random();
       const challenge="ORBIT-device-v1."+random()+"."+thumbprint+"."+proof.state;
       pending.set(handle,{proof,key,thumbprint,challenge,source,deadline:now+300_000});
@@ -105,7 +118,10 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       return {url,handle,challenge};
     } catch {
       requireProof(false);
-    } finally { starting--; }
+    } finally {
+      if (reservedKey!==null) release(startingByKey,reservedKey);
+      release(startingBySource,source); starting--;
+    }
   }
 
   async function verifyCeremony(handle,callback,signature) {
