@@ -37,8 +37,14 @@ export function delivery(database, resolve = async (_db, principal) => principal
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,
       [principal.deviceId, principal.accountId]);
     check(device, "sign_in");
-    // All room mutations (including membership) acquire this lock. Re-read
-    // membership after obtaining it rather than authorize on a stale join.
+    // B1 (REV-03 review): membership pre-check BEFORE the room lock
+    // so a non-member/removed member who knows the room UUID cannot
+    // queue on FOR UPDATE ahead of legitimate sends. The pre-check
+    // is only a fast reject; membership is re-verified after the
+    // lock, which remains the authoritative check.
+    const pre = await one(db, `SELECT 1 FROM orbit_members
+      WHERE room_id=$1 AND account_id=$2 AND active`, [room, principal.accountId]);
+    check(pre, "unavailable");
     const r = await one(db, `SELECT * FROM orbit_rooms
       WHERE id=$1 AND NOT closed ${write ? "FOR UPDATE" : "FOR SHARE"}`, [room]);
     check(r, "unavailable");
@@ -85,19 +91,44 @@ export function delivery(database, resolve = async (_db, principal) => principal
     return database.transaction(async db => {
       const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
-      check(r.revision === rev, "roster_changed");
+      // B-F1: idempotent replay is resolved BEFORE revision and
+      // MLS-suspension checks. A send whose response was lost, then
+      // retried after a roster change, must return duplicate:true
+      // for the original event instead of roster_changed (which
+      // pushed clients to mint a new clientId and duplicate).
+      // Membership + join floor are already verified by authorize.
       const key = [principal.accountId, clientId];
       const prior = () => one(db, `SELECT ${selectEvent} FROM orbit_events
         WHERE sender=$1 AND client_id=$2`, key);
       const replay = event => {
-        check(event.room === room && event.rev === rev &&
+        check(event.room === room &&
           event.deviceId === principal.deviceId && event.envelope === packet &&
           event.reply === reply && event.kind === kind &&
           event.target === target && event.seq > member.joined_after, "id_conflict");
         return { event, duplicate: true };
       };
       const existing = await prior();
-      if (existing) return replay(existing);
+      if (existing) {
+        // Replay is only for a revision the client could have seen:
+        // the original rev (lost response, roster moved since) or
+        // the current rev. A future/bogus rev is a protocol error,
+        // not a retry — fail closed. (CI Dart contract exercise
+        // asserts roster_changed for rev 9 on a rev-1 room; B-F1
+        // replay-before-check initially broke that in both jobs.)
+        check(rev <= r.revision, "roster_changed");
+        return replay(existing);
+      }
+      check(r.revision === rev, "roster_changed");
+      // Fail closed while an MLS group for this room is suspended
+      // (e.g. device revoked, rekey pending): no new message/edit
+      // envelopes until the rekey commit clears suspension. Deletes
+      // and reactions remain allowed. Rooms without MLS state are
+      // unaffected (lab/synthetic path; CP02 gate still applies).
+      if (kind === "message" || kind === "edit") {
+        const mls = await one(db,
+          "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1", [room]);
+        check(!mls?.suspended, "unavailable");
+      }
       if (reply !== null) {
         check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3 AND kind='message' AND NOT EXISTS (SELECT 1 FROM orbit_events d WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')",
           [room, reply, member.joined_after]), "bad_reply");
@@ -153,8 +184,24 @@ export function delivery(database, resolve = async (_db, principal) => principal
         [room, start, limit]);
       // An edit may be newer than the join floor while its original is not.
       // Preserve sequence continuity without leaking old content or target IDs.
+      // B-F3: block means hide. Receipts from blocked pairs and
+      // heart/unheart events from a blocked sender are not served
+      // to the other party in a shared group (presence/inbox
+      // already hide blocked pairs; sync previously leaked read
+      // progress and reactions live).
+      const { rows: blockedRows } = await db.query(
+        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
+         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
+        [principal.accountId]);
+      const blockedSet = new Set(blockedRows.map((r) => r.other));
       const events = rows.map(({target_seq, reply_seq, ...event}) => {
         if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        // B-F9: compacted payload (deleted + retention) is a stub.
+        if (event.envelope === null)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if ((event.kind === "heart" || event.kind === "unheart") &&
+            blockedSet.has(event.sender))
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (reply_seq !== null && reply_seq <= floor) event.reply = null;
         return event;
@@ -168,7 +215,10 @@ export function delivery(database, resolve = async (_db, principal) => principal
         LEFT JOIN orbit_chat_prefs p ON p.account_id=x.account_id AND p.room_id=x.room_id
         WHERE x.room_id=$1 AND m.active AND COALESCE(p.read_receipts,true)
           AND LEAST(x.through,$3::int)>GREATEST($2::int,m.joined_after)
-        ORDER BY x.account_id`, [room,floor,next]);
+          AND NOT EXISTS (SELECT 1 FROM orbit_blocks bl
+            WHERE (bl.actor=$4 AND bl.target=x.account_id)
+               OR (bl.target=$4 AND bl.actor=x.account_id))
+        ORDER BY x.account_id`, [room,floor,next,principal.accountId]);
       return { rev: r.revision, floor, events, next, receipts, more: next < r.last_seq };
     });
   }
@@ -214,12 +264,54 @@ export function delivery(database, resolve = async (_db, principal) => principal
       check(updated, "unavailable");
       await db.query("DELETE FROM orbit_receipts WHERE room_id=$1 AND account_id=$2", [room,member]);
       const { n } = await one(db, "SELECT count(*)::int AS n FROM orbit_members WHERE room_id=$1 AND active", [room]);
-      const closed = n < 3;
+      // B2: a group that drops to 2 members stays open and readable
+      // (close only below 2). Previously n<3 permanently destroyed
+      // history/sync for the remaining pair when one trio member left.
+      const closed = n < 2;
       const row = await one(db, `UPDATE orbit_rooms SET revision=revision+1,closed=$2
         WHERE id=$1 RETURNING revision AS rev,closed`, [room,closed]);
       return row;
     });
   }
 
-  return { send, edit, delete: deleteMessage, heart, sync, read, remove };
+  // MB14 backward history pagination. Same join-floor redaction as
+  // sync, newest first, cursor is a seq (never a timestamp).
+  async function history(credentials, data) {
+    fields(data, ["room"], ["before", "limit"]);
+    const { room, before = null, limit = 50 } = data;
+    check((before === null || number(before, 1)) && number(limit, 1, 100));
+    return database.transaction(async db => {
+      const principal = await resolve(db, credentials);
+      const { r, member } = await authorize(db, principal, room);
+      const floor = member.joined_after;
+      const upper = before === null ? r.last_seq + 1 : before;
+      check(upper <= r.last_seq + 1, "cursor_ahead");
+      const { rows } = await db.query(`SELECT ${selectEvent},
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.target) AS target_seq,
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.reply) AS reply_seq
+        FROM orbit_events e WHERE room_id=$1 AND seq>$2 AND seq<$3
+        ORDER BY seq DESC LIMIT $4`, [room, floor, upper, limit + 1]);
+      const more = rows.length > limit;
+      const { rows: blockedRows } = await db.query(
+        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
+         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
+        [principal.accountId]);
+      const blockedSet = new Set(blockedRows.map((r) => r.other));
+      const page = rows.slice(0, limit).map(({target_seq, reply_seq, ...event}) => {
+        if (target_seq !== null && target_seq <= floor)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if (event.envelope === null)
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if ((event.kind === "heart" || event.kind === "unheart") &&
+            blockedSet.has(event.sender))
+          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+        if (reply_seq !== null && reply_seq <= floor) event.reply = null;
+        return event;
+      });
+      return { rev: r.revision, floor, events: page,
+        nextBefore: more ? page.at(-1).seq : null, more };
+    });
+  }
+
+  return { send, edit, delete: deleteMessage, heart, sync, history, read, remove };
 }

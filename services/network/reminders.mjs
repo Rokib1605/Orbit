@@ -1,4 +1,5 @@
 // Synthetic reminder planning plus a durable worker. OS dispatch is pending.
+import { createHash } from "node:crypto";
 import { inQuietHours, dhakaMinutes } from "./availability.mjs";
 
 // MB05: defer a reminder that lands in Asia/Dhaka quiet hours to the
@@ -19,7 +20,11 @@ const eligible = attendee => attendee?.going === true && attendee?.muted === fal
 const validPlan = plan => typeof plan?.id === "string" && plan.id.length>0 &&
   Number.isSafeInteger(plan.revision) && plan.revision>0 &&
   Number.isSafeInteger(plan.startsAt) && plan.confirmed===true && plan.cancelled===false;
-const jobId = (plan,a,offset) => `meetup:${plan.id}:r${plan.revision}:${a.accountId}:${offset}`;
+// B-F8: deterministic dedup id without embedding the account id
+// in plaintext in job rows/logs.
+const jobId = (plan,a,offset) => "meetup:" + createHash("sha256")
+  .update(`${plan.id}:r${plan.revision}:${a.accountId}:${offset}`)
+  .digest("base64url");
 export function planReminders(plan,attendees,now=Date.now()) {
   if (!validPlan(plan) || !Number.isFinite(now)) return [];
   const jobs=[];
@@ -56,8 +61,33 @@ export function dhakaLabel(utcMs) {
 // then markSent/markSkipped settle them.
 export function reminderWorker(database, clock = Date.now) {
   async function enqueue(plan, attendees) {
-    const jobs = planReminders(plan, attendees, clock());
+    let jobs = planReminders(plan, attendees, clock());
     return database.transaction(async (db) => {
+      // B-F8: when the plan names a real meetup, validate against
+      // the database instead of trusting the caller: meetup must
+      // exist, be uncancelled, start at the planned time, and each
+      // attendee must be an active member who RSVP'd going.
+      // Non-uuid synthetic plans keep planner-only behaviour.
+      if (/^[a-f0-9-]{36}$/.test(plan?.id ?? "")) {
+        const { rows: [meetup] } = await db.query(
+          `SELECT room_id,starts_at,cancelled_at,revision
+           FROM orbit_meetups WHERE id=$1`, [plan.id]);
+        if (!meetup || meetup.cancelled_at ||
+            +meetup.starts_at !== plan.startsAt) jobs = [];
+        else {
+          const valid = [];
+          for (const job of jobs) {
+            const { rows } = await db.query(
+              `SELECT 1 FROM orbit_members m
+               JOIN orbit_meetup_rsvps r
+                 ON r.meetup_id=$1 AND r.account_id=m.account_id AND r.going
+               WHERE m.room_id=$2 AND m.account_id=$3 AND m.active`,
+              [plan.id, meetup.room_id, job.accountId]);
+            if (rows.length) valid.push(job);
+          }
+          jobs = valid;
+        }
+      }
       let inserted = 0;
       for (const job of jobs) {
         const { rows } = await db.query(
@@ -78,16 +108,25 @@ export function reminderWorker(database, clock = Date.now) {
   // for each job. The notification provider must deduplicate by jobId too.
   async function claimDue(now = clock()) {
     const lease = new Date(now - 60_000);
+    // B-F8: never claim long-past reminders after downtime. The
+    // widest dispatch window is 20 minutes (30-min offset until
+    // the 10-min offset); older jobs are settled as skipped.
+    const windowStart = new Date(now - 20 * 60_000);
     return database.transaction(async db => {
+      await db.query(
+        `UPDATE orbit_reminder_jobs SET status='skipped'
+         WHERE at < $1 AND (status='pending' OR
+           (status='claimed' AND claimed_at <= $2))`,
+        [windowStart, lease]);
       const { rows } = await db.query(
         `UPDATE orbit_reminder_jobs SET status='claimed', claimed_at=$1
          WHERE job_id IN (SELECT job_id FROM orbit_reminder_jobs
-           WHERE at <= $1 AND (status='pending' OR
+           WHERE at <= $1 AND at >= $3 AND (status='pending' OR
              (status='claimed' AND claimed_at <= $2))
            ORDER BY at,job_id LIMIT 100 FOR UPDATE SKIP LOCKED)
          RETURNING job_id AS "jobId", plan_id AS "planId", revision,
            account_id AS "accountId", offset_minutes AS "offsetMinutes",
-           at, claimed_at AS "claimedAt"`, [new Date(now), lease]);
+           at, claimed_at AS "claimedAt"`, [new Date(now), lease, windowStart]);
       // The pure planner and reminderStillValid use epoch milliseconds.
       return rows.map(row => ({ ...row, at: +row.at, claimedAt: +row.claimedAt }));
     });

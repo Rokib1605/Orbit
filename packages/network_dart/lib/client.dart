@@ -369,18 +369,25 @@ final class NetworkClient {
     String room,
     String blobRef,
     int sizeBytes,
-    String kind,
-  ) async =>
+    String kind, {
+    String? sha256,
+  }) async =>
       await call('attachment_reserve', {
             'room': room,
             'blobRef': blobRef,
             'sizeBytes': sizeBytes,
             'kind': kind,
+            if (sha256 != null) 'sha256': sha256,
           })
           as Json;
 
-  Future<Json> completeAttachment(String id) async =>
-      await call('attachment_complete', {'id': id}) as Json;
+  Future<Json> completeAttachment(String id, String sha256) async {
+    if (!RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(sha256)) {
+      throw const NetworkFailure('invalid_request');
+    }
+    return await call('attachment_complete', {'id': id, 'sha256': sha256})
+        as Json;
+  }
 
   Future<List<Json>> attachments(String room) async {
     final list = await call('attachment_list', {'room': room});

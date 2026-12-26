@@ -10,7 +10,10 @@ import { deferForQuietHours, dhakaLabel } from "../reminders.mjs";
 import { turnCredentials, verifyTurnCredential } from "../turn.mjs";
 
 test("MB03 rpc rate limit: typing_set capped per session", async () => {
-  const stub = { presence: { setTyping: async () => ({}) } };
+  // B3: authenticated identity bucket (unauthenticated garbage
+  // shares one high-ceiling bucket and is not per-session capped).
+  const stub = { presence: { setTyping: async () => ({}) },
+    scope: async () => ({ accountId: "acct", deviceId: "dev" }) };
   const handler = rpc(stub);
   const access = "a".repeat(43);
   let limited = 0;

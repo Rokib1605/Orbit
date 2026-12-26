@@ -157,7 +157,9 @@ test("authorization, current membership, invisible history and receipt monotonic
     ()=>h.api.sync(b,{room:group}),()=>h.api.send(b,packet(group,2)),
     ()=>h.api.read(b,{room:group,rev:2,through:2}),
   ]) await assert.rejects(action(),rejected("unavailable"));
-  await assert.rejects(h.api.send(a,p),rejected("roster_changed"));
+  // B-F1: replay of the same clientId after roster change returns
+  // the original event as duplicate, not roster_changed.
+  assert.equal((await h.api.send(a,p)).duplicate,true);
   await h.api.send(a,packet(group,2));
   // Simulate a future invite acceptance at sequence 3. A production add
   // operation must acquire the room lock and perform rekeying before sends.
@@ -178,8 +180,10 @@ test("authorization, current membership, invisible history and receipt monotonic
   await h.api.remove(d,{room:group,rev:3,member:d.accountId});
   // Three active participants remain (a, e, x, plus revoked c is still a member).
   assert.deepEqual(await h.api.remove(a,{room:group,rev:4,member:c.accountId}),{rev:5,closed:false});
-  assert.deepEqual(await h.api.remove(e,{room:group,rev:5,member:e.accountId}),{rev:6,closed:true});
-  await assert.rejects(h.api.sync(a,{room:group}),rejected("unavailable"));
+  // B2 (REV-03 review): dropping to 2 members no longer closes the
+  // room; remaining pair keeps history/sync. Close only below 2.
+  assert.deepEqual(await h.api.remove(e,{room:group,rev:5,member:e.accountId}),{rev:6,closed:false});
+  assert.ok((await h.api.sync(a,{room:group})).events.length > 0);
 });
 
 test("send and member removal serialize without delivering a later event to a removed user", async t => {
@@ -324,7 +328,7 @@ test("upgrade an existing session and direct thread from migration 002", async t
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]);
+  assert.deepEqual(versions.rows.map(v=>v.version),Array.from({length:29},(_,i)=>i+1));
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {
