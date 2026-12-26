@@ -116,6 +116,24 @@ export function sessions(database, clock = Date.now) {
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
+  // Rate admission only: one read-only snapshot query, not an authorization
+  // capability. Every operation must still resolve under its own SQL locks;
+  // this hint cannot confer access after rotate/revoke/expiry. Do not update
+  // device activity here or hold additional row locks ahead of actual work.
+  async function admissionIdentity(access) {
+    if (!valid(access)) return null;
+    return database.transaction(async db => {
+      const at = new Date(clock());
+      const row = await one(db, `SELECT s.account_id, s.device_id
+        FROM orbit_sessions s JOIN orbit_devices d
+          ON d.id=s.device_id AND d.account_id=s.account_id
+        WHERE s.access_hash=$1 AND s.ended_at IS NULL
+          AND s.access_until>$2 AND s.expires_at>$2 AND d.revoked_at IS NULL`,
+        [hash(access),at]);
+      return row ? {accountId:row.account_id,deviceId:row.device_id} : null;
+    });
+  }
+
   const presenceApi = presenceService(database, resolve, clock);
   const callsApi = callService(database, resolve, clock);
   const availabilityApi = availabilityService(database, resolve, clock);
@@ -297,6 +315,7 @@ export function sessions(database, clock = Date.now) {
     issue, rotate, logout, logoutAll, listSessions, devices, renameDevice, revokeDevice,
     // Stable across token rotation. Never sufficient for authentication.
     scope: access => database.transaction(db=>resolve(db,access)),
+    admissionIdentity,
     delivery: deliveryApi,
     relationships: relationships(database, resolve, clock),
     polls: polls(database, resolve, clock),
