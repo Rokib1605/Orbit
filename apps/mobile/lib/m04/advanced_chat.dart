@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
+import '../core/search_text.dart';
+
 /// MA07 — B01/B07 advanced chat features.
 ///
 /// Privacy rules enforced here:
@@ -135,6 +139,27 @@ class TypingSender {
 
 enum LastSeenAudience { everyone, contacts, nobody }
 
+/// MA92: the bounded freshness window an `online` claim must be
+/// corroborated within. An online flag alone is unbounded data
+/// (it could be cached, replayed, or simply never cleared), so
+/// it never renders as Online by itself: [PresenceInfo.lastSeen]
+/// must lie in `[now - window, now]`, or — with no last-seen —
+/// [PresenceInfo.expiresAt] must lie in `(now, now + window]`.
+/// A present expiry outside `(now, now + window]` is likewise
+/// unbounded/bogus and poisons the claim. Future timestamps are
+/// never tolerated for presence (no clock-skew allowance): they
+/// read unknown, not Online and not "just now". Five minutes
+/// keeps MA89's corroboration bound; the live room-state path
+/// uses the stricter receipt bound in `network_ui.dart`.
+const presenceOnlineFreshnessWindow = Duration(minutes: 5);
+
+/// MA92: presence is permitted to be shown but the data cannot
+/// support an online/last-seen claim. Distinct from hidden
+/// (privacy: [presenceLabel] returns null), so a surface can say
+/// "unknown" instead of silently implying offline.
+String presenceUnknownLabel({bool bangla = false}) =>
+    bangla ? 'অনলাইন অবস্থা অজানা' : 'Online status unknown';
+
 /// One person's presence as the server may report it. [visible]
 /// is the owner's opt-in; when false the person is hidden and no
 /// surface may render online/last-seen for them.
@@ -155,7 +180,29 @@ class PresenceInfo {
   final DateTime? expiresAt;
   final LastSeenAudience audience;
 
+  /// Not yet expired. This is only the privacy/expiry gate for
+  /// [canSeePresence]; it is NOT evidence of being online — a
+  /// missing or far-future [expiresAt] must never be read as a
+  /// freshness bound. Use [hasFreshOnlineEvidence] for that.
   bool isFresh(DateTime now) => expiresAt == null || expiresAt!.isAfter(now);
+
+  /// MA92: whether the timestamps bound the [online] flag to
+  /// [presenceOnlineFreshnessWindow] around [now] (see the
+  /// window's doc). Missing, stale, future, or unbounded
+  /// timestamps all fail closed.
+  bool hasFreshOnlineEvidence(DateTime now) {
+    if (!online) return false;
+    final expiry = expiresAt;
+    if (expiry != null &&
+        (!expiry.isAfter(now) ||
+            expiry.isAfter(now.add(presenceOnlineFreshnessWindow)))) {
+      return false;
+    }
+    final seen = lastSeen;
+    if (seen == null) return expiry != null;
+    return !seen.isAfter(now) &&
+        now.difference(seen) <= presenceOnlineFreshnessWindow;
+  }
 }
 
 /// Whether [viewer] may see [info]'s presence. Hidden, expired,
@@ -167,7 +214,9 @@ bool canSeePresence(
   required bool viewerIsContact,
   required bool blockedEitherWay,
 }) {
-  if (info.user == viewer) return true;
+  // MA89: seeing your own row bypasses audience/block only —
+  // hidden or expired presence must not render even for self.
+  if (info.user == viewer) return info.visible && info.isFresh(now);
   if (!info.visible) return false;
   if (blockedEitherWay) return false;
   if (!info.isFresh(now)) return false;
@@ -178,14 +227,33 @@ bool canSeePresence(
   };
 }
 
-/// Label for a presence line, or null when it must be hidden.
-/// Never invents presence: stale/expired data renders nothing.
+/// Label for a presence line, or null when it must be hidden
+/// for privacy/expiry ([canSeePresence] fails). Never invents
+/// presence.
+///
+/// MA89: an `online` flag contradicted by an old
+/// [PresenceInfo.lastSeen] is not shown as online (it falls
+/// back to the last-seen line). MA92 fail-closed freshness:
+/// Online additionally requires bounded evidence within
+/// [presenceOnlineFreshnessWindow] ([PresenceInfo
+/// .hasFreshOnlineEvidence]); an online flag with a missing,
+/// future, or unbounded timestamp reads
+/// [presenceUnknownLabel] (EN/BN), never Online. A future
+/// last-seen is bogus data at any offset — unknown, not "just
+/// now" (MA89's small-skew tolerance is withdrawn) — and a
+/// missing last-seen with no online claim is likewise unknown
+/// rather than silently implying offline. A valid past
+/// last-seen still renders as last-seen however old it is:
+/// that is a historical fact, not a live presence claim.
+/// [bangla] renders the same facts in Bangla with Bengali
+/// digits.
 String? presenceLabel(
   PresenceInfo info, {
   required String viewer,
   required DateTime now,
   required bool viewerIsContact,
   required bool blockedEitherWay,
+  bool bangla = false,
 }) {
   if (!canSeePresence(
     info,
@@ -196,15 +264,37 @@ String? presenceLabel(
   )) {
     return null;
   }
-  if (info.online) return 'Online';
+  if (info.hasFreshOnlineEvidence(now)) {
+    return bangla ? 'অনলাইন' : 'Online';
+  }
   final seen = info.lastSeen;
-  if (seen == null) return null;
-  final mins = now.difference(seen).inMinutes;
-  if (mins < 1) return 'Last seen just now';
-  if (mins < 60) return 'Last seen ${mins}m ago';
-  final hours = now.difference(seen).inHours;
-  if (hours < 24) return 'Last seen ${hours}h ago';
-  return 'Last seen ${now.difference(seen).inDays}d ago';
+  final expiry = info.expiresAt;
+  // Unbounded expiry or a future timestamp poisons even the
+  // last-seen fallback: the record's bounds cannot be trusted.
+  if ((expiry != null &&
+          expiry.isAfter(now.add(presenceOnlineFreshnessWindow))) ||
+      (seen != null && seen.isAfter(now))) {
+    return presenceUnknownLabel(bangla: bangla);
+  }
+  if (seen == null) return presenceUnknownLabel(bangla: bangla);
+  final seenAge = now.difference(seen);
+  final mins = seenAge.inMinutes;
+  if (mins < 1) return bangla ? 'শেষ দেখা এইমাত্র' : 'Last seen just now';
+  if (mins < 60) {
+    return bangla
+        ? 'শেষ দেখা ${bnDigits('$mins')} মিনিট আগে'
+        : 'Last seen ${mins}m ago';
+  }
+  final hours = seenAge.inHours;
+  if (hours < 24) {
+    return bangla
+        ? 'শেষ দেখা ${bnDigits('$hours')} ঘণ্টা আগে'
+        : 'Last seen ${hours}h ago';
+  }
+  final days = seenAge.inDays;
+  return bangla
+      ? 'শেষ দেখা ${bnDigits('$days')} দিন আগে'
+      : 'Last seen ${days}d ago';
 }
 
 // ----------------------------------------------------------------
@@ -553,7 +643,9 @@ class SavedMomentsController extends ChangeNotifier {
     DateTime? to,
     bool momentsOnly = false,
   }) {
-    final q = search.trim().toLowerCase();
+    // MA70: normalized matching (Bangla NFC/NFD, ZWJ/ZWNJ,
+    // Bengali digits, case); blank/zero-width-only is no filter.
+    final q = normalizeForSearch(search);
     return [
       for (final item in saved)
         if ((!momentsOnly || item.isMoment) &&
@@ -562,9 +654,9 @@ class SavedMomentsController extends ChangeNotifier {
             (from == null || !item.time.isBefore(from)) &&
             (to == null || !item.time.isAfter(to)) &&
             (q.isEmpty ||
-                item.text.toLowerCase().contains(q) ||
-                item.senderName.toLowerCase().contains(q) ||
-                item.roomTitle.toLowerCase().contains(q)))
+                searchContains(item.text, q) ||
+                searchContains(item.senderName, q) ||
+                searchContains(item.roomTitle, q)))
           item,
     ];
   }
@@ -967,23 +1059,67 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
   LastSeenAudience _audience = LastSeenAudience.nobody;
 
   @override
+  void didUpdateWidget(AdvancedPrivacyScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // MA89: follow the owner's value if it changes above us;
+    // a stale toggle would misstate whether presence is shown.
+    if (oldWidget.presenceVisible != widget.presenceVisible) {
+      _presence = widget.presenceVisible;
+    }
+  }
+
+  String _audienceLabel(BuildContext context, LastSeenAudience a) =>
+      switch (a) {
+        LastSeenAudience.everyone => chrome(context, 'Everyone', 'সবাই'),
+        LastSeenAudience.contacts => chrome(
+          context,
+          'My contacts',
+          'আমার পরিচিতরা',
+        ),
+        LastSeenAudience.nobody => chrome(context, 'Nobody', 'কেউ না'),
+      };
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Privacy & chat')),
+      appBar: AppBar(
+        title: Text(chrome(context, 'Privacy & chat', 'গোপনীয়তা ও চ্যাট')),
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
-          const Text(
-            'Hidden by default. Nothing here is shared until you '
-            'turn it on.',
+          Text(
+            chrome(
+              context,
+              'Presence signals are hidden by default in this '
+                  'preview. Server enforcement arrives with verified '
+                  'accounts.',
+              'এই প্রিভিউতে উপস্থিতির সংকেত ডিফল্টভাবে লুকানো। '
+                  'যাচাইকৃত অ্যাকাউন্টের সঙ্গে সার্ভার প্রয়োগ আসবে।',
+            ),
           ),
           const SizedBox(height: 8),
           SwitchListTile(
-            title: const Text('Show my online status'),
+            title: Text(
+              chrome(
+                context,
+                'Show my online status',
+                'আমার অনলাইন অবস্থা দেখান',
+              ),
+            ),
             subtitle: Text(
               _presence
-                  ? 'Friends can see when you are online.'
-                  : 'Off — you appear offline to everyone.',
+                  ? chrome(
+                      context,
+                      'On in preview — server enforcement pending.',
+                      'প্রিভিউতে চালু — সার্ভার প্রয়োগ বাকি।',
+                    )
+                  : chrome(
+                      context,
+                      'Off — hidden in preview surfaces; server '
+                          'enforcement pending.',
+                      'বন্ধ — প্রিভিউতে লুকানো; সার্ভার প্রয়োগ বাকি।',
+                    ),
             ),
             value: _presence,
             onChanged: (v) {
@@ -992,44 +1128,62 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
             },
           ),
           ListTile(
-            title: const Text('Last seen'),
-            subtitle: Text(switch (_audience) {
-              LastSeenAudience.everyone => 'Everyone',
-              LastSeenAudience.contacts => 'My contacts',
-              LastSeenAudience.nobody => 'Nobody',
-            }),
+            title: Text(chrome(context, 'Last seen', 'শেষ দেখা')),
+            subtitle: Text(_audienceLabel(context, _audience)),
             trailing: const Icon(Icons.chevron_right),
             onTap: () async {
               final picked = await showModalBottomSheet<LastSeenAudience>(
                 context: context,
+                // MA89: at large text the options overflowed the
+                // sheet off-screen (first option unreachable);
+                // scroll instead of clipping.
+                isScrollControlled: true,
                 builder: (sheetContext) => SafeArea(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final option in LastSeenAudience.values)
-                        ListTile(
-                          title: Text(switch (option) {
-                            LastSeenAudience.everyone => 'Everyone',
-                            LastSeenAudience.contacts => 'My contacts',
-                            LastSeenAudience.nobody => 'Nobody',
-                          }),
-                          trailing: option == _audience
-                              ? const Icon(Icons.check)
-                              : null,
-                          onTap: () => Navigator.pop(sheetContext, option),
-                        ),
-                    ],
+                  child: ConstrainedBox(
+                    // Cap the viewport so the scroll view can
+                    // actually scroll at large text instead of
+                    // growing past the screen.
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.9,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final option in LastSeenAudience.values)
+                            ListTile(
+                              // MA89: selected semantics, not just a
+                              // check icon TalkBack cannot see.
+                              selected: option == _audience,
+                              title: Text(_audienceLabel(sheetContext, option)),
+                              trailing: option == _audience
+                                  ? const Icon(Icons.check)
+                                  : null,
+                              onTap: () => Navigator.pop(sheetContext, option),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               );
               if (picked != null) setState(() => _audience = picked);
             },
           ),
+          // MA91: non-presence rows are Bangla chrome too;
+          // English copy is byte-identical, honesty kept.
           SwitchListTile(
-            title: const Text('Send typing indicators'),
-            subtitle: const Text(
-              'Off means others never see "typing…" from you. '
-              'You still see theirs.',
+            title: Text(
+              chrome(context, 'Send typing indicators', 'টাইপিং সংকেত পাঠান'),
+            ),
+            subtitle: Text(
+              chrome(
+                context,
+                'Preview setting: off means this device does not '
+                    'send "typing…". Server enforcement pending.',
+                'প্রিভিউ সেটিং: বন্ধ থাকলে এই ডিভাইস “টাইপিং…” '
+                    'পাঠায় না। সার্ভার প্রয়োগ বাকি।',
+              ),
             ),
             value: _typing.sendTypingEnabled,
             onChanged: (v) async {
@@ -1039,41 +1193,70 @@ class _AdvancedPrivacyScreenState extends State<AdvancedPrivacyScreen> {
           ),
           const Divider(),
           SwitchListTile(
-            title: const Text('Read receipts'),
-            subtitle: const Text(
-              'When on, others see "Read by you". Turning this '
-              'off does not stop your own unread clearing on '
-              'your other devices, and turning it back on never '
-              'publishes reads from while it was off.',
+            title: Text(chrome(context, 'Read receipts', 'পড়ার রসিদ')),
+            subtitle: Text(
+              chrome(
+                context,
+                'Preview setting: when connected and on, others '
+                    'may see "Read by you". Turning it back on must '
+                    'never publish reads from while it was off; '
+                    'server enforcement pending.',
+                'প্রিভিউ সেটিং: সংযুক্ত ও চালু থাকলে অন্যরা '
+                    '“আপনি পড়েছেন” দেখতে পারে। আবার চালু করলে '
+                    'বন্ধ থাকার সময়ের পড়া কখনো প্রকাশ হবে না; '
+                    'সার্ভার প্রয়োগ বাকি।',
+              ),
             ),
             value: _receipts.publicReceipts,
             onChanged: (v) => setState(() => _receipts.setPublicReceipts(v)),
           ),
           SwitchListTile(
-            title: const Text('Keep archived chats archived'),
-            subtitle: const Text(
-              'New messages will not move archived chats back '
-              'to your inbox. Mentions still notify.',
+            title: Text(
+              chrome(
+                context,
+                'Keep archived chats archived',
+                'আর্কাইভ করা চ্যাট আর্কাইভেই রাখুন',
+              ),
+            ),
+            subtitle: Text(
+              chrome(
+                context,
+                'New messages will not move archived chats back '
+                    'to your inbox. Mentions still notify.',
+                'নতুন বার্তা আর্কাইভ করা চ্যাট ইনবক্সে ফিরিয়ে '
+                    'আনবে না। উল্লেখ (মেনশন) তবু জানানো হবে।',
+              ),
             ),
             value: _prefs.keepArchivedOnNewMessage,
             onChanged: (v) =>
                 setState(() => _prefs.keepArchivedOnNewMessage = v),
           ),
           SwitchListTile(
-            title: const Text('Swipe gestures'),
-            subtitle: const Text(
-              'Swipe a chat to archive it. Every swipe action '
-              'is also in the long-press menu.',
+            title: Text(chrome(context, 'Swipe gestures', 'সোয়াইপ অঙ্গভঙ্গি')),
+            subtitle: Text(
+              chrome(
+                context,
+                'Swipe a chat to archive it. Every swipe action '
+                    'is also in the long-press menu.',
+                'চ্যাট সোয়াইপ করে আর্কাইভ করুন। প্রতিটি সোয়াইপ '
+                    'কাজ লং-প্রেস মেনুতেও আছে।',
+              ),
             ),
             value: _gestures.swipeEnabled,
             onChanged: (v) => setState(() => _gestures.setSwipeEnabled(v)),
           ),
           const SizedBox(height: 12),
-          const Text(
-            'Preview settings on this device. Presence, typing '
-            'and receipt enforcement need the connected backend; '
-            'hidden presence is respected in every preview '
-            'surface now.',
+          Text(
+            chrome(
+              context,
+              'Preview settings on this device. Presence, typing '
+                  'and receipt enforcement need the connected backend; '
+                  'hidden presence is respected in every preview '
+                  'surface now.',
+              'এই ডিভাইসে প্রিভিউ সেটিংস। উপস্থিতি, টাইপিং ও '
+                  'রসিদ প্রয়োগে সংযুক্ত ব্যাকএন্ড লাগবে; লুকানো '
+                  'উপস্থিতি এখন প্রতিটি প্রিভিউতে মানা হয়।',
+            ),
           ),
         ],
       ),
@@ -1118,14 +1301,26 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
     final now = widget.now ?? DateTime.now();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Saved & Moments'),
+        // MA74: chrome around the empty state is Bangla too;
+        // English copy is byte-identical.
+        title: Text(chrome(context, 'Saved & Moments', 'সংরক্ষিত ও মুহূর্ত')),
         actions: [
           IconButton(
-            tooltip: 'Share / export (prototype)',
+            tooltip: chrome(
+              context,
+              'Share / export (prototype)',
+              'শেয়ার / রপ্তানি (প্রোটোটাইপ)',
+            ),
             icon: const Icon(Icons.ios_share_outlined),
             onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Export is a prototype — nothing was shared.'),
+              SnackBar(
+                content: Text(
+                  chrome(
+                    context,
+                    'Export is a prototype — nothing was shared.',
+                    'রপ্তানি একটি প্রোটোটাইপ — কিছু শেয়ার হয়নি।',
+                  ),
+                ),
               ),
             ),
           ),
@@ -1153,9 +1348,13 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
               TextField(
                 controller: _query,
                 onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
-                  hintText: 'Search saved messages',
-                  prefixIcon: Icon(Icons.search),
+                decoration: InputDecoration(
+                  hintText: chrome(
+                    context,
+                    'Search saved messages',
+                    'সংরক্ষিত বার্তা খুঁজুন',
+                  ),
+                  prefixIcon: const Icon(Icons.search),
                 ),
               ),
               const SizedBox(height: 10),
@@ -1164,13 +1363,13 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
                 child: Row(
                   children: [
                     ChoiceChip(
-                      label: const Text('Saved'),
+                      label: Text(chrome(context, 'Saved', 'সংরক্ষিত')),
                       selected: !_momentsOnly,
                       onSelected: (_) => setState(() => _momentsOnly = false),
                     ),
                     const SizedBox(width: 7),
                     ChoiceChip(
-                      label: const Text('Moments'),
+                      label: Text(chrome(context, 'Moments', 'মুহূর্ত')),
                       selected: _momentsOnly,
                       onSelected: (_) => setState(() => _momentsOnly = true),
                     ),
@@ -1195,7 +1394,7 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
                       const SizedBox(width: 7),
                     ],
                     ChoiceChip(
-                      label: const Text('Last 7 days'),
+                      label: Text(chrome(context, 'Last 7 days', 'শেষ ৭ দিন')),
                       selected: _days == 7,
                       onSelected: (selected) =>
                           setState(() => _days = selected ? 7 : null),
@@ -1205,37 +1404,112 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
               ),
               const SizedBox(height: 12),
               if (items.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 32),
-                  child: Column(
-                    children: [
-                      const Icon(Icons.bookmarks_outlined, size: 40),
-                      const SizedBox(height: 10),
-                      Text(
-                        _momentsOnly ? 'No Moments yet' : 'No saved messages',
-                        style: Theme.of(context).textTheme.titleMedium,
+                // MA74: honest empty action. "Clear filters"
+                // only when a search/filter is actually active
+                // (and it now clears the person filter too —
+                // before, a person-filtered empty stayed empty).
+                // Truly empty offers Go back instead of a no-op
+                // clear; a search empty is titled "No results".
+                Builder(
+                  builder: (context) {
+                    final bangla = context.appLanguage.usesBanglaChrome;
+                    final searching = _query.text.trim().isNotEmpty;
+                    final hasFilter =
+                        searching ||
+                        _person != null ||
+                        _room != null ||
+                        _days != null ||
+                        _momentsOnly;
+                    final copy = emptyStateCopy(
+                      searching ? EmptyKind.search : EmptyKind.saved,
+                      bangla: bangla,
+                    );
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 32),
+                      child: Column(
+                        children: [
+                          const ExcludeSemantics(
+                            child: Icon(Icons.bookmarks_outlined, size: 40),
+                          ),
+                          const SizedBox(height: 10),
+                          Semantics(
+                            container: true,
+                            header: true,
+                            child: Text(
+                              _momentsOnly && !searching
+                                  ? chrome(
+                                      context,
+                                      'No Moments yet',
+                                      'এখনো কোনো মুহূর্ত নেই',
+                                    )
+                                  : copy.title,
+                              style: Theme.of(context).textTheme.titleMedium,
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                          Text(copy.hint, textAlign: TextAlign.center),
+                          const SizedBox(height: 12),
+                          FilledButton(
+                            onPressed: hasFilter
+                                ? () => setState(() {
+                                    _query.clear();
+                                    _person = null;
+                                    _room = null;
+                                    _days = null;
+                                    _momentsOnly = false;
+                                  })
+                                : () => Navigator.maybePop(context),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                            ),
+                            child: Text(
+                              !hasFilter
+                                  ? chrome(context, 'Go back', 'ফিরে যান')
+                                  // Pure search clears the search;
+                                  // anything else clears all filters.
+                                  : searching &&
+                                        _person == null &&
+                                        _room == null &&
+                                        _days == null &&
+                                        !_momentsOnly
+                                  ? copy.action!
+                                  : emptyStateCopy(
+                                      EmptyKind.saved,
+                                      bangla: bangla,
+                                    ).action!,
+                            ),
+                          ),
+                        ],
                       ),
-                      const Text(
-                        'Heart or star a message and it will '
-                        'live here.',
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               for (final item in items)
                 Card(
                   child: ListTile(
-                    leading: CircleAvatar(
-                      child: Text(item.senderName.characters.first),
+                    minTileHeight: 48,
+                    // MA79: initial avatar is decorative; the
+                    // sender is named in the subtitle.
+                    leading: ExcludeSemantics(
+                      child: CircleAvatar(
+                        child: Text(item.senderName.characters.first),
+                      ),
                     ),
                     title: Text(item.text),
                     subtitle: Text(
                       '${item.senderName} · ${item.roomTitle}'
-                      '${item.isMoment ? ' · Moment' : ''}',
+                      '${item.isMoment ? ' · ${chrome(context, 'Moment', 'মুহূর্ত')}' : ''}',
                     ),
                     trailing: PopupMenuButton<String>(
-                      tooltip: 'Saved message actions',
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      tooltip: chrome(
+                        context,
+                        'Saved message actions',
+                        'সংরক্ষিত বার্তার কাজ',
+                      ),
                       onSelected: (value) {
                         switch (value) {
                           case 'jump':
@@ -1250,19 +1524,37 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
                         }
                       },
                       itemBuilder: (_) => [
-                        const PopupMenuItem(
+                        PopupMenuItem(
                           value: 'jump',
-                          child: Text('Jump to original'),
+                          child: Text(
+                            chrome(
+                              context,
+                              'Jump to original',
+                              'মূল বার্তায় যান',
+                            ),
+                          ),
                         ),
                         PopupMenuItem(
                           value: 'star',
                           child: Text(
-                            item.starred ? 'Unstar' : 'Star as Moment',
+                            item.starred
+                                ? chrome(context, 'Unstar', 'স্টার সরান')
+                                : chrome(
+                                    context,
+                                    'Star as Moment',
+                                    'মুহূর্ত হিসেবে স্টার দিন',
+                                  ),
                           ),
                         ),
-                        const PopupMenuItem(
+                        PopupMenuItem(
                           value: 'remove',
-                          child: Text('Remove from saved'),
+                          child: Text(
+                            chrome(
+                              context,
+                              'Remove from saved',
+                              'সংরক্ষিত থেকে সরান',
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -1270,10 +1562,22 @@ class _SavedMomentsScreenState extends State<SavedMomentsScreen> {
                   ),
                 ),
               const SizedBox(height: 12),
-              const Text(
-                'Saved sync is queued offline and applied on '
-                'reconnect. Share/export is a prototype until '
-                'the backend supports it.',
+              // MA79: this claimed saved sync queues and
+              // applies on reconnect, but the transport is a
+              // labelled fake (flags off) — saved items stay
+              // on this phone and nothing is synced/shared.
+              Text(
+                chrome(
+                  context,
+                  'Saved & Moments stay on this phone in this '
+                      'preview — nothing is synced, shared or '
+                      'uploaded. Share/export is a prototype '
+                      'until the backend supports it.',
+                  'এই প্রিভিউতে সংরক্ষিত ও মুহূর্ত এই ফোনেই থাকে — '
+                      'কিছু সিঙ্ক, শেয়ার বা আপলোড হয় না। ব্যাকএন্ড '
+                      'সমর্থন না করা পর্যন্ত শেয়ার/রপ্তানি একটি '
+                      'প্রোটোটাইপ।',
+                ),
               ),
             ],
           );

@@ -1,3 +1,5 @@
+import '../chrome_l10n.dart' show chromeFor;
+import '../core/search_text.dart';
 import '../store.dart' show Message;
 
 /// MA18 message lifecycle (brief §11, MB14 delivery semantics).
@@ -142,13 +144,14 @@ class ThreadWindow {
 }
 
 /// In-thread search over loaded messages, newest first. Deleted /
-/// hidden messages are excluded by the caller passing visible ones.
+/// hidden / blocked-sender messages are excluded by the caller
+/// passing searchable ones (MA70). Matching is normalized
+/// (Bangla NFC/NFD, ZWJ/ZWNJ, Bengali digits, case); a query
+/// that normalizes to empty matches nothing.
 List<Message> searchMessages(List<Message> messages, String query) {
-  final q = query.trim().toLowerCase();
+  final q = normalizeForSearch(query);
   if (q.isEmpty) return const [];
-  return messages.reversed
-      .where((m) => m.text.toLowerCase().contains(q))
-      .toList();
+  return messages.reversed.where((m) => searchContains(m.text, q)).toList();
 }
 
 /// Group roles as reflected by the client. The backend enforces
@@ -171,11 +174,28 @@ class GroupPermissions {
 
 /// Honest user copy for backend authorization / roster denials.
 /// Never claim the change happened.
-String groupAuthzMessage(String? code) => switch (code) {
-  'roster_changed' =>
+String groupAuthzMessage(String? code, {bool bangla = false}) => switch (code) {
+  'roster_changed' => chromeFor(
+    bangla,
     'The group changed before this finished. Check members and try again.',
-  'unavailable' => 'You do not have permission for that in this group.',
-  'room_full' => 'This group is full.',
-  'rate_limited' => 'Too many changes just now. Wait and try again.',
-  _ => 'Could not confirm the change. Check the group again.',
+    'এটি শেষ হওয়ার আগেই গ্রুপ বদলে গেছে। সদস্যদের দেখে আবার চেষ্টা করুন।',
+  ),
+  // Surface-specific English: here `unavailable` is a group
+  // permission denial, not the generic feature-off copy.
+  'unavailable' => chromeFor(
+    bangla,
+    'You do not have permission for that in this group.',
+    'এই গ্রুপে এর অনুমতি আপনার নেই।',
+  ),
+  'room_full' => chromeFor(bangla, 'This group is full.', 'এই গ্রুপটি পূর্ণ।'),
+  'rate_limited' => chromeFor(
+    bangla,
+    'Too many changes just now. Wait and try again.',
+    'এখন অনেক পরিবর্তন হয়েছে। একটু অপেক্ষা করে আবার চেষ্টা করুন।',
+  ),
+  _ => chromeFor(
+    bangla,
+    'Could not confirm the change. Check the group again.',
+    'পরিবর্তনটি নিশ্চিত করা যায়নি। গ্রুপটি আবার দেখুন।',
+  ),
 };

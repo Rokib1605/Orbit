@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../main.dart' show Home, Thread;
 import '../store.dart' show OrbitStore, storeProvider;
@@ -6,9 +8,33 @@ import 'package:orbit_delivery/delivery.dart';
 import 'package:orbit_delivery/phone.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../art.dart';
+import '../chrome_l10n.dart';
 
 typedef Connect =
     Future<PhoneInbox> Function(String code, VoidCallback changed);
+
+/// MA68: validate the persisted USB outbox snapshot before
+/// handing it to PhoneInbox, whose constructor decodes it
+/// strictly and throws on corrupt data. A malformed,
+/// wrong-version, wrong-session or oversized snapshot is
+/// corrupt residue: the caller deletes the key and starts
+/// with an empty queue instead of failing every pairing
+/// attempt on the same poisoned snapshot. Row-level shape
+/// is still validated by the delivery client itself.
+bool usbQueueSnapshotUsable(String? saved, Object? session) {
+  if (saved == null) return true;
+  if (saved.isEmpty || saved.length > 1024 * 1024) return false;
+  try {
+    final decoded = jsonDecode(saved);
+    return decoded is Map &&
+        decoded['version'] == 1 &&
+        decoded['session'] == session &&
+        decoded['queue'] is List &&
+        (decoded['queue'] as List).length <= 100;
+  } catch (_) {
+    return false;
+  }
+}
 
 class PhoneScreen extends StatefulWidget {
   final Connect? connect;
@@ -21,7 +47,8 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
   final code = TextEditingController();
   PhoneConnection? connection;
   PhoneInbox? inbox;
-  String? error;
+  // MA61: retained error code; copy rendered in build.
+  String? errorCode;
   bool busy = false;
   OrbitStore? view;
   String? lastRoom;
@@ -58,7 +85,13 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
     final identity = await phone.pair(input);
     final prefs = SharedPreferencesAsync();
     final key = 'orbit.usb.queue.${identity["session"]}';
-    final saved = await prefs.getString(key);
+    var saved = await prefs.getString(key);
+    if (!usbQueueSnapshotUsable(saved, identity["session"])) {
+      saved = null;
+      try {
+        await prefs.remove(key);
+      } catch (_) {}
+    }
     return PhoneInbox(
       identity,
       phone.call,
@@ -80,7 +113,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
       lastRoom = null;
       createId = null;
 
-      error = 'Phone disconnected. Generate a new code in your browser.';
+      errorCode = 'phone_disconnected';
     } else {
       if (lastRoom != null &&
           (lastRoom != s.active || lastRevision != s.current?['rev'])) {
@@ -97,7 +130,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
     if (busy) return;
     setState(() {
       busy = true;
-      error = null;
+      errorCode = null;
     });
     try {
       final s = await (widget.connect ?? connect)(code.text, changed);
@@ -115,20 +148,27 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
       connection?.close();
       if (mounted)
         setState(
-          () => error = e is DeliveryFailure && e.code == 'invalid_code'
-              ? 'Invalid or expired code. Generate a new one.'
-              : 'Cannot link. Check the local server, USB forwarding and phone storage.',
+          () => errorCode = e is DeliveryFailure && e.code == 'invalid_code'
+              ? 'invalid_code'
+              : 'link_failed',
         );
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
-  void notice(String text) {
+  /// MA77: notices are retained as error codes and rendered
+  /// in the current chrome language when shown; raw exception
+  /// or server text is never passed through. (A SnackBar is
+  /// transient, so copy already on screen cannot retranslate
+  /// mid-display — it renders correctly at show time.)
+  void noticeCode(String code) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+      ..showSnackBar(
+        SnackBar(content: Text(localizedErrorCode(context, code))),
+      );
   }
 
   Future<void> disconnect(PhoneInbox s) async {
@@ -155,7 +195,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
     try {
       await s.control('unlink');
     } catch (_) {
-      notice('Also disconnect this phone in the browser when back online.');
+      noticeCode('phone_disconnect_browser');
     } finally {
       await s.end();
     }
@@ -224,7 +264,7 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
         await s.select(room['room']);
       }
     } catch (_) {
-      notice('Cannot start this chat. Check your connection and friends.');
+      noticeCode('phone_new_chat_failed');
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -275,10 +315,16 @@ class _PhoneScreenState extends State<PhoneScreen> with WidgetsBindingObserver {
             style: FilledButton.styleFrom(minimumSize: const Size(48, 52)),
             label: Text(busy ? 'Linking…' : 'Link phone'),
           ),
-          if (error != null)
+          if (errorCode != null)
             Padding(
               padding: const EdgeInsets.only(top: 14),
-              child: Text(error!, style: const TextStyle(color: coral)),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  localizedErrorCode(context, errorCode),
+                  style: const TextStyle(color: coral),
+                ),
+              ),
             ),
           const SizedBox(height: 24),
           const Text(

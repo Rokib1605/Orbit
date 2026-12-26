@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import 'attachments.dart';
 import 'design_tokens.dart';
 
@@ -25,6 +27,49 @@ import 'design_tokens.dart';
 const syntheticVoiceLabel = 'Synthetic voice note — no microphone recording';
 const syntheticPlaybackLabel = 'Synthetic playback — no audio is played';
 const voiceTransferLabel = 'Synthetic transfer — not uploaded';
+
+/// MA79: Bangla form of a recorder [notice] for display.
+/// English is unchanged; known notices map exactly, an
+/// interrupted-recording notice drops the internal reason,
+/// and an unknown (gateway) notice renders generic honest
+/// copy instead of raw English in Bangla chrome.
+String localizedVoiceNotice(String notice, {bool bangla = false}) {
+  if (!bangla) return notice;
+  if (notice.startsWith('Recording interrupted')) {
+    return notice.contains('Discarded')
+        ? 'রেকর্ডিং বাধাগ্রস্ত হয়েছে। বাতিল করা হয়েছে।'
+        : 'রেকর্ডিং বাধাগ্রস্ত হয়েছে। পাঠানোর আগে প্রিভিউ দেখুন।';
+  }
+  return switch (notice) {
+    'Microphone permission is permanently denied. Enable '
+        'it in system Settings to record voice notes.' =>
+      'মাইক্রোফোনের অনুমতি স্থায়ীভাবে বন্ধ। ভয়েস নোট রেকর্ড '
+          'করতে সিস্টেম সেটিংসে চালু করুন।',
+    'Microphone permission denied. Adda uses the '
+        'microphone only while you record a voice note.' =>
+      'মাইক্রোফোনের অনুমতি দেওয়া হয়নি। ভয়েস নোট রেকর্ড '
+          'করার সময়ই কেবল মাইক্রোফোন ব্যবহার হয়।',
+    'Not enough free storage to record a voice note.' =>
+      'ভয়েস নোট রেকর্ড করার মতো যথেষ্ট খালি জায়গা নেই।',
+    'Maximum voice note length reached (5:00).' =>
+      'ভয়েস নোটের সর্বোচ্চ দৈর্ঘ্য শেষ (৫:০০)।',
+    'Too short — hold to record a voice note.' =>
+      'অনেক ছোট — ভয়েস নোট রেকর্ড করতে চেপে ধরে রাখুন।',
+    'Voice note cancelled.' => 'ভয়েস নোট বাতিল করা হয়েছে।',
+    _ => 'ভয়েস নোট পাওয়া যাচ্ছে না — কিছু রেকর্ড বা আপলোড হয়নি।',
+  };
+}
+
+/// MA79: recorder label in the chrome language. English is
+/// the controller's own label, unchanged.
+String localizedRecorderLabel(
+  VoiceRecorderController controller, {
+  bool bangla = false,
+}) => !bangla
+    ? controller.label
+    : controller.isSynthetic
+    ? syntheticVoiceLabelFor(bangla: true)
+    : 'ডিভাইস মাইক্রোফোন (নেটিভ অংশ বাকি)';
 
 /// Target recording format for the native implementation.
 /// Opus in Ogg at 32 kbps mono is the primary spec (small,
@@ -382,6 +427,10 @@ class VoiceRecorderController extends ChangeNotifier {
   final String Function() _idFactory;
 
   VoiceRecorderState _state = VoiceRecorderState.idle;
+  // MA71: a second start while one is in flight (double
+  // long-press / tap+hold) used to race permission/temp/recorder
+  // setup and leak the first temp ref.
+  bool _starting = false;
   Duration _elapsed = Duration.zero;
   VoiceClip? _clip;
   String? _tempRef;
@@ -433,6 +482,22 @@ class VoiceRecorderController extends ChangeNotifier {
   /// Returns false (with [notice]) when blocked; never records
   /// without granted permission.
   Future<bool> requestAndStart({bool locked = false}) async {
+    if (_starting ||
+        _state == VoiceRecorderState.recording ||
+        _state == VoiceRecorderState.locked ||
+        _state == VoiceRecorderState.paused ||
+        _state == VoiceRecorderState.preview) {
+      return false;
+    }
+    _starting = true;
+    try {
+      return await _requestAndStart(locked: locked);
+    } finally {
+      _starting = false;
+    }
+  }
+
+  Future<bool> _requestAndStart({bool locked = false}) async {
     _notice = null;
     _recovered = false;
     try {
@@ -838,8 +903,9 @@ class VoiceWaveform extends StatelessWidget {
                   (d.localPosition.dx / box.size.width).clamp(0, 1),
                 );
               },
+        // MA79: seek target is >=48dp tall.
         child: SizedBox(
-          height: 36,
+          height: 48,
           child: CustomPaint(
             painter: _WaveformPainter(
               bars: bars,
@@ -922,11 +988,22 @@ class VoiceBubble extends StatelessWidget {
         final playing = active && player.playing;
         final position = active ? player.position : Duration.zero;
         final played = player.isPlayed(clip.id);
+        // MA79: bubble announcement/tooltips/labels follow
+        // the chrome language; English is unchanged.
+        final bangla = context.appLanguage.usesBanglaChrome;
+        final who = senderName ?? (outgoing ? 'you' : 'contact');
         return Semantics(
-          label:
-              'Voice message from ${senderName ?? (outgoing ? 'you' : 'contact')}, '
-              '${formatVoiceDuration(clip.duration)}'
-              '${played ? ', played' : ''}. $syntheticVoiceLabel',
+          container: true,
+          label: chrome(
+            context,
+            'Voice message from $who, '
+                '${formatVoiceDuration(clip.duration)}'
+                '${played ? ', played' : ''}. $syntheticVoiceLabel',
+            '${senderName ?? (outgoing ? 'আপনার' : 'যোগাযোগের')} '
+                'ভয়েস বার্তা, ${formatVoiceDuration(clip.duration)}'
+                '${played ? ', চালানো হয়েছে' : ''}। '
+                '${syntheticVoiceLabelFor(bangla: true)}',
+          ),
           child: Container(
             margin: const EdgeInsets.symmetric(vertical: 4),
             padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
@@ -941,7 +1018,17 @@ class VoiceBubble extends StatelessWidget {
                 Row(
                   children: [
                     IconButton.filled(
-                      tooltip: playing ? 'Pause voice note' : 'Play voice note',
+                      tooltip: playing
+                          ? chrome(
+                              context,
+                              'Pause voice note',
+                              'ভয়েস নোট থামান',
+                            )
+                          : chrome(
+                              context,
+                              'Play voice note',
+                              'ভয়েস নোট চালান',
+                            ),
                       constraints: const BoxConstraints.tightFor(
                         width: AddaSpace.touchTarget,
                         height: AddaSpace.touchTarget,
@@ -954,9 +1041,11 @@ class VoiceBubble extends StatelessWidget {
                       child: VoiceWaveform(
                         bars: clip.waveform,
                         progress: active ? player.progress : 0,
-                        semanticsLabel: waveformDescription(
-                          clip.waveform,
-                          clip.duration,
+                        semanticsLabel: chrome(
+                          context,
+                          waveformDescription(clip.waveform, clip.duration),
+                          'ভয়েস বার্তার ওয়েভফর্ম, '
+                          '${formatVoiceDuration(clip.duration)}',
                         ),
                         onSeekFraction: (f) {
                           if (!player.isActive(clip.id)) {
@@ -984,27 +1073,60 @@ class VoiceBubble extends StatelessWidget {
                   children: [
                     const SizedBox(width: 56),
                     if (played)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 8),
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.done_all, size: 15),
-                            SizedBox(width: 3),
-                            Text('Played', style: TextStyle(fontSize: 11.5)),
+                            const ExcludeSemantics(
+                              child: Icon(Icons.done_all, size: 15),
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              chrome(context, 'Played', 'চালানো হয়েছে'),
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
                           ],
                         ),
                       ),
-                    TextButton(
-                      onPressed: player.cycleSpeed,
-                      child: Text(
-                        '${player.speed == player.speed.roundToDouble() ? player.speed.toInt() : player.speed}×',
+                    // MA79: speed control names itself (it
+                    // announced only "1×") and keeps a 48dp
+                    // target outside the app theme too.
+                    Semantics(
+                      button: true,
+                      label: chrome(
+                        context,
+                        'Playback speed '
+                            '${player.speed == player.speed.roundToDouble() ? player.speed.toInt() : player.speed}× (synthetic)',
+                        'প্লেব্যাকের গতি '
+                            '${localizedDigits(context, player.speed == player.speed.roundToDouble() ? player.speed.toInt() : player.speed)}× (কৃত্রিম)',
+                      ),
+                      onTap: player.cycleSpeed,
+                      child: ExcludeSemantics(
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                          ),
+                          onPressed: player.cycleSpeed,
+                          child: Text(
+                            '${player.speed == player.speed.roundToDouble() ? player.speed.toInt() : player.speed}×',
+                          ),
+                        ),
                       ),
                     ),
                     IconButton(
-                      tooltip:
-                          'Audio route: ${player.route.label} '
-                          '(synthetic)',
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      tooltip: chrome(
+                        context,
+                        'Audio route: ${player.route.label} '
+                            '(synthetic)',
+                        'অডিও রুট: '
+                            '${player.route == VoiceAudioRoute.speaker ? 'স্পিকার' : 'ইয়ারপিস'} '
+                            '(কৃত্রিম)',
+                      ),
                       onPressed: player.toggleRoute,
                       icon: Icon(
                         player.route == VoiceAudioRoute.speaker
@@ -1015,7 +1137,7 @@ class VoiceBubble extends StatelessWidget {
                     ),
                     Expanded(
                       child: Text(
-                        'Synthetic playback only',
+                        syntheticPlaybackLabelFor(bangla: bangla),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -1050,14 +1172,27 @@ class VoiceRecordingBar extends StatelessWidget {
         final state = controller.state;
         final locked = state == VoiceRecorderState.locked;
         final paused = state == VoiceRecorderState.paused;
+        final bangla = context.appLanguage.usesBanglaChrome;
+        final recorderLabel = localizedRecorderLabel(
+          controller,
+          bangla: bangla,
+        );
         return Semantics(
+          container: true,
           liveRegion: true,
-          label:
-              'Recording voice note, '
-              '${formatVoiceDuration(controller.elapsed)}'
-              '${paused ? ', paused' : ''}'
-              '${locked ? ', locked hands-free' : ''}. '
-              '${controller.label}',
+          label: chrome(
+            context,
+            'Recording voice note, '
+                '${formatVoiceDuration(controller.elapsed)}'
+                '${paused ? ', paused' : ''}'
+                '${locked ? ', locked hands-free' : ''}. '
+                '${controller.label}',
+            'ভয়েস নোট রেকর্ড হচ্ছে, '
+                '${formatVoiceDuration(controller.elapsed)}'
+                '${paused ? ', থামানো আছে' : ''}'
+                '${locked ? ', হাতে না ধরে রেকর্ডের জন্য লক করা' : ''}। '
+                '$recorderLabel',
+          ),
           child: Container(
             padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
             decoration: BoxDecoration(
@@ -1075,11 +1210,13 @@ class VoiceRecordingBar extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Icon(
-                      paused ? Icons.pause_circle_outline : Icons.mic,
-                      color: paused
-                          ? tokens.bubbleMeta
-                          : const Color(0xffe5484d),
+                    ExcludeSemantics(
+                      child: Icon(
+                        paused ? Icons.pause_circle_outline : Icons.mic,
+                        color: paused
+                            ? tokens.bubbleMeta
+                            : const Color(0xffe5484d),
+                      ),
                     ),
                     const SizedBox(width: 8),
                     Text(
@@ -1093,7 +1230,11 @@ class VoiceRecordingBar extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(left: 8),
                         child: Text(
-                          '${formatVoiceDuration(controller.remaining)} left',
+                          chrome(
+                            context,
+                            '${formatVoiceDuration(controller.remaining)} left',
+                            '${formatVoiceDuration(controller.remaining)} বাকি',
+                          ),
                           style: const TextStyle(
                             fontSize: 12,
                             color: Color(0xffe5484d),
@@ -1105,7 +1246,11 @@ class VoiceRecordingBar extends StatelessWidget {
                       child: VoiceWaveform(
                         bars: controller.liveWaveform,
                         progress: 1,
-                        semanticsLabel: 'Live recording waveform',
+                        semanticsLabel: chrome(
+                          context,
+                          'Live recording waveform',
+                          'লাইভ রেকর্ডিং ওয়েভফর্ম',
+                        ),
                       ),
                     ),
                   ],
@@ -1113,39 +1258,74 @@ class VoiceRecordingBar extends StatelessWidget {
                 const SizedBox(height: 4),
                 Text(
                   state == VoiceRecorderState.recording
-                      ? 'Release to preview · slide left to cancel · '
-                            'slide up to lock'
+                      ? chrome(
+                          context,
+                          'Release to preview · slide left to cancel · '
+                              'slide up to lock',
+                          'প্রিভিউ দেখতে ছেড়ে দিন · বাতিল করতে বামে · '
+                              'লক করতে উপরে সরান',
+                        )
                       : locked
-                      ? 'Locked — recording hands-free'
-                      : 'Paused',
+                      ? chrome(
+                          context,
+                          'Locked — recording hands-free',
+                          'লক করা — হাতে না ধরে রেকর্ড হচ্ছে',
+                        )
+                      : chrome(context, 'Paused', 'থামানো আছে'),
                   style: TextStyle(fontSize: 12, color: tokens.bubbleMeta),
                 ),
                 Text(
-                  controller.label,
+                  recorderLabel,
                   style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
                 ),
                 if (locked || paused)
-                  Row(
+                  // MA79: actions wrap instead of overflowing
+                  // at large text on a 360dp screen.
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       IconButton(
-                        tooltip: 'Delete recording',
+                        constraints: const BoxConstraints(
+                          minWidth: 48,
+                          minHeight: 48,
+                        ),
+                        tooltip: chrome(
+                          context,
+                          'Delete recording',
+                          'রেকর্ডিং মুছুন',
+                        ),
                         onPressed: () => controller.cancel(),
                         icon: const Icon(Icons.delete_outline),
                       ),
                       IconButton(
+                        constraints: const BoxConstraints(
+                          minWidth: 48,
+                          minHeight: 48,
+                        ),
                         tooltip: paused
-                            ? 'Resume recording'
-                            : 'Pause recording',
+                            ? chrome(
+                                context,
+                                'Resume recording',
+                                'রেকর্ডিং আবার শুরু করুন',
+                              )
+                            : chrome(
+                                context,
+                                'Pause recording',
+                                'রেকর্ডিং থামান',
+                              ),
                         onPressed: paused
                             ? controller.resume
                             : controller.pause,
                         icon: Icon(paused ? Icons.mic : Icons.pause),
                       ),
-                      const Spacer(),
                       FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: onSend,
                         icon: const Icon(Icons.send, size: 18),
-                        label: const Text('Preview'),
+                        label: Text(chrome(context, 'Preview', 'প্রিভিউ')),
                       ),
                     ],
                   ),
@@ -1180,6 +1360,8 @@ class VoicePreviewPanel extends StatefulWidget {
 class _VoicePreviewPanelState extends State<VoicePreviewPanel> {
   final _caption = TextEditingController();
   Timer? _timer;
+  // MA71: one synthetic send per preview (double-tap guard).
+  bool _sent = false;
 
   @override
   void dispose() {
@@ -1203,18 +1385,25 @@ class _VoicePreviewPanelState extends State<VoicePreviewPanel> {
   Widget build(BuildContext context) {
     final clip = widget.controller.clip;
     if (clip == null) return const SizedBox.shrink();
+    final bangla = context.appLanguage.usesBanglaChrome;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Preview voice note',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        Semantics(
+          container: true,
+          header: true,
+          child: Text(
+            chrome(context, 'Preview voice note', 'ভয়েস নোটের প্রিভিউ'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
         ),
         if (widget.controller.notice != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: Text(widget.controller.notice!),
+            child: Text(
+              localizedVoiceNotice(widget.controller.notice!, bangla: bangla),
+            ),
           ),
         const SizedBox(height: 8),
         AnimatedBuilder(
@@ -1228,41 +1417,63 @@ class _VoicePreviewPanelState extends State<VoicePreviewPanel> {
         ),
         TextField(
           controller: _caption,
-          decoration: const InputDecoration(
-            hintText: 'Caption (optional)',
-            border: OutlineInputBorder(),
+          onChanged: (_) => setState(() {}),
+          decoration: InputDecoration(
+            hintText: chrome(context, 'Caption (optional)', 'ক্যাপশন (ঐচ্ছিক)'),
+            border: const OutlineInputBorder(),
           ),
         ),
+        if (_caption.text.trim().runes.length > 4000)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              chrome(
+                context,
+                'Caption is too long (4000 characters max).',
+                'ক্যাপশন বেশি লম্বা (সর্বোচ্চ ৪,০০০ অক্ষর)।',
+              ),
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
         const SizedBox(height: 8),
+        // MA79: flat Wrap — the old inner Row overflowed at
+        // large Bangla text on a 360dp screen.
         Wrap(
-          alignment: WrapAlignment.spaceBetween,
+          spacing: 8,
+          runSpacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: 'Delete voice note',
-                  onPressed: () => widget.controller.cancel(),
-                  icon: const Icon(Icons.delete_outline),
-                ),
-                TextButton.icon(
-                  onPressed: widget.onReRecord,
-                  icon: const Icon(Icons.replay, size: 18),
-                  label: const Text('Re-record'),
-                ),
-              ],
+            IconButton(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              tooltip: chrome(context, 'Delete voice note', 'ভয়েস নোট মুছুন'),
+              onPressed: () => widget.controller.cancel(),
+              icon: const Icon(Icons.delete_outline),
+            ),
+            TextButton.icon(
+              style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: widget.onReRecord,
+              icon: const Icon(Icons.replay, size: 18),
+              label: Text(chrome(context, 'Re-record', 'আবার রেকর্ড করুন')),
             ),
             FilledButton.icon(
-              onPressed: () => widget.onSendSynthetic(_caption.text.trim()),
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: _sent || _caption.text.trim().runes.length > 4000
+                  ? null
+                  : () {
+                      if (_sent) return;
+                      setState(() => _sent = true);
+                      widget.onSendSynthetic(_caption.text.trim());
+                    },
               icon: const Icon(Icons.send, size: 18),
-              label: const Text('Send (synthetic)'),
+              label: Text(
+                chrome(context, 'Send (synthetic)', 'পাঠান (কৃত্রিম)'),
+              ),
             ),
           ],
         ),
         Text(
-          '$voiceTransferLabel · '
-          '${clip.manifest.encryptionState.label}',
+          '${mediaSyntheticLabel(bangla: bangla)} · '
+          '${clip.manifest.encryptionState.labelFor(bangla: bangla)}',
           style: TextStyle(
             fontSize: 11.5,
             color: AddaTokens.of(context).bubbleMeta,
@@ -1359,12 +1570,31 @@ class _VoiceNotePanelState extends State<VoiceNotePanel> {
   void _send(String caption) {
     final clip = widget.controller.clip;
     if (clip == null) return;
-    enqueueVoiceNote(
-      widget.queue,
-      room: widget.room,
-      clip: clip,
-      caption: caption,
-    );
+    try {
+      enqueueVoiceNote(
+        widget.queue,
+        room: widget.room,
+        clip: clip,
+        caption: caption,
+      );
+    } on ArgumentError {
+      // MA71: rejected (e.g. oversized caption) — keep the
+      // clip in preview, never crash or fake a send.
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              chrome(
+                context,
+                'Not queued — caption is too long (4000 max).',
+                'সারিতে রাখা হয়নি — ক্যাপশন বেশি লম্বা (সর্বোচ্চ ৪,০০০)।',
+              ),
+            ),
+          ),
+        );
+      }
+      return;
+    }
     widget.controller.markSent();
     widget.onDone?.call();
   }
@@ -1386,31 +1616,53 @@ class _VoiceNotePanelState extends State<VoiceNotePanel> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'Voice note',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
+                    Semantics(
+                      container: true,
+                      header: true,
+                      child: Text(
+                        chrome(context, 'Voice note', 'ভয়েস নোট'),
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '${c.label}. Tap record, or press and hold '
-                      'the microphone in the composer.',
+                      chrome(
+                        context,
+                        '${c.label}. Tap record, or press and hold '
+                            'the microphone in the composer.',
+                        '${localizedRecorderLabel(c, bangla: true)}। '
+                            'রেকর্ড চাপুন, বা কম্পোজারে মাইক্রোফোন '
+                            'চেপে ধরে রাখুন।',
+                      ),
                     ),
                     if (c.notice != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
                         child: Text(
-                          c.notice!,
+                          localizedVoiceNotice(
+                            c.notice!,
+                            bangla: context.appLanguage.usesBanglaChrome,
+                          ),
                           style: const TextStyle(color: Color(0xffe5484d)),
                         ),
                       ),
                     const SizedBox(height: 12),
                     FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
                       onPressed: () => _start(),
                       icon: const Icon(Icons.mic),
-                      label: const Text('Record (synthetic)'),
+                      label: Text(
+                        chrome(
+                          context,
+                          'Record (synthetic)',
+                          'রেকর্ড করুন (কৃত্রিম)',
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1463,7 +1715,15 @@ Future<void> showVoiceNoteSheet(
         onDone: () {
           Navigator.pop(sheet);
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Queued. $voiceTransferLabel.')),
+            SnackBar(
+              content: Text(
+                chrome(
+                  context,
+                  'Queued. $voiceTransferLabel.',
+                  'সারিতে আছে। কৃত্রিম স্থানান্তর — আপলোড হয়নি।',
+                ),
+              ),
+            ),
           );
         },
       ),
@@ -1495,16 +1755,36 @@ class _VoiceComposerButtonState extends State<VoiceComposerButton> {
   Offset _drag = Offset.zero;
   Timer? _timer;
   bool _holding = false;
+  // MA71: hold released (or widget disposed) while the async
+  // permission/start was still in flight. Previously _holdEnd
+  // saw _holding==false and returned, then start completed
+  // and recording ran stuck with no finger down.
+  bool _startPending = false;
+  bool _releasedWhileStarting = false;
 
   @override
   void dispose() {
     _timer?.cancel();
+    if (_holding || _startPending) {
+      _releasedWhileStarting = true;
+      _holding = false;
+      widget.controller.cancel();
+    }
     super.dispose();
   }
 
   Future<void> _holdStart() async {
+    if (_holding || _startPending) return;
     _drag = Offset.zero;
+    _startPending = true;
+    _releasedWhileStarting = false;
     final ok = await widget.controller.requestAndStart();
+    _startPending = false;
+    if (_releasedWhileStarting) {
+      _releasedWhileStarting = false;
+      if (ok) await widget.controller.cancel();
+      return;
+    }
     if (!ok) {
       if (mounted) {
         showVoiceNoteSheet(
@@ -1527,6 +1807,10 @@ class _VoiceComposerButtonState extends State<VoiceComposerButton> {
   }
 
   Future<void> _holdEnd() async {
+    if (_startPending) {
+      _releasedWhileStarting = true;
+      return;
+    }
     if (!_holding) return;
     _holding = false;
     _timer?.cancel();
@@ -1537,7 +1821,15 @@ class _VoiceComposerButtonState extends State<VoiceComposerButton> {
         await c.cancel(notice: 'Voice note cancelled.');
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Voice note cancelled.')),
+            SnackBar(
+              content: Text(
+                chrome(
+                  context,
+                  'Voice note cancelled.',
+                  'ভয়েস নোট বাতিল করা হয়েছে।',
+                ),
+              ),
+            ),
           );
         }
       case VoiceGestureDecision.lock:
@@ -1567,9 +1859,16 @@ class _VoiceComposerButtonState extends State<VoiceComposerButton> {
               queue: widget.queue,
             );
           } else if (c.notice != null) {
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text(c.notice!)));
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  localizedVoiceNotice(
+                    c.notice!,
+                    bangla: context.appLanguage.usesBanglaChrome,
+                  ),
+                ),
+              ),
+            );
           }
         }
     }
@@ -1585,10 +1884,15 @@ class _VoiceComposerButtonState extends State<VoiceComposerButton> {
             widget.controller.state == VoiceRecorderState.recording;
         return Semantics(
           button: true,
-          label:
-              'Voice note. Tap to record, or press and hold; '
-              'slide left to cancel, slide up to lock. '
-              '${widget.controller.label}',
+          label: chrome(
+            context,
+            'Voice note. Tap to record, or press and hold; '
+                'slide left to cancel, slide up to lock. '
+                '${widget.controller.label}',
+            'ভয়েস নোট। রেকর্ড করতে ট্যাপ করুন, বা চেপে ধরে রাখুন; '
+                'বাতিল করতে বামে, লক করতে উপরে সরান। '
+                '${localizedRecorderLabel(widget.controller, bangla: true)}',
+          ),
           child: GestureDetector(
             onTap: () => showVoiceNoteSheet(
               context,

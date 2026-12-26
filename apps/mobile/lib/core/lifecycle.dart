@@ -181,10 +181,19 @@ class NavRestore {
     final at = raw['at'];
     if (account != accountId) return null;
     if (tab is! int || tab < 0 || tab > maxTab) return null;
-    if (room != null && (room is! String || !roomExists(room))) {
+    if (room != null &&
+        (room is! String ||
+            room.isEmpty ||
+            room.length > 128 ||
+            room.trim() != room ||
+            !roomExists(room))) {
       return null;
     }
     if (at is! int) return null;
+    // MA68: bound before constructing — an extreme epoch
+    // throws RangeError instead of failing safe to null.
+    final nowMs = now.millisecondsSinceEpoch;
+    if (at > nowMs || at < nowMs - maxAge.inMilliseconds) return null;
     final savedAt = DateTime.fromMillisecondsSinceEpoch(at);
     if (now.difference(savedAt) > maxAge || savedAt.isAfter(now)) {
       return null;

@@ -115,7 +115,7 @@ blob aGVsbG8tdGhpcy1pcy1hLXZlcnktbG9uZy1ibG9iLXZhbHVlLTEyMzQ1Njc4OTA=
       await tester.pumpWidget(
         MaterialApp(home: DiagnosticsScreen(snapshotBuilder: () => snapshot)),
       );
-      expect(find.text('Safe to share'), findsOneWidget);
+      expect(find.text('Check before sharing'), findsOneWidget);
       expect(
         find.textContaining('Nothing is sent automatically'),
         findsOneWidget,

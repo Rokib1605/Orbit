@@ -462,6 +462,7 @@ void main() {
           sleep: (_) async {},
         ),
         clock: () => DateTime.utc(2026, 12, 26),
+        flags: const MeetupBackendFlags(backendMeetups: true),
       );
       await expectLater(
         repo.list('g1'),
@@ -540,6 +541,7 @@ void main() {
           return Future.value([meetupJson('m-b', room: 'room-b')]);
         }, sleep: (_) async {}),
         clock: () => DateTime.utc(2026, 12, 26),
+        flags: const MeetupBackendFlags(backendMeetups: true),
       );
       final c = MeetupBackendController(
         me: 'me',
@@ -573,12 +575,13 @@ void main() {
     );
 
     Future<dynamic> stateRpc(String op, Json data) async => {
+      'room': data['room'],
       'epoch': 1,
       'rosterHash': 'h',
       'suspended': false,
       'pendingRekeys': 0,
       'members': [
-        {'deviceId': 'd1'},
+        {'accountId': 'a1', 'deviceId': 'd1'},
       ],
     };
 
@@ -618,7 +621,8 @@ void main() {
         }
         return stateRpc(op, data);
       });
-      await expectLater(c.claimWelcomes(), throwsA(isA<MlsDecryptFailure>()));
+      // MA68: blob charset validated up front -> malformed, still claimable.
+      await expectLater(c.claimWelcomes(), throwsA(isA<MlsUnavailable>()));
       expect(await c.claimWelcomes(), 1);
       expect(await c.claimWelcomes(), 0);
     });

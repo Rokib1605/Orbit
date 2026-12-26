@@ -54,7 +54,7 @@ void main() {
   testWidgets('privacy defaults hidden: last seen nobody', (tester) async {
     await pump(tester, const AdvancedPrivacyScreen());
     expect(find.text('Nobody'), findsOneWidget);
-    expect(find.textContaining('appear offline'), findsOneWidget);
+    expect(find.textContaining('hidden in preview'), findsOneWidget);
   });
 
   testWidgets('blocked list unblocks only after confirm', (tester) async {

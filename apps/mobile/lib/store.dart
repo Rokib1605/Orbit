@@ -6,10 +6,22 @@ import 'package:orbit_delivery/delivery.dart' show decodeMessage;
 import 'package:orbit_delivery/meetup.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'core/search_text.dart';
 import 'm04/inbox_state.dart';
 import 'network_ui.dart';
 
 typedef Json = Map<String, dynamic>;
+
+/// MA62 (Muse 1): a malformed/partial synchronize() projection
+/// (or a room rev moving backwards) fails as `bad_response`
+/// with the last complete state intact — never a raw cast
+/// error and never half-applied.
+class SynchronizeFailure implements Exception {
+  final String code;
+  const SynchronizeFailure(this.code);
+  @override
+  String toString() => code;
+}
 
 /// Persistence sink, keyed so small metadata (drafts, read positions,
 /// flags, hearts, pending send ids) can be written without rewriting
@@ -118,6 +130,7 @@ class OrbitStore extends ChangeNotifier {
   void shedDerivedCaches() {
     _visibleCache.clear();
     _inboxCache = null;
+    _totalUnreadCache = null;
   }
 
   final DateTime Function() clock;
@@ -135,14 +148,42 @@ class OrbitStore extends ChangeNotifier {
     if (saved == null && savedMeta == null) {
       _load(seed, seeded: true);
     } else {
+      var corrupt = false;
       try {
         _load(saved ?? seed, meta: savedMeta, seeded: saved == null);
-        if (recovered) failed = true;
+        if (recovered) {
+          failed = true;
+          corrupt = true;
+        }
       } catch (_) {
         // Undecodable storage: fall back to the fixture rather than
-        // crash-looping on every launch.
+        // crash-looping on every launch. The whole corrupt
+        // document is discarded — never partially applied.
         _load(seed, seeded: true);
         failed = true;
+        corrupt = true;
+      }
+      if (corrupt) {
+        // MA68: clear corrupt residue from disk so it cannot
+        // resurrect next launch. With a save sink, rewrite the
+        // cleaned in-memory state through the normal serialized
+        // write queue (valid history survives, sentinel fields
+        // do not); with only a delete sink, delete both keys.
+        if (save != null) {
+          _historyDirty = true;
+          _metaDirty = true;
+          flush();
+        } else if (onDelete != null) {
+          for (final key in [historyKey, metaKey]) {
+            unawaited(
+              Future<void>(() async {
+                try {
+                  await onDelete!(key);
+                } catch (_) {}
+              }),
+            );
+          }
+        }
       }
     }
   }
@@ -182,69 +223,102 @@ class OrbitStore extends ChangeNotifier {
   }
 
   void synchronize() {
+    try {
+      _synchronize();
+    } on SynchronizeFailure {
+      rethrow;
+    } catch (_) {
+      // Partial/malformed projection: locals were discarded,
+      // last complete state stands; surface bad_response only.
+      throw const SynchronizeFailure('bad_response');
+    }
+  }
+
+  void _synchronize() {
     final link = _phone;
     if (_disposed || link == null) return;
+    // MA56: build the whole projection in locals and commit
+    // only once every room/event has parsed. A malformed entry
+    // mid-loop previously left serverRooms/_rooms/_messages
+    // half-cleared with stale indexes and caches; now the last
+    // complete state stays intact and the error propagates.
     final previous = {
       for (final e in serverRooms.entries) e.key: e.value['rev'],
     };
-    serverRooms.clear();
-    plans.clear();
-    queued.clear();
-    delivery.clear();
-    _hearts.clear();
-    names = {me: link.identity['alias']};
-    _rooms = [];
-    _messages = [];
+    final newServerRooms = <String, Json>{};
+    final newPlans = <String, Meetup>{};
+    final newQueued = <String, String>{};
+    final newDelivery = <String, String>{};
+    final newHearts = <String, List<String>>{};
+    final newNames = <String, String>{me: link.identity['alias']};
+    final newRooms = <Room>[];
+    final newMessages = <Message>[];
+    final newFlags = Set<String>.of(_flags);
+    final newMuteUntil = Map<String, DateTime>.of(_muteUntil);
+    final newDraft = Map<String, String>.of(_draft);
+    final newPending = Map<String, String>.of(_pending);
     final now = clock().millisecondsSinceEpoch;
     final captions = <String, String>{};
     final confirmed = <String>{};
     for (final room in link.rooms) {
       final String id = room['room'];
-      serverRooms[id] = room;
+      // MA62: rev is monotonic per room — a lower rev than the
+      // last complete projection is a stale/replayed snapshot,
+      // bad_response, not a silent rollback. (A room absent
+      // from the previous projection has no rev to compare.)
+      final rev = room['rev'];
+      final priorRev = previous[id];
+      if (rev is! int || rev < 0 || (priorRev is int && rev < priorRev)) {
+        throw const SynchronizeFailure('bad_response');
+      }
+      if (newServerRooms.containsKey(id)) {
+        throw const SynchronizeFailure('bad_response');
+      }
+      newServerRooms[id] = room;
       for (final heart in (room['hearts'] as List? ?? const []).cast<Json>()) {
-        _hearts.putIfAbsent(heart['message'], () => []).add(heart['uid']);
+        newHearts.putIfAbsent(heart['message'], () => []).add(heart['uid']);
       }
       final members = (room['members'] as List).cast<String>();
       final people = (room['people'] as List).cast<Json>();
       for (final person in people) {
-        names[person['uid']] = person['alias'];
+        newNames[person['uid']] = person['alias'];
       }
       final title = room['kind'] == 'group' ? link.title(room) : '';
-      _rooms.add(Room(id, title, members));
+      newRooms.add(Room(id, title, members));
       // MA01b: map CP03 inbox summary fields into inbox UI state
       // when present (absent in older projections = local flags).
       if (room['pinned'] is bool) {
         room['pinned'] == true
-            ? _flags.add('pin:$me:$id')
-            : _flags.remove('pin:$me:$id');
+            ? newFlags.add('pin:$me:$id')
+            : newFlags.remove('pin:$me:$id');
       }
       if (room['archived'] is bool) {
         room['archived'] == true
-            ? _flags.add('archive:$me:$id')
-            : _flags.remove('archive:$me:$id');
+            ? newFlags.add('archive:$me:$id')
+            : newFlags.remove('archive:$me:$id');
       }
       if (room.containsKey('muteUntil')) {
         final until = room['muteUntil'];
         final parsed = until is String ? DateTime.tryParse(until) : null;
         if (parsed != null) {
-          _muteUntil['$me:$id'] = parsed;
+          newMuteUntil['$me:$id'] = parsed;
         } else {
-          _muteUntil.remove('$me:$id');
+          newMuteUntil.remove('$me:$id');
         }
       }
       final events = link.history(id);
       final plan = projectMeetup(events, room, now, captions);
-      if (plan != null) plans[id] = plan;
+      if (plan != null) newPlans[id] = plan;
       for (final event in events) {
         final String author = event['sender'], mid = event['id'];
-        names.putIfAbsent(author, () => 'Former member');
+        newNames.putIfAbsent(author, () => 'Former member');
         String body;
         try {
           body = captions[mid] ?? decodeMessage(event['payload']);
         } on FormatException {
           body = '[Unsupported message]';
         }
-        _messages.add(
+        newMessages.add(
           Message(
             mid,
             id,
@@ -265,19 +339,19 @@ class OrbitStore extends ChangeNotifier {
           // exposes public receipts separately (API need); the
           // multi-room layer derives public counts from sync_all
           // receipts instead.
-          delivery[mid] = 'Sent';
+          newDelivery[mid] = 'Sent';
         }
       }
     }
-    _messages.sort((a, b) => a.time.compareTo(b.time));
+    newMessages.sort((a, b) => a.time.compareTo(b.time));
     for (final item in link.client.pending) {
       if (link.closed ||
-          !serverRooms.containsKey(item.room) ||
+          !newServerRooms.containsKey(item.room) ||
           confirmed.contains(item.clientId))
         continue;
       final id = 'queued-${item.clientId}';
-      queued[id] = item.clientId;
-      _messages.add(
+      newQueued[id] = item.clientId;
+      newMessages.add(
         Message(
           id,
           item.room,
@@ -288,29 +362,52 @@ class OrbitStore extends ChangeNotifier {
           clientId: item.clientId,
         ),
       );
-      delivery[id] =
+      newDelivery[id] =
           link.issues.containsKey(item.room) ||
-              item.rev != serverRooms[item.room]?['rev']
+              item.rev != newServerRooms[item.room]?['rev']
           ? 'Review required'
           : 'Queued';
     }
     bool invalid(String key) {
       final id = key.split(':').last;
-      return !serverRooms.containsKey(id) ||
-          previous[id] != serverRooms[id]?['rev'];
+      return !newServerRooms.containsKey(id) ||
+          previous[id] != newServerRooms[id]?['rev'];
     }
 
-    _draft.removeWhere((k, v) => invalid(k));
-    _pending.removeWhere((k, v) => invalid(k));
-    _flags.removeWhere(
+    newDraft.removeWhere((k, v) => invalid(k));
+    newPending.removeWhere((k, v) => invalid(k));
+    newFlags.removeWhere(
       (k) => k.startsWith('save:') || k.startsWith('hide:')
           ? _byId[k.split(':').last] == null &&
-                !_messages.any((m) => m.id == k.split(':').last)
-          : !serverRooms.containsKey(k.split(':').last),
+                !newMessages.any((m) => m.id == k.split(':').last)
+          : !newServerRooms.containsKey(k.split(':').last),
     );
-    _muteUntil.removeWhere(
-      (k, v) => !serverRooms.containsKey(k.split(':').last),
+    newMuteUntil.removeWhere(
+      (k, v) => !newServerRooms.containsKey(k.split(':').last),
     );
+    // Commit: no parsing past this point, so no partial state.
+    serverRooms
+      ..clear()
+      ..addAll(newServerRooms);
+    plans
+      ..clear()
+      ..addAll(newPlans);
+    queued
+      ..clear()
+      ..addAll(newQueued);
+    delivery
+      ..clear()
+      ..addAll(newDelivery);
+    _hearts
+      ..clear()
+      ..addAll(newHearts);
+    names = newNames;
+    _rooms = newRooms;
+    _messages = newMessages;
+    _flags = newFlags;
+    _muteUntil = newMuteUntil;
+    _draft = newDraft;
+    _pending = newPending;
     _visibleVersion++;
     _reindex();
     notifyListeners();
@@ -347,12 +444,28 @@ class OrbitStore extends ChangeNotifier {
   /// and filter/search are in the key, so a hit is exact.
   (int, String, String, String, List<Room>)? _inboxCache;
 
+  /// MA52: cached [totalUnread]. Computing it scans every
+  /// visible room and, per room, the unread tail of its
+  /// messages; the home build reads it for the tab badge on
+  /// every frame. Keyed by (_visibleVersion, me) like the
+  /// inbox cache — every data/flag/read mutation bumps
+  /// _visibleVersion via _changed()/synchronize() — plus the
+  /// mute-expiry interval containing the compute instant,
+  /// because muted() is time-dependent: the cached value is
+  /// only served while the clock stays in [latest expiry at
+  /// or before compute, earliest expiry after compute), so an
+  /// expiring mute is never masked — and neither is a mute
+  /// revived by the clock moving backwards past its expiry
+  /// (MA56).
+  (int, String, DateTime?, DateTime?, int)? _totalUnreadCache;
+
   void _reindex() {
     _byRoom.clear();
     _byId.clear();
     _roomById.clear();
     _visibleCache.clear();
     _inboxCache = null;
+    _totalUnreadCache = null;
     for (final r in _rooms) {
       _roomById[r.id] = r;
     }
@@ -403,20 +516,72 @@ class OrbitStore extends ChangeNotifier {
       if (x is String) x,
   };
 
+  // MA68 restore bounds: documents/collections larger than
+  // the writers can legitimately produce are corrupt residue.
+  static const maxHistoryChars = 8 * 1024 * 1024;
+  static const maxMetaChars = 2 * 1024 * 1024;
+  static const _maxPeople = 1000;
+  static const _maxRooms = 1000;
+  static const _maxMessages = 50000;
+  static const _maxDrafts = 200;
+
+  static bool _idOk(Object? v) =>
+      v is String &&
+      v.isNotEmpty &&
+      v.length <= 128 &&
+      v.trim() == v &&
+      !v.runes.any((r) => r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f));
+
+  static bool _labelOk(Object? v) =>
+      v is String &&
+      v.length <= 256 &&
+      !v.runes.any((r) => r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f));
+
+  void _checkVersion(Map<String, dynamic> data, {required bool meta}) {
+    // Seed history is v1, written history/meta are v2, legacy
+    // meta may omit the field. Anything else (future version,
+    // string, double, bool) is unknown: reject the document
+    // whole instead of partially applying a foreign schema.
+    final v = data['version'];
+    if (v == null) return; // legacy document
+    if (v is! int || (v != 1 && v != 2)) {
+      throw const FormatException('unknown schema version');
+    }
+  }
+
   void _load(String input, {String? meta, bool seeded = false}) {
     recovered = false;
+    if (input.length > maxHistoryChars ||
+        (meta != null && meta.length > maxMetaChars)) {
+      throw const FormatException('oversized persisted state');
+    }
     final decoded = jsonDecode(input);
     if (decoded is! Map) throw const FormatException('bad state');
     final data = decoded.cast<String, dynamic>();
-    final metaData = meta == null
-        ? data
-        : _map(jsonDecode(meta).cast<String, dynamic>());
+    _checkVersion(data, meta: false);
+    final Map<String, dynamic> metaData;
+    if (meta == null) {
+      metaData = data;
+    } else {
+      final metaDecoded = jsonDecode(meta);
+      if (metaDecoded is! Map) {
+        throw const FormatException('bad meta state');
+      }
+      metaData = metaDecoded.cast<String, dynamic>();
+      _checkVersion(metaData, meta: true);
+    }
     final t = clock();
 
     names = {};
-    for (final raw in _list(data['people'])) {
+    final peopleRaw = data['people'];
+    if (peopleRaw != null && peopleRaw is! List) recovered = true;
+    for (final raw in _list(peopleRaw)) {
       final p = _map(raw);
-      if (p['id'] is String && p['name'] is String) {
+      if (_idOk(p['id']) &&
+          _labelOk(p['name']) &&
+          (p['name'] as String).isNotEmpty &&
+          !names.containsKey(p['id']) &&
+          names.length < _maxPeople) {
         names[p['id'] as String] = p['name'] as String;
       } else {
         recovered = true;
@@ -424,27 +589,40 @@ class OrbitStore extends ChangeNotifier {
     }
     if (names.isEmpty) throw const FormatException('no people');
     final meRaw = metaData['me'];
+    if (meRaw != null && !(meRaw is String && names.containsKey(meRaw))) {
+      recovered = true;
+    }
     me = meRaw is String && names.containsKey(meRaw) ? meRaw : 'rokib';
     if (!names.containsKey(me)) me = names.keys.first;
 
     _rooms = [];
     final roomIds = <String>{};
-    for (final raw in _list(data['rooms'])) {
+    final roomsRaw = data['rooms'];
+    if (roomsRaw != null && roomsRaw is! List) recovered = true;
+    for (final raw in _list(roomsRaw)) {
       final r = _map(raw);
       final id = r['id'], name = r['name'];
-      final members = _strings(r['members']).toList();
+      final membersRaw = r['members'];
+      final members = _strings(membersRaw).toList();
+      if (membersRaw is List &&
+          (members.length != membersRaw.length ||
+              membersRaw.any((m) => !_idOk(m)))) {
+        recovered = true;
+      }
       // A usable room needs >=2 distinct known members. This drops
       // corrupt solo "direct" rooms that used to crash the inbox.
-      if (id is! String ||
-          name is! String ||
+      if (!_idOk(id) ||
+          !_labelOk(name) ||
           roomIds.contains(id) ||
+          _rooms.length >= _maxRooms ||
           members.length < 2 ||
+          members.length > _maxPeople ||
           members.any((m) => !names.containsKey(m))) {
         recovered = true;
         continue;
       }
-      roomIds.add(id);
-      _rooms.add(Room(id, name, members));
+      roomIds.add(id as String);
+      _rooms.add(Room(id, name as String, members));
     }
     if (_rooms.isEmpty) throw const FormatException('no valid rooms');
 
@@ -452,14 +630,30 @@ class OrbitStore extends ChangeNotifier {
     final messageIds = <String>{};
     final clientIds = <String>{};
     var maxNext = 100;
-    for (final raw in _list(data['messages'])) {
+    final messagesRaw = data['messages'];
+    if (messagesRaw != null && messagesRaw is! List) recovered = true;
+    // Message instants must be plausible: an extreme epoch
+    // throws RangeError in DateTime construction and a
+    // far-future sentinel would pin a fake message at the
+    // top of every inbox forever.
+    final earliest = DateTime.utc(2000).millisecondsSinceEpoch;
+    final latest = t.add(const Duration(days: 366)).millisecondsSinceEpoch;
+    for (final raw in _list(messagesRaw)) {
       final m = _map(raw);
       final id = m['id'], room = m['room'], from = m['from'], text = m['text'];
-      final clientId = m['clientId'] is String ? m['clientId'] as String : null;
-      if (id is! String ||
-          room is! String ||
-          from is! String ||
+      final clientRaw = m['clientId'];
+      final clientId = clientRaw is String ? clientRaw : null;
+      if (clientRaw != null && !_idOk(clientRaw)) {
+        recovered = true;
+        continue;
+      }
+      if (!_idOk(id) ||
+          !_idOk(room) ||
+          !_idOk(from) ||
           text is! String ||
+          text.isEmpty ||
+          text.runes.length > maxRunes ||
+          _messages.length >= _maxMessages ||
           messageIds.contains(id) ||
           !roomIds.contains(room) ||
           !names.containsKey(from) ||
@@ -467,27 +661,39 @@ class OrbitStore extends ChangeNotifier {
         recovered = true;
         continue;
       }
-      final time = m['time'] is int
-          ? DateTime.fromMillisecondsSinceEpoch(m['time'] as int)
-          : m['minutes'] is num
-          ? t.subtract(Duration(minutes: (m['minutes'] as num).toInt()))
-          : null;
+      DateTime? time;
+      if (m['time'] is int) {
+        final ms = m['time'] as int;
+        if (ms >= earliest && ms <= latest) {
+          time = DateTime.fromMillisecondsSinceEpoch(ms);
+        }
+      } else if (m['minutes'] is int) {
+        final minutes = m['minutes'] as int;
+        if (minutes >= 0 && minutes <= 366 * 24 * 60) {
+          time = t.subtract(Duration(minutes: minutes));
+        }
+      }
       if (time == null) {
         recovered = true;
         continue;
       }
-      messageIds.add(id);
+      if ((m['reply'] != null && !_idOk(m['reply'])) ||
+          (m['edited'] != null && m['edited'] is! bool) ||
+          (m['art'] != null && m['art'] != 'lake')) {
+        recovered = true;
+      }
+      messageIds.add(id as String);
       if (clientId != null) clientIds.add(clientId);
       final n = int.tryParse(id.replaceFirst(RegExp(r'^[mg]'), '')) ?? 0;
-      if (n >= maxNext) maxNext = n + 1;
+      if (n >= maxNext && n < 100000000) maxNext = n + 1;
       _messages.add(
         Message(
           id,
-          room,
-          from,
+          room as String,
+          from as String,
           text,
           time,
-          reply: m['reply'] is String ? m['reply'] as String : null,
+          reply: _idOk(m['reply']) ? m['reply'] as String : null,
           lake: m['art'] == 'lake',
           edited: m['edited'] == true,
           clientId: clientId,
@@ -512,32 +718,109 @@ class OrbitStore extends ChangeNotifier {
           m,
     ];
 
-    _flags = _strings(metaData['flags'] ?? ['going:nila', 'going:maya']);
+    // MA68: flags are an allowlisted vocabulary referencing
+    // known people/rooms/messages. Unknown or dangling flags
+    // are corrupt residue, not state to re-persist forever.
+    bool flagOk(String flag) {
+      final parts = flag.split(':');
+      return switch (parts) {
+        ['going', final uid] ||
+        ['revoked', final uid] => names.containsKey(uid),
+        ['pin' || 'archive' || 'mute', final uid, final room] =>
+          names.containsKey(uid) && roomIds.contains(room),
+        ['block' || 'request', final a, final b] =>
+          names.containsKey(a) && names.containsKey(b),
+        ['save' || 'hide', final uid, final mid] =>
+          names.containsKey(uid) && messageIds.contains(mid),
+        _ => false,
+      };
+    }
+
+    final flagsRaw = metaData['flags'];
+    if (flagsRaw != null && flagsRaw is! List) recovered = true;
+    _flags = {};
+    for (final flag in _strings(flagsRaw ?? ['going:nila', 'going:maya'])) {
+      if (flagOk(flag)) {
+        _flags.add(flag);
+      } else {
+        recovered = true;
+      }
+    }
+    if (flagsRaw is List && flagsRaw.any((f) => f is! String)) {
+      recovered = true;
+    }
     // Backward compatible: older meta has no muteUntil map; the
     // indefinite 'mute:' flag still works on its own.
-    _muteUntil = {
-      for (final e in _map(metaData['muteUntil']).entries)
-        if (e.value is int)
-          e.key: DateTime.fromMillisecondsSinceEpoch(e.value as int),
-    };
-    _draft = {
-      for (final e in _map(metaData['drafts']).entries)
-        if (e.value is String && (e.value as String).isNotEmpty)
-          e.key: e.value as String,
-    };
-    _pending = {
-      for (final e in _map(metaData['pending']).entries)
-        if (e.value is String) e.key: e.value as String,
-    };
+    _muteUntil = {};
+    final muteRaw = metaData['muteUntil'];
+    if (muteRaw != null && muteRaw is! Map) recovered = true;
+    for (final e in _map(muteRaw).entries) {
+      final parts = e.key.split(':');
+      final v = e.value;
+      if (parts.length == 2 &&
+          names.containsKey(parts[0]) &&
+          roomIds.contains(parts[1]) &&
+          v is int &&
+          v >= t.subtract(const Duration(days: 366)).millisecondsSinceEpoch &&
+          v <= latest) {
+        _muteUntil[e.key] = DateTime.fromMillisecondsSinceEpoch(v);
+      } else {
+        recovered = true;
+      }
+    }
+    bool draftKeyOk(String key) {
+      final parts = key.split(':');
+      return parts.length == 2 &&
+          names.containsKey(parts[0]) &&
+          roomIds.contains(parts[1]);
+    }
+
+    _draft = {};
+    final draftsRaw = metaData['drafts'];
+    if (draftsRaw != null && draftsRaw is! Map) recovered = true;
+    for (final e in _map(draftsRaw).entries) {
+      final v = e.value;
+      if (draftKeyOk(e.key) &&
+          v is String &&
+          v.isNotEmpty &&
+          v.runes.length <= maxRunes) {
+        _draft[e.key] = v;
+      } else {
+        recovered = true;
+      }
+    }
+    while (_draft.length > _maxDrafts) {
+      _draft.remove(_draft.keys.first);
+      recovered = true;
+    }
+    _pending = {};
+    final pendingRaw = metaData['pending'];
+    if (pendingRaw != null && pendingRaw is! Map) recovered = true;
+    for (final e in _map(pendingRaw).entries) {
+      if (draftKeyOk(e.key) && _idOk(e.value)) {
+        _pending[e.key] = e.value as String;
+      } else {
+        recovered = true;
+      }
+    }
+    while (_pending.length > _maxDrafts) {
+      _pending.remove(_pending.keys.first);
+      recovered = true;
+    }
     final counts = <String, int>{};
     for (final m in _messages) {
       counts[m.room] = (counts[m.room] ?? 0) + 1;
     }
     _read = {};
-    for (final e in _map(metaData['read']).entries) {
+    final readRaw = metaData['read'];
+    if (readRaw != null && readRaw is! Map) recovered = true;
+    for (final e in _map(readRaw).entries) {
       final v = e.value;
-      final roomId = e.key.split(':').last;
-      if (v is int && roomIds.contains(roomId)) {
+      final parts = e.key.split(':');
+      final roomId = parts.length == 2 ? parts[1] : '';
+      if (v is int &&
+          names.containsKey(parts.first) &&
+          roomIds.contains(roomId)) {
         final max = counts[roomId] ?? 0;
         final clamped = v < 0 ? 0 : (v > max ? max : v);
         if (clamped != v) recovered = true;
@@ -556,35 +839,61 @@ class OrbitStore extends ChangeNotifier {
       }
     }
     _hearts = {};
-    for (final e in _map(metaData['hearts']).entries) {
+    final heartsRaw = metaData['hearts'];
+    if (heartsRaw != null && heartsRaw is! Map) recovered = true;
+    for (final e in _map(heartsRaw).entries) {
       if (!messageIds.contains(e.key)) {
         recovered = true;
         continue;
       }
-      final who = _strings(e.value).where(names.containsKey).toList();
+      final whoRaw = e.value;
+      final who = _strings(whoRaw).where(names.containsKey).toList();
+      if (whoRaw is! List || who.length != whoRaw.length) {
+        recovered = true;
+      }
       if (who.isNotEmpty) _hearts[e.key] = who;
     }
     final storedNext = metaData['next'];
-    _next = storedNext is int && storedNext > maxNext ? storedNext : maxNext;
+    if (storedNext != null &&
+        (storedNext is! int ||
+            storedNext <= 0 ||
+            storedNext > maxNext + 100000)) {
+      recovered = true;
+    }
+    _next =
+        storedNext is int &&
+            storedNext > maxNext &&
+            storedNext <= maxNext + 100000
+        ? storedNext
+        : maxNext;
     filter = 'All';
     search = '';
+    if (metaData['showPreviews'] != null && metaData['showPreviews'] is! bool) {
+      recovered = true;
+    }
     showPreviews = metaData['showPreviews'] != false;
     // MA28 restore: validate tab range and that the room still
     // exists; anything else falls back to a calm home state.
     final storedTab = metaData['navTab'];
+    if (storedTab != null &&
+        (storedTab is! int || storedTab < 0 || storedTab > 4)) {
+      recovered = true;
+    }
     navTab = storedTab is int && storedTab >= 0 && storedTab <= 4
         ? storedTab
         : 0;
     final storedRoom = metaData['selectedRoom'];
-    selectedRoomId =
-        storedRoom is String && _rooms.any((r) => r.id == storedRoom)
+    if (storedRoom != null &&
+        !(storedRoom is String && roomIds.contains(storedRoom))) {
+      recovered = true;
+    }
+    selectedRoomId = storedRoom is String && roomIds.contains(storedRoom)
         ? storedRoom
         : null;
     _reindex();
     _historyDirty = false;
     _metaDirty = false;
   }
-
   // ---- persistence (split history/meta, write only what changed) ----
 
   String encodeHistory() => jsonEncode({
@@ -738,16 +1047,10 @@ class OrbitStore extends ChangeNotifier {
     _metaDirty = false;
     _visibleVersion++;
     _reindex();
-    networkUi
-      ..client = null
-      ..room = null
-      ..me = null
-      ..names = {}
-      ..peerId = null
-      ..incoming = null
-      ..online = const []
-      ..typingIds = const []
-      ..error = null;
+    // MA53: purge the whole network session surface —
+    // scheduled intents carry message text and chat prefs
+    // carry mute/pin state for the purged account.
+    networkUi.clearSessionState();
     inboxState.setReady();
     _purged = true;
     if (!_disposed) notifyListeners();
@@ -780,8 +1083,14 @@ class OrbitStore extends ChangeNotifier {
     _changed();
   }
 
+  /// MA70: only the known inbox chips are valid filters; an
+  /// unknown value (stale persisted state, typo) falls back to
+  /// 'All' instead of leaving no chip selected while behaving
+  /// almost like All.
+  static const inboxFilters = {'All', 'Groups', 'Direct', 'Unread', 'Archived'};
+
   void setFilter(String value) {
-    filter = value;
+    filter = inboxFilters.contains(value) ? value : 'All';
     notifyListeners();
   }
 
@@ -863,19 +1172,62 @@ class OrbitStore extends ChangeNotifier {
   /// persisted when typing starts so a retry after restart reuses it.
   String? pendingClientId(String id) => _pending['$me:$id'];
 
-  void type(String id, String text) {
-    if (room(id) == null) return;
+  /// MA71: returns false when [text] exceeds the 4000-rune
+  /// draft cap — the prior draft and its pending clientId are
+  /// kept exactly and nothing oversized is persisted (restore
+  /// drops oversized drafts, so storing one here silently lost
+  /// the whole draft on restart). The composer field still
+  /// holds the typed text, so the too-long send error and
+  /// editing back under the cap keep working. This aligns the
+  /// preview store with DraftStore/connected (MA44).
+  bool type(String id, String text) {
+    if (room(id) == null) return false;
+    if (text.runes.length > maxRunes) {
+      // Keep a stable pending clientId for the too-long ->
+      // fix -> Retry flow even when there is no prior draft
+      // to keep; the oversized text itself is never stored.
+      final key = '$me:$id';
+      if (draft(id).isEmpty && !_pending.containsKey(key)) {
+        _pending[key] = newClientId();
+        _metaDirty = true;
+        _debounce?.cancel();
+        _debounce = Timer(const Duration(milliseconds: 220), flush);
+      }
+      return false;
+    }
+    // MA52 draft-typing: typing never notifies listeners (the
+    // composer owns its own rebuild; the inbox draft preview
+    // refreshes on the next store change), and an unchanged
+    // draft is a no-op so repeated onChanged callbacks with
+    // the same text do not churn the debounce timer or the
+    // pending-id map on every keystroke.
+    if (draft(id) == text &&
+        (text.isEmpty
+            ? !_pending.containsKey('$me:$id')
+            : _pending.containsKey('$me:$id'))) {
+      return true;
+    }
     final key = '$me:$id';
     if (text.isEmpty) {
       _draft.remove(key);
       _pending.remove(key);
     } else {
+      // Least-recently-written eviction, same bound restore
+      // enforces, so the in-session map cannot outgrow it.
+      _draft.remove(key);
       _draft[key] = text;
       _pending.putIfAbsent(key, newClientId);
+      while (_draft.length > _maxDrafts) {
+        final evicted = _draft.keys.first;
+        if (evicted == key) break;
+        _draft.remove(evicted);
+        _pending.remove(evicted);
+      }
     }
     _metaDirty = true;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 220), flush);
+    return true;
   }
 
   bool get revoked => _flags.contains("revoked:$me");
@@ -933,15 +1285,28 @@ class OrbitStore extends ChangeNotifier {
     if (message(id) != null) toggle('save:$me:$id');
   }
 
+  /// MA70: saved moments must not resurrect content the user
+  /// hid (delete-for-me) or that came from a blocked sender in
+  /// a shared group — both leaked through Moments search.
   List<Message> get bookmarks => _messages.reversed
-      .where((m) => saved(m.id) && room(m.room) != null)
+      .where((m) => saved(m.id) && room(m.room) != null && searchable(m))
       .toList();
+
+  /// MA70: a message may surface in search/preview only when it
+  /// is not hidden-for-me and its sender is not blocked by me.
+  /// (Direct chats with blocked peers are already invisible via
+  /// [canSee]; this closes the shared-group sender leak.)
+  bool searchable(Message m) =>
+      !hiddenForMe(m.id) && (m.from == me || !blocked(m.from));
   List<String> get going =>
       names.keys.where((u) => _flags.contains('going:$u')).toList();
   void rsvp() => toggle('going:$me');
 
   int unread(String id) {
-    if (connected) return serverRooms[id]?['unread'] ?? 0;
+    if (connected) {
+      final raw = serverRooms[id]?['unread'];
+      return raw is int && raw > 0 ? raw : 0;
+    }
     final list = _byRoom[id] ?? const <Message>[];
     final raw = _read['$me:$id'] ?? 0;
     final start = raw < 0 ? 0 : (raw > list.length ? list.length : raw);
@@ -950,12 +1315,41 @@ class OrbitStore extends ChangeNotifier {
 
   /// Total unread across visible, unmuted, unarchived chats
   /// (MA02 tab badge). Muted/archived never inflate the badge.
-  int get totalUnread => _rooms
-      .where((r) => canSee(r) && !archived(r.id) && !muted(r.id))
-      .fold(0, (sum, r) => sum + unread(r.id));
+  int get totalUnread {
+    final now = clock();
+    final hit = _totalUnreadCache;
+    if (hit != null && hit.$1 == _visibleVersion && hit.$2 == me) {
+      final validFrom = hit.$3;
+      final validUntil = hit.$4;
+      if ((validFrom == null || !now.isBefore(validFrom)) &&
+          (validUntil == null || now.isBefore(validUntil))) {
+        return hit.$5;
+      }
+    }
+    final total = _rooms
+        .where((r) => canSee(r) && !archived(r.id) && !muted(r.id))
+        .fold(0, (sum, r) => sum + unread(r.id));
+    DateTime? validFrom;
+    DateTime? validUntil;
+    for (final entry in _muteUntil.entries) {
+      if (!entry.key.startsWith('$me:')) continue;
+      final until = entry.value;
+      if (until.isAfter(now)) {
+        if (validUntil == null || until.isBefore(validUntil)) {
+          validUntil = until;
+        }
+      } else if (validFrom == null || until.isAfter(validFrom)) {
+        validFrom = until;
+      }
+    }
+    _totalUnreadCache = (_visibleVersion, me, validFrom, validUntil, total);
+    return total;
+  }
 
   void mark(String id) {
-    _read['$me:$id'] = messages(id).length;
+    // MA53: index into _byRoom, not the visible subset —
+    // hidden-for-me messages otherwise resurrect as unread.
+    _read['$me:$id'] = (_byRoom[id] ?? const []).length;
     _changed();
   }
 
@@ -976,13 +1370,20 @@ class OrbitStore extends ChangeNotifier {
         hit.$4 == search) {
       return hit.$5;
     }
-    final q = search.toLowerCase().trim();
+    // MA70: normalized comparison (Bangla NFC/NFD, ZWJ/ZWNJ,
+    // Bengali digits, case) and only searchable messages — the
+    // raw _byRoom scan let hidden-for-me text and blocked group
+    // senders match, leaking their existence via the room row.
+    // A query that normalizes to empty (blank / zero-width only)
+    // is no search at all, matching the empty-query UI state.
+    final q = normalizeForSearch(search);
     bool matches(Room r) {
       if (q.isEmpty) return true;
-      if (title(r).toLowerCase().contains(q)) return true;
+      if (searchContains(title(r), q)) return true;
       for (final m in _byRoom[r.id] ?? const <Message>[]) {
-        if (m.text.toLowerCase().contains(q) ||
-            (names[m.from]?.toLowerCase().contains(q) ?? false)) {
+        if (!searchable(m)) continue;
+        if (searchContains(m.text, q) ||
+            searchContains(names[m.from] ?? '', q)) {
           return true;
         }
       }
@@ -1066,7 +1467,10 @@ class OrbitStore extends ChangeNotifier {
     _byId[sent.id] = sent;
     _pending.remove('$me:$id');
     _draft.remove('$me:$id');
-    _read['$me:$id'] = messages(id).length;
+    // MA53: _read indexes _byRoom (unread()); messages() is
+    // the visible subset and may be a stale cached list
+    // without the just-sent message.
+    _read['$me:$id'] = (_byRoom[id] ?? const []).length;
     _changed(history: true);
     return true;
   }
@@ -1112,7 +1516,10 @@ class OrbitStore extends ChangeNotifier {
   void remove(String id) {
     final m = message(id);
     if (m == null || m.from != me) return;
-    final pos = messages(m.room).indexOf(m);
+    // MA53: position in _byRoom (the _read index space); a
+    // hidden-for-me message is absent from messages() and
+    // its -1 position decremented every read marker.
+    final pos = (_byRoom[m.room] ?? const []).indexWhere((x) => x.id == id);
     for (final uid in names.keys) {
       final k = '$uid:${m.room}';
       if ((_read[k] ?? 0) > pos) _read[k] = _read[k]! - 1;

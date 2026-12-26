@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../core/network.dart';
 import 'attachments.dart';
 import 'design_tokens.dart';
@@ -16,7 +18,10 @@ import 'storage.dart' show formatBytes;
 /// (REV-03 C3: digest REQUIRED and immutable),
 /// `attachment_complete` {id, sha256} — digest required, must
 /// match the reserved digest; metadata alone never marks ready.
-/// `attachment_list` {room} ready only, `attachment_remove` {id},
+/// `attachment_list` {room, afterId?} ready only (REV-04
+/// cursor: pass the last id of the previous page as
+/// [BackendAttachmentRepository.list]'s `afterId`),
+/// `attachment_remove` {id},
 /// `attachment_grant` {id} → one-time 5-minute grant bound to
 /// attachment+account+device, `attachment_grant_redeem` {grant}
 /// → {id, room, sizeBytes, kind, blobRef} (MA36/REV-02: NO
@@ -116,12 +121,30 @@ class ServerAttachment {
   static const statuses = {'pending', 'ready', 'deleted'};
 
   static bool _validId(Object? v) =>
-      v is String && v.isNotEmpty && v.length <= 128 && !hasControlChars(v);
+      v is String &&
+      v.isNotEmpty &&
+      v.length <= 128 &&
+      v.trim() == v &&
+      !hasControlChars(v);
+
+  /// MA56: the exact contract key set. An unknown field is a
+  /// contract violation (or a smuggled second meaning, e.g. a
+  /// duplicate 'status' alias), never silently ignored.
+  static const _fields = {
+    'id',
+    'room',
+    'sizeBytes',
+    'kind',
+    'status',
+    'expiresAt',
+    'duplicate',
+    'sha256',
+  };
 
   static ServerAttachment parse(Object? raw) {
     Never bad() =>
         throw const AttachmentUnavailable('Malformed attachment response');
-    if (raw is! Map) bad();
+    if (raw is! Map || !raw.keys.every(_fields.contains)) bad();
     final size = raw['sizeBytes'];
     if (!_validId(raw['id']) ||
         !_validId(raw['room']) ||
@@ -177,24 +200,40 @@ class RedeemedAttachment {
     this.sha256,
   });
 
+  /// MA62: exact contract key set; extra fields fail closed.
+  static const fields = {
+    'id',
+    'room',
+    'sizeBytes',
+    'kind',
+    'blobRef',
+    'sha256',
+  };
+
   static RedeemedAttachment parse(Object? raw) {
+    // MA53: exact types/bounds like ServerAttachment — a
+    // double size must not truncate into a match, an unknown
+    // kind or a non-digest sha256 must not pass as verified.
     if (raw is! Map ||
-        raw['id'] is! String ||
-        (raw['id'] as String).isEmpty ||
-        raw['room'] is! String ||
-        raw['sizeBytes'] is! num ||
-        (raw['sizeBytes'] as num) < 0 ||
-        raw['kind'] is! String ||
+        raw.length != fields.length ||
+        !raw.keys.every(fields.contains) ||
+        !ServerAttachment._validId(raw['id']) ||
+        !ServerAttachment._validId(raw['room']) ||
+        raw['sizeBytes'] is! int ||
+        (raw['sizeBytes'] as int) < 0 ||
+        (raw['sizeBytes'] as int) > serverMaxAttachmentBytes ||
+        !ServerAttachment.kinds.contains(raw['kind']) ||
         raw['blobRef'] is! String ||
         !_blobRefPattern.hasMatch(raw['blobRef'] as String) ||
-        raw['sha256'] is! String) {
+        raw['sha256'] is! String ||
+        !_digestPattern.hasMatch(raw['sha256'] as String)) {
       // REV-03: redeem sha256 is always present (C3).
       throw const AttachmentUnavailable('Malformed redeem response');
     }
     return RedeemedAttachment(
       id: raw['id'] as String,
       room: raw['room'] as String,
-      sizeBytes: (raw['sizeBytes'] as num).toInt(),
+      sizeBytes: raw['sizeBytes'] as int,
       kind: raw['kind'] as String,
       blobRef: raw['blobRef'] as String,
       sha256: raw['sha256'] as String?,
@@ -219,6 +258,9 @@ class BackendAttachmentRepository {
     required String blobRef,
     required AttachmentManifest manifest,
   }) async {
+    if (!ServerAttachment._validId(room)) {
+      throw const AttachmentUnavailable('Invalid room');
+    }
     if (!_blobRefPattern.hasMatch(blobRef)) {
       throw const AttachmentUnavailable('Invalid blob reference');
     }
@@ -239,12 +281,25 @@ class BackendAttachmentRepository {
       'kind': backendKind(manifest.kind, manifest.mimeType),
       'sha256': digest,
     });
-    return ServerAttachment.parse(result);
+    final att = ServerAttachment.parse(result);
+    // MA53 echo validation: a reservation for another
+    // room/size/kind/digest (or already deleted) is not ours.
+    if (att.room != room ||
+        att.sizeBytes != manifest.sizeBytes ||
+        att.kind != backendKind(manifest.kind, manifest.mimeType) ||
+        (att.sha256 != null && att.sha256 != digest) ||
+        att.status == 'deleted') {
+      throw const AttachmentUnavailable('Malformed attachment response');
+    }
+    return att;
   }
 
   /// Completion requires the digest; the attachment is ready
   /// only when the server says so.
   Future<ServerAttachment> complete(String id, String checksumHex) async {
+    if (!ServerAttachment._validId(id)) {
+      throw const AttachmentUnavailable('Invalid attachment id');
+    }
     final digest = digestBase64Url(checksumHex);
     if (digest == null) {
       throw const AttachmentUnavailable(
@@ -256,6 +311,9 @@ class BackendAttachmentRepository {
       'sha256': digest,
     });
     final att = ServerAttachment.parse(result);
+    if (att.id != id || (att.sha256 != null && att.sha256 != digest)) {
+      throw const AttachmentUnavailable('Malformed attachment response');
+    }
     if (!att.isReady) {
       throw const AttachmentUnavailable(
         'Server did not confirm the attachment as ready',
@@ -269,29 +327,72 @@ class BackendAttachmentRepository {
   /// trust in an unbounded response).
   static const maxListEntries = 100;
 
-  Future<List<ServerAttachment>> list(String room) async {
-    final result = await gateway.call('attachment_list', {'room': room});
+  /// REV-04: [afterId] pages past the last id of the previous
+  /// page; omitted for the first page (exact {room} payload).
+  /// Entries must be ready, in [room], with unique ids — a
+  /// wrong-room/pending/duplicate entry fails the whole page
+  /// closed rather than rendering another room's attachment.
+  Future<List<ServerAttachment>> list(String room, {String? afterId}) async {
+    if (!ServerAttachment._validId(room) ||
+        (afterId != null &&
+            (!ServerAttachment._validId(afterId) ||
+                afterId.trim() != afterId))) {
+      throw const AttachmentUnavailable('Invalid attachment list cursor');
+    }
+    final result = await gateway.call('attachment_list', {
+      'room': room,
+      if (afterId != null) 'afterId': afterId,
+    }, idempotent: true);
     if (result is! List || result.length > maxListEntries) {
       throw const AttachmentUnavailable('Malformed attachment list');
     }
-    return [for (final e in result) ServerAttachment.parse(e)];
+    final entries = [for (final e in result) ServerAttachment.parse(e)];
+    final ids = <String>{};
+    for (final e in entries) {
+      // MA53: the cursor entry itself in the page would make
+      // paging loop on the same page forever.
+      if (e.room != room || !e.isReady || e.id == afterId || !ids.add(e.id)) {
+        throw const AttachmentUnavailable('Malformed attachment list');
+      }
+    }
+    return entries;
   }
 
   Future<ServerAttachment> remove(String id) async {
+    if (!ServerAttachment._validId(id)) {
+      throw const AttachmentUnavailable('Invalid attachment id');
+    }
     final result = await gateway.call('attachment_remove', {'id': id});
-    return ServerAttachment.parse(result);
+    final att = ServerAttachment.parse(result);
+    if (att.id != id || att.status != 'deleted') {
+      throw const AttachmentUnavailable('Malformed attachment response');
+    }
+    return att;
   }
 
   Future<DownloadGrant> grant(String id) async {
+    if (!ServerAttachment._validId(id)) {
+      throw const AttachmentUnavailable('Invalid attachment id');
+    }
     final result = await gateway.call('attachment_grant', {'id': id});
-    if (result is! Map || result['grant'] is! String) {
+    // MA53: the grant is a bearer secret with the digest
+    // shape redeem() requires; a malformed expiry fails
+    // closed instead of reading as "no expiry".
+    if (result is! Map ||
+        !result.keys.every({'grant', 'expiresAt'}.contains) ||
+        result['grant'] is! String ||
+        !_digestPattern.hasMatch(result['grant'] as String)) {
       throw const AttachmentUnavailable('Malformed download grant');
     }
     final expiresRaw = result['expiresAt'];
-    return DownloadGrant(
-      result['grant'] as String,
-      expiresRaw is String ? parseStrictIso8601(expiresRaw) : null,
-    );
+    DateTime? expiresAt;
+    if (expiresRaw != null) {
+      expiresAt = expiresRaw is String ? parseStrictIso8601(expiresRaw) : null;
+      if (expiresAt == null) {
+        throw const AttachmentUnavailable('Malformed download grant');
+      }
+    }
+    return DownloadGrant(result['grant'] as String, expiresAt);
   }
 
   /// Redeems a one-time grant; returns metadata only. Knowing an
@@ -373,12 +474,14 @@ String mediaErrorText(Object e) {
   if (e is AttachmentUnavailable) return e.message;
   if (e is ApiException) {
     if (e.code.contains('quota')) {
-      return 'Storage quota exceeded (${e.code}) — '
+      return 'Storage quota exceeded — '
           'nothing was uploaded or downloaded';
     }
-    return 'Request failed (${e.code}) — nothing was changed';
+    // MA62: unknown codes generic; never raw server text.
+    return 'Request failed — nothing was changed';
   }
-  return '$e';
+  // MA53: never interpolate an arbitrary exception into UI.
+  return 'Media transfer failed — nothing was changed';
 }
 
 enum MediaUploadState {
@@ -426,17 +529,29 @@ class MediaUploadSession extends ChangeNotifier {
     MediaUploadState.uploading =>
       'Uploading ${(progress * 100).round()}% — not confirmed yet',
     MediaUploadState.completing => 'Waiting for server confirmation…',
-    MediaUploadState.ready => 'Uploaded — confirmed by server',
+    // MA65: name the transport so a synthetic transfer is
+    // never read as real uploaded bytes.
+    MediaUploadState.ready =>
+      'Confirmed by server as ready — ${transport.label}',
     MediaUploadState.failed => 'Upload failed — retry available',
     MediaUploadState.cancelled => 'Upload cancelled',
   };
 
+  bool _running = false;
+
   Future<void> run() async {
-    if (state == MediaUploadState.ready ||
-        state == MediaUploadState.uploading ||
-        state == MediaUploadState.completing) {
-      return;
+    // MA53: reserving was not guarded — concurrent runs
+    // double-reserved the same blob.
+    if (_running || state == MediaUploadState.ready) return;
+    _running = true;
+    try {
+      await _run();
+    } finally {
+      _running = false;
     }
+  }
+
+  Future<void> _run() async {
     _cancelRequested = false;
     error = null;
     try {
@@ -478,6 +593,21 @@ class MediaUploadSession extends ChangeNotifier {
       state = MediaUploadState.completing;
       notifyListeners();
       ready = await repository.complete(reserved!.id, checksum);
+      if (_cancelRequested) {
+        // Cancel landed during complete: remove the ready
+        // attachment best-effort, never report ready.
+        final done = ready;
+        ready = null;
+        reserved = null;
+        state = MediaUploadState.cancelled;
+        notifyListeners();
+        if (done != null) {
+          try {
+            await repository.remove(done.id);
+          } catch (_) {}
+        }
+        return;
+      }
       state = MediaUploadState.ready;
     } catch (e) {
       error = mediaErrorText(e);
@@ -552,11 +682,23 @@ class MediaDownloadSession extends ChangeNotifier {
     MediaDownloadState.cancelled => 'Download cancelled',
   };
 
+  bool _running = false;
+  bool _cancelRequested = false;
+
   Future<void> run() async {
-    if (state == MediaDownloadState.ready ||
-        state == MediaDownloadState.downloading) {
-      return;
+    // MA53: grant/redeem phases were not guarded — concurrent
+    // runs double-redeemed a one-time grant.
+    if (_running || state == MediaDownloadState.ready) return;
+    _running = true;
+    _cancelRequested = false;
+    try {
+      await _run();
+    } finally {
+      _running = false;
     }
+  }
+
+  Future<void> _run() async {
     error = null;
     try {
       state = MediaDownloadState.requestingGrant;
@@ -575,9 +717,9 @@ class MediaDownloadSession extends ChangeNotifier {
         );
       }
       final expectedDigest = digestBase64Url(expected.checksumSha256);
-      if (expectedDigest != null &&
-          att.sha256 != null &&
-          att.sha256 != expectedDigest) {
+      // MA53: without an expected digest there is nothing to
+      // verify against — size/kind alone do not trust bytes.
+      if (expectedDigest == null || att.sha256 != expectedDigest) {
         throw const AttachmentUnavailable(
           'Download digest does not match — file not trusted',
         );
@@ -590,6 +732,11 @@ class MediaDownloadSession extends ChangeNotifier {
         progress = p.clamp(0, 1);
         notifyListeners();
       });
+      if (_cancelRequested) {
+        state = MediaDownloadState.cancelled;
+        notifyListeners();
+        return;
+      }
       state = MediaDownloadState.ready;
     } catch (e) {
       error = mediaErrorText(e);
@@ -599,7 +746,8 @@ class MediaDownloadSession extends ChangeNotifier {
   }
 
   void cancel() {
-    if (state != MediaDownloadState.ready) {
+    _cancelRequested = true;
+    if (state != MediaDownloadState.ready && !_running) {
       state = MediaDownloadState.cancelled;
       notifyListeners();
     }
@@ -615,7 +763,13 @@ enum MediaSafetyLevel { ok, warning, blocked }
 class MediaSafety {
   final MediaSafetyLevel level;
   final List<String> reasons;
-  const MediaSafety(this.level, this.reasons);
+
+  /// MA79: stable reason codes parallel to [reasons], so the
+  /// UI can render blocked/warning copy in Bangla at display
+  /// time (`mediaSafetyReasonLabel`) instead of showing the
+  /// English reason string to a Bangla user.
+  final List<String> reasonCodes;
+  const MediaSafety(this.level, this.reasons, [this.reasonCodes = const []]);
 }
 
 const _dangerousExtensions = {
@@ -663,9 +817,11 @@ const _extensionMimes = {
 /// bidi/control characters that disguise the real name, archives.
 MediaSafety assessMediaSafety(AttachmentManifest m) {
   final reasons = <String>[];
+  final reasonCodes = <String>[];
   var level = MediaSafetyLevel.ok;
-  void raise(MediaSafetyLevel l, String reason) {
+  void raise(MediaSafetyLevel l, String reason, String code) {
     reasons.add(reason);
+    reasonCodes.add(code);
     if (l.index > level.index) level = l;
   }
 
@@ -679,6 +835,7 @@ MediaSafety assessMediaSafety(AttachmentManifest m) {
     raise(
       MediaSafetyLevel.blocked,
       'File name contains hidden characters that can disguise its type',
+      'hidden_chars',
     );
   }
   final parts = name.toLowerCase().split('.');
@@ -687,6 +844,7 @@ MediaSafety assessMediaSafety(AttachmentManifest m) {
     raise(
       MediaSafetyLevel.blocked,
       'Executable or active-content files (.$ext) cannot be sent',
+      'dangerous_ext:.$ext',
     );
   }
   if (parts.length > 2 &&
@@ -694,6 +852,7 @@ MediaSafety assessMediaSafety(AttachmentManifest m) {
     raise(
       MediaSafetyLevel.blocked,
       'Double extension can disguise an executable file',
+      'double_ext',
     );
   }
   final expectedMime = _extensionMimes[ext];
@@ -701,16 +860,18 @@ MediaSafety assessMediaSafety(AttachmentManifest m) {
     raise(
       MediaSafetyLevel.blocked,
       'File extension (.$ext) does not match its type (${m.mimeType})',
+      'ext_mismatch:.$ext:${m.mimeType}',
     );
   }
   if (ext == 'zip' || m.mimeType == 'application/zip') {
     raise(
       MediaSafetyLevel.warning,
       'Archive file — contents cannot be checked; only open it '
-      'if you trust the sender',
+          'if you trust the sender',
+      'archive',
     );
   }
-  return MediaSafety(level, reasons);
+  return MediaSafety(level, reasons, reasonCodes);
 }
 
 // ---------------------------------------------------------------------------
@@ -846,10 +1007,15 @@ class MediaStoragePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // MA79: cache copy is synthetic/local in both languages —
+    // "downloaded" alone read as real fetched files, and the
+    // panel was English-only in Bangla chrome.
+    final bangla = context.appLanguage.usesBanglaChrome;
     return AnimatedBuilder(
       animation: queue,
       builder: (context, _) {
         final summary = summarizeMediaCache(queue);
+        final count = localizedDigits(context, summary.downloadCount);
         return Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
           child: Column(
@@ -858,24 +1024,46 @@ class MediaStoragePanel extends StatelessWidget {
             children: [
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.perm_media_outlined),
-                title: const Text('Downloaded media cache'),
+                minTileHeight: 48,
+                leading: const ExcludeSemantics(
+                  child: Icon(Icons.perm_media_outlined),
+                ),
+                title: Text(
+                  chrome(
+                    context,
+                    'Downloaded media cache (synthetic)',
+                    'ডাউনলোড করা মিডিয়া ক্যাশ (কৃত্রিম)',
+                  ),
+                ),
                 subtitle: Text(
                   summary.downloadCount == 0
-                      ? 'No downloaded media cached (synthetic transfers '
-                            'store no real files)'
-                      : '${summary.downloadCount} items · '
-                            '${formatBytes(summary.downloadBytes)} '
-                            '(synthetic — no real files stored)',
+                      ? chrome(
+                          context,
+                          'No downloaded media cached (synthetic '
+                              'transfers store no real files)',
+                          'কোনো ডাউনলোড করা মিডিয়া ক্যাশে নেই '
+                              '(কৃত্রিম স্থানান্তরে আসল ফাইল থাকে না)',
+                        )
+                      : chrome(
+                          context,
+                          '$count items · '
+                              '${formatBytes(summary.downloadBytes)} '
+                              '(synthetic — no real files stored)',
+                          '$countটি আইটেম · '
+                              '${formatBytes(summary.downloadBytes)} '
+                              '(কৃত্রিম — আসল ফাইল সংরক্ষিত হয় না)',
+                        ),
                 ),
               ),
               for (final entry in summary.bytesByKind.entries)
                 Text(
-                  '${entry.key.name}: ${formatBytes(entry.value)}',
+                  '${attachmentKindLabel(entry.key.name, bangla: bangla)}: '
+                  '${formatBytes(entry.value)}',
                   style: const TextStyle(fontSize: 12.5),
                 ),
               if (summary.downloadCount > 0)
                 TextButton.icon(
+                  style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                   onPressed: () async {
                     for (final e in queue.entries) {
                       if (e.direction == TransferDirection.download &&
@@ -886,7 +1074,13 @@ class MediaStoragePanel extends StatelessWidget {
                     }
                   },
                   icon: const Icon(Icons.delete_outline),
-                  label: const Text('Clear downloaded media cache'),
+                  label: Text(
+                    chrome(
+                      context,
+                      'Clear downloaded media cache',
+                      'ডাউনলোড করা মিডিয়া ক্যাশ মুছুন',
+                    ),
+                  ),
                 ),
             ],
           ),
@@ -913,58 +1107,104 @@ class MediaViewerScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = AddaTokens.of(context);
     final safety = assessMediaSafety(manifest);
+    // MA79: every kind says synthetic/not-fetched in both
+    // languages (voice/file previously did not), blocked
+    // reasons render in Bangla, and the footer scrolls so
+    // large text at 360dp cannot overflow.
+    final bangla = context.appLanguage.usesBanglaChrome;
+    final placeholder = switch (manifest.kind) {
+      AttachmentKind.photo => chrome(
+        context,
+        'Photo preview unavailable — synthetic '
+            'transfer, no image fetched',
+        'ছবির প্রিভিউ পাওয়া যাচ্ছে না — কৃত্রিম '
+            'স্থানান্তর, কোনো ছবি আনা হয়নি',
+      ),
+      AttachmentKind.video => chrome(
+        context,
+        'Video playback unavailable — synthetic '
+            'transfer, no video fetched',
+        'ভিডিও চালানো যাচ্ছে না — কৃত্রিম '
+            'স্থানান্তর, কোনো ভিডিও আনা হয়নি',
+      ),
+      AttachmentKind.voice => chrome(
+        context,
+        'Voice note ${manifest.metaLabel} — synthetic, '
+            'no audio fetched or played',
+        'ভয়েস নোট ${manifest.metaLabel} — কৃত্রিম, '
+            'কোনো অডিও আনা বা চালানো হয়নি',
+      ),
+      AttachmentKind.file => chrome(
+        context,
+        'File preview unavailable — synthetic '
+            'transfer, no file fetched',
+        'ফাইলের প্রিভিউ পাওয়া যাচ্ছে না — কৃত্রিম '
+            'স্থানান্তর, কোনো ফাইল আনা হয়নি',
+      ),
+    };
     return Scaffold(
-      appBar: AppBar(title: Text(manifest.name)),
-      body: Column(
-        children: [
-          Expanded(
-            child: InteractiveViewer(
+      appBar: AppBar(
+        title: Text(
+          manifest.name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+      // Whole body scrolls: at large text the placeholder +
+      // footer exceed a 360dp-high viewport (MA79 test).
+      body: SingleChildScrollView(
+        child: Column(
+          children: [
+            // Placeholder area keeps a minimum height but
+            // grows with large text instead of overflowing.
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: (MediaQuery.sizeOf(context).height * 0.45).clamp(
+                  240.0,
+                  420.0,
+                ),
+              ),
               child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(attachmentIcon(manifest.kind), size: 96),
-                    const SizedBox(height: 12),
-                    Text(switch (manifest.kind) {
-                      AttachmentKind.photo =>
-                        'Photo preview unavailable — synthetic '
-                            'transfer, no image fetched',
-                      AttachmentKind.video =>
-                        'Video playback unavailable — synthetic '
-                            'transfer, no video fetched',
-                      AttachmentKind.voice =>
-                        'Voice note ${manifest.metaLabel}',
-                      AttachmentKind.file => 'File preview unavailable',
-                    }, textAlign: TextAlign.center),
-                  ],
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ExcludeSemantics(
+                        child: Icon(attachmentIcon(manifest.kind), size: 96),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(placeholder, textAlign: TextAlign.center),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('${manifest.metaLabel} · ${manifest.mimeType}'),
-                Text(
-                  manifest.encryptionState.label,
-                  style: TextStyle(color: tokens.bubbleMeta),
-                ),
-                if (stateLabel != null) Text(stateLabel!),
-                for (final reason in safety.reasons)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${manifest.metaLabel} · ${manifest.mimeType}'),
                   Text(
-                    '⚠ $reason',
-                    style: TextStyle(
-                      color: safety.level == MediaSafetyLevel.blocked
-                          ? Theme.of(context).colorScheme.error
-                          : tokens.bubbleMeta,
-                    ),
+                    manifest.encryptionState.labelFor(bangla: bangla),
+                    style: TextStyle(color: tokens.bubbleMeta),
                   ),
-              ],
+                  if (stateLabel != null) Text(stateLabel!),
+                  for (var i = 0; i < safety.reasons.length; i++)
+                    Text(
+                      '⚠ ${mediaSafetyReasonLabel(i < safety.reasonCodes.length ? safety.reasonCodes[i] : '', safety.reasons[i], bangla: bangla)}',
+                      style: TextStyle(
+                        color: safety.level == MediaSafetyLevel.blocked
+                            ? Theme.of(context).colorScheme.error
+                            : tokens.bubbleMeta,
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

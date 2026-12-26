@@ -386,6 +386,13 @@ void main() {
       );
       await tester.pump();
       expect(find.text('Quiet hours'), findsWidgets);
+      // MA73: honest copy + >=48dp chips lengthen the screen;
+      // scroll to the reminder honesty lines.
+      await tester.scrollUntilVisible(
+        find.textContaining('not guaranteed'),
+        120,
+      );
+      await tester.pump();
       expect(find.textContaining('not guaranteed'), findsOneWidget);
       expect(find.text('Exact alarm permission'), findsOneWidget);
     });

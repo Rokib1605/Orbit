@@ -35,6 +35,8 @@ void main() {
   ) => BackendMeetupRepository(
     AddaRpcGateway(transport, sleep: (_) async {}),
     clock: () => now,
+    // MA66: repository gated like polls; lab opt-in.
+    flags: const MeetupBackendFlags(backendMeetups: true),
   );
 
   group('payload shapes (exact contract data)', () {

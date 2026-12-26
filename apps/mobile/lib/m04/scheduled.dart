@@ -70,13 +70,15 @@ class ScheduleZone {
 }
 
 enum ScheduledState {
-  pending,
+  pending, // on the server; NOT sent yet
   dueAwaitingDispatch, // time passed; NOT delivered
   dispatchedConfirmed, // server terminal status only
   failed,
   cancelled,
+  localPreviewPending, // on this phone only; will never send
   localPreviewDue, // passed, will never send
   queuedOffline, // intent on this phone only
+  unknown, // unrecognised server status; never a sent claim
 }
 
 ScheduledState deriveScheduledState({
@@ -87,35 +89,56 @@ ScheduledState deriveScheduledState({
   bool queuedOffline = false,
 }) {
   if (queuedOffline) return ScheduledState.queuedOffline;
-  final s = status.toLowerCase();
-  if (s.contains('cancel')) return ScheduledState.cancelled;
-  if (s.contains('fail') || s.contains('reject') || s.contains('expir')) {
+  // MA86: exact/prefix terminal states only. Substring matching
+  // claimed "cancelled — will not send" for e.g.
+  // `cancellation_pending` and "failed" for `failed_to_cancel`,
+  // and any unrecognised status fell through to "Scheduled".
+  final s = status.trim().toLowerCase();
+  bool terminal(String word) => s == word || s.startsWith('${word}_');
+  if (terminal('cancelled') || terminal('canceled')) {
+    return ScheduledState.cancelled;
+  }
+  // `failed_to_cancel` must not read as a failed send, so the
+  // failure words are exact-only; cancelled_by_user is clear.
+  if (s == 'failed' || s == 'rejected' || s == 'expired') {
     return ScheduledState.failed;
   }
   if (s == 'sent' || s == 'dispatched' || s == 'delivered_to_room') {
     return ScheduledState.dispatchedConfirmed;
   }
+  final pendingish =
+      s == 'pending' ||
+      s == 'scheduled' ||
+      s.startsWith('pending ') ||
+      s.startsWith('pending_') ||
+      s.startsWith('scheduled_');
+  if (!pendingish) return ScheduledState.unknown;
   if (!sendAt.isAfter(now)) {
     return localPreview
         ? ScheduledState.localPreviewDue
         : ScheduledState.dueAwaitingDispatch;
   }
-  return ScheduledState.pending;
+  return localPreview
+      ? ScheduledState.localPreviewPending
+      : ScheduledState.pending;
 }
 
 String scheduledStateLabel(ScheduledState s) => switch (s) {
-  ScheduledState.pending => 'Scheduled',
+  ScheduledState.pending => 'Scheduled on the server — not sent yet',
   ScheduledState.dueAwaitingDispatch =>
     'Time reached — awaiting server dispatch, not yet delivered',
   ScheduledState.dispatchedConfirmed =>
     'Dispatched by server (recipient delivery not confirmed)',
   ScheduledState.failed => 'Failed — not sent',
   ScheduledState.cancelled => 'Cancelled — will not send',
+  ScheduledState.localPreviewPending =>
+    'Local preview — on this phone only, not sent',
   ScheduledState.localPreviewDue =>
     'Local preview time reached — nothing was sent',
   ScheduledState.queuedOffline =>
     'Queued on this phone — not scheduled on the server yet; '
         'it will not send while offline',
+  ScheduledState.unknown => 'Status unknown — not confirmed sent',
 };
 
 /// Offline schedule intent. [clientId] is reused on every

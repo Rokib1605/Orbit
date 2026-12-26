@@ -451,20 +451,23 @@ void main() {
       expect(load.state.drafts, {'g2': 'kept draft'});
     });
 
-    test('preview store retains oversize draft for too-long retry flow', () {
-      // Deliberate exception: the preview composer has no
-      // maxLength; an oversized draft is kept so send surfaces
-      // "too long" and retry reuses the pending clientId
-      // (m04_thread_test). The MA44 cap governs DraftStore /
-      // connected / durable restore above.
+    test('preview store rejects oversize draft keeping prior (MA71)', () {
+      // MA71 supersedes the former deliberate exception: an
+      // oversized preview draft was persisted, then dropped
+      // whole on restore, losing the prior draft too. Now
+      // type() rejects oversize like DraftStore/connected;
+      // the composer field still holds the text so the
+      // too-long send error flow (m04_thread_test) works.
       final seed = File('assets/pilot.json').readAsStringSync();
       final s = OrbitStore(seed);
       addTearDown(s.dispose);
       final id = s.direct('nila')!;
-      s.type(id, 'x' * 4001);
-      expect(s.draft(id).runes.length, 4001);
-      expect(s.pendingClientId(id), isNotNull);
-      expect(s.send(id, s.draft(id)), isFalse);
+      expect(s.type(id, 'prior draft'), isTrue);
+      final pending = s.pendingClientId(id);
+      expect(s.type(id, 'x' * 4001), isFalse);
+      expect(s.draft(id), 'prior draft');
+      expect(s.pendingClientId(id), pending);
+      expect(s.send(id, 'x' * 4001), isFalse);
     });
   });
 

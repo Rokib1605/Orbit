@@ -18,21 +18,36 @@ class FriendIntroCard extends StatelessWidget {
   });
 
   @override
+  // MA67: one announcement (name + subtitle); avatar decorative.
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(12, 18, 12, 14),
     child: Column(
       children: [
-        avatar,
+        ExcludeSemantics(child: avatar),
         const SizedBox(height: 10),
-        Text(
-          name,
-          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          subtitle,
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+        Semantics(
+          container: true,
+          header: true,
+          label: '$name, $subtitle',
+          child: ExcludeSemantics(
+            child: Column(
+              children: [
+                Text(
+                  name,
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: M02Colors.muted, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
         ),
       ],
     ),
@@ -81,17 +96,30 @@ class _MeetupCardState extends State<MeetupCard> {
     // MA49: at large text the Join action stacks below the
     // title instead of squeezing it off a 360dp card.
     final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.6;
-    final joinButton = TextButton(
-      style: TextButton.styleFrom(
-        foregroundColor: M02Colors.mint,
-        minimumSize: const Size(48, 48),
-      ),
-      onPressed: w.onToggleRsvp,
-      child: Text(
-        w.actionLabel ??
-            (w.joined
-                ? chrome(context, 'Going ✓', 'যাচ্ছি ✓')
-                : chrome(context, 'Join', 'যোগ দিন')),
+    // MA67: Join/Going names the meetup and carries the
+    // joined state; bare "Join" is ambiguous in traversal.
+    final joinButton = Semantics(
+      container: true,
+      button: true,
+      selected: w.joined,
+      label: w.joined
+          ? chrome(context, 'Going to ${w.title}', '${w.title}-এ যাচ্ছি')
+          : chrome(context, 'Join ${w.title}', '${w.title}-এ যোগ দিন'),
+      onTap: w.onToggleRsvp,
+      child: ExcludeSemantics(
+        child: TextButton(
+          style: TextButton.styleFrom(
+            foregroundColor: M02Colors.mint,
+            minimumSize: const Size(48, 48),
+          ),
+          onPressed: w.onToggleRsvp,
+          child: Text(
+            w.actionLabel ??
+                (w.joined
+                    ? chrome(context, 'Going ✓', 'যাচ্ছি ✓')
+                    : chrome(context, 'Join', 'যোগ দিন')),
+          ),
+        ),
       ),
     );
     return Container(
@@ -110,30 +138,38 @@ class _MeetupCardState extends State<MeetupCard> {
               const Icon(Icons.wb_twilight, color: M02Colors.gold),
               const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      w.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
+                // MA67: title + time/going as one announcement.
+                child: Semantics(
+                  container: true,
+                  label:
+                      '${w.title}, ${chrome(context, '${w.timeLabel}  ·  ${w.attendees.length} going', '${w.timeLabel}  ·  ${localizedDigits(context, w.attendees.length)} জন যাচ্ছে')}',
+                  child: ExcludeSemantics(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          w.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                        Text(
+                          chrome(
+                            context,
+                            '${w.timeLabel}  ·  ${w.attendees.length} going',
+                            '${w.timeLabel}  ·  ${localizedDigits(context, w.attendees.length)} জন যাচ্ছে',
+                          ),
+                          style: const TextStyle(
+                            color: M02Colors.muted,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      chrome(
-                        context,
-                        '${w.timeLabel}  ·  ${w.attendees.length} going',
-                        '${w.timeLabel}  ·  ${localizedDigits(context, w.attendees.length)} জন যাচ্ছে',
-                      ),
-                      style: const TextStyle(
-                        color: M02Colors.muted,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               // Keep the title and action readable on smaller screens.
@@ -156,19 +192,39 @@ class _MeetupCardState extends State<MeetupCard> {
                   ),
                 ),
               if (!largeText) joinButton,
-              IconButton(
-                tooltip: _open
+              // MA67: expanded/collapsed state for TalkBack.
+              Semantics(
+                container: true,
+                button: true,
+                expanded: _open,
+                label: _open
                     ? chrome(context, 'Hide attendees', 'অংশগ্রহণকারী লুকান')
                     : chrome(context, 'Show attendees', 'অংশগ্রহণকারী দেখুন'),
-                // MA49: no compact density — keep >=48dp target.
-                constraints: const BoxConstraints.tightFor(
-                  width: 48,
-                  height: 48,
-                ),
-                onPressed: () => setState(() => _open = !_open),
-                icon: Icon(
-                  _open ? Icons.expand_less : Icons.expand_more,
-                  color: Colors.white,
+                onTap: () => setState(() => _open = !_open),
+                child: ExcludeSemantics(
+                  child: IconButton(
+                    tooltip: _open
+                        ? chrome(
+                            context,
+                            'Hide attendees',
+                            'অংশগ্রহণকারী লুকান',
+                          )
+                        : chrome(
+                            context,
+                            'Show attendees',
+                            'অংশগ্রহণকারী দেখুন',
+                          ),
+                    // MA49: no compact density — keep >=48dp target.
+                    constraints: const BoxConstraints.tightFor(
+                      width: 48,
+                      height: 48,
+                    ),
+                    onPressed: () => setState(() => _open = !_open),
+                    icon: Icon(
+                      _open ? Icons.expand_less : Icons.expand_more,
+                      color: Colors.white,
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -196,7 +252,10 @@ class _MeetupCardState extends State<MeetupCard> {
                           padding: const EdgeInsets.symmetric(vertical: 3),
                           child: Row(
                             children: [
-                              SizedBox.square(dimension: 24, child: a.avatar),
+                              SizedBox.square(
+                                dimension: 24,
+                                child: ExcludeSemantics(child: a.avatar),
+                              ),
                               const SizedBox(width: 8),
                               Flexible(
                                 child: Text(

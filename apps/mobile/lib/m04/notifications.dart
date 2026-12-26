@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../core/secure_storage.dart' show AppLockController;
+import 'account.dart' show AddaDeepLink, DeepLinkDestination;
 import 'attachments.dart'
     show NotificationPermissionState, NotificationPrefs, PushTokenRegistry;
 import 'push_backend.dart';
@@ -154,21 +155,31 @@ class AddaRoute {
       other.section == section;
   @override
   int get hashCode => Object.hash(kind, id, section);
+
+  /// MA64: the room/meetup/call id is an account-scoped
+  /// identifier; never interpolate it into logs,
+  /// diagnostics or lock-screen UI via toString.
   @override
-  String toString() => 'AddaRoute($kind, $id, $section)';
+  String toString() =>
+      'AddaRoute($kind, id: ${id == null ? 'none' : '[redacted]'}, '
+      'section: $section)';
 }
 
-final _idPattern = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+final _idPattern = RegExp(r'^(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{1,64}$');
+final _rawReject = RegExp(r'[\s\x00-\x1f\x7f%\\]');
 const _settingsSections = {'notifications', 'privacy', 'account', 'storage'};
-const _sensitiveKeys = {
-  'token',
-  'access',
-  'refresh',
-  'password',
-  'envelope',
-  'text',
-  'secret',
-  'key',
+
+/// MA64: structural validity, independent of how the route
+/// was constructed. The public [AddaRoute] constructor let
+/// callers build e.g. a chat route with no id, a settings
+/// route carrying an id, or an id with arbitrary characters;
+/// the router now drops such routes instead of executing.
+bool isWellFormedRoute(AddaRoute route) => switch (route.kind) {
+  AddaRouteKind.chat || AddaRouteKind.meetup || AddaRouteKind.call =>
+    route.section == null && route.id != null && _idPattern.hasMatch(route.id!),
+  AddaRouteKind.settings =>
+    route.id == null &&
+        (route.section == null || _settingsSections.contains(route.section)),
 };
 
 /// Parse an `adda://` deep link:
@@ -180,20 +191,33 @@ const _sensitiveKeys = {
 /// reason instead of being routed.
 ({AddaRoute? route, String? error}) parseDeepLink(String raw) {
   if (raw.length > 512) return (route: null, error: 'Link too long');
+  // MA64: percent-encoding/backslash/whitespace/control
+  // characters are never needed (ids are unreserved) and
+  // only create parser differentials with the platform
+  // intent layer.
+  if (_rawReject.hasMatch(raw)) return (route: null, error: 'Malformed link');
   final uri = Uri.tryParse(raw);
   if (uri == null) return (route: null, error: 'Malformed link');
   if (uri.scheme != 'adda') {
     return (route: null, error: 'Unsupported link scheme');
   }
-  if (uri.userInfo.isNotEmpty || uri.hasPort) {
+  if (uri.userInfo.isNotEmpty || uri.hasPort || uri.hasFragment) {
     return (route: null, error: 'Malformed link');
   }
-  if (uri.queryParameters.keys.any(
-    (k) => _sensitiveKeys.contains(k.toLowerCase()),
-  )) {
-    return (route: null, error: 'Link carries sensitive data');
+  // MA64: no query at all. The old sensitive-key denylist
+  // missed access_token/auth/otp/account/redirect and
+  // every other spelling, and no legitimate route needs a
+  // query parameter.
+  if (uri.hasQuery) {
+    return (route: null, error: 'Link carries unexpected data');
   }
-  final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+  // MA64: exact segments — doubled/trailing slashes were
+  // previously filtered away and accepted. (`adda://settings/`
+  // has empty pathSegments, so check the raw path too.)
+  if (uri.path.endsWith('/')) {
+    return (route: null, error: 'Malformed link');
+  }
+  final segments = uri.pathSegments;
   switch (uri.host) {
     case 'chat':
     case 'meetup':
@@ -228,17 +252,22 @@ const _sensitiveKeys = {
 /// are rejected; a payload never carries message text.
 ({AddaRoute? route, String? error}) parseNotificationPayload(Object? payload) {
   if (payload is! Map) return (route: null, error: 'Malformed payload');
-  if (payload.keys.any(
-    (k) => k is String && _sensitiveKeys.contains(k.toLowerCase()),
-  )) {
-    return (route: null, error: 'Payload carries sensitive data');
-  }
   final type = payload['type'];
   switch (type) {
     case 'message':
     case 'meetup':
     case 'call':
       final key = type == 'message' ? 'room' : 'id';
+      // MA64: exact key allowlist. Extra keys (body,
+      // preview, sender, account_id, access_token, …)
+      // previously passed the denylist, and an
+      // account-looking extra key could confuse a caller
+      // into binding the route to the wrong account.
+      if (payload.length != 2 ||
+          !payload.containsKey('type') ||
+          !payload.containsKey(key)) {
+        return (route: null, error: 'Payload carries unexpected data');
+      }
       final id = payload[key];
       if (id is! String || !_idPattern.hasMatch(id)) {
         return (route: null, error: 'Invalid $type payload');
@@ -250,6 +279,9 @@ const _sensitiveKeys = {
       };
       return (route: AddaRoute(kind, id: id), error: null);
     case 'reminder':
+      if (payload.length != 1) {
+        return (route: null, error: 'Payload carries unexpected data');
+      }
       return (
         route: const AddaRoute(
           AddaRouteKind.settings,
@@ -262,75 +294,102 @@ const _sensitiveKeys = {
   }
 }
 
-/// Routes notification taps / deep links without ever
-/// bypassing app lock or authentication. While locked or
-/// signed out the route is held pending (bound to the account
-/// it arrived for, expiring after [pendingTtl]); it executes
-/// only once the app is unlocked AND signed in as that same
-/// account. A route for another account is dropped, never
-/// opened under the wrong account.
-class LockSafeRouter extends ChangeNotifier {
+/// MA64 shared gate for pending deep-link routing.
+///
+/// A pending item is ALWAYS bound to a concrete account:
+/// - Arrival with no resolvable account (signed out and no
+///   explicit `forAccountId`, or signed-in state with no
+///   account id) is dropped, never held unbound for
+///   whoever signs in next. Previously an unbound pending
+///   route executed under the next account to sign in.
+/// - Arrival for a different account than the one currently
+///   signed in is dropped immediately, not queued into
+///   that other account's future session (a switch within
+///   the TTL previously resurrected it).
+/// - Flush re-checks lock, sign-in, account identity and
+///   age; a clock that moved backwards fails closed.
+/// - Account switch / logout / revocation / purge must
+///   call `clearPending()` so a held item cannot survive
+///   a switch away-and-back within the TTL.
+abstract class _LockSafeGate<T> extends ChangeNotifier {
   final AppLockController? lock;
   final bool Function() isSignedIn;
   final String? Function() currentAccountId;
-  final void Function(AddaRoute route) onRoute;
   final Duration pendingTtl;
   final DateTime Function() _now;
 
-  AddaRoute? _pending;
+  T? _pending;
   String? _pendingAccountId;
   DateTime? _pendingAt;
 
-  LockSafeRouter({
+  _LockSafeGate({
     this.lock,
     required this.isSignedIn,
     required this.currentAccountId,
-    required this.onRoute,
     this.pendingTtl = const Duration(minutes: 5),
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now {
     lock?.addListener(_maybeFlush);
   }
 
+  /// Only existence is exposed: the pending route/link
+  /// itself (room id, invite/enrollment code) must not be
+  /// readable by lock-screen UI or diagnostics. MA64
+  /// removed the old `pendingRoute` getter for this reason.
   bool get hasPending => _pending != null;
-  AddaRoute? get pendingRoute => _pending;
 
   bool get _blocked => (lock?.locked ?? false) || !isSignedIn();
 
-  /// Returns true if the route executed immediately.
-  bool route(AddaRoute route, {String? forAccountId}) {
+  /// Extra validity re-checked at flush time (e.g. link
+  /// expiry). Arrival-time validity is checked by callers.
+  bool stillValid(T value, DateTime now) => true;
+
+  void execute(T value);
+
+  /// Returns true if [value] executed immediately. Dropped
+  /// (malformed/unbound/wrong-account) and held-pending
+  /// both return false; a dropped arrival never replaces
+  /// an existing pending item.
+  bool submit(T value, {String? forAccountId}) {
     final account = forAccountId ?? currentAccountId();
-    if (!_blocked && (account == null || account == currentAccountId())) {
-      onRoute(route);
+    if (account == null || account.isEmpty) return false;
+    final current = currentAccountId();
+    if (isSignedIn() && current != account) return false;
+    if (!_blocked && current == account) {
+      execute(value);
       return true;
     }
-    _pending = route;
+    _pending = value;
     _pendingAccountId = account;
     _pendingAt = _now();
     notifyListeners();
     return false;
   }
 
-  /// Call after sign-in completes; lock changes flush via the
-  /// lock listener automatically.
+  /// Call after sign-in completes; lock changes flush via
+  /// the lock listener automatically.
   void onAuthChanged() => _maybeFlush();
 
   void _maybeFlush() {
     final pending = _pending;
     if (pending == null || _blocked) return;
+    final now = _now();
     final at = _pendingAt;
-    final expired = at == null || _now().difference(at) > pendingTtl;
-    final wrongAccount =
-        _pendingAccountId != null && _pendingAccountId != currentAccountId();
+    final age = at == null ? null : now.difference(at);
+    final expired = age == null || age.isNegative || age >= pendingTtl;
+    final wrongAccount = _pendingAccountId != currentAccountId();
+    final valid = stillValid(pending, now);
+    // Single-use: clear before executing so a re-entrant
+    // callback cannot replay the pending item.
     _pending = null;
     _pendingAccountId = null;
     _pendingAt = null;
     notifyListeners();
-    if (!expired && !wrongAccount) onRoute(pending);
+    if (!expired && !wrongAccount && valid) execute(pending);
   }
 
-  /// Logout/revocation: a held route must not survive into
-  /// the next session.
+  /// Logout / revocation / account switch / purge: a held
+  /// item must not survive into the next session.
   void clearPending() {
     if (_pending == null) return;
     _pending = null;
@@ -343,6 +402,77 @@ class LockSafeRouter extends ChangeNotifier {
   void dispose() {
     lock?.removeListener(_maybeFlush);
     super.dispose();
+  }
+}
+
+/// Routes notification taps / deep links without ever
+/// bypassing app lock or authentication. While locked or
+/// signed out the route is held pending (bound to the
+/// account it arrived for, expiring after [pendingTtl]);
+/// it executes only once the app is unlocked AND signed
+/// in as that same account. See [_LockSafeGate] for the
+/// account-binding rules.
+class LockSafeRouter extends _LockSafeGate<AddaRoute> {
+  final void Function(AddaRoute route) onRoute;
+
+  LockSafeRouter({
+    super.lock,
+    required super.isSignedIn,
+    required super.currentAccountId,
+    required this.onRoute,
+    super.pendingTtl,
+    super.now,
+  });
+
+  @override
+  void execute(AddaRoute value) => onRoute(value);
+
+  /// Returns true if the route executed immediately.
+  /// Structurally malformed routes are dropped.
+  bool route(AddaRoute route, {String? forAccountId}) {
+    if (!isWellFormedRoute(route)) return false;
+    return submit(route, forAccountId: forAccountId);
+  }
+}
+
+/// MA64: invite/enrollment links get the same lock- and
+/// account-safe treatment as notification routes.
+/// Previously [AddaDeepLink] had no routing gate at all,
+/// so a caller holding a parsed link across app-lock,
+/// account switch or purge could act on its code under
+/// the wrong account or while locked. Invalid or already
+/// expired links are dropped at arrival (their code is
+/// never retained pending), expiry is re-checked at
+/// flush, and an arrival with no bound account — e.g.
+/// signed out with no explicit account — is dropped
+/// rather than held for the next sign-in; the user
+/// re-taps the link after signing in.
+class LockSafeAccountLinkRouter extends _LockSafeGate<AddaDeepLink> {
+  final void Function(AddaDeepLink link) onLink;
+
+  LockSafeAccountLinkRouter({
+    super.lock,
+    required super.isSignedIn,
+    required super.currentAccountId,
+    required this.onLink,
+    super.pendingTtl,
+    super.now,
+  });
+
+  @override
+  void execute(AddaDeepLink value) => onLink(value);
+
+  @override
+  bool stillValid(AddaDeepLink value, DateTime now) =>
+      value.usableCodeAt(now) != null;
+
+  /// Returns true if the link executed immediately.
+  bool route(AddaDeepLink link, {String? forAccountId}) {
+    if (link.destinationAt(_now()) == DeepLinkDestination.invalid ||
+        link.destinationAt(_now()) == DeepLinkDestination.expired) {
+      return false;
+    }
+    return submit(link, forAccountId: forAccountId);
   }
 }
 

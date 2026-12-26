@@ -1,6 +1,12 @@
 import 'diagnostics.dart' show redactText;
 
-/// MA39 — synthetic two-phone runbook support (prep only).
+/// MA39, refreshed MA54 — synthetic two-phone runbook
+/// support (prep only). MA54 state: CI green at 8ab173b1
+/// (ORBIT-Alpha-USB artifact zip digest fabcb74f…,
+/// emulator 1 pass / 1 fail); MA50–MA52+poll local only
+/// (763/37/0), not landed, pending owner approval, so
+/// REV-04/poll items are blocked (gate: landing) on that
+/// artifact. Overall 80/100. Flags off.
 ///
 /// This is preparation for the owner's two-phone acceptance,
 /// NOT acceptance itself. Synthetic/fictional data only.
@@ -26,7 +32,9 @@ const List<RunbookItem> twoPhoneChecklist = [
   RunbookItem(
     'install-digest',
     'Install',
-    'APK SHA-256 verified before install; unknown-apps off after',
+    'Artifact zip digest + APK SHA-256 verified before install; '
+        'unknown-apps off after; record whether MA50–MA52+poll '
+        'is in the build (not in the 8ab173b1 artifact)',
   ),
   RunbookItem(
     'synthetic-labelling',
@@ -53,6 +61,18 @@ const List<RunbookItem> twoPhoneChecklist = [
     'logout-all',
     'Account ops',
     'Logout-all ends sessions on both phones; no delivery claim',
+  ),
+  RunbookItem(
+    'session-cap',
+    'Account ops',
+    'REV-04 session cap copy: 5 live families/device, sixth '
+        'ends oldest, stated honestly',
+  ),
+  RunbookItem(
+    'account-purge',
+    'Account ops',
+    'Switch purges previous account local data; logout purges '
+        'all; purged account re-login starts empty',
   ),
   RunbookItem(
     'core-gate-label',
@@ -82,15 +102,45 @@ const List<RunbookItem> twoPhoneChecklist = [
     'Older history loads; no pre-join content; hidden = placeholder',
   ),
   RunbookItem(
+    'history-hidden-stub',
+    'Core messaging',
+    'REV-04 hidden stub: unattributed "Message unavailable" only; '
+        'blocked-sender heart indistinguishable; absent receipt '
+        'is not read/reaction evidence',
+  ),
+  RunbookItem(
+    'meetup-idempotent',
+    'Meetups and polls',
+    'REV-04 meetup retry of unchanged draft reuses clientId, '
+        'no duplicate; edit makes new draft; list dedupes',
+  ),
+  RunbookItem(
+    'poll-backend',
+    'Meetups and polls',
+    'b05 off: honest off/preview label, nothing sent, local '
+        'synthetic polls unchanged, never E2EE; lab on: '
+        'create/vote/close/get consistent, close idempotent, '
+        'minimized closed poll shows no totals',
+  ),
+  RunbookItem(
+    'poll-convert',
+    'Meetups and polls',
+    'Lab only: closed-poll convert creates one meetup; '
+        'identical retry reports duplicate, no second meetup',
+  ),
+  RunbookItem(
     'gated-features',
     'Gated features',
-    'b01/b03/b05/b06/b07/a07/a05 work in lab or labelled preview; '
-        'no fake success',
+    'b01/b03/b06/b07/a07/a05 work in lab or labelled preview; '
+        'no fake success; MLS hidden-roster/reset fails closed, '
+        'never membership/E2EE claim',
   ),
   RunbookItem(
     'call-timeout',
     'Gated features',
-    'Signalling only; timeout-ended clears busy UI, offers re-call',
+    'Signalling only, no media claim; binds accepting device; '
+        'timeout/end clears busy UI + signal state, offers '
+        're-call; late poll after end changes nothing',
   ),
   RunbookItem(
     'comfort',
@@ -121,7 +171,12 @@ String buildResultsTemplate({
     ..writeln('Date/time (Asia/Dhaka): ${f('dateTime')}')
     ..writeln('Tester initials: ${f('tester')}')
     ..writeln('Branch + commit SHA: ${f('branchSha')}')
+    ..writeln('Artifact name + zip digest: ${f('artifact')}')
     ..writeln('APK SHA-256 verified: ${f('apkSha256')}')
+    ..writeln(
+      'Build contains MA50–MA52+poll (local, not landed '
+      'until owner approval): ${f('localBatchInBuild')}',
+    )
     ..writeln('Environment label in app: ${f('environment')}')
     ..writeln('Phone A model / Android: ${f('phoneA')}')
     ..writeln('Phone B model / Android: ${f('phoneB')}')

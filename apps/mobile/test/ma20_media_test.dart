@@ -177,7 +177,8 @@ void main() {
       expect(session.isReady, isFalse);
       await session.run();
       expect(session.state, MediaUploadState.ready);
-      expect(session.stateLabel, contains('confirmed by server'));
+      expect(session.stateLabel, contains('Confirmed by server as ready'));
+      expect(session.stateLabel, contains('no bytes moved'));
       expect(rpc.calls.map((c) => c.$1), [
         'attachment_reserve',
         'attachment_complete',

@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+
 /// MA02 — Adda design tokens.
 ///
 /// Single configurable source for colour, type, spacing, radii and
@@ -530,47 +532,52 @@ class AddaAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = AddaTokens.of(context);
+    // MA67: container + excluded visual subtree so the initials
+    // Text does not merge into (and duplicate after) the name.
     return Semantics(
-      label: online ? '$name, online' : name,
+      container: true,
+      label: online ? '$name, ${chrome(context, 'online', 'অনলাইন')}' : name,
       image: true,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          CircleAvatar(
-            radius: size / 2,
-            backgroundColor:
-                tokens.avatarPalette[(tokens.avatarPalette.indexOf(
-                          tokens.avatarColor(name),
-                        ) +
-                        paletteOffset) %
-                    tokens.avatarPalette.length],
-            child: Text(
-              _initials,
-              style: TextStyle(
-                color: AddaTokens.onAvatar,
-                fontWeight: FontWeight.w800,
-                fontSize: size * .36,
-              ),
-            ),
-          ),
-          if (online)
-            Positioned(
-              right: -1,
-              bottom: -1,
-              child: Container(
-                width: 14,
-                height: 14,
-                decoration: BoxDecoration(
-                  color: const Color(0xff2fbf71),
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: Theme.of(context).colorScheme.surface,
-                    width: 2,
-                  ),
+      child: ExcludeSemantics(
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            CircleAvatar(
+              radius: size / 2,
+              backgroundColor:
+                  tokens.avatarPalette[(tokens.avatarPalette.indexOf(
+                            tokens.avatarColor(name),
+                          ) +
+                          paletteOffset) %
+                      tokens.avatarPalette.length],
+              child: Text(
+                _initials,
+                style: TextStyle(
+                  color: AddaTokens.onAvatar,
+                  fontWeight: FontWeight.w800,
+                  fontSize: size * .36,
                 ),
               ),
             ),
-        ],
+            if (online)
+              Positioned(
+                right: -1,
+                bottom: -1,
+                child: Container(
+                  width: 14,
+                  height: 14,
+                  decoration: BoxDecoration(
+                    color: const Color(0xff2fbf71),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.surface,
+                      width: 2,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -593,37 +600,47 @@ class AddaGroupAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final names = memberNames.isEmpty ? [title] : memberNames;
+    // MA67: excluded visual subtree — the nested member avatars
+    // must not add their own name/initials stops inside the
+    // group announcement.
     return Semantics(
-      label: '$title, group, ${memberNames.length} members',
+      container: true,
+      label: chrome(
+        context,
+        '$title, group, ${memberNames.length} members',
+        '$title, গ্রুপ, ${localizedDigits(context, memberNames.length)} জন সদস্য',
+      ),
       image: true,
-      child: SizedBox.square(
-        dimension: size,
-        child: Stack(
-          children: [
-            Positioned(
-              left: 0,
-              top: 0,
-              child: AddaAvatar(name: names.first, size: size * .72),
-            ),
-            Positioned(
-              right: 0,
-              bottom: 0,
-              child: Container(
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: Theme.of(context).colorScheme.surface,
-                    width: 2,
+      child: ExcludeSemantics(
+        child: SizedBox.square(
+          dimension: size,
+          child: Stack(
+            children: [
+              Positioned(
+                left: 0,
+                top: 0,
+                child: AddaAvatar(name: names.first, size: size * .72),
+              ),
+              Positioned(
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.surface,
+                      width: 2,
+                    ),
+                  ),
+                  child: AddaAvatar(
+                    name: names.length > 1 ? names[1] : title,
+                    size: size * .62,
+                    paletteOffset: 2,
                   ),
                 ),
-                child: AddaAvatar(
-                  name: names.length > 1 ? names[1] : title,
-                  size: size * .62,
-                  paletteOffset: 2,
-                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -658,20 +675,29 @@ class AddaStatePanel extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                color: scheme.primaryContainer,
-                shape: BoxShape.circle,
+            // MA74: decorative disc — title/body/action carry
+            // the meaning for TalkBack.
+            ExcludeSemantics(
+              child: Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, size: 34, color: scheme.onPrimaryContainer),
               ),
-              child: Icon(icon, size: 34, color: scheme.onPrimaryContainer),
             ),
             const SizedBox(height: AddaSpace.lg),
-            Text(
-              title,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge,
+            // MA74: own header node (see OrbitEmptyState).
+            Semantics(
+              container: true,
+              header: true,
+              child: Text(
+                title,
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
             ),
             const SizedBox(height: AddaSpace.sm),
             Text(
@@ -681,7 +707,13 @@ class AddaStatePanel extends StatelessWidget {
             ),
             if (actionLabel != null && onAction != null) ...[
               const SizedBox(height: AddaSpace.lg),
-              FilledButton(onPressed: onAction, child: Text(actionLabel!)),
+              // MA61: empty-state action is a real ≥48dp target
+              // with button semantics, even at large text scale.
+              FilledButton(
+                onPressed: onAction,
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+                child: Text(actionLabel!),
+              ),
             ],
           ],
         ),
@@ -698,21 +730,30 @@ class AddaDateSeparator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      child: Center(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(AddaRadius.pill),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: scheme.onSurfaceVariant,
+    // MA67: own header node — previously the separator text
+    // merged into the following message bubble's announcement.
+    return Semantics(
+      container: true,
+      header: true,
+      label: label,
+      child: ExcludeSemantics(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(AddaRadius.pill),
+              ),
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
             ),
           ),
         ),

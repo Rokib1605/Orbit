@@ -219,6 +219,25 @@ void main() {
       expect(text, isNot(contains('23.8103')));
       expect(twoPhoneChecklist.length, greaterThanOrEqualTo(12));
       expect(twoPhonePrepOnlyLabel, contains('not acceptance'));
+      // MA54 refresh: REV-04/poll/purge items present, new
+      // template fields, still no acceptance/delivery claim.
+      final ids = twoPhoneChecklist.map((i) => i.id).toSet();
+      expect(
+        ids,
+        containsAll([
+          'core-gate-label',
+          'history-hidden-stub',
+          'meetup-idempotent',
+          'poll-backend',
+          'poll-convert',
+          'account-purge',
+          'session-cap',
+        ]),
+      );
+      expect(text, contains('Artifact name + zip digest'));
+      expect(text, contains('MA50–MA52+poll'));
+      expect(text, contains('[notRun] poll-backend'));
+      expect(text, isNot(contains('accepted')));
     });
   });
 }

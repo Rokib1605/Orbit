@@ -75,6 +75,12 @@ const settingsAudit = <SettingAuditEntry>[
         'preview sign-in is not verified identity',
   ),
   SettingAuditEntry(
+    'backup',
+    SettingCapability.unavailable,
+    'Backup is not available yet: no backup file or cloud copy '
+        'is created and nothing can be restored from this screen',
+  ),
+  SettingAuditEntry(
     'export',
     SettingCapability.previewOnly,
     'Preview only: counts on this device; no file is created '
@@ -117,14 +123,19 @@ Future<bool> confirmDestructive(
     await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
+        scrollable: true,
         title: Text(title),
-        content: Text(body),
+        // MA83: long honesty copy must scroll, not overflow,
+        // at 360x720 with 2.5x text; actions stay >=48dp.
+        content: SingleChildScrollView(child: Text(body)),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(dialog, false),
             child: Text(context.tr('cancel')),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(dialog, true),
             child: Text(confirmLabel),
           ),
@@ -177,8 +188,16 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
               leading: const CircleAvatar(child: Icon(Icons.person_off)),
               title: Text(entry.value),
               subtitle: Text('@${entry.key}'),
-              trailing: TextButton(
-                onPressed: () async {
+              // MA67: repeated "Unblock" labels name the person.
+              trailing: Semantics(
+                container: true,
+                button: true,
+                label: chrome(
+                  context,
+                  'Unblock ${entry.value}',
+                  '${entry.value}-কে আনব্লক করুন',
+                ),
+                onTap: () async {
                   final ok = await confirmDestructive(
                     context,
                     title: 'Unblock ${entry.value}?',
@@ -192,7 +211,25 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
                     setState(() {});
                   }
                 },
-                child: Text(chrome(context, 'Unblock', 'আনব্লক করুন')),
+                child: ExcludeSemantics(
+                  child: TextButton(
+                    onPressed: () async {
+                      final ok = await confirmDestructive(
+                        context,
+                        title: 'Unblock ${entry.value}?',
+                        body:
+                            'They will be able to message you again on '
+                            'this device. Past messages are not restored.',
+                        confirmLabel: 'Unblock',
+                      );
+                      if (ok && mounted) {
+                        widget.onUnblock(entry.key);
+                        setState(() {});
+                      }
+                    },
+                    child: Text(chrome(context, 'Unblock', 'আনব্লক করুন')),
+                  ),
+                ),
               ),
             ),
         ],
@@ -201,16 +238,21 @@ class _BlockedUsersScreenState extends State<BlockedUsersScreen> {
   }
 }
 
-/// Data controls, honest about backend state (MA46).
+/// Data controls, honest about backend state (MA46/MA83).
 ///
-/// Muse 1 confirmed there is no deletion/export contract yet,
-/// so both are preview-only here: the export row shows
-/// preview counts from this device only (no file is created
-/// and nothing is exported from a server), and account
-/// deletion explains that it is not available yet and deletes
-/// nothing — it never pretends success. The separate local
-/// wipe row is a device-only action and is not account
-/// deletion or server erasure.
+/// Muse 1 confirmed there is no backup/deletion/export
+/// contract yet, so all three are preview-only here: backup
+/// creates no file/cloud copy and restores nothing, the
+/// export row shows preview counts from this device only
+/// (no file is created and nothing is exported from a
+/// server), and account deletion explains that it is not
+/// available yet and deletes nothing — it never pretends
+/// success. The separate local wipe row is a device-only
+/// action and is not account deletion or server erasure.
+/// MA83: every label/dialog/snackbar renders in Bangla too
+/// (English unchanged), and summary keys are allowlisted so
+/// a caller-supplied key can never smuggle message text or
+/// an identifier into the "counts only" preview.
 class DataControlsScreen extends StatelessWidget {
   const DataControlsScreen({
     super.key,
@@ -225,6 +267,44 @@ class DataControlsScreen extends StatelessWidget {
   /// unavailable instead of pretending.
   final Future<void> Function()? onDeleteLocalData;
 
+  /// MA83: only known count labels render verbatim (EN/BN);
+  /// any other key is shown as a generic count, and values
+  /// are clamped to a sane aggregate range.
+  static String _countLine(BuildContext context, MapEntry<String, int> e) {
+    final label = switch (e.key) {
+      'Conversations' => chrome(context, 'Conversations', 'কথোপকথন'),
+      'Saved moments' => chrome(context, 'Saved moments', 'সংরক্ষিত মুহূর্ত'),
+      'Blocked accounts' => chrome(
+        context,
+        'Blocked accounts',
+        'ব্লক করা অ্যাকাউন্ট',
+      ),
+      _ => chrome(context, 'Other count', 'অন্য সংখ্যা'),
+    };
+    final value = e.value.clamp(0, 1000000000);
+    return '$label: ${localizedDigits(context, value)}';
+  }
+
+  Future<void> _previewDialog(
+    BuildContext context, {
+    required String title,
+    required String body,
+  }) => showDialog<void>(
+    context: context,
+    builder: (dialog) => AlertDialog(
+      scrollable: true,
+      title: Text(title),
+      content: SingleChildScrollView(child: Text(body)),
+      actions: [
+        TextButton(
+          style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+          onPressed: () => Navigator.pop(dialog),
+          child: Text(chrome(context, 'Done', 'সম্পন্ন')),
+        ),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(context.tr('yourData'))),
@@ -232,58 +312,125 @@ class DataControlsScreen extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
         ListTile(
+          minTileHeight: 48,
+          leading: const Icon(Icons.backup_outlined),
+          title: Text(chrome(context, 'Backup (preview)', 'ব্যাকআপ (প্রিভিউ)')),
+          subtitle: Text(
+            chrome(
+              context,
+              auditEntry('backup').honestLabel,
+              'ব্যাকআপ এখনো পাওয়া যাচ্ছে না: কোনো ব্যাকআপ ফাইল বা '
+              'ক্লাউড কপি তৈরি হয় না এবং এই স্ক্রিন থেকে কিছু '
+              'পুনরুদ্ধার করা যায় না',
+            ),
+          ),
+          onTap: () => _previewDialog(
+            context,
+            title: chrome(context, 'Backup (preview)', 'ব্যাকআপ (প্রিভিউ)'),
+            body: chrome(
+              context,
+              'Backup is not available yet in this preview build. '
+                  'No backup file or cloud copy is created, '
+                  'nothing is uploaded, and there is nothing to '
+                  'restore from this screen.',
+              'এই প্রিভিউ বিল্ডে ব্যাকআপ এখনো পাওয়া যাচ্ছে না। '
+                  'কোনো ব্যাকআপ ফাইল বা ক্লাউড কপি তৈরি হয় না, '
+                  'কিছু আপলোড হয় না এবং এই স্ক্রিন থেকে পুনরুদ্ধার '
+                  'করার কিছু নেই।',
+            ),
+          ),
+        ),
+        ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.download_outlined),
-          title: const Text('Export summary (preview)'),
-          subtitle: Text(auditEntry('export').honestLabel),
+          title: Text(
+            chrome(
+              context,
+              'Export summary (preview)',
+              'রপ্তানি সারাংশ (প্রিভিউ)',
+            ),
+          ),
+          subtitle: Text(
+            chrome(
+              context,
+              auditEntry('export').honestLabel,
+              'শুধু প্রিভিউ: এই ডিভাইসের সংখ্যা; কোনো ফাইল তৈরি হয় '
+              'না এবং সার্ভার রপ্তানি এখনো পাওয়া যাচ্ছে না',
+            ),
+          ),
           onTap: () {
             final summary = localSummary();
-            showDialog<void>(
-              context: context,
-              builder: (dialog) => AlertDialog(
-                title: const Text('Export summary (preview)'),
-                content: Text(
-                  [
-                    'Preview counts from this device only:',
-                    for (final e in summary.entries) '${e.key}: ${e.value}',
-                    '',
-                    'This preview creates no file and includes no '
-                        'message text. Server export is not '
-                        'available yet — there is no export '
-                        'contract in this build.',
-                  ].join('\n'),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(dialog),
-                    child: Text(chrome(context, 'Done', 'সম্পন্ন')),
-                  ),
-                ],
+            _previewDialog(
+              context,
+              title: chrome(
+                context,
+                'Export summary (preview)',
+                'রপ্তানি সারাংশ (প্রিভিউ)',
               ),
+              body: [
+                chrome(
+                  context,
+                  'Preview counts from this device only:',
+                  'শুধু এই ডিভাইসের প্রিভিউ সংখ্যা:',
+                ),
+                for (final e in summary.entries) _countLine(context, e),
+                '',
+                chrome(
+                  context,
+                  'This preview creates no file and includes no '
+                      'message text. Server export is not '
+                      'available yet — there is no export '
+                      'contract in this build.',
+                  'এই প্রিভিউ কোনো ফাইল তৈরি করে না এবং এতে বার্তার '
+                      'লেখা নেই। সার্ভার রপ্তানি এখনো পাওয়া যাচ্ছে '
+                      'না — এই বিল্ডে কোনো রপ্তানি চুক্তি নেই।',
+                ),
+              ].join('\n'),
             );
           },
         ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.delete_forever_outlined),
-          title: const Text('Delete account'),
-          subtitle: Text(auditEntry('deleteAccount').honestLabel),
+          title: Text(chrome(context, 'Delete account', 'অ্যাকাউন্ট মুছুন')),
+          subtitle: Text(
+            chrome(
+              context,
+              auditEntry('deleteAccount').honestLabel,
+              'অ্যাকাউন্ট মোছা এখনো পাওয়া যাচ্ছে না — এই স্ক্রিন '
+              'থেকে কিছু মোছা হয় না',
+            ),
+          ),
           onTap: () async {
             final ok = await confirmDestructive(
               context,
-              title: 'Delete account?',
-              body:
-                  'Account deletion is not available yet in this '
-                  'preview build: there is no verified identity '
-                  'or published deletion contract/operation yet. '
-                  'Continuing deletes nothing — your account and '
-                  'messages stay as they are.',
-              confirmLabel: 'I understand',
+              title: chrome(context, 'Delete account?', 'অ্যাকাউন্ট মুছবেন?'),
+              body: chrome(
+                context,
+                'Account deletion is not available yet in this '
+                    'preview build: there is no verified identity '
+                    'or published deletion contract/operation yet. '
+                    'Continuing deletes nothing — your account and '
+                    'messages stay as they are.',
+                'এই প্রিভিউ বিল্ডে অ্যাকাউন্ট মোছা এখনো পাওয়া '
+                    'যাচ্ছে না: এখনো যাচাই করা পরিচয় বা প্রকাশিত '
+                    'মোছার চুক্তি/কার্যক্রম নেই। চালিয়ে গেলে কিছুই '
+                    'মোছা হবে না — আপনার অ্যাকাউন্ট ও বার্তা যেমন '
+                    'আছে তেমনই থাকবে।',
+              ),
+              confirmLabel: chrome(context, 'I understand', 'আমি বুঝেছি'),
             );
             if (ok && context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
+                SnackBar(
                   content: Text(
-                    'Nothing was deleted — account deletion is '
-                    'not available yet.',
+                    chrome(
+                      context,
+                      'Nothing was deleted — account deletion is '
+                          'not available yet.',
+                      'কিছু মোছা হয়নি — অ্যাকাউন্ট মোছা এখনো '
+                          'পাওয়া যাচ্ছে না।',
+                    ),
                   ),
                 ),
               );
@@ -291,26 +438,56 @@ class DataControlsScreen extends StatelessWidget {
           },
         ),
         ListTile(
+          minTileHeight: 48,
           leading: const Icon(Icons.cleaning_services_outlined),
-          title: const Text('Delete data on this device'),
+          title: Text(
+            chrome(
+              context,
+              'Delete data on this device',
+              'এই ডিভাইসের ডেটা মুছুন',
+            ),
+          ),
           subtitle: Text(
             onDeleteLocalData == null
-                ? 'Not available from this screen in this build'
-                : 'Removes local preview data from this device only; '
-                      'your account is not deleted and nothing is '
-                      'erased from a server',
+                ? chrome(
+                    context,
+                    'Not available from this screen in this build',
+                    'এই বিল্ডে এই স্ক্রিন থেকে পাওয়া যাচ্ছে না',
+                  )
+                : chrome(
+                    context,
+                    'Removes local preview data from this device only; '
+                        'your account is not deleted and nothing is '
+                        'erased from a server',
+                    'শুধু এই ডিভাইস থেকে লোকাল প্রিভিউ ডেটা সরায়; '
+                        'আপনার অ্যাকাউন্ট মোছা হয় না এবং সার্ভার থেকে '
+                        'কিছু মুছে ফেলা হয় না',
+                  ),
           ),
           onTap: onDeleteLocalData == null
               ? null
               : () async {
                   final ok = await confirmDestructive(
                     context,
-                    title: 'Delete data on this device?',
-                    body:
-                        'Local preview data on this device will be '
-                        'removed. This local purge does not delete '
-                        'your account or erase anything on a server.',
-                    confirmLabel: 'Delete local data',
+                    title: chrome(
+                      context,
+                      'Delete data on this device?',
+                      'এই ডিভাইসের ডেটা মুছবেন?',
+                    ),
+                    body: chrome(
+                      context,
+                      'Local preview data on this device will be '
+                          'removed. This local purge does not delete '
+                          'your account or erase anything on a server.',
+                      'এই ডিভাইসের লোকাল প্রিভিউ ডেটা সরানো হবে। এই '
+                          'লোকাল মোছা আপনার অ্যাকাউন্ট মোছে না বা '
+                          'সার্ভারে কিছু মুছে ফেলে না।',
+                    ),
+                    confirmLabel: chrome(
+                      context,
+                      'Delete local data',
+                      'লোকাল ডেটা মুছুন',
+                    ),
                   );
                   if (!ok || !context.mounted) return;
                   try {
@@ -320,11 +497,17 @@ class DataControlsScreen extends StatelessWidget {
                     // message unless the wipe actually completed.
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
+                        SnackBar(
                           content: Text(
-                            'Deleting local data failed — it may '
-                            'still be on this device. Your account '
-                            'was not deleted.',
+                            chrome(
+                              context,
+                              'Deleting local data failed — it may '
+                                  'still be on this device. Your account '
+                                  'was not deleted.',
+                              'লোকাল ডেটা মোছা যায়নি — তা এখনো এই '
+                                  'ডিভাইসে থাকতে পারে। আপনার অ্যাকাউন্ট '
+                                  'মোছা হয়নি।',
+                            ),
                           ),
                         ),
                       );
@@ -333,8 +516,14 @@ class DataControlsScreen extends StatelessWidget {
                   }
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Local data deleted from this device.'),
+                      SnackBar(
+                        content: Text(
+                          chrome(
+                            context,
+                            'Local data deleted from this device.',
+                            'এই ডিভাইস থেকে লোকাল ডেটা মোছা হয়েছে।',
+                          ),
+                        ),
                       ),
                     );
                   }
@@ -384,16 +573,30 @@ class HelpAboutScreen extends StatelessWidget {
         ),
         ListTile(
           leading: const Icon(Icons.notifications_outlined),
-          title: const Text('Notifications'),
-          subtitle: Text(auditEntry('notifications').honestLabel),
+          title: Text(context.tr('notifications')),
+          // MA73: audit table stays the English source of truth;
+          // Bangla chrome renders the same honest claim.
+          subtitle: Text(
+            chrome(
+              context,
+              auditEntry('notifications').honestLabel,
+              'স্থানীয় পছন্দ ও নীরব সময়; পুশ ডেলিভারি এখনো চালু হয়নি',
+            ),
+          ),
         ),
         if (onDiagnostics != null)
           ListTile(
+            minTileHeight: 48,
             leading: const Icon(Icons.monitor_heart_outlined),
-            title: const Text('Diagnostics'),
-            subtitle: const Text(
-              'Preview safe codes/counts before copying — no '
-              'message text, tokens or location',
+            title: Text(chrome(context, 'Diagnostics', 'ডায়াগনস্টিকস')),
+            subtitle: Text(
+              chrome(
+                context,
+                'Preview safe codes/counts before copying — no '
+                    'message text, tokens or location',
+                'কপি করার আগে নিরাপদ কোড/সংখ্যা দেখুন — বার্তার '
+                    'লেখা, টোকেন বা অবস্থান নেই',
+              ),
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: onDiagnostics,

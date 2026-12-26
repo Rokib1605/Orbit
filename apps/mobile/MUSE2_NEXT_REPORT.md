@@ -2101,3 +2101,361 @@ Tests MA47–MA49: new ma48 (5) + ma49 (9); dart format touched
 23 files 0 changed, flutter analyze no issues, full flutter test
 719 passed / 37 skipped / 0 failed on exact tree (705 + 14 new).
 Flags off; REV-04 not coded; no live backend/device/APK claim.
+
+## MA50 — Rebase/integration proof vs codex 8ab173b1 (REV-04)
+
+`INTEGRATION_READINESS_MA50.md`: 3-way blob compare ci-fix
+1e1af8bd vs codex 8ab173b1 vs MA37 efac5f2e. Identical 81,
+ci-fix-only changed 54, ci-fix-only new 15, only-codex 0,
+both-changed/conflict 0 (150 ci-fix / 135 codex / 135 MA37).
+Codex mobile still byte-identical to MA37; REV-04 sync touched no
+mobile file, nothing to incorporate. Ci-fix wins mobile, codex
+wins outside apps/mobile. Cherry-pick 52214c05 → 8ba0dd92 →
+2c0d835b → 1e1af8bd, then this MA50–MA52 batch.
+
+## MA51 — REV-04 client shapes (fail-closed, flags off)
+
+Contract: backend-next 52ed4ed0 ADDA_API_CONTRACT REV-04 section
++ ADDA_MLS_CONTRACT. Hidden stubs: exact {room,seq,rev,
+kind:"hidden"} only, label "Message unavailable", blocked-sender
+heart stubs indistinguishable and never attributed; absent
+receipts not evidence of read/reaction. meetup_create optional
+clientId: stable per unchanged draft, reused on retry, new on
+edit, cleared on success; idempotent replay (joined counts or
+cancelled) accepted, echo validated, list dedupes by id.
+MLS state: strict parse; empty members + zero pending = hidden
+roster (non-roster device) → fail closed, foreign roster
+discarded; reset:true only epoch 0 → wipe + tombstone.
+Calls: exact signal/poll shapes, duplicate-seq handling,
+CallSignalSession bound to accepting device, end() clears
+signals/cursor, in-flight poll after end discarded; controller
+clears cursor at finish and discards post-end polls.
+attachment_list afterId cursor, page ready/same-room/unique or
+fail closed. Session cap copy: 5 live families/device, sixth
+ends oldest. Poll addendum (Muse 1 message shape 2026-12-26,
+project head accepting delta risk; source=message, pending
+delta check against contract docs on a pushed head):
+lib/m04/poll_backend.dart exact parser for the identical
+create/vote/close/get result {id,room,rev,question,options,
+counts,myVote,closed,closesAt}, myVote int index|null
+bounds-checked (post-minimization question:null options:[]
+counts:[] closed:true with myVote possibly retained, totals
+not served), poll_get {poll uuid-v4} / poll_vote {poll,option}
+/ poll_create {poll,room,rev,question,options,closesAt?
+epoch-ms} adapter, flag b05 default off (staging synthetic-ack,
+production forced off), unavailable indistinguishable,
+plaintext preview never E2EE, no UI wired (local synthetic
+polls unchanged). Close/convert addendum (Muse 1 message
+2026-12-26, same pending docs delta): poll_close {poll
+uuid-v4} idempotent creator/owner, result poll shape and must
+be effectively closed or fail closed; poll_convert {poll,
+option, startsAt epoch-ms future ≤90d} exact result {id
+meetup, room, poll, option, startsAt ISO, duplicate bool}
+with poll/option/startsAt-instant echo validation, duplicate
+retry honest, differing retry server id_conflict propagates.
+Tolerances for pre-REV-04 lab fakes documented
+(mls pendingRekeys absent, bare-list call poll, poll w/o next).
+
+## MA52 — Perf/Bangla remainders
+
+Startup loads concurrent (guardedLoad, semantics preserved);
+room-state poll 3s→4s, call-state 2s→3s, unchanged polls don't
+notify/rebuild, in-flight guards; totalUnread cached (mute-expiry
+keyed), home badge rerouted (VM cold20=29,422µs warm20=158µs,
+no FPS claim); draft type() unchanged repeats no-op. Bangla:
+thread.dart + network_lab full chrome, network_ui formatWhen/
+typing/errors/presence/schedule, call_screen consent/status,
+bubble clock bn digits + পূর্বাহ্ণ/অপরাহ্ণ, English unchanged.
+Remaining: eventsById bound (connected.dart, pruning semantics
+need care), m04 bodies, onboarding/auth body, dhakaLabel/
+formatBytes/dayLabel/receiptFor formatters, m02 composer
+internals, linked-store 15s synchronize.
+
+Tests MA50–MA52: new ma51 (14) + ma52 (15) + ma51_poll (15);
+dart format touched files, flutter analyze no issues, full
+flutter test 763 passed / 37 skipped / 0 failed on exact tree
+(719 + 44 new). Flags off; no live backend/device/APK/CI claim.
+
+## MA53 — Adversarial review of pending MA50–MA52+poll batch (local, not landed)
+
+Fixes land inside pending-batch files (manifest updated only for new
+test/ma53_adversarial_test.dart, 36 tests); separate MA53–MA55 commit
+after pending batch pushes. High fixed: MLS reset/revoke wipe-failure
+fail-open (tombstone before wipe), reset roster retention, foreign-
+account device membership, epoch rollback; meetup room-change showing
+previous room member-only locations; store purge leaving scheduled
+text/prefs/presence/typing (NetworkUiController.clearSessionState);
+enrollment claim/decide exactly-once races + clear() generation;
+fingerprint truncation collision. Medium: media echo validation +
+attachment_list cursor-in-page + concurrent upload/download guards;
+meetup clientId secure-random + factory-poisoning + concurrent-draft;
+call generation guards (poll/send/reconnect after end discarded,
+local finish on signalling throw), CallSignalSession single-flight;
+NetworkUi switch-mid-poll discard + sticky error + echo validation;
+poll create rev/closesAt echo, minimized vote rejected, ZWNJ/ZWJ
+allowed (Bangla) with tag/format ranges rejected; history stub/page
+rev validation; store read-index hidden-message resurrection; error
+strings bounded code shape only; deep-link exp overflow; MLS
+key-package replenish loop cap; BoundedLruCache runtime bound check.
+Low: bnClockLabel token-only, call-screen unknown state generic copy,
+320dp/2x overflow, online-dot semantics, thread room-change reset.
+Not fixed, for Muse 1: session-cap "5 per device" semantics, poll
+convert room echo unavailable, meetup startsAt microsecond echo,
+MLS _record exact-shape/epoch + seen-id 10k replay window, call seq
+gaps, ServerAttachment extra fields, totalUnread clock-backwards,
+synchronize() partial state, scheduled/pref refresh generation,
+error strings not re-translated on language switch.
+
+## MA54 — Two-phone runbook refresh (local, prep not acceptance)
+
+TWO_PHONE_RUNBOOK.md + lib/core/two_phone_runbook.dart checklist
+14→20 items (session-cap, account-purge, history-hidden-stub,
+meetup-idempotent, poll-backend, poll-convert), template artifact +
+localBatchInBuild fields, redacted. Current state: CI green
+8ab173b1, ORBIT-Alpha-USB zip digest fabcb74f (≠ APK SHA-256),
+emulator 1 pass/1 fail, MA50–MA52+poll local not in that artifact
+(REV-04/poll items blocked on landing), flags off, overall 80/100.
+Synthetic only; no delivery/E2EE/push/call-media claim.
+
+## MA55 — Alpha release-notes draft (docs only, unpublished)
+
+ALPHA_RELEASE_NOTES_DRAFT.md English + mirrored Bangla: Alpha/
+preview, synthetic only, CI/artifact facts above, MA33–MA49 summary
+flags-off/fake-transport, MA50–MA52+poll locally-not-landed section,
+gated list (IdP, reviewed MLS/E2EE, media bytes, call TURN, push
+dispatch, Keystore, deletion/export, two-phone, signed APK,
+published privacy), tester limits incl. purge-on-switch.
+
+Tests MA53–MA55: dart format touched 0 changed, flutter analyze no
+issues, full flutter test 799 passed / 37 skipped / 0 failed exact
+tree (763 + 36 MA53; MA54 checklist assertions in existing tests).
+Flags off; local only, not landed; no live/device/APK/CI claim.
+
+## MA56–MA58 — Mediums, visual/Bangla tests, diagnostics sentinels (local, not landed)
+
+Separate commit after MA50–52+poll and MA53–MA55 pushes; push
+owner-present only. Clarifications: PUSH_SEQUENCE_MA53.md (in
+MA53–MA55 manifest, now 6 files) — commit 1 = ma50-52 manifest
+24 files incl. MA53 fixes+test (standalone), commit 2 = ma53-55
+manifest 6 files, same branch, no rebase, overlap only this
+report; commit-1 tree expected 799/37/0 (MA54 added assertions,
+not test cases), verify by simulated tree before pushing.
+Unfixed-question table with recommendations in that doc.
+
+MA56 fixed all five tasked Mediums: totalUnread clock-backwards
+cache interval; scheduled/pref refresh generation guards;
+synchronize() atomic projection commit; ServerAttachment
+extra-field rejection; call seq-gap confirmation re-poll
+(persistent gap still MA36-accepted). 12 tests.
+MA57 visual/Bangla: token identity across declaration sites,
+contrast ≥4.5:1 all themes, Bangla parity/digits/widgets 24 tests.
+MA58 diagnostics sentinels 10 tests; two bugs found and FIXED:
+BD local phone formats leaked by redactText; snapshot export
+trusted unsanitized DiagnosticEvent fields (now re-sanitized).
+Tests exact tree: see final line below after full run.
+Tests MA56–MA58 exact tree: analyze no issues, full flutter test 845 passed / 37 skipped / 0 failed (799 + 12 MA56 + 24 MA57 + 10 MA58). Flags off, local only.
+
+## MA59–MA61 — Offline chaos, budget audit, Bangla error/empty (local, not landed)
+
+Separate commit after MA56–MA58; push owner-present only.
+MA59: 19 chaos tests; bugs fixed in lib/m04/connected.dart — send/
+manual-retry overtaking queued predecessors, unstable outbox sort,
+sync duplicate (sender,clientId) bubble, gap-fill wrong-room hidden
+stub advancing cursor over missing seq. Never fake delivered.
+MA60: BUDGET_AUDIT_MA60.md + tool/budget_audit.dart, VM-measured
+only, no FPS/device claim. lib 59 files 37,748 LOC; assets 1 file
+1,727 B; gaps: connected.dart.orig dead weight, BoundedLruCache
+zero lib callers, poll multiplier unwired, sequential prefs,
+uncapped history JSON, 1.4 s splash, no RepaintBoundary. 18 budgets.
+MA61: chrome_l10n error-code table + EmptyKind copy EN/BN, display-
+time rendering (network_ui/connected/friends/phone/auth), empty
+states Bangla title+hint+>=48dp actions, 168px banner overflow
+fixed. 13 tests 360x720 bn 2x. Gaps: some capture-time strings.
+Tests: 845 + 19 + 13 = 877 expected before MA62.
+
+## MA62 — Muse 1 decisions (local, separate, not landed)
+
+1 session-cap copy only (no evictedSessionIds coded); 2 poll convert
+room mismatch bad_response; 3 meetup startsAt .sssZ truncate never
+round, instant compare; 4 MLS unknown-field reject, epoch prior+1/
+reset 0, seen-id FIFO eviction; 5 call gaps filtered, cursor
+authoritative nextCursor; 6 attachment/RedeemedAttachment/grant
+extra fields fail closed; 7 unread note only; 8 synchronize partial
+bad_response + rev monotonic, prior intact; 9 scheduled/pref wait
+exact keys note only; 10 unknown error codes generic l10n, never raw.
+16 new tests. Full exact tree: analyze lib+changed tests no issues,
+flutter test 893 passed / 37 skipped / 0 failed. Flags off, local
+only, no live/device/APK/CI claim. Manifests ma59-61-paths.bin,
+ma62-paths.bin; overlap files overwrite in sequence order.
+
+## MA63–MA65 — Flag matrix, deep-link safety, privacy copy (local, not landed)
+
+Separate commit after MA62; push owner-present only. Flags off.
+MA63 FLAG_SURFACE_AUDIT_MA63.md 15-row matrix (8 backend flags,
+per-feature classes, ORBIT_USB); nothing requested-on in lib.
+Fixes: MLS staging leak (a05 lab-only), account verified/passkey/
+recovery effective getters, history staging synthetic-ack,
+PrototypeFlagResolver only narrows. 26 tests. Open: b05 meetup vs
+poll staging-ack inconsistency needs Muse 1 contract call; mirror-
+only flags, labelFor unused, ORBIT_USB no prod forcing.
+MA64 deep-link primitives have no production caller yet (integrator
+must clearPending on switch/logout/revoke/purge). Hardened parsers
+(userinfo/port/fragment/query allowlist/canonical shape), expired
+code not usable, redacted toString, AccountScreen session-listener
+purge, notification payload exact keys, LockSafeRouter unbound/
+wrong-account drops, new LockSafeAccountLinkRouter, diagnostics
+deep-link scrubbing. 20 tests.
+MA65 PRIVACY_COPY_AUDIT_MA65.md; 14 copy fixes EN/BN (onboarding
+not-E2EE/no-sync, unpublished terms, preview code no SMS, recovery,
+MLS panel title, stored reviewedEncrypted forced synthetic, call
+signalling-only, diagnostics check-before-sharing, verified-identity
+and uploaded labels, privacy absolutes qualified); lexical scanner
+test over lib strings. 5 tests. Docs already honest.
+Tests MA63–MA65 exact tree: format touched 0 changed (network_lab
+controls bounded/scrollable after longer signalling-only labels),
+analyze lib+new tests no issues, full flutter test 944 passed /
+37 skipped / 0 failed (893 + 26 + 20 + 5). Manifest
+ma63-65-paths.bin 27 files; overlaps overwrite in sequence order.
+
+## MA66–MA68 (local, not pushed)
+- MA66 b05 unified: meetup/poll/mirror identical staging synthetic-ack, production forced off, repository gate zero transport while off, server unavailable identical label + stale locations cleared, mirror never authority (unknown id off, server wins), ORBIT_USB guard lab/debug only, production/staging/unknown/approved fail closed. 14 tests.
+- MA67 TalkBack: traversal EN/BN 360x720, duplicate announcements removed, unlabelled/ambiguous controls named, gesture actions as custom actions, states/live regions. 18 tests, headless semantics only.
+- MA68 corruption: persisted store/drafts/outbox/auth/prefs/diagnostics/MLS/scheduled/spaces/attachments/secure/nav/USB malformed/truncated/version/oversized fail-safe, cleaned rewrite/quarantine bounded, no residue. 24 tests. MA41 welcome error type updated (charset validated up front, still claimable).
+- Full flutter test: 999 passed / 37 skipped / 1 failed before MA41 expectation update; targeted rerun ma41+ma66+ma67+ma68 all passed, expected 1000/37/0. Manifest ma66-68-paths.bin 42 files, sequence after MA63-65, overlaps overwrite in order. Flags off, no push.
+
+## MA70 — Search/filter Bangla/blocked/hidden correctness (local, not pushed)
+
+Bugs fixed: (1) no normalization anywhere — Bangla NFC/NFD
+(কো vs কো, precomposed ড়/য়, ৌ), ZWJ/ZWNJ variants (র‍্য,
+ক্‌ষ), Bengali vs ASCII digits (৫টা vs 5টা), curly apostrophe
+(I’ll vs i'll) and ß/ς/ligature case folding all missed. New
+lib/core/search_text.dart normalizeForSearch (canonical
+decomposition for Bengali + Latin-1 — Dart core has no Unicode
+normalization and no package is bundled, so other scripts are
+not claimed; ZWSP/ZWNJ/ZWJ stripped, bn digits folded,
+whitespace collapsed) now used by inbox search, message
+search, in-thread search, saved/moments search and title
+filter. (2) store.inbox scanned raw _byRoom: hidden-for-me
+text and blocked group senders matched and leaked via the
+room row. (3) Blocked sender's group messages were searchable
+by text and sender name, leaked in inbox preview and saved
+moments; new OrbitStore.searchable() (not hidden-for-me, not
+blocked-by-me) gates search, bookmarks and preview masking.
+(4) Message hits ignored the active chip filter
+(Groups/Direct/Unread/Archived leaked hits); UI now passes
+roomFilter, 'All' keeps archived-included-and-labelled.
+(5) Zero-width-only query counted as searching/matching;
+now normalizes to empty = no search. Moments query was
+untrimmed. (6) Unknown filter value left no chip selected;
+setFilter falls back to 'All'. Muted stays searchable
+(notifications-only; badge still excludes muted/archived).
+Files: lib/core/search_text.dart (new), lib/store.dart,
+lib/m04/inbox.dart, lib/m04/inbox_projection.dart,
+lib/m04/message_lifecycle.dart, lib/m04/advanced_chat.dart,
+lib/main.dart, lib/thread.dart,
+test/ma70_search_filter_test.dart (14 tests, all passed).
+Format touched files; flutter analyze on 9 touched files: no
+issues. Existing m04_inbox local-search test passed targeted
+(full m04 file load timed out once under parallel-worker
+load; coordinator full suite to confirm). Flags off, no push.
+
+## MA71 — Composer resilience (local, not pushed)
+
+Audit: draft persistence/restore cap 4000, attachment/voice
+placeholder honesty, send-disabled-empty, rapid send/double
+tap, offline queue, Bangla input. Bugs found and FIXED:
+(1) Preview OrbitStore.type() stored/persisted oversized
+drafts that restore then dropped whole (prior draft lost);
+now rejects >4000 runes keeping prior draft+pendingId
+(oversize-from-empty still mints a stable pendingId for
+fix-and-retry), 200-draft LRU bound enforced in-session;
+MA44 deliberate-exception test updated. OrbitComposer
+counter counted trimmed runes, hiding padding over cap;
+now raw runes. (2) Connected composer maxLength:4000
+truncated by UTF-16 units (emoji/Bangla paste silently
+cut); removed — DraftStore rune cap + draftNotice, which
+was set but never shown, now rendered EN/BN. Send was
+always enabled; now disabled style+semantics while
+empty/whitespace/busy, touch wired with guard so same-frame
+tap after typing still sends. (3) Connected _send cleared
+text typed while a send was in flight, left _busy stuck on
+a throwing write, edit text overwrote the room draft, and
+reply/edit cancel cleared the composer; all fixed (edit
+cancel restores pre-edit draft, reply cancel keeps text).
+Reused conversation state leaked draft/reply/edit/queue/
+recorder across room/account switches; didUpdateWidget
+resets. Thread submit/schedule completion could clear a
+different room's draft; room captured. Wave insert appended
+and lost selection; now inserts at cursor. (4) Connected
+sendMessage/editMessage accepted empty/oversized text into
+the offline outbox/wire; controller now validates/trims.
+Offline-queued sends returned plain failure, so the
+composer kept the text and invited a duplicate resend;
+lastQueuedClientId now signals outbox capture — composer
+clears, notice says queued/not delivered, never delivered.
+(5) Attachment/voice preview double taps enqueued
+duplicates (fresh clientId per tap); one-shot guards inside
+callbacks. Captions >4000 were accepted then dropped whole
+on restore; queue rejects, previews disable + error EN/BN.
+Voice concurrent start raced permission/temp/recorder;
+guarded. Hold-release during async start left recording
+stuck with no finger down; released-while-starting cancels,
+dispose cancels. (6) Bangla: connected hint/send/save/
+attach/cancel/queued/draft notices, attach flow + queue
+snackbar, voice mic semantics/record/send/caption labels
+now EN/BN with synthetic/no-upload/no-recording wording
+kept honest; no fake upload/recording/send anywhere.
+Files: lib/store.dart, lib/thread.dart, lib/m02/composer.dart,
+lib/m04/connected.dart, lib/m04/connected_conversation.dart,
+lib/m04/attachments.dart, lib/m04/voice.dart,
+test/ma71_composer_test.dart (18 tests, all passed),
+test/ma44_ma45_test.dart (expectation updated).
+Format touched; flutter analyze 9 touched files: no issues.
+Targeted regressions passed: ma71+ma44 (41), m04_ma01c,
+m04_ma05+m04_ma08 (43 passed/4 skipped), m04_thread.
+No full suite (per task). Flags off, local only, no push;
+no live/device/APK/CI claim.
+
+## MA69–MA71 (local, not pushed)
+MA69 push-sequence verification in PUSH_SEQUENCE_VERIFICATION_MA69.md: base 1e1af8bd unavailable locally, standalone intermediate trees NOT proven (86 later-content import edges); overlay accounting exact, cumulative test counts exact stages 799/799/845/877/893/944/1000 (stage3-4 one flaky presence test). Checkpoint zip workspace ma69-checkpoint.zip sha256 0a6db6ac... unzip -t OK (pre-MA70/71 edits in union files).
+MA70 search/filter and MA71 composer sections above. Full exact tree: analyze lib+test no issues, flutter test 1032 passed/37 skipped/0 failed. Manifest ma69-71-paths.bin 18 files sequence after MA66-68.
+
+## MA72–MA74 (local, not pushed)
+- MA72 merged checkpoint: one commit MA50–71 union 90 paths, ZIP ma72-checkpoint.zip sha256 89f53e18… frozen pre-MA73/74; recomputed union MA50–74 = 95 paths (ma50-74-union-paths.bin), must rebuild ZIP/hashes before push. Stage counts history, not standalone.
+- MA73 quiet-hours UX: EN/BN summary overnight bn digits, invalid/equal/no-days inactive+warning, ≥48dp, honest local/push-not-active/calls-ring copy, 11 tests.
+- MA74 Moments/Spaces empty: search/filter empty correct titles/actions, preview-labelled spaces/meetups/polls hints EN/BN, header semantics, friendship-first pinned, 8 tests.
+
+## MA75–MA77 (local, not pushed)
+- MA75 Live comfort: LivePreview controls/rooms single honest TalkBack stops EN/BN, no media/permission copy, synthetic call UI fully EN/BN, live-region status, participant semantics, 360x720 2.5x/reduced-motion, 10 tests. Coordinator main Live subtitles BN.
+- MA76 profile audit: friends payload blocked/hidden/duplicate/contact-field leakage fixed, trusted-device claim removed, invite TalkBack exposure fixed, EN/BN, 360x720 2.5x >=48dp, friendship-first, 6 tests. Coordinator profile subtitles BN.
+- MA77 error l10n: network/auth/phone/scheduled errors stored codes rendered display-time EN/BN, raw server/exception never echoed, unknown generic; thread sendErrorCode display-time; MA61 expectations updated. 10 tests.
+Full exact tree MA75-77: analyze lib+test no issues, flutter test 1077 passed/37 skipped/0 failed. Manifest ma75-77-paths.bin 17 files; union MA50-77 98 paths, ZIP ma77-checkpoint.zip rebuilt after this line.
+
+## MA78–MA80 (local, not pushed)
+- MA78 onboarding/auth EN/BN picker persisted, preview-code/no-SMS/not-verified/no-upload honest copy, recovery disabled collects nothing, button growth/48dp/heading/live dots/scroll reset, 10 tests.
+- MA79 media honesty: Moments sync claim removed local-only EN/BN, attachment/viewer/cache/voice synthetic/not-encrypted labels EN/BN, blocked reason codes BN, semantics/48dp/360 large overflows fixed, 15 tests.
+- MA80 full regression exact tree: analyze lib+test no issues, flutter test 1102 passed/37 skipped/0 failed (1077+10+15). Union MA50-80 100 paths ma50-80-union-paths.bin; ZIP ma80-checkpoint.zip rebuilt after this line, hash in checkpoint handoff. One merged commit, push owner-present, flags off.
+
+## MA81–MA84 (local, not pushed)
+- MA81 inbox honesty/comfort: delivery labels allowlisted EN/BN unknown suppressed, draft suppresses delivery, empty preview BN, hit/row large-text stacking, sample plan labelled, search-empty on-this-phone scope, 15 tests.
+- MA82 call honesty: signalling-only/no media/no TURN/no encryption/camera+mic off EN/BN, mic default muted, audio-only claim removed, display-time status, BN history unknown, 48dp/scrollable consent, 9 tests.
+- MA83 backup/export preview: backup unavailable preview row, Data Controls/Diagnostics/Storage BN, export count key allowlist/clamp, diagnostics pre-share redaction warning exact copy, storage purge failure honest local≠erasure, dialogs scrollable 48dp, 5 tests.
+- MA84 Bangla account/notifications: enrollment/recovery + notifications attachments EN/BN display-time, error codes only raw never echoed, content-free notifications, 11 tests.
+Full exact tree: analyze lib+test no issues, flutter test 1142 passed/37 skipped/0 failed (1102+15+9+5+11). Union MA50-84 refreshed, ZIP rebuilt, hash in handoff. One merged commit push owner-present flags off.
+
+## MA85–MA87 (local, not pushed)
+- MA85 Spaces: meetup/poll form bodies, AvailabilityPicker, PollCard, Space/Meetup detail, safety panel, populated rows EN/BN (EN unchanged), dhakaLabel BN; preview/local/not-shared banners at create/detail, offline-queue sync promise removed (in-memory, not sent), ≥48dp, header/selected/live-region semantics, empty invite/availability states, friendship-first source scan, 10 tests.
+- MA86 scheduled: state labels display-time EN/BN unknown generic raw never echoed, pending = on server not sent yet, local preview/unknown states, exact terminal-state derivation, offline intents listed/cancellable/retry-on-refresh, generation guards vs purge/switch, unknown-id errors, terminal menus removed, timezone label honest (Dhaka only when zone is Dhaka) bn digits, raw room ids hidden, ≥48dp, 15 tests.
+- MA87 freeze audit: final blockers unchanged gated (push approval/head verify; REV-05R shapes; integrator clearPending/native shell/Keystore; IdP; reviewed MLS/E2EE; media bytes; call media/TURN; push dispatch; deletion/export contract; privacy/signing/applicationId/Play; combined CI/APK SHA; emulator second fail; two-phone; BN native review). Flags off, no live/device/APK/CI claim. Union MA50–87 refreshed, ZIP rebuilt, hash in handoff. One merged commit push owner-present.
+
+## MA88–MA90 (local, not pushed)
+- MA88 BackendMeetupPanel EN/BN display-time (status/honesty/error known-sentence map unknown generic raw never echoed), flag-off preview/not-shared + member-only location, lab server-readable/not-encrypted, header/live-region, ≥48dp Wrap actions, Dhaka-labelled time, 10 tests.
+- MA89 availability honesty: seedDemo fake perpetual Available removed (Hidden default), summary excludes self, preview-not-live label, stale/future/hidden presence fail-closed BN, sync failure local+expiring EN/BN no raw, TTL cap 2h, expiry timer rebuild, ≥48dp both dims/reduced-motion, privacy presence BN + sheet overflow 2.5x fixed, 17 tests.
+- MA90 full regression exact tree + union ZIP/report below. Flags off, one merged commit push owner-present, no live/device/APK/CI claim.
+MA88–MA90 full exact tree: analyze lib+test no issues, flutter test 1194 passed/37 skipped/0 failed (1167+10+17). Union MA50–90 refreshed, ZIP rebuilt, hash in handoff.
+
+## MA91–MA93 (local, not pushed) — FINAL, union frozen, no MA94+
+- MA91 remaining EN strings: AdvancedPrivacy non-presence rows, connected More-features menu (stable dispatch keys), linkedPlan card/RSVP sheet EN/BN display-time unknown generic raw never echoed, 8 tests. Gap: connected body 577px overflow 360x720 2x pre-existing.
+- MA92 presence freshness fail-closed: PresenceInfo online needs lastSeen in [now-5m,now] or expiry-only (now,now+5m], missing/future/unbounded = Online status unknown EN/BN, privacy-hidden stays null; room_state receipt-stamped 15s window, poll failure/session clear, boundary timer; thread/lab labels. 13 tests. Gaps: PresenceInfo no production caller, server timestamp contract, typing unbounded, Spaces null-expiry availability.
+- MA93 freeze packet FREEZE_PACKET_MA93.md: one merged commit MA50-93, verify remote head exactly 1e1af8bd STOP if moved, one owner-present approval, read head back. Union/ZIP hashes in handoff.
+Full exact tree: analyze lib+test no issues, flutter test 1215 passed/37 skipped/0 failed (1194+8+13). Flags off, apps/mobile only, no live/device/APK/CI claim.

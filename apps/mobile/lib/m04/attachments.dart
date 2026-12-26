@@ -3,8 +3,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import 'design_tokens.dart';
 import 'media.dart';
+import '../core/network.dart' show hasControlChars, parseStrictIso8601;
 import 'storage.dart' show StorageBackend, formatBytes;
 
 /// MA05 — A07 attachments and notifications (Android side).
@@ -43,6 +46,17 @@ extension AttachmentEncryptionLabel on AttachmentEncryptionState {
     AttachmentEncryptionState.syntheticUnencrypted =>
       'Not encrypted — synthetic data only',
     AttachmentEncryptionState.reviewedEncrypted => 'Encrypted (reviewed)',
+  };
+
+  /// MA79: display label in the chrome language. The
+  /// reviewed state is reserved/unreachable; its English
+  /// label above stays the single MA65-allowlisted copy.
+  String labelFor({bool bangla = false}) => switch (this) {
+    AttachmentEncryptionState.syntheticUnencrypted => mediaEncryptionLabel(
+      bangla: bangla,
+    ),
+    AttachmentEncryptionState.reviewedEncrypted =>
+      bangla ? 'এনক্রিপ্ট করা (পর্যালোচিত)' : label,
   };
 }
 
@@ -165,29 +179,61 @@ class AttachmentManifest {
     'encryption': encryptionState.name,
   };
 
+  /// MA68: strict restore parse. Wrong-typed fields
+  /// previously cast-crashed or coerced (double sizes
+  /// truncated, negative/huge dimensions kept), and a
+  /// manifest that enqueue() would reject (bad mime, empty
+  /// or oversized file) was resurrected by restore.
   static AttachmentManifest? fromJson(Object? raw) {
     if (raw is! Map) return null;
     final kind = AttachmentKind.values
         .where((k) => k.name == raw['kind'])
         .firstOrNull;
-    if (kind == null || raw['name'] is! String || raw['mime'] is! String) {
+    final name = raw['name'];
+    final mime = raw['mime'];
+    final size = raw['size'];
+    if (kind == null ||
+        name is! String ||
+        name.isEmpty ||
+        name.length > 255 ||
+        hasControlChars(name) ||
+        mime is! String ||
+        mime.length > 128 ||
+        size is! int) {
       return null;
     }
-    return AttachmentManifest(
+    int? dim(Object? v) =>
+        v == null ? null : (v is int && v > 0 && v <= 100000 ? v : -1);
+    final width = dim(raw['width']);
+    final height = dim(raw['height']);
+    if (width == -1 || height == -1) return null;
+    final durationRaw = raw['durationMs'];
+    if (durationRaw != null &&
+        (durationRaw is! int ||
+            durationRaw < 0 ||
+            durationRaw > 24 * 3600 * 1000)) {
+      return null;
+    }
+    final checksum = raw['checksum'];
+    if (checksum != null && checksum is! String) return null;
+    final manifest = AttachmentManifest(
       kind: kind,
-      name: raw['name'] as String,
-      mimeType: raw['mime'] as String,
-      sizeBytes: (raw['size'] as num?)?.toInt() ?? 0,
-      width: (raw['width'] as num?)?.toInt(),
-      height: (raw['height'] as num?)?.toInt(),
-      duration: raw['durationMs'] is num
-          ? Duration(milliseconds: (raw['durationMs'] as num).toInt())
-          : null,
-      checksumSha256: raw['checksum'] as String?,
-      encryptionState: raw['encryption'] == 'reviewedEncrypted'
-          ? AttachmentEncryptionState.reviewedEncrypted
-          : AttachmentEncryptionState.syntheticUnencrypted,
+      name: name,
+      mimeType: mime,
+      sizeBytes: size,
+      width: width,
+      height: height,
+      duration: durationRaw == null
+          ? null
+          : Duration(milliseconds: durationRaw as int),
+      checksumSha256: checksum as String?,
+      // MA65: stored JSON must never assert reviewed
+      // encryption — no reviewed library is integrated, so
+      // every manifest read back is synthetic/unencrypted
+      // until CP02 lands and sets this from the engine.
+      encryptionState: AttachmentEncryptionState.syntheticUnencrypted,
     );
+    return manifest.isValid ? manifest : null;
   }
 }
 
@@ -375,36 +421,73 @@ class AttachmentTransfer {
     'progress': progress,
     'attempts': attempts,
     'tempRef': tempRef,
-    'createdAt': createdAt.toIso8601String(),
+    'createdAt': createdAt.toUtc().toIso8601String(),
   };
 
+  /// MA68: strict restore parse (see manifest). Corrupt
+  /// progress/attempts/direction/state/caption/tempRef and
+  /// overflow created-at values drop the entry whole.
   static AttachmentTransfer? fromJson(Object? raw) {
-    if (raw is! Map || raw['clientId'] is! String || raw['room'] is! String) {
+    bool idOk(Object? v) =>
+        v is String &&
+        v.isNotEmpty &&
+        v.length <= 128 &&
+        v.trim() == v &&
+        !hasControlChars(v);
+    if (raw is! Map || !idOk(raw['clientId']) || !idOk(raw['room'])) {
       return null;
     }
     final manifest = AttachmentManifest.fromJson(raw['manifest']);
     if (manifest == null) return null;
+    final direction = switch (raw['direction']) {
+      'upload' => TransferDirection.upload,
+      'download' => TransferDirection.download,
+      _ => null,
+    };
+    if (direction == null) return null;
     var state = TransferState.values
         .where((s) => s.name == raw['state'])
         .firstOrNull;
+    if (raw['state'] != null && state == null) return null;
     // A transfer active at shutdown restarts as queued, never
     // as completed: interruption must not fake success.
     if (state == TransferState.active) state = TransferState.queued;
+    final caption = raw['caption'] ?? '';
+    if (caption is! String || caption.runes.length > 4000) return null;
+    final progressRaw = raw['progress'] ?? 0;
+    if (progressRaw is! num ||
+        !progressRaw.isFinite ||
+        progressRaw < 0 ||
+        progressRaw > 1) {
+      return null;
+    }
+    final attempts = raw['attempts'] ?? 0;
+    if (attempts is! int || attempts < 0 || attempts > 100) return null;
+    final tempRef = raw['tempRef'];
+    if (tempRef != null &&
+        (tempRef is! String ||
+            tempRef.length > 1024 ||
+            hasControlChars(tempRef))) {
+      return null;
+    }
+    final createdRaw = raw['createdAt'];
+    final createdAt = createdRaw == null
+        ? DateTime.fromMillisecondsSinceEpoch(0)
+        : createdRaw is String
+        ? parseStrictIso8601(createdRaw)?.toLocal()
+        : null;
+    if (createdAt == null) return null;
     return AttachmentTransfer(
       clientId: raw['clientId'] as String,
       room: raw['room'] as String,
-      direction: raw['direction'] == 'download'
-          ? TransferDirection.download
-          : TransferDirection.upload,
+      direction: direction,
       manifest: manifest,
-      caption: raw['caption'] as String? ?? '',
+      caption: caption,
       state: state ?? TransferState.queued,
-      progress: (raw['progress'] as num?)?.toDouble() ?? 0,
-      attempts: (raw['attempts'] as num?)?.toInt() ?? 0,
-      tempRef: raw['tempRef'] as String?,
-      createdAt:
-          DateTime.tryParse(raw['createdAt'] as String? ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0),
+      progress: progressRaw.toDouble(),
+      attempts: attempts,
+      tempRef: tempRef as String?,
+      createdAt: createdAt,
     );
   }
 }
@@ -530,6 +613,12 @@ class AttachmentQueue extends ChangeNotifier {
   AttachmentTransfer enqueue(AttachmentTransfer entry) {
     final errors = entry.manifest.validate();
     if (errors.isNotEmpty) throw ArgumentError(errors.join('; '));
+    // MA71: restore drops transfers whose caption exceeds
+    // 4000 runes, so accepting one here silently lost the
+    // whole queued transfer on restart. Reject up front.
+    if (entry.caption.runes.length > 4000) {
+      throw ArgumentError('caption exceeds 4000 characters');
+    }
     final existing = _entries
         .where((e) => e.clientId == entry.clientId)
         .firstOrNull;
@@ -631,29 +720,69 @@ class AttachmentQueue extends ChangeNotifier {
     await b.write(_key, jsonEncode([for (final e in _entries) e.toJson()]));
   }
 
-  /// Restore persisted queue after restart. Corrupt data starts
-  /// clean (labelled by caller via return value false).
+  /// Restore persisted queue after restart. Corrupt data
+  /// starts clean (labelled by caller via return value
+  /// false).
+  ///
+  /// MA68: the payload is validated into a local list first
+  /// (bounded, duplicate-free) and only then swapped in.
+  /// Previously a corrupt payload returned false while
+  /// leaving prior entries in place and the corrupt key on
+  /// disk to resurrect next launch; a partially corrupt list
+  /// kept its corrupt entries. Now corrupt entries are
+  /// dropped and the cleaned queue rewritten, and a wholly
+  /// corrupt payload clears entries and deletes the key.
   Future<bool> restore() async {
     final b = backend;
     if (b == null) return true;
-    final raw = await b.read(_key);
+    final String? raw;
+    try {
+      raw = await b.read(_key);
+    } catch (_) {
+      return false; // transient: keep in-memory queue
+    }
     if (raw == null || raw.isEmpty) return true;
     try {
+      if (raw.length > 1024 * 1024) {
+        throw const FormatException('oversized transfer queue');
+      }
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return false;
+      if (decoded is! List) return await _clearCorrupt(b);
+      final parsed = <AttachmentTransfer>[];
+      final seen = <String>{};
+      var dropped = false;
+      for (final e in decoded) {
+        final entry = AttachmentTransfer.fromJson(e);
+        if (entry == null ||
+            parsed.length >= 1000 ||
+            !seen.add(entry.clientId)) {
+          dropped = true;
+          continue;
+        }
+        parsed.add(entry);
+      }
       _entries
         ..clear()
-        ..addAll([
-          for (final e in decoded)
-            if (AttachmentTransfer.fromJson(e) != null)
-              AttachmentTransfer.fromJson(e)!,
-        ]);
+        ..addAll(parsed);
+      final beforePrune = _entries.length;
       _pruneTerminal();
+      if (dropped || _entries.length != beforePrune) {
+        await _persist();
+      }
       notifyListeners();
       return true;
     } catch (_) {
-      return false;
+      return _clearCorrupt(b);
     }
+  }
+
+  Future<bool> _clearCorrupt(StorageBackend b) async {
+    _entries.clear();
+    try {
+      await b.delete(_key);
+    } catch (_) {}
+    notifyListeners();
+    return false;
   }
 
   /// Logout/revocation: wipe queue + temp files for this account.
@@ -673,6 +802,82 @@ final previewAttachmentQueue = AttachmentQueue(accountId: 'preview');
 // ---------------------------------------------------------------------------
 
 enum NotificationPermissionState { unknown, granted, denied, permanentlyDenied }
+
+/// MA84: permission-state copy in the chrome language,
+/// picked at display time. English is byte-identical to the
+/// previous settings-screen labels; `granted` stays labelled
+/// synthetic because no real system grant is wired.
+String notificationPermissionLabel(
+  NotificationPermissionState state, {
+  bool bangla = false,
+}) => switch (state) {
+  NotificationPermissionState.unknown => chromeFor(
+    bangla,
+    'Not requested yet',
+    'এখনো চাওয়া হয়নি',
+  ),
+  NotificationPermissionState.granted => chromeFor(
+    bangla,
+    'Allowed (synthetic)',
+    'অনুমতি দেওয়া (কৃত্রিম)',
+  ),
+  NotificationPermissionState.denied => chromeFor(
+    bangla,
+    'Denied — you can ask again',
+    'প্রত্যাখ্যাত — আবার চাইতে পারবেন',
+  ),
+  NotificationPermissionState.permanentlyDenied => chromeFor(
+    bangla,
+    'Permanently denied — enable in system Settings',
+    'স্থায়ীভাবে প্রত্যাখ্যাত — সিস্টেম সেটিংসে চালু করুন',
+  ),
+};
+
+/// MA84: display form of a permission gateway's [label].
+/// Known synthetic/platform labels translate; an unknown
+/// label renders generic honest copy in both languages —
+/// raw label text is never echoed (a future real adapter
+/// adds its label here rather than passing free text).
+String notificationGatewayLabel(String label, {bool bangla = false}) =>
+    switch (label) {
+      'Synthetic permission — no system prompt' => chromeFor(
+        bangla,
+        label,
+        'কৃত্রিম অনুমতি — সিস্টেম প্রম্পট নেই',
+      ),
+      'Android notifications (native side pending)' => chromeFor(
+        bangla,
+        label,
+        'Android নোটিফিকেশন (নেটিভ অংশ এখনো আসেনি)',
+      ),
+      _ => chromeFor(
+        bangla,
+        'Notification permission (preview)',
+        'নোটিফিকেশন অনুমতি (প্রিভিউ)',
+      ),
+    };
+
+/// MA84: display form of a push-token registry's [label];
+/// same known/unknown rule as [notificationGatewayLabel].
+/// No label here claims delivery.
+String pushTokenRegistryLabel(String label, {bool bangla = false}) =>
+    switch (label) {
+      'Synthetic push token — no delivery' => chromeFor(
+        bangla,
+        label,
+        'কৃত্রিম পুশ টোকেন — ডেলিভারি হয় না',
+      ),
+      'Provider push token (native side pending)' => chromeFor(
+        bangla,
+        label,
+        'প্রদানকারীর পুশ টোকেন (নেটিভ অংশ এখনো আসেনি)',
+      ),
+      _ => chromeFor(
+        bangla,
+        'Push token (preview) — delivery not active',
+        'পুশ টোকেন (প্রিভিউ) — ডেলিভারি চালু নয়',
+      ),
+    };
 
 abstract interface class NotificationPermissionGateway {
   String get label;
@@ -751,10 +956,21 @@ class NotificationPrefs extends ChangeNotifier {
       enabled && !archived && !mutedRooms.contains(room);
 
   /// Content-free by default; sender/text only with opt-in.
-  String notificationText({String? sender, String? text}) {
-    if (!contentPreview) return 'New message in Adda';
-    final who = sender ?? 'Someone';
-    return text == null || text.isEmpty ? '$who sent a message' : '$who: $text';
+  /// MA84: chrome copy follows [bangla]; sender/text are
+  /// user content and pass through only with opt-in.
+  String notificationText({String? sender, String? text, bool bangla = false}) {
+    if (!contentPreview) {
+      return chromeFor(bangla, 'New message in Adda', 'Adda-তে নতুন বার্তা');
+    }
+    final who = sender ?? chromeFor(bangla, 'Someone', 'কেউ');
+    if (text == null || text.isEmpty) {
+      return chromeFor(
+        bangla,
+        '$who sent a message',
+        '$who একটি বার্তা পাঠিয়েছেন',
+      );
+    }
+    return '$who: $text';
   }
 
   void update(void Function() f) {
@@ -781,8 +997,9 @@ class PendingNotification {
 /// summary unless preview is opted in.
 List<String> groupNotificationSummaries(
   List<PendingNotification> pending,
-  NotificationPrefs prefs,
-) {
+  NotificationPrefs prefs, {
+  bool bangla = false,
+}) {
   final byRoom = <String, PendingNotification>{};
   for (final p in pending) {
     final prev = byRoom[p.room];
@@ -794,7 +1011,13 @@ List<String> groupNotificationSummaries(
   }
   return [
     for (final p in byRoom.values)
-      if (!prefs.contentPreview)
+      if (bangla)
+        // MA84: Bengali digits; room title is user content
+        // and appears only with preview opt-in.
+        prefs.contentPreview
+            ? '${bnDigits('${p.count}')}টি নতুন বার্তা ${p.roomTitle}-এ'
+            : 'Adda-তে ${bnDigits('${p.count}')}টি নতুন বার্তা'
+      else if (!prefs.contentPreview)
         '${p.count} new message${p.count == 1 ? '' : 's'} in Adda'
       else
         '${p.count} new message${p.count == 1 ? '' : 's'} in ${p.roomTitle}',
@@ -809,9 +1032,15 @@ List<String> groupNotificationSummaries(
 /// neither persisted nor retained after registration, and no
 /// fragment of one is ever shown in UI or logs — so this
 /// reports that plainly instead of masking fragments.
-String maskPushToken(String? token) {
-  if (token == null || token.isEmpty) return 'Not registered';
-  return 'Registered (token not stored)';
+String maskPushToken(String? token, {bool bangla = false}) {
+  if (token == null || token.isEmpty) {
+    return chromeFor(bangla, 'Not registered', 'নিবন্ধিত নয়');
+  }
+  return chromeFor(
+    bangla,
+    'Registered (token not stored)',
+    'নিবন্ধিত (টোকেন সংরক্ষণ করা হয় না)',
+  );
 }
 
 /// Token source for the preview/local path. Implementations
@@ -914,6 +1143,35 @@ class NotificationRoute {
   return (route: NotificationRoute(room), error: null);
 }
 
+/// MA84: display copy for a [parseNotificationRoute] error.
+/// Known reasons translate; anything else renders generic
+/// copy in both languages — raw payload/error text is
+/// never echoed.
+String notificationRouteErrorLabel(String? error, {bool bangla = false}) =>
+    switch (error) {
+      'Malformed payload' => chromeFor(
+        bangla,
+        'Malformed payload',
+        'ত্রুটিপূর্ণ পেলোড',
+      ),
+      'Payload carries sensitive data' => chromeFor(
+        bangla,
+        'Payload carries sensitive data',
+        'পেলোডে সংবেদনশীল ডেটা আছে',
+      ),
+      'Unknown notification type' => chromeFor(
+        bangla,
+        'Unknown notification type',
+        'অজানা নোটিফিকেশনের ধরন',
+      ),
+      'Invalid room' => chromeFor(bangla, 'Invalid room', 'অবৈধ রুম'),
+      _ => chromeFor(
+        bangla,
+        'That notification could not be opened.',
+        'ওই নোটিফিকেশনটি খোলা যায়নি।',
+      ),
+    };
+
 // ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
@@ -947,22 +1205,41 @@ class AttachmentCard extends StatelessWidget {
   Widget _buildCard(BuildContext context) {
     final t = transfer;
     final tokens = AddaTokens.of(context);
+    // MA79: state/synthetic/encryption labels render in the
+    // chrome language (they were English-only), and a
+    // completed card announces as a button that opens the
+    // synthetic viewer instead of an unlabelled tap target.
+    final bangla = context.appLanguage.usesBanglaChrome;
+    final download = t.direction == TransferDirection.download;
+    final state = transferStateLabel(
+      t.state.name,
+      bangla: bangla,
+      download: download,
+      percent: (t.progress * 100).round(),
+    );
+    final synthetic = mediaSyntheticLabel(bangla: bangla, download: download);
+    final encryption = t.manifest.encryptionState.labelFor(bangla: bangla);
+    final completed = t.state == TransferState.completed;
+    void openViewer() => Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            MediaViewerScreen(manifest: t.manifest, stateLabel: state),
+      ),
+    );
     return Semantics(
-      label:
-          '${t.manifest.kind.name} attachment ${t.manifest.name}, '
-          '${t.stateLabel}',
+      container: true,
+      button: completed,
+      onTap: completed ? openViewer : null,
+      label: chrome(
+        context,
+        '${attachmentKindLabel(t.manifest.kind.name)} attachment '
+            '${t.manifest.name}, $state. $synthetic. $encryption',
+        '${attachmentKindLabel(t.manifest.kind.name, bangla: true)} সংযুক্তি '
+            '${t.manifest.name}, $state। $synthetic। $encryption',
+      ),
       child: GestureDetector(
-        onTap: t.state == TransferState.completed
-            ? () => Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => MediaViewerScreen(
-                    manifest: t.manifest,
-                    stateLabel: t.stateLabel,
-                  ),
-                ),
-              )
-            : null,
+        onTap: completed ? openViewer : null,
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 4),
           padding: const EdgeInsets.all(12),
@@ -978,54 +1255,83 @@ class AttachmentCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Icon(attachmentIcon(t.manifest.kind), size: 28),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+              // Visual copy is in the card announcement above;
+              // action buttons below stay separate stops.
+              ExcludeSemantics(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Text(
-                          t.manifest.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        Text(
-                          t.manifest.metaLabel,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: tokens.bubbleMeta,
+                        Icon(attachmentIcon(t.manifest.kind), size: 28),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                t.manifest.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                t.manifest.metaLabel,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: tokens.bubbleMeta,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ],
-              ),
-              if (t.caption.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(t.caption),
+                    if (t.caption.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(t.caption),
+                      ),
+                    const SizedBox(height: 8),
+                    if (t.state == TransferState.active ||
+                        t.state == TransferState.queued)
+                      LinearProgressIndicator(
+                        value: t.progress == 0 ? null : t.progress,
+                      ),
+                    const SizedBox(height: 6),
+                    Text(state, style: const TextStyle(fontSize: 12.5)),
+                    Text(
+                      synthetic,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.bubbleMeta,
+                      ),
+                    ),
+                    Text(
+                      encryption,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.bubbleMeta,
+                      ),
+                    ),
+                    if (completed)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          chrome(
+                            context,
+                            'Open / share unavailable until real media '
+                                'transfer lands.',
+                            'আসল মিডিয়া স্থানান্তর না আসা পর্যন্ত খোলা / '
+                                'শেয়ার করা যাবে না।',
+                          ),
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                  ],
                 ),
-              const SizedBox(height: 8),
-              if (t.state == TransferState.active ||
-                  t.state == TransferState.queued)
-                LinearProgressIndicator(
-                  value: t.progress == 0 ? null : t.progress,
-                ),
-              const SizedBox(height: 6),
-              Text(t.stateLabel, style: const TextStyle(fontSize: 12.5)),
-              Text(
-                t.direction == TransferDirection.upload
-                    ? syntheticTransferLabel
-                    : syntheticDownloadLabel,
-                style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
-              ),
-              Text(
-                t.manifest.encryptionState.label,
-                style: TextStyle(fontSize: 11.5, color: tokens.bubbleMeta),
               ),
               if (queue != null && !t.isTerminal)
                 Wrap(
@@ -1033,33 +1339,40 @@ class AttachmentCard extends StatelessWidget {
                   children: [
                     if (t.state == TransferState.failed)
                       TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: () => queue!.retry(t.clientId),
-                        child: const Text('Retry'),
+                        child: Text(
+                          chrome(context, 'Retry', 'আবার চেষ্টা করুন'),
+                        ),
                       ),
                     if (t.state == TransferState.paused)
                       TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: () => queue!.resume(t.clientId),
-                        child: const Text('Resume'),
+                        child: Text(
+                          chrome(context, 'Resume', 'আবার শুরু করুন'),
+                        ),
                       )
                     else if (t.state != TransferState.failed)
                       TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: () => queue!.pause(t.clientId),
-                        child: const Text('Pause'),
+                        child: Text(chrome(context, 'Pause', 'থামান')),
                       ),
                     TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
                       onPressed: () => queue!.cancel(t.clientId),
-                      child: const Text('Cancel'),
+                      child: Text(chrome(context, 'Cancel', 'বাতিল করুন')),
                     ),
                   ],
-                ),
-              if (t.state == TransferState.completed)
-                const Padding(
-                  padding: EdgeInsets.only(top: 4),
-                  child: Text(
-                    'Open / share unavailable until real media '
-                    'transfer lands.',
-                    style: TextStyle(fontSize: 11.5),
-                  ),
                 ),
             ],
           ),
@@ -1067,6 +1380,43 @@ class AttachmentCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// MA79: Bangla form of a manifest/contract validation error
+/// for the preview sheet. English (and any unknown error) is
+/// returned unchanged; sizes/mime types are carried over, so
+/// a blocked file still says exactly why in both languages.
+String localizedManifestError(String error, {bool bangla = false}) {
+  if (!bangla) return error;
+  final tooLarge = RegExp(
+    r'^Too large: (.+) \(limit (.+)\)$',
+  ).firstMatch(error);
+  if (tooLarge != null) {
+    return 'অনেক বড়: ${tooLarge.group(1)} (সীমা ${tooLarge.group(2)})';
+  }
+  final server = RegExp(
+    r'^Too large for the server: (.+) \(server limit (.+)\)$',
+  ).firstMatch(error);
+  if (server != null) {
+    return 'সার্ভারের জন্য অনেক বড়: ${server.group(1)} '
+        '(সার্ভারের সীমা ${server.group(2)})';
+  }
+  final unsupported = RegExp(
+    r'^Unsupported type (\S+) for (\w+)$',
+  ).firstMatch(error);
+  if (unsupported != null) {
+    return '${attachmentKindLabel(unsupported.group(2)!, bangla: true)}-এর '
+        'জন্য ${unsupported.group(1)} ধরন সমর্থিত নয়';
+  }
+  return switch (error) {
+    'Invalid file name' => 'ফাইলের নাম ঠিক নয়',
+    'File is empty' => 'ফাইলটি খালি',
+    'Invalid photo dimensions' => 'ছবির মাপ ঠিক নয়',
+    'Invalid video duration' => 'ভিডিওর দৈর্ঘ্য ঠিক নয়',
+    'Voice note needs a duration' => 'ভয়েস নোটের দৈর্ঘ্য দরকার',
+    'Checksum must be sha256 hex' => 'চেকসাম sha256 হেক্স হতে হবে',
+    _ => error,
+  };
 }
 
 /// Preview sheet after picking: manifest, caption, remove /
@@ -1090,6 +1440,10 @@ class AttachmentPreviewSheet extends StatefulWidget {
 
 class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
   final _caption = TextEditingController();
+  // MA71: one queue action per preview — a double tap used
+  // to enqueue duplicate synthetic transfers (fresh clientId
+  // per tap in the flow below).
+  bool _queued = false;
   @override
   void dispose() {
     _caption.dispose();
@@ -1100,13 +1454,23 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
   Widget build(BuildContext context) {
     final m = widget.picked.manifest;
     final safety = assessMediaSafety(m);
+    final bangla = context.appLanguage.usesBanglaChrome;
+    // MA79: blocked reasons + validation errors render in
+    // Bangla; the queue action stays disabled either way.
     final errors = [
-      ...m.validate(),
-      ...serverContractErrors(m),
-      if (safety.level == MediaSafetyLevel.blocked) ...safety.reasons,
+      for (final e in m.validate()) localizedManifestError(e, bangla: bangla),
+      for (final e in serverContractErrors(m))
+        localizedManifestError(e, bangla: bangla),
+      if (safety.level == MediaSafetyLevel.blocked)
+        for (var i = 0; i < safety.reasons.length; i++)
+          mediaSafetyReasonLabel(
+            i < safety.reasonCodes.length ? safety.reasonCodes[i] : '',
+            safety.reasons[i],
+            bangla: bangla,
+          ),
     ];
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1114,7 +1478,7 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
           children: [
             Row(
               children: [
-                Icon(attachmentIcon(m.kind), size: 36),
+                ExcludeSemantics(child: Icon(attachmentIcon(m.kind), size: 36)),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -1132,9 +1496,12 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
             ),
             const SizedBox(height: 8),
             if (safety.level == MediaSafetyLevel.warning)
-              for (final reason in safety.reasons) Text('⚠ $reason'),
-            Text(m.encryptionState.label),
-            const Text(syntheticTransferLabel),
+              for (var i = 0; i < safety.reasons.length; i++)
+                Text(
+                  '⚠ ${mediaSafetyReasonLabel(i < safety.reasonCodes.length ? safety.reasonCodes[i] : '', safety.reasons[i], bangla: bangla)}',
+                ),
+            Text(m.encryptionState.labelFor(bangla: bangla)),
+            Text(mediaSyntheticLabel(bangla: bangla)),
             if (errors.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -1146,28 +1513,70 @@ class _AttachmentPreviewSheetState extends State<AttachmentPreviewSheet> {
             const SizedBox(height: 12),
             TextField(
               controller: _caption,
-              decoration: const InputDecoration(
-                labelText: 'Caption (optional)',
-                border: OutlineInputBorder(),
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: chrome(
+                  context,
+                  'Caption (optional)',
+                  'ক্যাপশন (ঐচ্ছিক)',
+                ),
+                border: const OutlineInputBorder(),
               ),
             ),
+            if (_caption.text.trim().runes.length > 4000)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  chrome(
+                    context,
+                    'Caption is too long (4000 characters max).',
+                    'ক্যাপশন বেশি লম্বা (সর্বোচ্চ ৪,০০০ অক্ষর)।',
+                  ),
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
               children: [
                 OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   onPressed: widget.onRemove,
-                  child: const Text('Remove'),
+                  child: Text(chrome(context, 'Remove', 'সরান')),
                 ),
                 OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   onPressed: widget.onReplace,
-                  child: const Text('Replace'),
+                  child: Text(chrome(context, 'Replace', 'বদলান')),
                 ),
                 FilledButton(
-                  onPressed: errors.isEmpty
-                      ? () => widget.onSendSynthetic(_caption.text.trim())
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed:
+                      errors.isEmpty &&
+                          !_queued &&
+                          _caption.text.trim().runes.length <= 4000
+                      ? () {
+                          // Guard inside the callback too: a
+                          // second tap can land before rebuild
+                          // disables the button.
+                          if (_queued) return;
+                          setState(() => _queued = true);
+                          widget.onSendSynthetic(_caption.text.trim());
+                        }
                       : null,
-                  child: const Text('Queue synthetic send'),
+                  child: Text(
+                    chrome(
+                      context,
+                      'Queue synthetic send',
+                      'কৃত্রিম পাঠানো সারিতে রাখুন',
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1193,22 +1602,31 @@ Future<void> showAttachmentFlow(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const ListTile(
-            title: Text('Attach (synthetic)'),
+          ListTile(
+            minTileHeight: 48,
+            title: Text(
+              chrome(sheet, 'Attach (synthetic)', 'সংযুক্ত করুন (কৃত্রিম)'),
+            ),
             subtitle: Text(
-              'Fictional files only. Nothing is uploaded in '
-              'this build.',
+              chrome(
+                sheet,
+                'Fictional files only. Nothing is uploaded in '
+                    'this build.',
+                'শুধু কাল্পনিক ফাইল। এই বিল্ডে কিছুই আপলোড হয় না।',
+              ),
             ),
           ),
           for (final k in AttachmentKind.values)
             ListTile(
-              leading: Icon(attachmentIcon(k)),
-              title: Text(switch (k) {
-                AttachmentKind.photo => 'Photo',
-                AttachmentKind.video => 'Video',
-                AttachmentKind.file => 'File',
-                AttachmentKind.voice => 'Voice note (synthetic)',
-              }),
+              minTileHeight: 48,
+              leading: ExcludeSemantics(child: Icon(attachmentIcon(k))),
+              // MA79: kind names were English-only in Bangla.
+              title: Text(
+                attachmentKindLabel(
+                  k.name,
+                  bangla: sheet.appLanguage.usesBanglaChrome,
+                ),
+              ),
               onTap: () => Navigator.pop(sheet, k),
             ),
         ],
@@ -1221,27 +1639,52 @@ Future<void> showAttachmentFlow(
     result = await picker.pick(kind);
   } on AttachmentUnavailable catch (e) {
     if (context.mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      // MA79: Bangla gets honest generic copy, not the raw
+      // English gateway message; English keeps the detail.
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            chrome(
+              context,
+              e.message,
+              'সংযুক্তি পাওয়া যাচ্ছে না — এই বিল্ডে কিছু '
+              'আপলোড হয়নি।',
+            ),
+          ),
+        ),
+      );
     }
     return;
   }
   if (!context.mounted) return;
   switch (result) {
     case PickCancelled():
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('No file selected.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            chrome(context, 'No file selected.', 'কোনো ফাইল বাছাই করা হয়নি।'),
+          ),
+        ),
+      );
     case PickDenied(:final permanently):
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             permanently
-                ? 'Permission permanently denied. Enable it in '
-                      'system Settings to attach files.'
-                : 'Permission denied. Adda needs photo/file '
-                      'access only for the file you choose.',
+                ? chrome(
+                    context,
+                    'Permission permanently denied. Enable it in '
+                        'system Settings to attach files.',
+                    'অনুমতি স্থায়ীভাবে বন্ধ। ফাইল সংযুক্ত করতে '
+                        'সিস্টেম সেটিংসে চালু করুন।',
+                  )
+                : chrome(
+                    context,
+                    'Permission denied. Adda needs photo/file '
+                        'access only for the file you choose.',
+                    'অনুমতি দেওয়া হয়নি। আপনি যে ফাইল বাছাই করবেন '
+                        'শুধু সেটির জন্যই ছবি/ফাইলের অনুমতি লাগবে।',
+                  ),
           ),
         ),
       );
@@ -1270,7 +1713,15 @@ Future<void> showAttachmentFlow(
             );
             Navigator.pop(sheet);
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Queued. $syntheticTransferLabel.')),
+              SnackBar(
+                content: Text(
+                  chrome(
+                    context,
+                    'Queued. $syntheticTransferLabel.',
+                    'সারিতে আছে। কৃত্রিম স্থানান্তর — আপলোড হয়নি।',
+                  ),
+                ),
+              ),
             );
           },
         ),
@@ -1348,94 +1799,225 @@ class _NotificationSettingsScreenState
   // MA46: registration state only — the token value itself
   // is discarded, never retained or displayed.
   bool _registered = false;
-  String? _notice;
+
+  // MA84: outcome key only; copy renders at display time so
+  // a language switch retranslates a shown notice and raw
+  // gateway/registry error text is never stored or echoed.
+  String? _noticeKey;
 
   @override
   void initState() {
     super.initState();
-    widget.gateway.status().then((s) {
-      if (mounted) setState(() => _permission = s);
-    });
+    widget.gateway
+        .status()
+        .then((s) {
+          if (mounted) setState(() => _permission = s);
+        })
+        .catchError((Object _) {
+          // MA84: native side pending throws; stay at
+          // `unknown` with generic copy, never the raw error.
+          if (mounted) setState(() => _noticeKey = 'permission_failed');
+        });
   }
 
-  String get _permissionLabel => switch (_permission) {
-    NotificationPermissionState.unknown => 'Not requested yet',
-    NotificationPermissionState.granted => 'Allowed (synthetic)',
-    NotificationPermissionState.denied => 'Denied — you can ask again',
-    NotificationPermissionState.permanentlyDenied =>
-      'Permanently denied — enable in system Settings',
-  };
+  String _noticeText(bool bangla) {
+    String t(String en, String bn) => chromeFor(bangla, en, bn);
+    return switch (_noticeKey) {
+      'permission_failed' => t(
+        'Notification permission is unavailable in this '
+            'build. Nothing was changed.',
+        'এই বিল্ডে নোটিফিকেশন অনুমতি পাওয়া যাচ্ছে না। '
+            'কিছু বদলানো হয়নি।',
+      ),
+      'settings_failed' => t(
+        'System Settings could not be opened from this build.',
+        'এই বিল্ড থেকে সিস্টেম সেটিংস খোলা যায়নি।',
+      ),
+      'register_unavailable' => t(
+        'Push registration is unavailable in this build. '
+            'Nothing was registered.',
+        'এই বিল্ডে পুশ নিবন্ধন পাওয়া যাচ্ছে না। '
+            'কিছু নিবন্ধিত হয়নি।',
+      ),
+      'register_synthetic' => t(
+        'Registered (synthetic). No push will be delivered.',
+        'নিবন্ধিত (কৃত্রিম)। কোনো পুশ ডেলিভারি হবে না।',
+      ),
+      'register_device' => t(
+        'Registered on this device. Push delivery is not '
+            'active in this build.',
+        'এই ডিভাইসে নিবন্ধিত। এই বিল্ডে পুশ ডেলিভারি '
+            'চালু নয়।',
+      ),
+      'register_failed' => t(
+        'Push registration failed. Nothing was registered.',
+        'পুশ নিবন্ধন ব্যর্থ হয়েছে। কিছু নিবন্ধিত হয়নি।',
+      ),
+      'rotate_synthetic' => t(
+        'Token rotated (synthetic). No push will be delivered.',
+        'টোকেন বদলানো হয়েছে (কৃত্রিম)। কোনো পুশ ডেলিভারি হবে না।',
+      ),
+      'rotate_device' => t(
+        'Token rotated (token not stored).',
+        'টোকেন বদলানো হয়েছে (টোকেন সংরক্ষণ করা হয় না)।',
+      ),
+      'rotate_unavailable' => t(
+        'Token rotation is unavailable in this build.',
+        'এই বিল্ডে টোকেন বদলানো পাওয়া যাচ্ছে না।',
+      ),
+      'rotate_failed' => t(
+        'Token rotation failed. Previous registration kept.',
+        'টোকেন বদলানো ব্যর্থ হয়েছে। আগের নিবন্ধন রাখা আছে।',
+      ),
+      'unregister_synthetic' => t(
+        'Unregistered (preview synthetic). Sign-out '
+            'unregisters push best-effort where wired; this '
+            'preview token delivered nothing.',
+        'নিবন্ধন বাতিল (প্রিভিউ কৃত্রিম)। যেখানে যুক্ত আছে '
+            'সেখানে সাইন আউটে পুশ নিবন্ধন সাধ্যমতো বাতিল হয়; '
+            'এই প্রিভিউ টোকেন কিছু ডেলিভারি করেনি।',
+      ),
+      'unregister_device' => t(
+        'Unregistered on this device. Sign-out unregisters '
+            'push best-effort where wired.',
+        'এই ডিভাইসে নিবন্ধন বাতিল। যেখানে যুক্ত আছে সেখানে '
+            'সাইন আউটে পুশ নিবন্ধন সাধ্যমতো বাতিল হয়।',
+      ),
+      'unregister_unconfirmed' => t(
+        'Unregister could not be confirmed — the previous '
+            'registration may still exist.',
+        'নিবন্ধন বাতিল নিশ্চিত করা যায়নি — আগের নিবন্ধন '
+            'এখনো থাকতে পারে।',
+      ),
+      _ => t(
+        'Something went wrong. Nothing was changed.',
+        'কিছু একটা ভুল হয়েছে। কিছু বদলানো হয়নি।',
+      ),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
     final prefs = widget.prefs;
+    // MA84: all copy below is picked at display time.
+    final bangla = context.appLanguage.usesBanglaChrome;
+    String t(String en, String bn) => chromeFor(bangla, en, bn);
     return AnimatedBuilder(
       animation: prefs,
       builder: (context, _) => ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Text('Notifications', style: Theme.of(context).textTheme.titleLarge),
+          Text(
+            t('Notifications', 'নোটিফিকেশন'),
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
           const SizedBox(height: 8),
-          const Text(
-            'Notifications are content-free by default: they say '
-            '“New message in Adda”, never who wrote or what they '
-            'said, unless you turn on preview below. Background '
-            'delivery is not active in this build.',
+          Text(
+            t(
+              'Notifications are content-free by default: they say '
+                  '“New message in Adda”, never who wrote or what they '
+                  'said, unless you turn on preview below. Background '
+                  'delivery is not active in this build.',
+              'নোটিফিকেশন ডিফল্টে কন্টেন্ট-মুক্ত: এগুলো বলে '
+                  '“Adda-তে নতুন বার্তা”, কে লিখেছেন বা কী বলেছেন তা '
+                  'কখনো নয়, যদি না নিচে প্রিভিউ চালু করেন। এই বিল্ডে '
+                  'ব্যাকগ্রাউন্ড ডেলিভারি চালু নয়।',
+            ),
           ),
           const SizedBox(height: 16),
           ListTile(
             leading: const Icon(Icons.notifications_outlined),
-            title: const Text('Permission'),
-            subtitle: Text('$_permissionLabel\n${widget.gateway.label}'),
+            title: Text(t('Permission', 'অনুমতি')),
+            subtitle: Text(
+              '${notificationPermissionLabel(_permission, bangla: bangla)}\n'
+              '${notificationGatewayLabel(widget.gateway.label, bangla: bangla)}',
+            ),
             isThreeLine: true,
           ),
           Wrap(
             spacing: 8,
+            runSpacing: 8,
             children: [
               FilledButton(
                 onPressed: () async {
-                  final s = await widget.gateway.request();
-                  if (mounted) setState(() => _permission = s);
+                  try {
+                    final s = await widget.gateway.request();
+                    if (mounted) setState(() => _permission = s);
+                  } catch (_) {
+                    if (mounted) {
+                      setState(() => _noticeKey = 'permission_failed');
+                    }
+                  }
                 },
-                child: const Text('Request permission'),
+                child: Text(t('Request permission', 'অনুমতি চান')),
               ),
               if (_permission == NotificationPermissionState.permanentlyDenied)
                 OutlinedButton(
-                  onPressed: widget.gateway.openSettings,
-                  child: const Text('Open system Settings'),
+                  onPressed: () async {
+                    try {
+                      await widget.gateway.openSettings();
+                    } catch (_) {
+                      if (mounted) {
+                        setState(() => _noticeKey = 'settings_failed');
+                      }
+                    }
+                  },
+                  child: Text(
+                    t('Open system Settings', 'সিস্টেম সেটিংস খুলুন'),
+                  ),
                 ),
             ],
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Enable notifications'),
+            title: Text(t('Enable notifications', 'নোটিফিকেশন চালু করুন')),
             value: prefs.enabled,
             onChanged: (v) => prefs.update(() => prefs.enabled = v),
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Show sender and message preview'),
-            subtitle: const Text(
-              'Off by default. Turning this on can expose '
-              'message content on the lock screen.',
+            title: Text(
+              t(
+                'Show sender and message preview',
+                'প্রেরক ও বার্তার প্রিভিউ দেখান',
+              ),
+            ),
+            subtitle: Text(
+              t(
+                'Off by default. Turning this on can expose '
+                    'message content on the lock screen.',
+                'ডিফল্টে বন্ধ। চালু করলে লক স্ক্রিনে বার্তার '
+                    'কন্টেন্ট দেখা যেতে পারে।',
+              ),
             ),
             value: prefs.contentPreview,
             onChanged: (v) => prefs.update(() => prefs.contentPreview = v),
           ),
-          const ListTile(
-            leading: Icon(Icons.volume_off_outlined),
-            title: Text('Per-chat mute'),
+          ListTile(
+            leading: const Icon(Icons.volume_off_outlined),
+            title: Text(t('Per-chat mute', 'চ্যাট অনুযায়ী মিউট')),
             subtitle: Text(
-              'Muted and archived chats never notify or count '
-              'toward the badge. Manage mute from the inbox.',
+              t(
+                'Muted and archived chats never notify or count '
+                    'toward the badge. Manage mute from the inbox.',
+                'মিউট ও আর্কাইভ করা চ্যাট কখনো নোটিফাই করে না বা '
+                    'ব্যাজে গণনা হয় না। ইনবক্স থেকে মিউট পরিচালনা করুন।',
+              ),
             ),
           ),
           ListTile(
+            key: const Key('quiet-hours-settings-tile'),
             leading: const Icon(Icons.bedtime_outlined),
-            title: const Text('Quiet hours'),
-            subtitle: const Text(
-              'Schedule, days and meetup exceptions (MA06). '
-              'Reminders are best-effort.',
+            title: Text(chrome(context, 'Quiet hours', 'নীরব সময়')),
+            subtitle: Text(
+              chrome(
+                context,
+                'Local schedule, days and meetup exceptions. '
+                    'Push not active yet; reminders best-effort.',
+                'এই ফোনের সময়সূচি, দিন ও মিটআপ ব্যতিক্রম। '
+                    'পুশ ডেলিভারি এখনো চালু হয়নি; রিমাইন্ডার '
+                    'সাধ্যমতো।',
+              ),
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: widget.onQuietHours,
@@ -1443,79 +2025,66 @@ class _NotificationSettingsScreenState
           const Divider(height: 32),
           ListTile(
             leading: const Icon(Icons.cloud_outlined),
-            title: const Text('Push registration'),
+            title: Text(t('Push registration', 'পুশ নিবন্ধন')),
             subtitle: Text(
               _registered
-                  ? '${widget.tokens.label}\n'
-                        'Registered (token not stored)'
-                  : widget.tokens.label,
+                  ? '${pushTokenRegistryLabel(widget.tokens.label, bangla: bangla)}\n'
+                        '${maskPushToken('registered', bangla: bangla)}'
+                  : pushTokenRegistryLabel(widget.tokens.label, bangla: bangla),
             ),
             isThreeLine: _registered,
           ),
-          if (_notice != null)
+          if (_noticeKey != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
-              child: Text(_notice!),
+              child: Text(_noticeText(bangla)),
             ),
           Wrap(
             spacing: 8,
+            runSpacing: 8,
             children: [
               OutlinedButton(
                 onPressed: () async {
                   try {
-                    final t = await widget.tokens.register(widget.accountId);
+                    final tok = await widget.tokens.register(widget.accountId);
                     if (!mounted) return;
                     setState(() {
                       // Token value discarded, not retained.
-                      _registered = t != null && t.isNotEmpty;
-                      _notice = !_registered
-                          ? 'Push registration is unavailable in '
-                                'this build. Nothing was registered.'
+                      _registered = tok != null && tok.isNotEmpty;
+                      _noticeKey = !_registered
+                          ? 'register_unavailable'
                           : widget.tokens.isSynthetic
-                          ? 'Registered (synthetic). No push '
-                                'will be delivered.'
-                          : 'Registered on this device. Push '
-                                'delivery is not active in this '
-                                'build.';
+                          ? 'register_synthetic'
+                          : 'register_device';
                     });
                   } catch (_) {
                     if (mounted) {
-                      setState(() {
-                        _notice =
-                            'Push registration failed. Nothing '
-                            'was registered.';
-                      });
+                      setState(() => _noticeKey = 'register_failed');
                     }
                   }
                 },
-                child: const Text('Register'),
+                child: Text(t('Register', 'নিবন্ধন করুন')),
               ),
               OutlinedButton(
                 onPressed: () async {
                   try {
-                    final t = await widget.tokens.rotate(widget.accountId);
+                    final tok = await widget.tokens.rotate(widget.accountId);
                     if (!mounted) return;
                     setState(() {
-                      _registered = t != null && t.isNotEmpty;
-                      _notice = _registered
+                      _registered = tok != null && tok.isNotEmpty;
+                      _noticeKey = _registered
                           ? (widget.tokens.isSynthetic
-                                ? 'Token rotated (synthetic). No '
-                                      'push will be delivered.'
-                                : 'Token rotated (token not stored).')
-                          : 'Token rotation is unavailable in '
-                                'this build.';
+                                ? 'rotate_synthetic'
+                                : 'rotate_device')
+                          : 'rotate_unavailable';
                     });
                   } catch (_) {
                     if (mounted) {
-                      setState(() {
-                        _notice =
-                            'Token rotation failed. Previous '
-                            'registration kept.';
-                      });
+                      setState(() => _noticeKey = 'rotate_failed');
                     }
                   }
                 },
-                child: const Text('Rotate token'),
+                child: Text(t('Rotate token', 'টোকেন বদলান')),
               ),
               OutlinedButton(
                 onPressed: () async {
@@ -1529,28 +2098,20 @@ class _NotificationSettingsScreenState
                       // sign-out unregisters push only
                       // best-effort where that hook is wired —
                       // do not claim logout always does it.
-                      _notice = widget.tokens.isSynthetic
-                          ? 'Unregistered (preview synthetic). '
-                                'Sign-out unregisters push '
-                                'best-effort where wired; this '
-                                'preview token delivered nothing.'
-                          : 'Unregistered on this device. '
-                                'Sign-out unregisters push '
-                                'best-effort where wired.';
+                      _noticeKey = widget.tokens.isSynthetic
+                          ? 'unregister_synthetic'
+                          : 'unregister_device';
                     });
                   } catch (_) {
                     if (mounted) {
                       setState(() {
                         _registered = false;
-                        _notice =
-                            'Unregister could not be confirmed — '
-                            'the previous registration may still '
-                            'exist.';
+                        _noticeKey = 'unregister_unconfirmed';
                       });
                     }
                   }
                 },
-                child: const Text('Unregister'),
+                child: Text(t('Unregister', 'নিবন্ধন বাতিল করুন')),
               ),
             ],
           ),

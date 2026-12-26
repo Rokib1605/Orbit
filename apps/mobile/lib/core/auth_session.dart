@@ -78,12 +78,28 @@ class BackendSession {
         hasControlChars(deviceId)) {
       throw ApiException.fromCode('bad_response');
     }
+    if (raw['current'] != null && raw['current'] is! bool) {
+      throw ApiException.fromCode('bad_response');
+    }
+    final createdAt = ts('createdAt');
+    final accessUntil = ts('accessUntil');
+    final expiresAt = ts('expiresAt');
+    // MA68: a corrupt session with out-of-order or
+    // far-future timestamps (e.g. family expiry in year
+    // 9999) must not restore as verified indefinitely.
+    // Contract lifetimes are minutes/hours; a generous
+    // one-year bound still rejects sentinel expiries.
+    if (accessUntil.isBefore(createdAt) ||
+        expiresAt.isBefore(createdAt) ||
+        expiresAt.difference(createdAt) > const Duration(days: 366)) {
+      throw ApiException.fromCode('bad_response');
+    }
     return BackendSession(
       id: id,
       deviceId: deviceId,
-      createdAt: ts('createdAt'),
-      accessUntil: ts('accessUntil'),
-      expiresAt: ts('expiresAt'),
+      createdAt: createdAt,
+      accessUntil: accessUntil,
+      expiresAt: expiresAt,
       current: raw['current'] == true,
     );
   }
@@ -165,7 +181,15 @@ class BackendAuthRepository {
     if (result is! List || result.length > 100) {
       throw ApiException.fromCode('bad_response');
     }
-    return result.map(BackendSession.parse).toList();
+    final sessions = result.map(BackendSession.parse).toList();
+    // MA68: duplicate ids or more than one "current" session
+    // is malformed — picking the first current could verify
+    // on a stale/expired entry while a second claims current.
+    if (sessions.map((s) => s.id).toSet().length != sessions.length ||
+        sessions.where((s) => s.current).length > 1) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return sessions;
   }
 
   Future<List<BackendDevice>> devices() async {
@@ -174,7 +198,11 @@ class BackendAuthRepository {
     if (list is! List || list.length > 100) {
       throw ApiException.fromCode('bad_response');
     }
-    return list.map(BackendDevice.parse).toList();
+    final devices = list.map(BackendDevice.parse).toList();
+    if (devices.map((d) => d.id).toSet().length != devices.length) {
+      throw ApiException.fromCode('bad_response');
+    }
+    return devices;
   }
 
   /// Ends this session only (`logout`, exact empty data).
@@ -283,7 +311,10 @@ class AuthSessionController extends ChangeNotifier {
     AuthSessionPhase.signedOut => 'Signed out',
     AuthSessionPhase.previewOnly => 'Preview sign-in — not verified identity',
     AuthSessionPhase.authRequired => 'Sign-in required',
-    AuthSessionPhase.signedInVerified => 'Signed in (verified by server)',
+    // MA65: a current lab server session is not verified
+    // identity (no IdP configured) — do not label it verified.
+    AuthSessionPhase.signedInVerified =>
+      'Signed in (server session — not verified identity)',
     AuthSessionPhase.sessionExpired => 'Session expired — sign in again',
     AuthSessionPhase.revoked => 'Session revoked — signed out',
     AuthSessionPhase.unavailable => 'Sign-in service unavailable',
@@ -350,6 +381,23 @@ class AuthSessionController extends ChangeNotifier {
       return;
     }
     if (generation != _generation) return;
+    if (token != null &&
+        token.isNotEmpty &&
+        (token.length > 8192 ||
+            token.trim() != token ||
+            hasControlChars(token) ||
+            token.contains(RegExp(r'\s')))) {
+      // MA68: a corrupt stored token (oversized/control/
+      // whitespace residue) is cleared with sensitive state
+      // and never sent to the backend as a credential.
+      phase = AuthSessionPhase.authRequired;
+      sessions = const [];
+      devices = const [];
+      lastErrorCode = 'bad_response';
+      await _clearCredentialsAndSensitive();
+      if (generation == _generation) notifyListeners();
+      return;
+    }
     if (repository == null || token == null || token.isEmpty) {
       phase = AuthSessionPhase.signedOut;
       sessions = const [];
@@ -403,6 +451,17 @@ class AuthSessionController extends ChangeNotifier {
         await _clearCredentialsAndSensitive();
         if (generation != _generation) return;
       }
+    } catch (_) {
+      // MA68: any non-API failure during restore (transport,
+      // parse, callback) fails safe to unavailable with no
+      // session/device residue — never a crash and never
+      // verified state. Credentials are kept: the failure
+      // may be transient, unlike a malformed token above.
+      if (generation != _generation) return;
+      lastErrorCode = 'network_unavailable';
+      sessions = const [];
+      devices = const [];
+      phase = AuthSessionPhase.unavailable;
     }
     if (generation == _generation) notifyListeners();
   }
@@ -535,7 +594,7 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
           ? 'This is the last active device, so it cannot be '
                 'revoked. Add a second device or set up '
                 'recovery first. Nothing was changed.'
-          : 'Request failed (${e.code}). Nothing was changed.';
+          : 'Request failed. Nothing was changed.';
     } catch (_) {
       _message = 'Request failed. Nothing was changed.';
     } finally {
@@ -674,14 +733,11 @@ class _BackendSessionsPanelState extends State<BackendSessionsPanel> {
                           // already completed; only the server-wide
                           // part is unconfirmed. Never imply this
                           // device is still signed in or retained.
-                          final code = e is ApiException
-                              ? e.code
-                              : 'network_unavailable';
+                          // MA62: generic only, no raw code.
                           _message =
                               'Signed out on this device and local '
                               'data purged. The server could not '
-                              'confirm logging out other devices '
-                              '($code).';
+                              'confirm logging out other devices.';
                         }
                       }),
                 child: const Text('Log out everywhere'),

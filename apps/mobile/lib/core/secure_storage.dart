@@ -109,6 +109,15 @@ class KeystoreWrappedSecretVault implements SecretVault {
 
   @override
   Future<void> storeRefreshToken(String accountId, String token) async {
+    // MA68: never wrap/store a corrupt-shaped token.
+    if (token.isEmpty ||
+        token.length > 8192 ||
+        token.trim() != token ||
+        hasControlChars(token)) {
+      throw const SecretVaultUnavailable(
+        'refresh token has an invalid shape; it was NOT stored',
+      );
+    }
     final wrapped = await _native('wrap', {
       'alias': keyAlias(accountId),
       'plaintext': token,
@@ -120,6 +129,15 @@ class KeystoreWrappedSecretVault implements SecretVault {
   Future<String?> readRefreshToken(String accountId) async {
     final wrapped = await blobs.read(blobKey(accountId));
     if (wrapped == null) return null;
+    if (wrapped.isEmpty || wrapped.length > 65536 || hasControlChars(wrapped)) {
+      // MA68: corrupt wrapped residue is cleared and reads
+      // as no token, instead of being handed to the native
+      // unwrapper (or resurrecting) on every launch.
+      try {
+        await blobs.delete(blobKey(accountId));
+      } catch (_) {}
+      return null;
+    }
     return _native('unwrap', {
       'alias': keyAlias(accountId),
       'wrapped': wrapped,
@@ -223,36 +241,87 @@ class ExpiringCache {
   String _key(String accountId, String name) =>
       'adda.ma15.cache.${base64Url.encode(utf8.encode(accountId)).replaceAll('=', '')}.$name';
 
-  Future<void> put(String accountId, String name, String value, Duration ttl) =>
-      backend.write(
-        _key(accountId, name),
-        jsonEncode({
-          'expiresAt': _now().add(ttl).toIso8601String(),
-          'value': value,
-        }),
-      );
+  // MA68 cache bounds: a restored entry larger than the
+  // writer can legitimately produce, with an overflow/
+  // far-future expiry, or with unknown fields is corrupt
+  // residue — deleted and read as absent, never resurrected.
+  static const maxValueChars = 256 * 1024;
+  static const maxRawChars = 512 * 1024;
+  static const maxTtl = Duration(days: 366);
+
+  Future<void> put(
+    String accountId,
+    String name,
+    String value,
+    Duration ttl,
+  ) async {
+    if (value.length > maxValueChars || ttl.isNegative || ttl > maxTtl) {
+      throw ArgumentError('cache entry exceeds bounds');
+    }
+    await backend.write(
+      _key(accountId, name),
+      jsonEncode({
+        'expiresAt': _now().add(ttl).toUtc().toIso8601String(),
+        'value': value,
+      }),
+    );
+  }
 
   Future<String?> get(String accountId, String name) async {
-    final raw = await backend.read(_key(accountId, name));
-    if (raw == null) return null;
+    final key = _key(accountId, name);
+    final String? raw;
     try {
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      final expires = DateTime.tryParse(decoded['expiresAt'] as String? ?? '');
-      if (expires == null || !_now().isBefore(expires)) {
-        await backend.delete(_key(accountId, name));
-        return null;
-      }
-      return decoded['value'] as String?;
+      raw = await backend.read(key);
     } catch (_) {
-      await backend.delete(_key(accountId, name));
+      return null; // MA68: cache read failure is a miss, not a crash
+    }
+    if (raw == null) return null;
+    Future<String?> corrupt() async {
+      try {
+        await backend.delete(key);
+      } catch (_) {}
       return null;
+    }
+
+    if (raw.length > maxRawChars) return corrupt();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map ||
+          decoded.length != 2 ||
+          !decoded.containsKey('expiresAt') ||
+          !decoded.containsKey('value')) {
+        return corrupt();
+      }
+      final expiresRaw = decoded['expiresAt'];
+      final value = decoded['value'];
+      // Strict ISO: tryParse normalizes overflow dates into
+      // a different (possibly far-future) instant.
+      final expires = expiresRaw is String
+          ? parseStrictIso8601(expiresRaw)
+          : null;
+      if (expires == null ||
+          value is! String ||
+          value.length > maxValueChars ||
+          expires.isAfter(_now().add(maxTtl))) {
+        return corrupt();
+      }
+      if (!_now().isBefore(expires)) return corrupt();
+      return value;
+    } catch (_) {
+      return corrupt();
     }
   }
 
   Future<int> prune(String accountId) async {
     var removed = 0;
     final prefix = _key(accountId, '');
-    for (final key in await backend.keys()) {
+    final Set<String> keys;
+    try {
+      keys = await backend.keys();
+    } catch (_) {
+      return 0;
+    }
+    for (final key in keys) {
       if (!key.startsWith(prefix)) continue;
       final name = key.substring(prefix.length);
       if (await get(accountId, name) == null) removed++;
@@ -458,21 +527,42 @@ class SecureCleanup {
     this.clearDrafts,
   });
 
-  Future<void> wipeAccount(String accountId) async {
-    await vault.clearAccount(accountId);
-    await localStore.wipeAccount(accountId);
-    await cache?.clearAccount(accountId);
-    await clearDrafts?.call(accountId);
-  }
-
-  Future<void> wipeDevice(List<String> accountIds) async {
-    await vault.clearAll();
-    for (final accountId in accountIds) {
-      await localStore.wipeAccount(accountId);
-      await cache?.clearAccount(accountId);
-      await clearDrafts?.call(accountId);
+  // MA68: every wipe step is attempted even when an earlier
+  // one fails — a vault error must not leave the account
+  // namespace/cache/drafts behind as residue. The first
+  // failure is rethrown after all steps ran, so callers
+  // still learn the wipe was not fully verified.
+  Future<void> _attemptAll(List<Future<void> Function()> steps) async {
+    Object? firstError;
+    StackTrace? firstStack;
+    for (final step in steps) {
+      try {
+        await step();
+      } catch (e, st) {
+        firstError ??= e;
+        firstStack ??= st;
+      }
+    }
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError, firstStack!);
     }
   }
+
+  Future<void> wipeAccount(String accountId) => _attemptAll([
+    () => vault.clearAccount(accountId),
+    () => localStore.wipeAccount(accountId),
+    () async => cache?.clearAccount(accountId),
+    () async => clearDrafts?.call(accountId),
+  ]);
+
+  Future<void> wipeDevice(List<String> accountIds) => _attemptAll([
+    () => vault.clearAll(),
+    for (final accountId in accountIds) ...[
+      () => localStore.wipeAccount(accountId),
+      () async => cache?.clearAccount(accountId),
+      () async => clearDrafts?.call(accountId),
+    ],
+  ]);
 }
 
 /// Honest storage-security summary for settings/report copy.

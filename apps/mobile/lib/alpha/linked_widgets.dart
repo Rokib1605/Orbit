@@ -27,7 +27,10 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              groupAuthzMessage(e is DeliveryFailure ? e.code : null),
+              groupAuthzMessage(
+                e is DeliveryFailure ? e.code : null,
+                bangla: context.appLanguage.usesBanglaChrome,
+              ),
             ),
           ),
         );
@@ -85,42 +88,89 @@ List<Widget> linkedProfile(
   OrbitStore s,
   VoidCallback? disconnect,
   VoidCallback? start,
-) => [
-  ListTile(
-    contentPadding: EdgeInsets.zero,
-    leading: portrait(s.avatar(s.me)),
-    title: Text(s.names[s.me]!),
-    subtitle: Text('USB · ${s.phone!.status}'),
-  ),
-  const Text(
-    'Manage friends here. Your browser still controls the phone link and trusted devices.',
-    style: small,
-  ),
-  const SizedBox(height: 12),
-  FilledButton.icon(
-    onPressed: start,
-    icon: const Icon(Icons.person_outline),
-    label: const Text('Chat with friends'),
-  ),
-  const SizedBox(height: 10),
-  OutlinedButton.icon(
-    onPressed: () => Navigator.of(
-      context,
-    ).push(MaterialPageRoute(builder: (_) => FriendsScreen(inbox: s.phone!))),
-    icon: const Icon(Icons.group_outlined),
-    label: const Text('Manage friends'),
-  ),
-  const SizedBox(height: 20),
-  const Text(
-    'Fictional data only. Messages and the saved queue are unencrypted. Pins, mutes and saved moments stay in this app session.',
-    style: small,
-  ),
-  TextButton.icon(
-    onPressed: disconnect,
-    icon: const Icon(Icons.link_off),
-    label: const Text('Disconnect phone'),
-  ),
-];
+) {
+  // MA76: paired test profile, not verified identity. Only
+  // the display name renders (never the account id), and the
+  // phone status is mapped from its known values — unknown
+  // internal status text is never echoed to the UI.
+  final name =
+      s.names[s.me] ?? chrome(context, 'Your profile', 'আপনার প্রোফাইল');
+  final status = switch (s.phone!.status) {
+    'Live' => chrome(context, 'Live', 'লাইভ'),
+    'Connecting' => chrome(context, 'Connecting', 'সংযোগ হচ্ছে'),
+    'Reconnecting' => chrome(context, 'Reconnecting', 'আবার সংযোগ হচ্ছে'),
+    'Rate limited' => chrome(context, 'Rate limited', 'হার সীমিত'),
+    _ => chrome(context, 'Phone link', 'ফোনের সংযোগ'),
+  };
+  const min48 = Size(48, 48);
+  return [
+    Semantics(
+      container: true,
+      header: true,
+      label: '$name, USB · $status',
+      child: ExcludeSemantics(
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          minTileHeight: 48,
+          leading: portrait(s.avatar(s.me)),
+          title: Text(name),
+          subtitle: Text('USB · $status'),
+        ),
+      ),
+    ),
+    Text(
+      chrome(
+        context,
+        'Manage friends here. This paired test profile is '
+            'not verified identity; your browser still '
+            'controls the phone link.',
+        'এখানে বন্ধুদের পরিচালনা করুন। এই যুক্ত পরীক্ষামূলক '
+            'প্রোফাইল যাচাই করা পরিচয় নয়; আপনার ব্রাউজারই '
+            'ফোনের সংযোগ নিয়ন্ত্রণ করে।',
+      ),
+      style: small,
+    ),
+    const SizedBox(height: 12),
+    FilledButton.icon(
+      style: FilledButton.styleFrom(minimumSize: min48),
+      onPressed: start,
+      icon: const Icon(Icons.person_outline),
+      label: Text(
+        chrome(context, 'Chat with friends', 'বন্ধুদের সঙ্গে চ্যাট করুন'),
+      ),
+    ),
+    const SizedBox(height: 10),
+    OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(minimumSize: min48),
+      onPressed: () => Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (_) => FriendsScreen(inbox: s.phone!))),
+      icon: const Icon(Icons.group_outlined),
+      label: Text(chrome(context, 'Manage friends', 'বন্ধুদের পরিচালনা করুন')),
+    ),
+    const SizedBox(height: 20),
+    Text(
+      chrome(
+        context,
+        'Fictional data only. Messages and the saved queue '
+            'are unencrypted. Pins, mutes and saved moments '
+            'stay in this app session.',
+        'শুধু কাল্পনিক তথ্য। বার্তা ও সংরক্ষিত সারি '
+            'এনক্রিপ্ট করা নয়। পিন, মিউট ও সংরক্ষিত মুহূর্ত '
+            'এই অ্যাপ সেশনেই থাকে।',
+      ),
+      style: small,
+    ),
+    TextButton.icon(
+      style: TextButton.styleFrom(minimumSize: min48),
+      onPressed: disconnect,
+      icon: const Icon(Icons.link_off),
+      label: Text(
+        chrome(context, 'Disconnect phone', 'ফোনের সংযোগ বিচ্ছিন্ন করুন'),
+      ),
+    ),
+  ];
+}
 
 List<Widget> linkedSpaces(BuildContext context, OrbitStore s) => [
   if (s.plans.isEmpty)
@@ -252,45 +302,60 @@ Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
     });
   }
 
+  // MA91: card + RSVP sheet labels picked at display time
+  // (EN byte-identical); wire choice keys unchanged, and a
+  // proposed plan is never rendered as confirmed.
+  final bangla = context.appLanguage.usesBanglaChrome;
   void details() => sheet(context, p.title, [
     for (final e in choices.entries)
       (
         vote == e.key ? Icons.check_circle : Icons.circle_outlined,
-        e.value,
+        linkedPlanChoiceLabel(e.key, bangla: bangla),
         () => send('vote', e.key),
       ),
     if (s.me == p.owner && !p.confirmed && p.attending >= 2)
-      (Icons.event_available, 'Confirm plan', () => send('confirm')),
+      (
+        Icons.event_available,
+        linkedPlanSheetLabel('confirm', bangla: bangla),
+        () => send('confirm'),
+      ),
     if (s.me == p.owner)
-      (Icons.event_busy, 'Cancel plan', () => send('cancel')),
+      (
+        Icons.event_busy,
+        linkedPlanSheetLabel('cancel', bangla: bangla),
+        () => send('cancel'),
+      ),
     (
       Icons.notifications_off_outlined,
-      s.muted(p.room) ? 'Unmute reminders' : 'Mute reminders',
+      linkedPlanSheetLabel(s.muted(p.room) ? 'unmute' : 'mute', bangla: bangla),
       () => s.mute(p.room),
     ),
   ]);
-  final state = due.isNotEmpty
-      ? due
-      : p.confirmed
-      ? 'Confirmed'
-      : 'Proposed';
+  final state = linkedPlanStateLabel(
+    confirmed: p.confirmed,
+    reminder: due,
+    bangla: bangla,
+  );
   return Padding(
     padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
     child: MeetupCard(
       key: ValueKey(p.id),
       title: p.title,
-      timeLabel: '${dhakaTime(p.when)} · $state',
+      timeLabel:
+          '${linkedPlanDhakaTimeLabel(dhakaTime(p.when), bangla: bangla)}'
+          ' · $state',
       attendees: [
         for (final e in p.votes.entries)
           if (e.value == 'yes')
             Attendee(
               avatar: portrait(s.avatar(e.key), 28),
-              name: s.names[e.key] ?? 'Former member',
+              name:
+                  s.names[e.key] ?? linkedPlanFormerMemberLabel(bangla: bangla),
               isMe: e.key == s.me,
             ),
       ],
       joined: vote == 'yes',
-      actionLabel: vote == 'yes' ? 'Going ✓' : 'RSVP',
+      actionLabel: linkedPlanActionLabel(going: vote == 'yes', bangla: bangla),
       onToggleRsvp: details,
     ),
   );

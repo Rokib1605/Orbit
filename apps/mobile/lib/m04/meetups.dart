@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import 'attachments.dart' show NotificationPermissionState, NotificationPrefs;
 import 'notifications.dart';
 import 'spaces.dart';
@@ -37,6 +39,15 @@ extension LocationPrecisionLabel on LocationPrecision {
     LocationPrecision.approximate => 'Approximate area',
     LocationPrecision.exact => 'Exact place (attendees only)',
   };
+
+  /// MA85: Bangla form; English is [label].
+  String labelFor({bool bangla = false}) => !bangla
+      ? label
+      : switch (this) {
+          LocationPrecision.hidden => 'লুকানো',
+          LocationPrecision.approximate => 'আনুমানিক এলাকা',
+          LocationPrecision.exact => 'সঠিক জায়গা (শুধু অংশগ্রহণকারীদের জন্য)',
+        };
 }
 
 /// Host consent for sharing a meetup place. [areaLabel] is a
@@ -481,6 +492,7 @@ class MeetupSafetyPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller, m = meetup;
+    final bangla = context.appLanguage.usesBanglaChrome;
     return AnimatedBuilder(
       animation: c,
       builder: (context, _) {
@@ -498,27 +510,45 @@ class MeetupSafetyPanel extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'Place & safety',
-                  style: TextStyle(fontWeight: FontWeight.w800),
+                Semantics(
+                  container: true,
+                  header: true,
+                  child: Text(
+                    chrome(context, 'Place & safety', 'জায়গা ও নিরাপত্তা'),
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  place == null ? 'Place hidden' : 'Place: $place',
+                  place == null
+                      ? chrome(context, 'Place hidden', 'জায়গা লুকানো')
+                      : '${chrome(context, 'Place', 'জায়গা')}: $place',
                   key: const Key('ma23-visible-place'),
                 ),
-                const Text(
-                  noContinuousLocationLabel,
-                  style: TextStyle(fontSize: 12),
+                Text(
+                  chrome(
+                    context,
+                    noContinuousLocationLabel,
+                    'আড্ডা কখনো একটানা অবস্থান অনুসরণ করে না। জায়গা '
+                    'শেয়ার একবারের জন্য, আপনার বেছে নেওয়া '
+                    'নির্ভুলতায়।',
+                  ),
+                  style: const TextStyle(fontSize: 12),
                 ),
                 if (isHost) ...[
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       for (final p in LocationPrecision.values)
                         ChoiceChip(
-                          label: Text(p.label),
+                          label: Text(p.labelFor(bangla: bangla)),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 12,
+                          ),
+                          materialTapTargetSize: MaterialTapTargetSize.padded,
                           selected: sharing.precision == p,
                           onSelected: (_) => c.setPlaceSharing(
                             m,
@@ -530,28 +560,43 @@ class MeetupSafetyPanel extends StatelessWidget {
                   ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Lock RSVPs'),
+                    title: Text(chrome(context, 'Lock RSVPs', 'উত্তর লক করুন')),
                     value: c.rsvpLocked.contains(m.id),
                     onChanged: (v) => c.setRsvpLocked(m, v),
                   ),
                 ],
                 if (c.waitlist.queueFor(m.id).isNotEmpty)
                   Text(
-                    'Waitlist: '
+                    '${chrome(context, 'Waitlist', 'অপেক্ষা তালিকা')}: '
                     '${c.waitlist.queueFor(m.id).map(nameOf).join(', ')}',
                   ),
                 const SizedBox(height: 6),
-                const Text(
-                  syntheticMeetupSafetyLabel,
-                  style: TextStyle(fontSize: 12),
+                Text(
+                  chrome(
+                    context,
+                    syntheticMeetupSafetyLabel,
+                    'কৃত্রিম নিরাপত্তা ব্যবস্থা — রিপোর্ট/ব্লক শুধু '
+                    'স্থানীয়, এখনো সার্ভার মডারেশন নেই',
+                  ),
+                  style: const TextStyle(fontSize: 12),
                 ),
                 if (!isHost)
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       OutlinedButton.icon(
                         icon: const Icon(Icons.flag_outlined),
-                        label: const Text('Report host'),
+                        label: Text(
+                          chrome(
+                            context,
+                            'Report host',
+                            'আয়োজককে রিপোর্ট করুন',
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
                         onPressed: () {
                           c.report(
                             m.organizerId,
@@ -559,10 +604,15 @@ class MeetupSafetyPanel extends StatelessWidget {
                             meetupId: m.id,
                           );
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
+                            SnackBar(
                               content: Text(
-                                'Report saved locally (synthetic — '
-                                'no server moderation yet).',
+                                chrome(
+                                  context,
+                                  'Report saved locally (synthetic — '
+                                      'no server moderation yet).',
+                                  'রিপোর্ট স্থানীয়ভাবে সংরক্ষিত (কৃত্রিম — '
+                                      'এখনো সার্ভার মডারেশন নেই)।',
+                                ),
                               ),
                             ),
                           );
@@ -572,8 +622,19 @@ class MeetupSafetyPanel extends StatelessWidget {
                         icon: const Icon(Icons.block_outlined),
                         label: Text(
                           c.blockedIds.contains(m.organizerId)
-                              ? 'Unblock host'
-                              : 'Block host',
+                              ? chrome(
+                                  context,
+                                  'Unblock host',
+                                  'আয়োজকের ব্লক তুলুন',
+                                )
+                              : chrome(
+                                  context,
+                                  'Block host',
+                                  'আয়োজককে ব্লক করুন',
+                                ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 48),
                         ),
                         onPressed: () => c.blockedIds.contains(m.organizerId)
                             ? c.unblock(m.organizerId)

@@ -177,7 +177,9 @@ class ConnectedRoomSummary {
     final muteRaw = j['muteUntil'];
     DateTime? muteUntil;
     if (muteRaw != null) {
-      muteUntil = muteRaw is String ? parseStrictIso8601(muteRaw) : null;
+      muteUntil = muteRaw is String
+          ? parseStrictIso8601(muteRaw)?.toLocal()
+          : null;
       if (muteUntil == null) bad();
     }
     final s = ConnectedRoomSummary(
@@ -227,7 +229,7 @@ class ConnectedRoomSummary {
     final atRaw = raw['at'];
     DateTime? at;
     if (atRaw != null) {
-      at = atRaw is String ? parseStrictIso8601(atRaw) : null;
+      at = atRaw is String ? parseStrictIso8601(atRaw)?.toLocal() : null;
       if (at == null) throw const FormatException('malformed lastMessage');
     }
     final envelope = raw['envelope'];
@@ -255,14 +257,14 @@ class ConnectedRoomSummary {
     'unread': unread,
     'pinned': pinned,
     'archived': archived,
-    'muteUntil': muteUntil?.toIso8601String(),
+    'muteUntil': muteUntil?.toUtc().toIso8601String(),
     'lastMessage': lastMessageId == null
         ? null
         : {
             'id': lastMessageId,
             'seq': lastMessageSeq,
             'sender': lastMessageSender,
-            'at': lastMessageAt?.toIso8601String(),
+            'at': lastMessageAt?.toUtc().toIso8601String(),
             'envelope': previewText == null
                 ? null
                 : encodeEnvelope(previewText!),
@@ -462,6 +464,15 @@ class MultiRoomController extends ChangeNotifier {
   /// honest UI surfacing.
   String? lastWriteErrorCode;
 
+  /// MA71: clientId of the most recent sendMessage that was
+  /// captured into the offline outbox without being delivered
+  /// (queued behind a predecessor, or the write failed with a
+  /// queued retry entry). Lets the composer clear its text —
+  /// the pending bubble owns it now — instead of inviting a
+  /// duplicate resend, while still labelling it not delivered.
+  /// Null when the last send was delivered or rejected outright.
+  String? lastQueuedClientId;
+
   /// MA44: surfaced when a draft exceeds the per-draft cap.
   /// The prior draft is kept; nothing is truncated.
   String? draftNotice;
@@ -548,11 +559,23 @@ class MultiRoomController extends ChangeNotifier {
   bool restoredFromLocal = false;
   bool storageRecoveredFromCorruption = false;
 
-  List<OutboxEntry> get outboxEntries => [
-    for (final items in _a.pending.values)
-      for (final item in items)
-        if (item['outbox'] is OutboxEntry) item['outbox'] as OutboxEntry,
-  ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  List<OutboxEntry> get outboxEntries {
+    final entries = [
+      for (final items in _a.pending.values)
+        for (final item in items)
+          if (item['outbox'] is OutboxEntry) item['outbox'] as OutboxEntry,
+    ];
+    // MA59: stable order. Dart's List.sort is not stable, so
+    // entries created in the same clock instant could flush
+    // out of creation order; queue position breaks ties.
+    final indexed = [for (var i = 0; i < entries.length; i++) (i, entries[i])]
+      ..sort((a, b) {
+        final byTime = a.$2.createdAt.compareTo(b.$2.createdAt);
+        return byTime != 0 ? byTime : a.$1.compareTo(b.$1);
+      });
+    return [for (final e in indexed) e.$2];
+  }
+
   int get queuedCount =>
       outboxEntries.where((e) => e.state == OutboxState.queued).length;
   int get failedOutboxCount =>
@@ -630,7 +653,19 @@ class MultiRoomController extends ChangeNotifier {
     final account = _accountId;
     await _persistChain;
     if (_disposed || generation != _generation) return;
-    final load = await store.load(account);
+    final LocalStoreLoad load;
+    try {
+      load = await store.load(account);
+    } catch (_) {
+      // MA68: restore must never crash the launch path.
+      // Prior sensitive state is cleared, recovery labelled.
+      if (_disposed || generation != _generation) return;
+      _a.clearSensitive();
+      storageRecoveredFromCorruption = true;
+      restoredFromLocal = false;
+      _touch();
+      return;
+    }
     if (_disposed || generation != _generation) return;
     storageRecoveredFromCorruption = load.recoveredFromCorruption;
     final state = load.state;
@@ -697,10 +732,19 @@ class MultiRoomController extends ChangeNotifier {
       final byId = a.eventsById.putIfAbsent(e.key, () => {});
       final seqs = a.seqs.putIfAbsent(e.key, () => {});
       for (final event in e.value) {
-        if (event['id'] is String && seqOf(event['seq']) != null) {
-          byId[event['id'] as String] = Map<String, dynamic>.from(event);
-          seqs.add(seqOf(event['seq'])!);
-        }
+        final seq = seqOf(event['seq']);
+        if (seq == null) continue;
+        // MA68: REV-04 hidden stubs have no id; key them by
+        // seq so the placeholder and seq continuity survive
+        // restore instead of being silently dropped.
+        final key = event['id'] is String
+            ? event['id'] as String
+            : event['kind'] == 'hidden'
+            ? 'hidden:$seq'
+            : null;
+        if (key == null) continue;
+        byId[key] = Map<String, dynamic>.from(event);
+        seqs.add(seq);
       }
     }
     lastSyncedAt = state.lastSyncedAt;
@@ -1249,6 +1293,25 @@ class MultiRoomController extends ChangeNotifier {
         }
         final byId = a.eventsById.putIfAbsent(roomId, () => {});
         final seqs = a.seqs.putIfAbsent(roomId, () => {});
+        if (seq == expected &&
+            event['sender'] is String &&
+            event['clientId'] is String &&
+            byId.values.any(
+              (e) =>
+                  e['sender'] == event['sender'] &&
+                  e['clientId'] == event['clientId'],
+            )) {
+          // MA59: the same (sender, clientId) submission
+          // replayed under a new id/seq is still one message
+          // (the _ingestEvent rule). Drop the replay but
+          // advance over its seq slot so continuity is kept.
+          if (event['sender'] == _accountId) {
+            removePending(roomId, event['clientId'] as String);
+          }
+          expected++;
+          droppedDuplicates++;
+          continue;
+        }
         if (seq == expected && seqs.contains(seq)) {
           // MA42: this seq was already ingested ahead of the
           // cursor (history fetch, send ack, or restored
@@ -1440,6 +1503,13 @@ class MultiRoomController extends ChangeNotifier {
             final seq = seqOf(e['seq']);
             if (seq == null || seq < expected) continue;
             if (seq > expected) break; // still gapped: stop honestly
+            if (e['room'] != roomId) {
+              // MA59: a wrong-room event (including a redacted
+              // stub, which carries no id to check) must never
+              // advance this room's cursor over a missing seq.
+              droppedWrongRoom++;
+              continue;
+            }
             if (e['kind'] == 'hidden') {
               // Server-redacted: placeholder only, invent nothing.
               _ingestEvent(roomId, e, advanceCursor: false);
@@ -2020,6 +2090,23 @@ class MultiRoomController extends ChangeNotifier {
     }
   }
 
+  /// MA59: a queued (not exhausted/failed) outbox entry ahead
+  /// of [beforeClientId] in [room] — or any queued entry when
+  /// [beforeClientId] is null. A later send/retry must not
+  /// overtake it, or per-room order inverts once it lands.
+  bool _hasQueuedPredecessor(String room, {String? beforeClientId}) {
+    for (final p in _a.pending[room] ?? const <Json>[]) {
+      if (beforeClientId != null && p['clientId'] == beforeClientId) {
+        return false;
+      }
+      final entry = p['outbox'];
+      if (entry is OutboxEntry && entry.state == OutboxState.queued) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Send with a stable client message ID. The pending bubble is
   /// shown immediately; failure keeps it (failed, retryable with
   /// the SAME clientId, so the server dedupes). Returns success.
@@ -2029,58 +2116,117 @@ class MultiRoomController extends ChangeNotifier {
     String? replyTo,
     String? clientId,
   }) async {
-    if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
-    final id = clientId ?? newClientId();
-    // MA19: same clientId already queued/in flight — never create
-    // a second outbox entry for one message.
-    if ((_a.pending[room] ?? const <Json>[]).any((p) => p['clientId'] == id)) {
+    // MA71: controller-level composer validation — empty/
+    // whitespace and over-cap text must never enter the
+    // offline outbox or reach the wire, whoever the caller is.
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || trimmed.runes.length > DraftStore.maxDraftRunes) {
       return false;
     }
+    text = trimmed;
+    lastQueuedClientId = null;
+    if (isRevoked || _disposed || !_a.rooms.containsKey(room)) return false;
+    final id = clientId ?? newClientId();
+    bool duplicate() =>
+        (_a.pending[room] ?? const <Json>[]).any((p) => p['clientId'] == id);
+    // MA19: same clientId already queued/in flight — never create
+    // a second outbox entry for one message.
+    if (duplicate()) return false;
     // MA19 queue-full: reject the new send honestly (caller shows
     // the failure); existing queued messages are kept.
     if (outboxFull) {
       _touch();
       return false;
     }
-    final entry = OutboxEntry(
-      clientId: id,
-      room: room,
-      revision: _revFor(room),
-      envelope: encodeEnvelope(text),
-      replyTo: replyTo,
-      createdAt: _clock(),
-    );
-    final item = <String, dynamic>{
+    Json newItem() => <String, dynamic>{
       'clientId': id,
       'text': text,
       'reply': replyTo,
       'failed': false,
-      'outbox': entry,
+      'outbox': OutboxEntry(
+        clientId: id,
+        room: room,
+        revision: _revFor(room),
+        envelope: encodeEnvelope(text),
+        replyTo: replyTo,
+        createdAt: _clock(),
+      ),
     };
+    if (_hasQueuedPredecessor(room)) {
+      // MA59: due predecessors get their ordered flush first
+      // (liveness); if one is still queued afterwards (backoff
+      // not due, in flight, or failed again), this send queues
+      // behind it unattempted instead of leapfrogging it.
+      final generation = _generation;
+      await flushOutbox();
+      if (generation != _generation ||
+          isRevoked ||
+          _disposed ||
+          !_a.rooms.containsKey(room)) {
+        return false;
+      }
+      if (duplicate() || outboxFull) {
+        _touch();
+        return false;
+      }
+      if (_hasQueuedPredecessor(room)) {
+        addPending(room, newItem());
+        lastQueuedClientId = id;
+        _persistSoon();
+        _touch();
+        return false;
+      }
+    }
+    final item = newItem();
     addPending(room, item);
     _persistSoon();
-    return _writeOp('send', room, {
+    final ok = await _writeOp('send', room, {
       'room': room,
       'rev': _revFor(room),
       'clientId': id,
       'envelope': encodeEnvelope(text),
       if (replyTo != null) 'reply': replyTo,
     }, pendingItem: item);
+    if (!ok) {
+      final entry = item['outbox'];
+      if (entry is OutboxEntry && entry.state == OutboxState.queued) {
+        lastQueuedClientId = id;
+      }
+    }
+    return ok;
   }
 
   /// Retry a failed pending send reusing its clientId.
   Future<bool> retryPending(String room, String clientId) async {
-    final item = (_a.pending[room] ?? const <Json>[])
+    Json? findItem() => (_a.pending[room] ?? const <Json>[])
         .where((p) => p['clientId'] == clientId)
         .firstOrNull;
+    var item = findItem();
     if (item == null) return false;
-    item['failed'] = false;
+    if (_hasQueuedPredecessor(room, beforeClientId: clientId)) {
+      // MA59: same no-overtake rule as sendMessage. Due
+      // predecessors flush in order first (which may send this
+      // entry too); a still-queued predecessor refuses the
+      // retry without touching this entry's attempts/state.
+      final generation = _generation;
+      await flushOutbox();
+      if (generation != _generation || isRevoked || _disposed) {
+        return false; // account changed/revoked mid-flush: not sent
+      }
+      item = findItem();
+      if (item == null) return true; // sent by the ordered flush
+      if (_hasQueuedPredecessor(room, beforeClientId: clientId)) {
+        _touch();
+        return false;
+      }
+    }
     final entry = item['outbox'];
     if (entry is! OutboxEntry || !_sameRoster(entry)) {
       item['failed'] = true;
       _touch();
       return false;
     }
+    item['failed'] = false;
     entry.resetForManualRetry();
     _touch();
     return _writeOp('send', room, {
@@ -2165,14 +2311,20 @@ class MultiRoomController extends ChangeNotifier {
           .where((p) => p['clientId'] == entry.clientId)
           .firstOrNull;
 
-  Future<bool> editMessage(String room, String target, String text) =>
-      _writeOp('edit', room, {
-        'room': room,
-        'rev': _revFor(room),
-        'clientId': newClientId(),
-        'envelope': encodeEnvelope(text),
-        'target': target,
-      });
+  Future<bool> editMessage(String room, String target, String text) {
+    // MA71: same empty/over-cap guard as sendMessage.
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || trimmed.runes.length > DraftStore.maxDraftRunes) {
+      return Future.value(false);
+    }
+    return _writeOp('edit', room, {
+      'room': room,
+      'rev': _revFor(room),
+      'clientId': newClientId(),
+      'envelope': encodeEnvelope(trimmed),
+      'target': target,
+    });
+  }
 
   Future<bool> deleteMessage(String room, String target) =>
       _writeOp('delete', room, {

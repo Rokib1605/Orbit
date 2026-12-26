@@ -1,3 +1,5 @@
+import '../chrome_l10n.dart'
+    show inboxDeliveryLabel, inboxDeliverySemanticsLabel;
 import '../store.dart';
 import 'inbox_state.dart' show formatInboxTime;
 
@@ -23,6 +25,10 @@ class InboxEntry {
   final bool isDraft;
   final String? deliveryLabel;
 
+  /// MA81: TalkBack wording for [deliveryLabel] (Sent keeps
+  /// the not-yet-delivered boundary); null with no label.
+  final String? deliverySemanticsLabel;
+
   const InboxEntry({
     required this.room,
     required this.title,
@@ -35,6 +41,7 @@ class InboxEntry {
     required this.archived,
     required this.isDraft,
     required this.deliveryLabel,
+    this.deliverySemanticsLabel,
   });
 
   String get id => room.id;
@@ -60,7 +67,13 @@ List<InboxEntry> buildInboxEntries(
         final draft = s.draft(r.id);
         final isDraft = draft.isNotEmpty;
         final String preview;
-        if (!s.showPreviews) {
+        // MA70: a blocked sender's group message must not leak
+        // through the inbox preview (search already excludes
+        // it); mask it like a hidden preview. Own draft is the
+        // user's own text and stays governed by showPreviews.
+        if (!isDraft && m != null && !s.searchable(m)) {
+          preview = bangla ? hiddenPreviewBn : hiddenPreview;
+        } else if (!s.showPreviews) {
           preview = isDraft
               ? (bangla ? hiddenPreviewBn : hiddenPreview)
               : m == null
@@ -69,7 +82,9 @@ List<InboxEntry> buildInboxEntries(
         } else if (isDraft) {
           preview = draft;
         } else if (m == null) {
-          preview = 'Start a conversation';
+          // MA81: was English-only when previews were shown
+          // (the hidden-preview branch already localized it).
+          preview = bangla ? 'কথোপকথন শুরু করুন' : 'Start a conversation';
         } else {
           final who = m.from == s.me
               ? (bangla ? 'আপনি: ' : 'You: ')
@@ -91,7 +106,16 @@ List<InboxEntry> buildInboxEntries(
           muted: s.muted(r.id),
           archived: s.archived(r.id),
           isDraft: isDraft,
-          deliveryLabel: m == null ? null : s.delivery[m.id],
+          // MA81: allowlisted + localized (unknown store
+          // strings render no claim), and suppressed beside a
+          // draft preview — the previous message's Sent/Queued
+          // state must not read as the draft's state.
+          deliveryLabel: m == null || isDraft
+              ? null
+              : inboxDeliveryLabel(s.delivery[m.id], bangla: bangla),
+          deliverySemanticsLabel: m == null || isDraft
+              ? null
+              : inboxDeliverySemanticsLabel(s.delivery[m.id], bangla: bangla),
         );
       }(),
   ];

@@ -125,9 +125,11 @@ class EnvironmentConfig {
 /// `a05`, device-approval lab) resolves through here keyed off
 /// [EnvironmentConfig]: lab/staging are opt-in (default off),
 /// production is FORCED OFF regardless of what any flag
-/// constructor requested. Flag ids `b05`/`b07`/`a07` do not
-/// exist in this tree (checked MA36); if Muse 1 adds them they
-/// must resolve through this same gate.
+/// constructor requested. MA63: backend flag ids
+/// (`b01`/`b03`/`b05`/`b06`/`b07`/`a07`/`a05`/`core`) live in
+/// `feature_flags.dart` (`FlagMirror`, stricter: `a05` lab
+/// only, staging `core` needs the synthetic ack); per-feature
+/// flag classes resolve through [prototypeEnabled] below.
 class PrototypeFlagResolver {
   final EnvironmentConfig config;
   const PrototypeFlagResolver(this.config);
@@ -135,8 +137,11 @@ class PrototypeFlagResolver {
   bool resolve(bool requested) =>
       requested && config.environment != AddaEnvironment.production;
 
+  /// MA63: [environment] can only narrow, never widen — a
+  /// production-configured resolver stays forced off even if
+  /// asked to resolve as lab/staging.
   bool resolveIn(AddaEnvironment environment, bool requested) =>
-      requested && environment != AddaEnvironment.production;
+      resolve(requested) && environment != AddaEnvironment.production;
 }
 
 /// Convenience for flag classes that carry their environment.

@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
+import '../core/network.dart' show hasControlChars, parseStrictIso8601;
 import 'design_tokens.dart';
 import 'meetup_backend.dart' show BackendMeetupPanel, MeetupBackendController;
 import 'meetups.dart' show MeetupCommunityController, MeetupSafetyPanel;
@@ -39,6 +43,17 @@ extension AvailabilityLabel on AvailabilityStatus {
     AvailabilityStatus.away => 'Away',
     AvailabilityStatus.hidden => 'Hidden',
   };
+
+  /// MA85: Bangla form; English is [label].
+  String labelFor({bool bangla = false}) => !bangla
+      ? label
+      : switch (this) {
+          AvailabilityStatus.available => 'উপলব্ধ',
+          AvailabilityStatus.busy => 'ব্যস্ত',
+          AvailabilityStatus.quiet => 'নীরব',
+          AvailabilityStatus.away => 'অনুপস্থিত',
+          AvailabilityStatus.hidden => 'লুকানো',
+        };
 }
 
 class Space {
@@ -174,11 +189,27 @@ class QuietHours {
     this.meetupException = false,
   }) : days = days ?? {1, 2, 3, 4, 5, 6, 7};
 
+  /// MA73: a window only suppresses anything when it can
+  /// actually occur. Equal start/end, no selected days, or
+  /// out-of-range minutes (direct assignment bypasses the
+  /// strict [fromJson]) are inactive — never silently treated
+  /// as all-day quiet, and the UI says so instead of implying
+  /// an active schedule.
+  bool get hasValidWindow =>
+      startMinute >= 0 &&
+      startMinute <= 1439 &&
+      endMinute >= 0 &&
+      endMinute <= 1439 &&
+      startMinute != endMinute &&
+      days.isNotEmpty &&
+      days.every((d) => d >= 1 && d <= 7);
+
+  bool get isOvernight => hasValidWindow && startMinute > endMinute;
+
   bool isQuiet(DateTime local, {bool isMeetupReminder = false}) {
-    if (!enabled) return false;
+    if (!enabled || !hasValidWindow) return false;
     if (isMeetupReminder && meetupException) return false;
     final m = local.hour * 60 + local.minute;
-    if (startMinute == endMinute) return false;
     if (startMinute < endMinute) {
       return days.contains(local.weekday) && m >= startMinute && m < endMinute;
     }
@@ -193,7 +224,68 @@ class QuietHours {
   }
 
   String get label => '${_fmt(startMinute)} – ${_fmt(endMinute)}';
+
+  /// Window label in the chrome language (Bengali digits and
+  /// পূর্বাহ্ণ/অপরাহ্ণ in Bangla), naming the overnight wrap so
+  /// 22:00–07:00 does not read as a same-day window.
+  String labelFor({bool bangla = false}) {
+    String fmt(int minute) =>
+        bangla ? bnClockLabel(_fmt(minute)) : _fmt(minute);
+    final window = '${fmt(startMinute)} – ${fmt(endMinute)}';
+    if (!isOvernight) return window;
+    return bangla
+        ? '${fmt(startMinute)} – পরের দিন ${fmt(endMinute)} (রাতভর)'
+        : '$window next day (overnight)';
+  }
+
+  /// Why an enabled schedule is not active; empty when valid.
+  String invalidMessage({bool bangla = false}) {
+    if (hasValidWindow) return '';
+    if (startMinute < 0 ||
+        startMinute > 1439 ||
+        endMinute < 0 ||
+        endMinute > 1439 ||
+        !days.every((d) => d >= 1 && d <= 7)) {
+      return chromeFor(
+        bangla,
+        'Not active — the saved time is invalid. '
+            'Choose the start and end again.',
+        'সক্রিয় নয় — সংরক্ষিত সময়টি ভুল। শুরু ও শেষ আবার বেছে নিন।',
+      );
+    }
+    if (startMinute == endMinute) {
+      return chromeFor(
+        bangla,
+        'Not active — start and end are the same. '
+            'Choose different times.',
+        'সক্রিয় নয় — শুরু ও শেষ একই সময়। আলাদা সময় বেছে নিন।',
+      );
+    }
+    return chromeFor(
+      bangla,
+      'Not active — no days are selected. Choose at least one day.',
+      'সক্রিয় নয় — কোনো দিন বেছে নেওয়া হয়নি। অন্তত একটি দিন বেছে নিন।',
+    );
+  }
+
+  /// One-line state for tiles/switches: on/off/not-active,
+  /// window (overnight named), and the days it starts on.
+  String summary({bool bangla = false}) {
+    if (enabled && !hasValidWindow) return invalidMessage(bangla: bangla);
+    const enDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const bnDays = ['সোম', 'মঙ্গল', 'বুধ', 'বৃহঃ', 'শুক্র', 'শনি', 'রবি'];
+    final sorted = days.toList()..sort();
+    final dayLabel = sorted.length == 7
+        ? chromeFor(bangla, 'every day', 'প্রতিদিন')
+        : sorted.map((d) => bangla ? bnDays[d - 1] : enDays[d - 1]).join(', ');
+    final state = enabled
+        ? chromeFor(bangla, 'On', 'চালু')
+        : chromeFor(bangla, 'Off', 'বন্ধ');
+    return '$state · ${labelFor(bangla: bangla)} · $dayLabel';
+  }
+
   static String _fmt(int minute) {
+    if (minute < 0 || minute > 1439) return '--:--';
     final h = minute ~/ 60, m = minute % 60;
     final hh = h % 12 == 0 ? 12 : h % 12;
     return '$hh:${m.toString().padLeft(2, '0')} ${h < 12 ? 'AM' : 'PM'}';
@@ -206,13 +298,49 @@ class QuietHours {
     'days': days.toList(),
     'meetupException': meetupException,
   };
-  static QuietHours fromJson(Map<String, dynamic> j) => QuietHours(
-    enabled: j['enabled'] == true,
-    startMinute: (j['start'] as num?)?.toInt() ?? 22 * 60,
-    endMinute: (j['end'] as num?)?.toInt() ?? 7 * 60,
-    days: ((j['days'] as List?) ?? []).map((e) => (e as num).toInt()).toSet(),
-    meetupException: j['meetupException'] == true,
-  );
+
+  /// MA68: strict restore parse. Wrong types previously
+  /// threw TypeError past restoreReminders' FormatException
+  /// catch (crash), and out-of-range minutes/days were
+  /// resurrected as a nonsense quiet window. Invalid input
+  /// throws FormatException; the caller falls back to
+  /// defaults and clears the corrupt key.
+  static QuietHours fromJson(Map<String, dynamic> j) {
+    for (final k in ['enabled', 'meetupException']) {
+      if (j[k] != null && j[k] is! bool) {
+        throw const FormatException('malformed quiet hours');
+      }
+    }
+    int minute(Object? v, int fallback) {
+      if (v == null) return fallback;
+      if (v is! int || v < 0 || v > 1439) {
+        throw const FormatException('malformed quiet hours');
+      }
+      return v;
+    }
+
+    final daysRaw = j['days'];
+    final days = <int>{};
+    if (daysRaw != null) {
+      if (daysRaw is! List || daysRaw.length > 7) {
+        throw const FormatException('malformed quiet hours');
+      }
+      for (final d in daysRaw) {
+        if (d is! int || d < 1 || d > 7 || !days.add(d)) {
+          throw const FormatException('malformed quiet hours');
+        }
+      }
+    } else {
+      days.addAll(const [1, 2, 3, 4, 5, 6, 7]);
+    }
+    return QuietHours(
+      enabled: j['enabled'] == true,
+      startMinute: minute(j['start'], 22 * 60),
+      endMinute: minute(j['end'], 7 * 60),
+      days: days,
+      meetupException: j['meetupException'] == true,
+    );
+  }
 }
 
 enum ReminderOffset { off, m15, h1, d1, custom }
@@ -235,6 +363,17 @@ class ReminderPrefs {
     ReminderOffset.d1 => '1 day before',
     ReminderOffset.custom => '$customMinutes minutes before',
   };
+
+  /// MA73: Bangla form with Bengali digits; English is [label].
+  String labelFor({bool bangla = false}) => !bangla
+      ? label
+      : switch (offset) {
+          ReminderOffset.off => 'বন্ধ',
+          ReminderOffset.m15 => '১৫ মিনিট আগে',
+          ReminderOffset.h1 => '১ ঘণ্টা আগে',
+          ReminderOffset.d1 => '১ দিন আগে',
+          ReminderOffset.custom => '${bnDigits('$customMinutes')} মিনিট আগে',
+        };
 }
 
 class ScheduledReminder {
@@ -254,13 +393,35 @@ class ScheduledReminder {
     'fireAt': fireAtUtc.toIso8601String(),
     'offset': offsetMinutes,
   };
-  static ScheduledReminder fromJson(Map<String, dynamic> j) =>
-      ScheduledReminder(
-        id: j['id'] as String,
-        meetupId: j['meetupId'] as String,
-        fireAtUtc: DateTime.parse(j['fireAt'] as String),
-        offsetMinutes: (j['offset'] as num).toInt(),
-      );
+
+  /// MA68: strict restore parse (see QuietHours.fromJson).
+  /// Overflow fire times must not normalize into a different
+  /// instant, and ids/offsets are bounded.
+  static ScheduledReminder fromJson(Map<String, dynamic> j) {
+    bool idOk(Object? v) =>
+        v is String &&
+        v.isNotEmpty &&
+        v.length <= 128 &&
+        v.trim() == v &&
+        !hasControlChars(v);
+    final fireRaw = j['fireAt'];
+    final fireAt = fireRaw is String ? parseStrictIso8601(fireRaw) : null;
+    final offset = j['offset'];
+    if (!idOk(j['id']) ||
+        !idOk(j['meetupId']) ||
+        fireAt == null ||
+        offset is! int ||
+        offset < 0 ||
+        offset > 7 * 24 * 60) {
+      throw const FormatException('malformed scheduled reminder');
+    }
+    return ScheduledReminder(
+      id: j['id'] as String,
+      meetupId: j['meetupId'] as String,
+      fireAtUtc: fireAt.toUtc(),
+      offsetMinutes: offset,
+    );
+  }
 }
 
 /// Exact-alarm permission states (Android 12+ SCHEDULE_EXACT_ALARM).
@@ -407,7 +568,8 @@ String buildIcs(MeetupPlan m, {required DateTime nowUtc}) {
 }
 
 /// Dhaka time label (UTC+6, no DST) + device timezone note.
-String dhakaLabel(DateTime utc) {
+/// MA85: Bangla form (months/digits/AM-PM); English unchanged.
+String dhakaLabel(DateTime utc, {bool bangla = false}) {
   final d = utc.toUtc().add(const Duration(hours: 6));
   const months = [
     'Jan',
@@ -423,7 +585,28 @@ String dhakaLabel(DateTime utc) {
     'Nov',
     'Dec',
   ];
+  const bnMonths = [
+    'জানু',
+    'ফেব্রু',
+    'মার্চ',
+    'এপ্রিল',
+    'মে',
+    'জুন',
+    'জুলাই',
+    'আগস্ট',
+    'সেপ্টে',
+    'অক্টো',
+    'নভে',
+    'ডিসে',
+  ];
   final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  if (bangla) {
+    final ap = d.hour < 12 ? 'পূর্বাহ্ণ' : 'অপরাহ্ণ';
+    return bnDigits(
+      '${d.day} ${bnMonths[d.month - 1]} · $h:'
+      '${d.minute.toString().padLeft(2, '0')} $ap (ঢাকা)',
+    );
+  }
   final ap = d.hour < 12 ? 'AM' : 'PM';
   return '${d.day} ${months[d.month - 1]} · $h:'
       '${d.minute.toString().padLeft(2, '0')} $ap (Dhaka)';
@@ -507,6 +690,11 @@ class SpacesController extends ChangeNotifier {
   ReminderPrefs reminderPrefs = ReminderPrefs();
   bool loading = false;
   String? error;
+
+  /// MA89: last availability change could not be synced; it
+  /// stays local (and expires) and the picker says so instead
+  /// of implying it was shared.
+  bool availabilitySyncFailed = false;
   int _seq = 0;
 
   SpacesController({
@@ -584,10 +772,12 @@ class SpacesController extends ChangeNotifier {
         },
       ),
     );
-    for (final f in friends) {
-      availability[f] = Availability(f, AvailabilityStatus.available);
-    }
-    availability[me] = Availability(me, AvailabilityStatus.available);
+    // MA89: seed no availability. Presence is opt-in and hidden
+    // by default; seeding friends (whose names may be real in
+    // connected mode) as perpetually Available, and me without
+    // opting in or any expiry, was a fake presence claim. The
+    // picker defaults to Hidden and the friend list to its
+    // honest empty state until a status is actually set.
   }
 
   String _id(String prefix) =>
@@ -804,35 +994,65 @@ class SpacesController extends ChangeNotifier {
     AvailabilityStatus status, {
     int ttlMinutes = 120,
   }) async {
+    // MA89: fail closed. A non-positive TTL is already expired,
+    // so it reads Hidden and nothing is sent; a huge TTL is
+    // capped at the 2 hours the picker promises, so presence
+    // can never go stale for days.
+    if (ttlMinutes <= 0) {
+      availability[me] = Availability(me, AvailabilityStatus.hidden);
+      availabilitySyncFailed = false;
+      notifyListeners();
+      return;
+    }
+    final ttl = ttlMinutes > 120 ? 120 : ttlMinutes;
     availability[me] = Availability(
       me,
       status,
-      expiresAtUtc: clock().add(Duration(minutes: ttlMinutes)),
+      expiresAtUtc: clock().add(Duration(minutes: ttl)),
     );
     notifyListeners();
     try {
       await transport.setAvailability(
         status,
-        ttlMinutes,
+        ttl,
         quietStartMinute: quietHours.enabled ? quietHours.startMinute : null,
         quietEndMinute: quietHours.enabled ? quietHours.endMinute : null,
       );
-    } on StateError {
-      // Availability is ephemeral; offline changes stay local
-      // and expire rather than queueing stale presence.
+      if (availabilitySyncFailed) {
+        availabilitySyncFailed = false;
+        notifyListeners();
+      }
+    } catch (_) {
+      // MA89: any transport failure (not just offline
+      // StateError) keeps the change local and expiring rather
+      // than queueing stale presence or surfacing as an
+      // unhandled async error from the chip tap. The raw error
+      // is never shown.
+      availabilitySyncFailed = true;
+      notifyListeners();
     }
   }
 
-  /// Group availability summary; hidden/expired never shown.
+  /// Friend availability summary; hidden/expired never shown.
+  ///
+  /// MA89: excludes me — this feeds the "friend availability"
+  /// list, and including my own status there both mislabelled
+  /// it and suppressed the honest empty state when no friend
+  /// status existed. Order is deterministic (status, then id)
+  /// so the rendered/TalkBack order is stable.
   Map<AvailabilityStatus, List<String>> availabilitySummary() {
     final now = clock();
-    final out = <AvailabilityStatus, List<String>>{};
+    final byStatus = <AvailabilityStatus, List<String>>{};
     for (final a in availability.values) {
+      if (a.userId == me) continue;
       final eff = a.effectiveAt(now);
       if (eff == AvailabilityStatus.hidden) continue;
-      out.putIfAbsent(eff, () => []).add(a.userId);
+      byStatus.putIfAbsent(eff, () => []).add(a.userId);
     }
-    return out;
+    return {
+      for (final status in AvailabilityStatus.values)
+        if (byStatus[status] != null) status: (byStatus[status]!..sort()),
+    };
   }
 
   /// Flush offline RSVP/vote queue; last-write wins per target
@@ -907,43 +1127,140 @@ class SpacesController extends ChangeNotifier {
   Future<void> persistReminders() async {
     final b = backend;
     if (b == null) return;
-    await b.write(
-      _registryKey,
-      jsonEncode(reminderRegistry.values.map((r) => r.toJson()).toList()),
-    );
-    await b.write(_quietKey, jsonEncode(quietHours.toJson()));
+    try {
+      await b.write(
+        _registryKey,
+        jsonEncode(reminderRegistry.values.map((r) => r.toJson()).toList()),
+      );
+      await b.write(_quietKey, jsonEncode(quietHours.toJson()));
+    } catch (_) {
+      // MA68: a persistence failure must not crash the
+      // reminder flow that already scheduled/cancelled.
+    }
   }
 
   /// Reboot/launch recovery: restore registry, drop past
   /// reminders, re-register future ones with the scheduler.
+  ///
+  /// MA68: the whole payload is validated into locals before
+  /// anything is scheduled. Previously only FormatException
+  /// was caught (cast errors crashed), and a corrupt tail
+  /// entry left earlier reminders scheduled with the
+  /// registry cleared — partially applied, uncancellable
+  /// residue. Corrupt entries are dropped, the cleaned
+  /// registry/quiet-hours are rewritten so residue cannot
+  /// resurrect, and a wholly corrupt registry cancels any
+  /// previously scheduled reminders.
   Future<int> restoreReminders() async {
     final b = backend;
     if (b == null) return 0;
-    final quietRaw = await b.read(_quietKey);
+    var dirty = false;
+
+    String? quietRaw;
+    try {
+      quietRaw = await b.read(_quietKey);
+    } catch (_) {
+      quietRaw = null;
+    }
     if (quietRaw != null) {
       try {
-        quietHours = QuietHours.fromJson(
-          jsonDecode(quietRaw) as Map<String, dynamic>,
-        );
-      } on FormatException {
-        // Corrupt prefs fall back to defaults, never crash.
+        if (quietRaw.length > 16384) {
+          throw const FormatException('oversized quiet hours');
+        }
+        final decoded = jsonDecode(quietRaw);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('malformed quiet hours');
+        }
+        quietHours = QuietHours.fromJson(decoded);
+      } catch (_) {
+        quietHours = QuietHours();
+        dirty = true;
       }
     }
-    final raw = await b.read(_registryKey);
-    if (raw == null) return 0;
-    var restored = 0;
+
+    String? raw;
     try {
-      for (final e in jsonDecode(raw) as List) {
-        final r = ScheduledReminder.fromJson(e as Map<String, dynamic>);
-        if (!r.fireAtUtc.isAfter(clock())) continue;
-        if (await scheduler.schedule(r)) {
+      raw = await b.read(_registryKey);
+    } catch (_) {
+      if (dirty) await persistReminders();
+      notifyListeners();
+      return 0;
+    }
+    if (raw == null) {
+      if (dirty) await persistReminders();
+      notifyListeners();
+      return 0;
+    }
+
+    final valid = <ScheduledReminder>[];
+    var wholeCorrupt = false;
+    try {
+      if (raw.length > 262144) {
+        throw const FormatException('oversized reminder registry');
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) {
+        throw const FormatException('malformed reminder registry');
+      }
+      final seen = <String>{};
+      final now = clock();
+      final horizon = now.add(const Duration(days: 366 * 5));
+      for (final e in decoded) {
+        if (e is! Map<String, dynamic>) {
+          dirty = true;
+          continue;
+        }
+        final ScheduledReminder r;
+        try {
+          r = ScheduledReminder.fromJson(e);
+        } on FormatException {
+          dirty = true;
+          continue;
+        }
+        if (!seen.add(r.id) ||
+            valid.length >= 200 ||
+            r.fireAtUtc.isAfter(horizon)) {
+          dirty = true;
+          continue;
+        }
+        if (!r.fireAtUtc.isAfter(now)) {
+          dirty = true; // past: dropped and cleaned from disk
+          continue;
+        }
+        valid.add(r);
+      }
+    } catch (_) {
+      wholeCorrupt = true;
+      dirty = true;
+    }
+
+    // Replace prior registry/scheduler state atomically:
+    // cancel everything previously registered first, so a
+    // corrupt or superseded payload leaves no residue.
+    for (final id in reminderRegistry.keys.toList()) {
+      try {
+        await scheduler.cancel(id);
+      } catch (_) {}
+    }
+    reminderRegistry.clear();
+    var restored = 0;
+    if (!wholeCorrupt) {
+      for (final r in valid) {
+        var ok = false;
+        try {
+          ok = await scheduler.schedule(r);
+        } catch (_) {
+          ok = false;
+        }
+        if (ok) {
           reminderRegistry[r.id] = r;
           restored++;
+        } else {
+          dirty = true;
         }
       }
-    } on FormatException {
-      reminderRegistry.clear();
     }
+    if (dirty) await persistReminders();
     notifyListeners();
     return restored;
   }
@@ -967,7 +1284,17 @@ class SpacesHome extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text(syntheticSpacesLabel, style: TextStyle(fontSize: 12)),
+            // MA74: preview label + create actions + section
+            // headers are Bangla chrome too (English unchanged),
+            // and the top actions are real ≥48dp targets.
+            Text(
+              chrome(
+                context,
+                syntheticSpacesLabel,
+                'সিন্থেটিক স্পেসের তথ্য — মিটআপ সিঙ্ক এখনো লাইভ নয়',
+              ),
+              style: const TextStyle(fontSize: 12),
+            ),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -976,29 +1303,65 @@ class SpacesHome extends StatelessWidget {
                 FilledButton.icon(
                   onPressed: () =>
                       _push(context, CreateMeetupScreen(controller: c)),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   icon: const Icon(Icons.event_outlined),
-                  label: const Text('New meetup'),
+                  label: Text(
+                    emptyStateCopy(
+                      EmptyKind.meetups,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).action!,
+                  ),
                 ),
                 OutlinedButton.icon(
                   onPressed: () =>
                       _push(context, CreatePollScreen(controller: c)),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   icon: const Icon(Icons.poll_outlined),
-                  label: const Text('New poll'),
+                  label: Text(
+                    emptyStateCopy(
+                      EmptyKind.polls,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).action!,
+                  ),
                 ),
                 OutlinedButton.icon(
                   onPressed: () => _createSpace(context),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
                   icon: const Icon(Icons.grid_view_rounded),
-                  label: const Text('New space'),
+                  label: Text(
+                    emptyStateCopy(
+                      EmptyKind.spaces,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).action!,
+                  ),
                 ),
               ],
             ),
             const SizedBox(height: 16),
-            _header('Agenda'),
+            _header(context, 'Agenda', 'কর্মসূচি'),
             if (c.upcoming.isEmpty)
-              const AddaStatePanel(
+              AddaStatePanel(
                 icon: Icons.event_busy_outlined,
-                title: 'No upcoming meetups',
-                body: 'Create a meetup or convert a poll.',
+                title: emptyStateCopy(
+                  EmptyKind.meetups,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).title,
+                body: emptyStateCopy(
+                  EmptyKind.meetups,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).hint,
+                actionLabel: emptyStateCopy(
+                  EmptyKind.meetups,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).action,
+                onAction: () =>
+                    _push(context, CreateMeetupScreen(controller: c)),
               ),
             for (final entry in c.agendaByDay().entries) ...[
               Padding(
@@ -1006,6 +1369,7 @@ class SpacesHome extends StatelessWidget {
                 child: Text(
                   dhakaLabel(
                     entry.value.first.startsAtUtc,
+                    bangla: context.appLanguage.usesBanglaChrome,
                   ).split('·').first.trim(),
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
@@ -1016,10 +1380,15 @@ class SpacesHome extends StatelessWidget {
                     leading: const Icon(Icons.place_outlined),
                     title: Text(m.title),
                     subtitle: Text(
-                      '${dhakaLabel(m.startsAtUtc)} · ${m.place}\n'
-                      '${m.count(RsvpState.going)} going · '
-                      '${m.count(RsvpState.maybe)} maybe'
-                      '${m.confirmed ? ' · Confirmed' : ''}',
+                      context.appLanguage.usesBanglaChrome
+                          ? '${dhakaLabel(m.startsAtUtc, bangla: true)} · ${m.place}\n'
+                                '${localizedDigits(context, m.count(RsvpState.going))} জন যাচ্ছেন · '
+                                '${localizedDigits(context, m.count(RsvpState.maybe))} জন হয়তো'
+                                '${m.confirmed ? ' · নিশ্চিত' : ''}'
+                          : '${dhakaLabel(m.startsAtUtc)} · ${m.place}\n'
+                                '${m.count(RsvpState.going)} going · '
+                                '${m.count(RsvpState.maybe)} maybe'
+                                '${m.confirmed ? ' · Confirmed' : ''}',
                     ),
                     isThreeLine: true,
                     trailing: const Icon(Icons.chevron_right),
@@ -1031,12 +1400,23 @@ class SpacesHome extends StatelessWidget {
                 ),
             ],
             const SizedBox(height: 16),
-            _header('Spaces'),
+            _header(context, 'Spaces', 'স্পেস'),
             if (c.activeSpaces.isEmpty)
-              const AddaStatePanel(
+              AddaStatePanel(
                 icon: Icons.grid_view_rounded,
-                title: 'No spaces yet',
-                body: 'Spaces group friends, meetups and polls.',
+                title: emptyStateCopy(
+                  EmptyKind.spaces,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).title,
+                body: emptyStateCopy(
+                  EmptyKind.spaces,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).hint,
+                actionLabel: emptyStateCopy(
+                  EmptyKind.spaces,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).action,
+                onAction: () => _createSpace(context),
               ),
             for (final s in c.activeSpaces)
               Card(
@@ -1047,9 +1427,13 @@ class SpacesHome extends StatelessWidget {
                   ),
                   title: Text(s.name),
                   subtitle: Text(
-                    '${s.memberIds.length} members · '
-                    '${s.roleOf(c.me) == SpaceRole.owner ? 'Owner' : 'Member'}'
-                    '${s.description.isEmpty ? '' : '\n${s.description}'}',
+                    context.appLanguage.usesBanglaChrome
+                        ? '${localizedDigits(context, s.memberIds.length)} জন সদস্য · '
+                              '${s.roleOf(c.me) == SpaceRole.owner ? 'মালিক' : 'সদস্য'}'
+                              '${s.description.isEmpty ? '' : '\n${s.description}'}'
+                        : '${s.memberIds.length} members · '
+                              '${s.roleOf(c.me) == SpaceRole.owner ? 'Owner' : 'Member'}'
+                              '${s.description.isEmpty ? '' : '\n${s.description}'}',
                   ),
                   isThreeLine: s.description.isNotEmpty,
                   trailing: const Icon(Icons.chevron_right),
@@ -1064,23 +1448,45 @@ class SpacesHome extends StatelessWidget {
                 ),
               ),
             const SizedBox(height: 16),
-            _header('Polls'),
-            if (c.polls.isEmpty) const Text('No polls yet.'),
+            _header(context, 'Polls', 'পোল'),
+            if (c.polls.isEmpty)
+              AddaStatePanel(
+                icon: Icons.poll_outlined,
+                title: emptyStateCopy(
+                  EmptyKind.polls,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).title,
+                body: emptyStateCopy(
+                  EmptyKind.polls,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).hint,
+                actionLabel: emptyStateCopy(
+                  EmptyKind.polls,
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ).action,
+                onAction: () => _push(context, CreatePollScreen(controller: c)),
+              ),
             for (final p in c.polls) PollCard(controller: c, poll: p),
             const SizedBox(height: 16),
-            _header('Availability'),
+            _header(context, 'Availability', 'উপস্থিতি'),
             AvailabilityPicker(controller: c),
             const SizedBox(height: 12),
             Card(
               child: ListTile(
+                key: const Key('quiet-hours-home-tile'),
                 leading: const Icon(Icons.bedtime_outlined),
-                title: const Text('Quiet hours & reminders'),
+                title: Text(
+                  chrome(
+                    context,
+                    'Quiet hours & reminders',
+                    'নীরব সময় ও রিমাইন্ডার',
+                  ),
+                ),
                 subtitle: Text(
-                  c.quietHours.enabled
-                      ? 'Quiet ${c.quietHours.label} · '
-                            'Reminder: ${c.reminderPrefs.label}'
-                      : 'Off · Reminder: ${c.reminderPrefs.label}\n'
-                            '$bestEffortReminderLabel',
+                  '${c.quietHours.summary(bangla: context.appLanguage.usesBanglaChrome)} · '
+                  '${chrome(context, 'Reminder', 'রিমাইন্ডার')}: '
+                  '${c.reminderPrefs.labelFor(bangla: context.appLanguage.usesBanglaChrome)}\n'
+                  '${chrome(context, bestEffortReminderLabel, 'সাধ্যমতো রিমাইন্ডার — পৌঁছানোর নিশ্চয়তা নেই')}',
                 ),
                 isThreeLine: true,
                 trailing: const Icon(Icons.chevron_right),
@@ -1091,8 +1497,16 @@ class SpacesHome extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Text(
-                  '${c.offlineQueue.length} change(s) queued offline — '
-                  'they will sync when connection returns.',
+                  // MA85 honesty: the queue is in-memory and no
+                  // connectivity flush is wired in this build, so
+                  // do not promise it will sync on reconnect.
+                  chrome(
+                    context,
+                    '${c.offlineQueue.length} change(s) queued on '
+                        'this phone — not sent yet.',
+                    '${localizedDigits(context, c.offlineQueue.length)}টি পরিবর্তন '
+                        'এই ফোনে অপেক্ষমাণ — এখনো পাঠানো হয়নি।',
+                  ),
                 ),
               ),
           ],
@@ -1101,11 +1515,16 @@ class SpacesHome extends StatelessWidget {
     );
   }
 
-  Widget _header(String t) => Padding(
+  // MA74: section headers are TalkBack headings, Bangla chrome.
+  Widget _header(BuildContext context, String en, String bn) => Padding(
     padding: const EdgeInsets.only(bottom: 6),
-    child: Text(
-      t,
-      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+    child: Semantics(
+      container: true,
+      header: true,
+      child: Text(
+        chrome(context, en, bn),
+        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+      ),
     ),
   );
 
@@ -1118,30 +1537,58 @@ class SpacesHome extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('New space'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: name,
-              decoration: const InputDecoration(labelText: 'Name'),
-            ),
-            TextField(
-              controller: desc,
-              decoration: const InputDecoration(
-                labelText: 'Description (optional)',
+        // MA74: the empty-state action lands here, so the
+        // dialog is Bangla chrome and repeats the preview
+        // label at the create point (local only, not shared).
+        title: Text(
+          emptyStateCopy(
+            EmptyKind.spaces,
+            bangla: d.appLanguage.usesBanglaChrome,
+          ).action!,
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                chrome(
+                  d,
+                  'Preview only — this space stays on this phone '
+                      'and is not shared yet.',
+                  'শুধু প্রিভিউ — এই স্পেস এই ফোনেই থাকবে, '
+                      'এখনো শেয়ার হয়নি।',
+                ),
               ),
-            ),
-          ],
+              TextField(
+                controller: name,
+                decoration: InputDecoration(
+                  labelText: chrome(d, 'Name', 'নাম'),
+                ),
+              ),
+              TextField(
+                controller: desc,
+                decoration: InputDecoration(
+                  labelText: chrome(
+                    d,
+                    'Description (optional)',
+                    'বিবরণ (ঐচ্ছিক)',
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(d),
-            child: const Text('Cancel'),
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(d, 'Cancel', 'বাতিল')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(d, true),
-            child: const Text('Create'),
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(d, 'Create', 'তৈরি করুন')),
           ),
         ],
       ),
@@ -1152,42 +1599,194 @@ class SpacesHome extends StatelessWidget {
   }
 }
 
-class AvailabilityPicker extends StatelessWidget {
+/// MA89: availability picker + friend summary.
+///
+/// Honest scope at the point of use (preview/local/not shared,
+/// 2-hour expiry, hidden/expired never listed, sync failure
+/// stays local), EN/BN chrome, >=48dp chips, native chip
+/// selected semantics under a labelled "My status" heading,
+/// and a rebuild scheduled at the next expiry so a status
+/// never lingers on screen as stale presence. The selected
+/// checkmark animation is dropped under reduced motion
+/// (selection still reads via colour + semantics).
+class AvailabilityPicker extends StatefulWidget {
   final SpacesController controller;
   const AvailabilityPicker({super.key, required this.controller});
 
   @override
+  State<AvailabilityPicker> createState() => _AvailabilityPickerState();
+}
+
+class _AvailabilityPickerState extends State<AvailabilityPicker> {
+  Timer? _expiryTimer;
+
+  SpacesController get c => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    c.addListener(_scheduleExpiry);
+    _scheduleExpiry();
+  }
+
+  @override
+  void didUpdateWidget(AvailabilityPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_scheduleExpiry);
+      c.addListener(_scheduleExpiry);
+      _scheduleExpiry();
+    }
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    c.removeListener(_scheduleExpiry);
+    super.dispose();
+  }
+
+  /// Rebuild when the soonest visible status expires, so the
+  /// selected chip and friend list drop it on time instead of
+  /// waiting for some unrelated rebuild.
+  void _scheduleExpiry() {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    final now = c.clock();
+    DateTime? next;
+    for (final a in c.availability.values) {
+      final expiry = a.expiresAtUtc;
+      if (expiry == null || !expiry.isAfter(now)) continue;
+      if (a.effectiveAt(now) == AvailabilityStatus.hidden) continue;
+      if (next == null || expiry.isBefore(next)) next = expiry;
+    }
+    if (next == null) return;
+    var wait = next.difference(now);
+    // Cap far-future (injected) expiries; rescheduled on fire.
+    if (wait > const Duration(days: 1)) wait = const Duration(days: 1);
+    _expiryTimer = Timer(wait, () {
+      if (!mounted) return;
+      setState(() {});
+      _scheduleExpiry();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final c = controller;
-    final mine =
-        c.availability[c.me]?.effectiveAt(c.clock()) ??
-        AvailabilityStatus.hidden;
-    final summary = c.availabilitySummary();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 8,
+    // MA85: listen directly so the picker is never stale
+    // outside SpacesHome's AnimatedBuilder.
+    return AnimatedBuilder(
+      animation: c,
+      builder: (context, _) {
+        final bangla = context.appLanguage.usesBanglaChrome;
+        final mine =
+            c.availability[c.me]?.effectiveAt(c.clock()) ??
+            AvailabilityStatus.hidden;
+        final summary = c.availabilitySummary();
+        final reducedMotion = MediaQuery.disableAnimationsOf(context);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final s in AvailabilityStatus.values)
-              ChoiceChip(
-                label: Text(s.label),
-                selected: mine == s,
-                onSelected: (_) => c.setMyAvailability(s),
+            Semantics(
+              container: true,
+              header: true,
+              child: Text(
+                chrome(context, 'My status', 'আমার অবস্থা'),
+                style: const TextStyle(fontWeight: FontWeight.w700),
               ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final s in AvailabilityStatus.values)
+                  ConstrainedBox(
+                    // MA89: >=48dp in both dimensions even with a
+                    // narrow font/short label (MA85 padding alone
+                    // only guaranteed the height).
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    child: ChoiceChip(
+                      label: Text(s.labelFor(bangla: bangla)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
+                      showCheckmark: !reducedMotion,
+                      selected: mine == s,
+                      onSelected: (_) => c.setMyAvailability(s),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              // MA85: BN chrome + honest preview/local scope at the
+              // picker (synthetic transport; nothing is shared yet).
+              chrome(
+                context,
+                'Preview only — this status stays on this phone and '
+                    'is not shared yet. Expires after 2 hours. '
+                    'Hidden is never shown to friends, and expired '
+                    'statuses drop off too.',
+                'শুধু প্রিভিউ — এই অবস্থা এই ফোনেই থাকবে, এখনো '
+                    'শেয়ার হয়নি। ২ ঘণ্টা পর মেয়াদ শেষ হয়। '
+                    'লুকানো অবস্থা বন্ধুদের কখনো দেখানো হয় না, '
+                    'মেয়াদ শেষ হলেও নয়।',
+              ),
+              style: const TextStyle(fontSize: 12),
+            ),
+            if (c.availabilitySyncFailed)
+              Text(
+                chrome(
+                  context,
+                  'Could not sync — this status stays on this '
+                      'phone and will expire.',
+                  'সিঙ্ক করা যায়নি — এই অবস্থা এই ফোনেই থাকবে '
+                      'এবং মেয়াদ শেষ হয়ে যাবে।',
+                ),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+              ),
+            const SizedBox(height: 6),
+            if (summary.isEmpty)
+              Text(
+                chrome(
+                  context,
+                  'No friend availability to show yet.',
+                  'বন্ধুদের উপস্থিতি এখনো দেখানোর মতো নেই।',
+                ),
+                style: const TextStyle(fontSize: 12),
+              )
+            else ...[
+              // MA89: friend rows are preview data, never a live
+              // presence claim; say so at the list itself.
+              Text(
+                chrome(
+                  context,
+                  'Friend status (preview — not live):',
+                  'বন্ধুদের অবস্থা (প্রিভিউ — লাইভ নয়):',
+                ),
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              for (final e in summary.entries)
+                Text(
+                  '${e.key.labelFor(bangla: bangla)}: '
+                  '${e.value.map(c.nameOf).join(', ')}',
+                ),
+            ],
           ],
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Expires after 2 hours. Hidden is never shown to friends.',
-          style: TextStyle(fontSize: 12),
-        ),
-        for (final e in summary.entries)
-          Text(
-            '${e.key.label}: '
-            '${e.value.map(c.nameOf).join(', ')}',
-          ),
-      ],
+        );
+      },
     );
   }
 }
@@ -1200,21 +1799,32 @@ class PollCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller, p = poll;
+    final bangla = context.appLanguage.usesBanglaChrome;
+    String digits(Object v) => localizedDigits(context, v);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              p.question,
-              style: const TextStyle(fontWeight: FontWeight.w800),
+            Semantics(
+              container: true,
+              header: true,
+              child: Text(
+                p.question,
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
             ),
             Text(
-              '${p.voterCount} voted'
-              '${p.multiChoice ? ' · multiple choice' : ''}'
-              '${p.anonymous ? ' · anonymous (needs backend)' : ''}'
-              '${p.closed ? ' · Closed' : ''}',
+              bangla
+                  ? '${digits(p.voterCount)} জন ভোট দিয়েছেন'
+                        '${p.multiChoice ? ' · একাধিক পছন্দ' : ''}'
+                        '${p.anonymous ? ' · বেনামি (ব্যাকএন্ড প্রয়োজন)' : ''}'
+                        '${p.closed ? ' · বন্ধ' : ''}'
+                  : '${p.voterCount} voted'
+                        '${p.multiChoice ? ' · multiple choice' : ''}'
+                        '${p.anonymous ? ' · anonymous (needs backend)' : ''}'
+                        '${p.closed ? ' · Closed' : ''}',
               style: const TextStyle(fontSize: 12),
             ),
             const SizedBox(height: 8),
@@ -1222,35 +1832,42 @@ class PollCard extends StatelessWidget {
               Semantics(
                 button: true,
                 selected: p.votes[c.me]?.contains(i) ?? false,
-                label:
-                    '${p.options[i]}, ${p.votesFor(i)} votes, '
-                    '${(p.percentFor(i) * 100).round()} percent',
+                label: bangla
+                    ? '${p.options[i]}, ${digits(p.votesFor(i))}টি ভোট, '
+                          '${digits((p.percentFor(i) * 100).round())} শতাংশ'
+                    : '${p.options[i]}, ${p.votesFor(i)} votes, '
+                          '${(p.percentFor(i) * 100).round()} percent',
                 child: InkWell(
                   onTap: p.closed ? null : () => c.vote(p, i),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              (p.votes[c.me]?.contains(i) ?? false)
-                                  ? Icons.check_circle
-                                  : Icons.circle_outlined,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(p.options[i])),
-                            Text(
-                              '${p.votesFor(i)} · '
-                              '${(p.percentFor(i) * 100).round()}%',
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        LinearProgressIndicator(value: p.percentFor(i)),
-                      ],
+                  child: ConstrainedBox(
+                    // MA85: vote row is a real >=48dp target.
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                (p.votes[c.me]?.contains(i) ?? false)
+                                    ? Icons.check_circle
+                                    : Icons.circle_outlined,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(p.options[i])),
+                              Text(
+                                '${digits(p.votesFor(i))} · '
+                                '${digits((p.percentFor(i) * 100).round())}%',
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          LinearProgressIndicator(value: p.percentFor(i)),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1258,11 +1875,15 @@ class PollCard extends StatelessWidget {
             ],
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
                 if (!p.closed)
                   TextButton(
                     onPressed: () => c.closePoll(p),
-                    child: const Text('Close poll'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    child: Text(chrome(context, 'Close poll', 'পোল বন্ধ করুন')),
                   ),
                 FilledButton.tonal(
                   onPressed: () {
@@ -1278,7 +1899,16 @@ class PollCard extends StatelessWidget {
                       ),
                     );
                   },
-                  child: const Text('Make meetup from winner'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  child: Text(
+                    chrome(
+                      context,
+                      'Make meetup from winner',
+                      'বিজয়ী পছন্দ থেকে মিটআপ করুন',
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1313,55 +1943,103 @@ class SpaceDetailScreen extends StatelessWidget {
             if (s.description.isNotEmpty) Text(s.description),
             const SizedBox(height: 8),
             Text(
-              'You are ${s.roleOf(c.me) == SpaceRole.owner ? 'the owner' : 'a member'}',
+              chrome(
+                context,
+                'Preview only — this space stays on this phone '
+                    'and is not shared yet.',
+                'শুধু প্রিভিউ — এই স্পেস এই ফোনেই থাকবে, '
+                    'এখনো শেয়ার হয়নি।',
+              ),
+              style: const TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              chrome(
+                context,
+                'You are ${s.roleOf(c.me) == SpaceRole.owner ? 'the owner' : 'a member'}',
+                s.roleOf(c.me) == SpaceRole.owner
+                    ? 'আপনি মালিক'
+                    : 'আপনি একজন সদস্য',
+              ),
             ),
             const SizedBox(height: 12),
-            const Text(
-              'Members',
-              style: TextStyle(fontWeight: FontWeight.w800),
+            Semantics(
+              container: true,
+              header: true,
+              child: Text(
+                chrome(context, 'Members', 'সদস্যরা'),
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
             ),
             for (final id in s.memberIds)
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: AddaAvatar(name: c.nameOf(id)),
                 title: Text(
-                  id == c.me ? '${c.nameOf(id)} (You)' : c.nameOf(id),
+                  id == c.me
+                      ? '${c.nameOf(id)} (${chrome(context, 'You', 'আপনি')})'
+                      : c.nameOf(id),
                 ),
                 subtitle: Text(
-                  s.roleOf(id) == SpaceRole.owner ? 'Owner' : 'Member',
+                  s.roleOf(id) == SpaceRole.owner
+                      ? chrome(context, 'Owner', 'মালিক')
+                      : chrome(context, 'Member', 'সদস্য'),
                 ),
               ),
             if (s.chatRoomId != null && onOpenChat != null)
               FilledButton.icon(
                 onPressed: () => onOpenChat!(s.chatRoomId!),
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
                 icon: const Icon(Icons.forum_outlined),
-                label: const Text('Open space chat'),
+                label: Text(
+                  chrome(context, 'Open space chat', 'স্পেসের চ্যাট খুলুন'),
+                ),
               ),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
                 OutlinedButton(
                   onPressed: () {
                     c.archiveSpace(s);
                     Navigator.pop(context);
                   },
-                  child: const Text('Archive space'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  child: Text(
+                    chrome(
+                      context,
+                      'Archive space',
+                      'স্পেস সংরক্ষণাগারে রাখুন',
+                    ),
+                  ),
                 ),
                 OutlinedButton(
                   onPressed: () {
                     c.leaveSpace(s);
                     Navigator.pop(context);
                   },
-                  child: const Text('Leave space'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  child: Text(
+                    chrome(context, 'Leave space', 'স্পেস ছেড়ে যান'),
+                  ),
                 ),
               ],
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Ownership transfer needs a backend op; leaving as '
-              'owner archives the space locally.',
-              style: TextStyle(fontSize: 12),
+            Text(
+              chrome(
+                context,
+                'Ownership transfer needs a backend op; leaving as '
+                    'owner archives the space locally.',
+                'মালিকানা হস্তান্তরে ব্যাকএন্ড প্রয়োজন; মালিক হিসেবে '
+                    'ছেড়ে গেলে স্পেসটি স্থানীয়ভাবে সংরক্ষণাগারে যায়।',
+              ),
+              style: const TextStyle(fontSize: 12),
             ),
           ],
         ),
@@ -1379,30 +2057,103 @@ class MeetupDetailScreen extends StatelessWidget {
     required this.meetup,
   });
 
+  /// MA85: stored history entries are English; map the known
+  /// shapes at display time, pass anything else through.
+  String _historyLabel(BuildContext context, String h) {
+    if (!context.appLanguage.usesBanglaChrome) return h;
+    if (h == 'Created') return 'তৈরি করা হয়েছে';
+    if (h == 'Confirmed by organizer') return 'আয়োজক নিশ্চিত করেছেন';
+    if (h.startsWith('Rescheduled to ')) {
+      var when = h.substring('Rescheduled to '.length);
+      const bnMonths = {
+        'Jan': 'জানু',
+        'Feb': 'ফেব্রু',
+        'Mar': 'মার্চ',
+        'Apr': 'এপ্রিল',
+        'May': 'মে',
+        'Jun': 'জুন',
+        'Jul': 'জুলাই',
+        'Aug': 'আগস্ট',
+        'Sep': 'সেপ্টে',
+        'Oct': 'অক্টো',
+        'Nov': 'নভে',
+        'Dec': 'ডিসে',
+        'AM': 'পূর্বাহ্ণ',
+        'PM': 'অপরাহ্ণ',
+        '(Dhaka)': '(ঢাকা)',
+      };
+      bnMonths.forEach((en, bn) => when = when.replaceAll(en, bn));
+      return 'সময় বদলে ${bnDigits(when)} করা হয়েছে';
+    }
+    if (h == 'Cancelled') return 'বাতিল করা হয়েছে';
+    if (h.startsWith('Cancelled: ')) {
+      return 'বাতিল করা হয়েছে: ${h.substring('Cancelled: '.length)}';
+    }
+    return h;
+  }
+
+  String _calendarLabel(BuildContext context, String label) => switch (label) {
+    'Synthetic calendar — no event is created' => chrome(
+      context,
+      label,
+      'কৃত্রিম ক্যালেন্ডার — কোনো ইভেন্ট তৈরি হয়নি',
+    ),
+    'Device calendar' => chrome(context, label, 'ডিভাইসের ক্যালেন্ডার'),
+    _ => label,
+  };
+
   @override
   Widget build(BuildContext context) {
     final c = controller, m = meetup;
+    String rsvpLabel(RsvpState state) => switch (state) {
+      RsvpState.going => chrome(context, 'Going', 'যাচ্ছি'),
+      RsvpState.maybe => chrome(context, 'Maybe', 'হয়তো'),
+      RsvpState.cant => chrome(context, "Can't go", 'যেতে পারব না'),
+      RsvpState.waitlist => chrome(context, 'Waitlist', 'অপেক্ষা তালিকা'),
+      RsvpState.none => chrome(context, 'No reply yet', 'এখনো উত্তর নেই'),
+    };
     return Scaffold(
-      appBar: AppBar(title: const Text('Meetup')),
+      appBar: AppBar(title: Text(chrome(context, 'Meetup', 'মিটআপ'))),
       body: AnimatedBuilder(
         animation: c,
         builder: (context, _) {
           final mine = m.rsvps[c.me] ?? RsvpState.none;
+          final bangla = context.appLanguage.usesBanglaChrome;
+          String digits(Object v) => localizedDigits(context, v);
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Text(
-                m.title,
-                style: const TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
+              Semantics(
+                container: true,
+                header: true,
+                child: Text(
+                  m.title,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
               const SizedBox(height: 6),
-              Text('${dhakaLabel(m.startsAtUtc)} · ${m.place}'),
-              const Text(
-                'Times shown in Asia/Dhaka; stored in UTC.',
-                style: TextStyle(fontSize: 12),
+              Text(
+                chrome(
+                  context,
+                  'Preview only — this meetup stays on this phone; '
+                      'no invite is sent yet.',
+                  'শুধু প্রিভিউ — এই মিটআপ এই ফোনেই থাকবে; '
+                      'এখনো কোনো আমন্ত্রণ পাঠানো হয়নি।',
+                ),
+                style: const TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 6),
+              Text('${dhakaLabel(m.startsAtUtc, bangla: bangla)} · ${m.place}'),
+              Text(
+                chrome(
+                  context,
+                  'Times shown in Asia/Dhaka; stored in UTC.',
+                  'সময় Asia/Dhaka অনুযায়ী দেখানো হয়; UTC-তে সংরক্ষিত।',
+                ),
+                style: const TextStyle(fontSize: 12),
               ),
               if (m.description.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -1412,32 +2163,55 @@ class MeetupDetailScreen extends StatelessWidget {
                 Card(
                   child: ListTile(
                     leading: const Icon(Icons.event_busy_outlined),
-                    title: const Text('Cancelled'),
-                    subtitle: Text(m.cancelReason ?? 'No reason given'),
+                    title: Text(chrome(context, 'Cancelled', 'বাতিল')),
+                    subtitle: Text(
+                      m.cancelReason ??
+                          chrome(
+                            context,
+                            'No reason given',
+                            'কারণ দেওয়া হয়নি',
+                          ),
+                    ),
                   ),
                 ),
               if (m.needsReconfirm.contains(c.me))
-                const Card(
+                Card(
                   child: ListTile(
-                    leading: Icon(Icons.schedule_outlined),
-                    title: Text('Time changed — please re-confirm'),
+                    leading: const Icon(Icons.schedule_outlined),
+                    title: Text(
+                      chrome(
+                        context,
+                        'Time changed — please re-confirm',
+                        'সময় বদলেছে — আবার নিশ্চিত করুন',
+                      ),
+                    ),
                   ),
                 ),
               const SizedBox(height: 14),
-              const Text(
-                'Your RSVP',
-                style: TextStyle(fontWeight: FontWeight.w800),
+              Semantics(
+                container: true,
+                header: true,
+                child: Text(
+                  chrome(context, 'Your RSVP', 'আপনার উত্তর'),
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
               ),
               Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
-                  for (final (state, label) in [
-                    (RsvpState.going, 'Going'),
-                    (RsvpState.maybe, 'Maybe'),
-                    (RsvpState.cant, "Can't go"),
+                  for (final state in [
+                    RsvpState.going,
+                    RsvpState.maybe,
+                    RsvpState.cant,
                   ])
                     ChoiceChip(
-                      label: Text(label),
+                      label: Text(rsvpLabel(state)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
                       selected: mine == state,
                       onSelected: m.cancelled
                           ? null
@@ -1446,30 +2220,42 @@ class MeetupDetailScreen extends StatelessWidget {
                 ],
               ),
               if (mine == RsvpState.waitlist)
-                const Text('You are on the waitlist (meetup is full).'),
+                Text(
+                  chrome(
+                    context,
+                    'You are on the waitlist (meetup is full).',
+                    'আপনি অপেক্ষা তালিকায় আছেন (মিটআপ পূর্ণ)।',
+                  ),
+                ),
               const SizedBox(height: 14),
-              Text(
-                'Attendees · ${m.count(RsvpState.going)} going, '
-                '${m.count(RsvpState.maybe)} maybe, '
-                '${m.count(RsvpState.cant)} can\'t, '
-                '${m.count(RsvpState.waitlist)} waitlist'
-                '${m.capacity == null ? '' : ' · capacity ${m.capacity}'}',
-                style: const TextStyle(fontWeight: FontWeight.w800),
+              Semantics(
+                container: true,
+                header: true,
+                child: Text(
+                  bangla
+                      ? 'অংশগ্রহণকারী · ${digits(m.count(RsvpState.going))} জন যাচ্ছেন, '
+                            '${digits(m.count(RsvpState.maybe))} জন হয়তো, '
+                            '${digits(m.count(RsvpState.cant))} জন পারবেন না, '
+                            '${digits(m.count(RsvpState.waitlist))} জন অপেক্ষায়'
+                            '${m.capacity == null ? '' : ' · ধারণক্ষমতা ${digits(m.capacity!)}'}'
+                      : 'Attendees · ${m.count(RsvpState.going)} going, '
+                            '${m.count(RsvpState.maybe)} maybe, '
+                            '${m.count(RsvpState.cant)} can\'t, '
+                            '${m.count(RsvpState.waitlist)} waitlist'
+                            '${m.capacity == null ? '' : ' · capacity ${m.capacity}'}',
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
               ),
               for (final id in {...m.inviteeIds, ...m.rsvps.keys})
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: AddaAvatar(name: c.nameOf(id)),
                   title: Text(
-                    id == c.me ? '${c.nameOf(id)} (You)' : c.nameOf(id),
+                    id == c.me
+                        ? '${c.nameOf(id)} (${chrome(context, 'You', 'আপনি')})'
+                        : c.nameOf(id),
                   ),
-                  subtitle: Text(switch (m.rsvps[id] ?? RsvpState.none) {
-                    RsvpState.going => 'Going',
-                    RsvpState.maybe => 'Maybe',
-                    RsvpState.cant => "Can't go",
-                    RsvpState.waitlist => 'Waitlist',
-                    RsvpState.none => 'No reply yet',
-                  }),
+                  subtitle: Text(rsvpLabel(m.rsvps[id] ?? RsvpState.none)),
                 ),
               const SizedBox(height: 12),
               Wrap(
@@ -1484,25 +2270,46 @@ class MeetupDetailScreen extends StatelessWidget {
                           SnackBar(
                             content: Text(
                               ok
-                                  ? c.calendar.label
-                                  : 'Calendar unavailable in this build',
+                                  ? _calendarLabel(context, c.calendar.label)
+                                  : chrome(
+                                      context,
+                                      'Calendar unavailable in this build',
+                                      'এই সংস্করণে ক্যালেন্ডার পাওয়া যাচ্ছে না',
+                                    ),
                             ),
                           ),
                         );
                       }
                     },
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
                     icon: const Icon(Icons.calendar_month_outlined),
-                    label: const Text('Add to calendar'),
+                    label: Text(
+                      chrome(
+                        context,
+                        'Add to calendar',
+                        'ক্যালেন্ডারে যোগ করুন',
+                      ),
+                    ),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _showIcs(context),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
                     icon: const Icon(Icons.ios_share_outlined),
-                    label: const Text('Export .ics'),
+                    label: Text(chrome(context, 'Export .ics', '.ics রপ্তানি')),
                   ),
                   if (m.organizerId == c.me && !m.confirmed && !m.cancelled)
                     FilledButton(
                       onPressed: () => c.confirmMeetup(m),
-                      child: const Text('Confirm meetup'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: Text(
+                        chrome(context, 'Confirm meetup', 'মিটআপ নিশ্চিত করুন'),
+                      ),
                     ),
                   if (m.organizerId == c.me && !m.cancelled) ...[
                     OutlinedButton(
@@ -1510,19 +2317,30 @@ class MeetupDetailScreen extends StatelessWidget {
                         m,
                         m.startsAtUtc.add(const Duration(days: 1)),
                       ),
-                      child: const Text('Move +1 day'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: Text(
+                        chrome(context, 'Move +1 day', '১ দিন পিছিয়ে দিন'),
+                      ),
                     ),
                     OutlinedButton(
                       onPressed: () => _cancel(context),
-                      child: const Text('Cancel meetup'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: Text(
+                        chrome(context, 'Cancel meetup', 'মিটআপ বাতিল করুন'),
+                      ),
                     ),
                   ],
                 ],
               ),
               const SizedBox(height: 10),
               Text(
-                'Reminder: ${c.reminderPrefs.label}. '
-                '$bestEffortReminderLabel',
+                '${chrome(context, 'Reminder', 'রিমাইন্ডার')}: '
+                '${c.reminderPrefs.labelFor(bangla: bangla)}. '
+                '${chrome(context, bestEffortReminderLabel, 'সাধ্যমতো রিমাইন্ডার — পৌঁছানোর নিশ্চয়তা নেই')}',
                 style: const TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 14),
@@ -1545,11 +2363,15 @@ class MeetupDetailScreen extends StatelessWidget {
                 ),
               ],
               const SizedBox(height: 14),
-              const Text(
-                'History',
-                style: TextStyle(fontWeight: FontWeight.w800),
+              Semantics(
+                container: true,
+                header: true,
+                child: Text(
+                  chrome(context, 'History', 'ইতিহাস'),
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
               ),
-              for (final h in m.history) Text('· $h'),
+              for (final h in m.history) Text('· ${_historyLabel(context, h)}'),
             ],
           );
         },
@@ -1562,12 +2384,15 @@ class MeetupDetailScreen extends StatelessWidget {
     showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Calendar file (.ics)'),
+        title: Text(
+          chrome(d, 'Calendar file (.ics)', 'ক্যালেন্ডার ফাইল (.ics)'),
+        ),
         content: SingleChildScrollView(child: SelectableText(ics)),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(d),
-            child: const Text('Close'),
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(d, 'Close', 'বন্ধ করুন')),
           ),
         ],
       ),
@@ -1579,19 +2404,23 @@ class MeetupDetailScreen extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Cancel meetup?'),
+        title: Text(chrome(d, 'Cancel meetup?', 'মিটআপ বাতিল করবেন?')),
         content: TextField(
           controller: reason,
-          decoration: const InputDecoration(labelText: 'Reason (optional)'),
+          decoration: InputDecoration(
+            labelText: chrome(d, 'Reason (optional)', 'কারণ (ঐচ্ছিক)'),
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(d),
-            child: const Text('Keep'),
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(d, 'Keep', 'রেখে দিন')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(d, true),
-            child: const Text('Cancel meetup'),
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(d, 'Cancel meetup', 'মিটআপ বাতিল করুন')),
           ),
         ],
       ),
@@ -1625,29 +2454,75 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
     super.dispose();
   }
 
+  /// MA85: validation errors are stored English; map the known
+  /// shapes at display time so Bangla chrome stays Bangla.
+  String _errorLabel(BuildContext context, String e) => switch (e) {
+    'Give the meetup a title.' => chrome(
+      context,
+      e,
+      'মিটআপের একটি শিরোনাম দিন।',
+    ),
+    'Add a place.' => chrome(context, e, 'একটি জায়গা যোগ করুন।'),
+    'Pick a time in the future.' => chrome(
+      context,
+      e,
+      'ভবিষ্যতের একটি সময় বেছে নিন।',
+    ),
+    _ => e,
+  };
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final friendIds = c.names.keys.where((k) => k != c.me).toList();
     return Scaffold(
-      appBar: AppBar(title: const Text('New meetup')),
+      appBar: AppBar(
+        title: Text(
+          emptyStateCopy(
+            EmptyKind.meetups,
+            bangla: context.appLanguage.usesBanglaChrome,
+          ).action!,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Text(
+            // MA85: honest scope at the create point, matching
+            // the MA74 empty-state hint (local, no invite sent).
+            chrome(
+              context,
+              'Preview only — this meetup stays on this phone; '
+                  'no invite is sent yet.',
+              'শুধু প্রিভিউ — এই মিটআপ এই ফোনেই থাকবে; '
+                  'এখনো কোনো আমন্ত্রণ পাঠানো হয়নি।',
+            ),
+          ),
           TextField(
             controller: title,
-            decoration: const InputDecoration(labelText: 'Title'),
+            decoration: InputDecoration(
+              labelText: chrome(context, 'Title', 'শিরোনাম'),
+            ),
           ),
           TextField(
             controller: place,
-            decoration: const InputDecoration(
-              labelText: 'Place',
-              helperText: 'Text only — no map is attached.',
+            decoration: InputDecoration(
+              labelText: chrome(context, 'Place', 'জায়গা'),
+              helperText: chrome(
+                context,
+                'Text only — no map is attached.',
+                'শুধু লেখা — কোনো মানচিত্র যুক্ত নেই।',
+              ),
             ),
           ),
           TextField(
             controller: description,
-            decoration: const InputDecoration(
-              labelText: 'Description (optional)',
+            decoration: InputDecoration(
+              labelText: chrome(
+                context,
+                'Description (optional)',
+                'বিবরণ (ঐচ্ছিক)',
+              ),
             ),
             maxLines: 3,
           ),
@@ -1655,18 +2530,44 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.schedule_outlined),
-            title: Text(dhakaLabel(whenUtc)),
-            subtitle: const Text('Asia/Dhaka · stored in UTC'),
+            title: Text(
+              dhakaLabel(whenUtc, bangla: context.appLanguage.usesBanglaChrome),
+            ),
+            subtitle: Text(
+              chrome(
+                context,
+                'Asia/Dhaka · stored in UTC',
+                'Asia/Dhaka · UTC-তে সংরক্ষিত',
+              ),
+            ),
             trailing: TextButton(
               onPressed: _pickTime,
-              child: const Text('Change'),
+              style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+              child: Text(chrome(context, 'Change', 'বদলান')),
             ),
           ),
-          const Text(
-            'Invite friends',
-            style: TextStyle(fontWeight: FontWeight.w800),
+          Semantics(
+            container: true,
+            header: true,
+            child: Text(
+              chrome(context, 'Invite friends', 'বন্ধুদের আমন্ত্রণ জানান'),
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
           ),
-          for (final id in c.names.keys.where((k) => k != c.me))
+          if (friendIds.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                chrome(
+                  context,
+                  'No friends to invite yet — you can still '
+                      'create the meetup for yourself.',
+                  'আমন্ত্রণ জানানোর মতো বন্ধু এখনো নেই — তবু নিজের '
+                      'জন্য মিটআপ তৈরি করতে পারেন।',
+                ),
+              ),
+            ),
+          for (final id in friendIds)
             CheckboxListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(c.nameOf(id)),
@@ -1676,9 +2577,12 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
               ),
             ),
           if (error != null)
-            Text(
-              error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _errorLabel(context, error!),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
             ),
           const SizedBox(height: 12),
           FilledButton(
@@ -1706,7 +2610,8 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
                 ),
               );
             },
-            child: const Text('Create meetup'),
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(context, 'Create meetup', 'মিটআপ তৈরি করুন')),
           ),
         ],
       ),
@@ -1720,11 +2625,13 @@ class _CreateMeetupState extends State<CreateMeetupScreen> {
       initialDate: local,
       firstDate: DateTime.now(),
       lastDate: DateTime.now().add(const Duration(days: 366)),
+      helpText: chrome(context, 'Meetup date', 'মিটআপের তারিখ'),
     );
     if (date == null || !mounted) return;
     final time = await showTimePicker(
       context: context,
       initialTime: TimeOfDay.fromDateTime(local),
+      helpText: chrome(context, 'Meetup time', 'মিটআপের সময়'),
     );
     if (time == null) return;
     setState(() {
@@ -1762,48 +2669,93 @@ class _CreatePollState extends State<CreatePollScreen> {
     super.dispose();
   }
 
+  /// MA85: createPoll errors are stored English; map known
+  /// shapes at display time.
+  String _errorLabel(BuildContext context, String e) => switch (e) {
+    'Add a question.' => chrome(context, e, 'একটি প্রশ্ন যোগ করুন।'),
+    'Polls need 2–6 options.' => chrome(context, e, 'পোলে ২–৬টি বিকল্প লাগবে।'),
+    _ => e,
+  };
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('New poll')),
+      appBar: AppBar(
+        title: Text(
+          emptyStateCopy(
+            EmptyKind.polls,
+            bangla: context.appLanguage.usesBanglaChrome,
+          ).action!,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Text(
+            // MA85: honest scope at the create point, matching
+            // the MA74 empty-state hint (local, not shared).
+            chrome(
+              context,
+              'Preview only — this poll stays on this phone '
+                  'and is not shared yet.',
+              'শুধু প্রিভিউ — এই পোল এই ফোনেই থাকবে, '
+                  'এখনো শেয়ার হয়নি।',
+            ),
+          ),
           TextField(
             controller: question,
-            decoration: const InputDecoration(labelText: 'Question'),
+            decoration: InputDecoration(
+              labelText: chrome(context, 'Question', 'প্রশ্ন'),
+            ),
           ),
           for (var i = 0; i < options.length; i++)
             TextField(
               controller: options[i],
-              decoration: InputDecoration(labelText: 'Option ${i + 1}'),
+              decoration: InputDecoration(
+                labelText: chrome(
+                  context,
+                  'Option ${i + 1}',
+                  'বিকল্প ${localizedDigits(context, i + 1)}',
+                ),
+              ),
             ),
           if (options.length < 6)
-            TextButton.icon(
-              onPressed: () =>
-                  setState(() => options.add(TextEditingController())),
-              icon: const Icon(Icons.add),
-              label: const Text('Add option'),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () =>
+                    setState(() => options.add(TextEditingController())),
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                icon: const Icon(Icons.add),
+                label: Text(chrome(context, 'Add option', 'বিকল্প যোগ করুন')),
+              ),
             ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Multiple choice'),
+            title: Text(chrome(context, 'Multiple choice', 'একাধিক পছন্দ')),
             value: multi,
             onChanged: (v) => setState(() => multi = v),
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Anonymous voting'),
-            subtitle: const Text(
-              'Needs backend support — votes are visible in this build.',
+            title: Text(chrome(context, 'Anonymous voting', 'বেনামি ভোট')),
+            subtitle: Text(
+              chrome(
+                context,
+                'Needs backend support — votes are visible in this build.',
+                'ব্যাকএন্ড সহায়তা প্রয়োজন — এই সংস্করণে ভোট দেখা যায়।',
+              ),
             ),
             value: anonymous,
             onChanged: (v) => setState(() => anonymous = v),
           ),
           if (error != null)
-            Text(
-              error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _errorLabel(context, error!),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
             ),
           FilledButton(
             onPressed: () {
@@ -1819,7 +2771,8 @@ class _CreatePollState extends State<CreatePollScreen> {
                 setState(() => error = '${e.message}');
               }
             },
-            child: const Text('Create poll'),
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(context, 'Create poll', 'পোল তৈরি করুন')),
           ),
         ],
       ),
@@ -1834,19 +2787,31 @@ class QuietHoursScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
+    final bangla = context.appLanguage.usesBanglaChrome;
     return Scaffold(
-      appBar: AppBar(title: const Text('Quiet hours & reminders')),
+      appBar: AppBar(
+        title: Text(
+          chrome(context, 'Quiet hours & reminders', 'নীরব সময় ও রিমাইন্ডার'),
+        ),
+      ),
       body: AnimatedBuilder(
         animation: c,
         builder: (context, _) {
           final q = c.quietHours;
+          String startLabel() =>
+              '${chrome(context, 'Starts', 'শুরু')} '
+              '${bangla ? bnClockLabel(QuietHours._fmt(q.startMinute)) : QuietHours._fmt(q.startMinute)}';
+          String endLabel() =>
+              '${chrome(context, 'Ends', 'শেষ')} '
+              '${bangla ? bnClockLabel(QuietHours._fmt(q.endMinute)) : QuietHours._fmt(q.endMinute)}';
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
               SwitchListTile(
+                key: const Key('quiet-hours-switch'),
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Quiet hours'),
-                subtitle: Text(q.label),
+                title: Text(chrome(context, 'Quiet hours', 'নীরব সময়')),
+                subtitle: Text(q.summary(bangla: bangla)),
                 value: q.enabled,
                 onChanged: (v) {
                   q.enabled = v;
@@ -1854,35 +2819,113 @@ class QuietHoursScreen extends StatelessWidget {
                   c.refresh();
                 },
               ),
+              // MA73 honest scope: this is a local preference.
+              // decideNotification (notifications.dart) holds
+              // message/reminder notifications during the
+              // window and lets calls ring through quiet hours
+              // (still subject to notifications-off, permission
+              // and mute). No push provider is active, so this
+              // must not read as silencing server push.
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  chrome(
+                    context,
+                    'Local preference on this phone only: message '
+                        'and reminder notifications are held back '
+                        'here; calls still ring through quiet hours '
+                        'unless notifications are off, permission '
+                        'is denied, or the chat is muted. Push '
+                        'delivery is not active yet.',
+                    'শুধু এই ফোনের স্থানীয় পছন্দ: বার্তা ও '
+                        'রিমাইন্ডারের বিজ্ঞপ্তি এখানে আটকে রাখা হয়; '
+                        'বিজ্ঞপ্তি বন্ধ, অনুমতি না থাকা বা চ্যাট নীরব '
+                        'করা না থাকলে কল নীরব সময়েও বাজে। পুশ '
+                        'ডেলিভারি এখনো চালু হয়নি।',
+                  ),
+                ),
+              ),
+              if (!q.hasValidWindow)
+                Semantics(
+                  liveRegion: true,
+                  child: Padding(
+                    key: const Key('quiet-hours-invalid'),
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.warning_amber_outlined,
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            q.invalidMessage(bangla: bangla),
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
                   OutlinedButton(
+                    key: const Key('quiet-hours-start'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
                     onPressed: () => _pickMinute(context, true),
-                    child: Text('Starts ${QuietHours._fmt(q.startMinute)}'),
+                    child: Text(startLabel()),
                   ),
                   OutlinedButton(
+                    key: const Key('quiet-hours-end'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
                     onPressed: () => _pickMinute(context, false),
-                    child: Text('Ends ${QuietHours._fmt(q.endMinute)}'),
+                    child: Text(endLabel()),
                   ),
                 ],
               ),
               const SizedBox(height: 10),
-              const Text('Days', style: TextStyle(fontWeight: FontWeight.w800)),
+              Semantics(
+                header: true,
+                child: Text(
+                  chrome(context, 'Days', 'দিন'),
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
+              ),
+              const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
+                runSpacing: 6,
                 children: [
-                  for (final (day, label) in [
-                    (1, 'Mon'),
-                    (2, 'Tue'),
-                    (3, 'Wed'),
-                    (4, 'Thu'),
-                    (5, 'Fri'),
-                    (6, 'Sat'),
-                    (7, 'Sun'),
+                  for (final (day, en, bn) in [
+                    (1, 'Mon', 'সোম'),
+                    (2, 'Tue', 'মঙ্গল'),
+                    (3, 'Wed', 'বুধ'),
+                    (4, 'Thu', 'বৃহঃ'),
+                    (5, 'Fri', 'শুক্র'),
+                    (6, 'Sat', 'শনি'),
+                    (7, 'Sun', 'রবি'),
                   ])
                     FilterChip(
-                      label: Text(label),
+                      key: Key('quiet-hours-day-$day'),
+                      label: Text(bangla ? bn : en),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
                       selected: q.days.contains(day),
                       onSelected: (v) {
                         v ? q.days.add(day) : q.days.remove(day);
@@ -1893,8 +2936,24 @@ class QuietHoursScreen extends StatelessWidget {
                 ],
               ),
               SwitchListTile(
+                key: const Key('quiet-hours-meetup-exception'),
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Allow meetup reminders in quiet hours'),
+                title: Text(
+                  chrome(
+                    context,
+                    'Allow meetup reminders in quiet hours',
+                    'নীরব সময়ে মিটআপ রিমাইন্ডার আসতে দিন',
+                  ),
+                ),
+                subtitle: Text(
+                  chrome(
+                    context,
+                    'Meetup reminders can still appear during the '
+                        'quiet window; messages stay held back.',
+                    'নীরব সময়েও মিটআপ রিমাইন্ডার দেখা যেতে পারে; '
+                        'বার্তা আটকে থাকবে।',
+                  ),
+                ),
                 value: q.meetupException,
                 onChanged: (v) {
                   q.meetupException = v;
@@ -1903,20 +2962,37 @@ class QuietHoursScreen extends StatelessWidget {
                 },
               ),
               const Divider(height: 32),
-              const Text(
-                'Meetup reminder',
-                style: TextStyle(fontWeight: FontWeight.w800),
+              Semantics(
+                header: true,
+                child: Text(
+                  chrome(context, 'Meetup reminder', 'মিটআপ রিমাইন্ডার'),
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
               ),
+              const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
+                runSpacing: 6,
                 children: [
                   for (final offset in ReminderOffset.values)
                     ChoiceChip(
+                      key: Key('quiet-reminder-${offset.name}'),
                       label: Text(
                         offset == ReminderOffset.custom
-                            ? 'Custom (${c.reminderPrefs.customMinutes} min)'
-                            : ReminderPrefs(offset: offset).label,
+                            ? chrome(
+                                context,
+                                'Custom (${c.reminderPrefs.customMinutes} min)',
+                                'নিজের মতো (${bnDigits('${c.reminderPrefs.customMinutes}')} মিনিট)',
+                              )
+                            : ReminderPrefs(
+                                offset: offset,
+                              ).labelFor(bangla: bangla),
                       ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
                       selected: c.reminderPrefs.offset == offset,
                       onSelected: (_) {
                         c.reminderPrefs.offset = offset;
@@ -1930,22 +3006,57 @@ class QuietHoursScreen extends StatelessWidget {
                 builder: (context, snap) => ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.alarm_outlined),
-                  title: const Text('Exact alarm permission'),
+                  title: Text(
+                    chrome(
+                      context,
+                      'Exact alarm permission',
+                      'সঠিক সময়ের অ্যালার্মের অনুমতি',
+                    ),
+                  ),
                   subtitle: Text(switch (snap.data) {
-                    AlarmPermission.granted => 'Granted',
-                    AlarmPermission.denied =>
+                    AlarmPermission.granted => chrome(
+                      context,
+                      'Granted',
+                      'অনুমতি দেওয়া হয়েছে',
+                    ),
+                    AlarmPermission.denied => chrome(
+                      context,
                       'Denied — reminders may arrive late or not at all. '
                           'Allow exact alarms in system settings.',
-                    AlarmPermission.notRequired => 'Not required',
-                    _ => 'Unknown in this build',
+                      'অনুমতি নেই — রিমাইন্ডার দেরিতে আসতে পারে বা '
+                          'নাও আসতে পারে। সিস্টেম সেটিংসে সঠিক সময়ের '
+                          'অ্যালার্মের অনুমতি দিন।',
+                    ),
+                    AlarmPermission.notRequired => chrome(
+                      context,
+                      'Not required',
+                      'প্রয়োজন নেই',
+                    ),
+                    _ => chrome(
+                      context,
+                      'Unknown in this build',
+                      'এই সংস্করণে জানা নেই',
+                    ),
                   }),
                 ),
               ),
-              Text(c.scheduler.label),
-              const Text(bestEffortReminderLabel),
-              const Text(
-                'Reminders are re-registered after reboot from the '
-                'saved registry; the OS may still delay them.',
+              Text(_schedulerLabel(context, c.scheduler.label)),
+              Text(
+                chrome(
+                  context,
+                  bestEffortReminderLabel,
+                  'সাধ্যমতো রিমাইন্ডার — পৌঁছানোর নিশ্চয়তা নেই',
+                ),
+              ),
+              Text(
+                chrome(
+                  context,
+                  'Reminders are re-registered after reboot from the '
+                      'saved registry; the OS may still delay them.',
+                  'ফোন আবার চালু হলে সংরক্ষিত তালিকা থেকে রিমাইন্ডার '
+                      'আবার নিবন্ধন করা হয়; অপারেটিং সিস্টেম তবু '
+                      'দেরি করাতে পারে।',
+                ),
               ),
             ],
           );
@@ -1954,12 +3065,38 @@ class QuietHoursScreen extends StatelessWidget {
     );
   }
 
+  /// Known scheduler labels in Bangla; unknown labels pass
+  /// through unchanged rather than inventing a translation.
+  String _schedulerLabel(BuildContext context, String label) => switch (label) {
+    'Synthetic reminders — nothing is scheduled on device' => chrome(
+      context,
+      label,
+      'কৃত্রিম রিমাইন্ডার — ডিভাইসে কিছু নির্ধারণ করা হয়নি',
+    ),
+    'Device reminders (best effort)' => chrome(
+      context,
+      label,
+      'ডিভাইসের রিমাইন্ডার (সাধ্যমতো)',
+    ),
+    _ => label,
+  };
+
   Future<void> _pickMinute(BuildContext context, bool start) async {
     final c = controller;
-    final current = start ? c.quietHours.startMinute : c.quietHours.endMinute;
+    final raw = start ? c.quietHours.startMinute : c.quietHours.endMinute;
+    // MA73: an invalid saved minute must not seed the picker
+    // with an out-of-range TimeOfDay; fall back to the default.
+    final current = (raw >= 0 && raw <= 1439)
+        ? raw
+        : (start ? 22 * 60 : 7 * 60);
     final picked = await showTimePicker(
       context: context,
       initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
+      helpText: chrome(
+        context,
+        start ? 'Quiet hours start' : 'Quiet hours end',
+        start ? 'নীরব সময়ের শুরু' : 'নীরব সময়ের শেষ',
+      ),
     );
     if (picked == null) return;
     final minute = picked.hour * 60 + picked.minute;

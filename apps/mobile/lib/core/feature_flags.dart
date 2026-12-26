@@ -14,12 +14,23 @@ import 'network.dart' show AddaEnvironment;
 /// (default off) is acceptable; production must force off
 /// regardless"): every flag is opt-in and DEFAULT OFF in lab
 /// and staging; production forces every flag off no matter
-/// what was requested; `core` in staging additionally
-/// requires the synthetic-data acknowledgement
+/// what was requested; `core` and `b05` (meetups AND polls,
+/// MA66 Muse 1 decision: one `b05` staging rule) in staging
+/// additionally require the synthetic-data acknowledgement
 /// (`ADDA_SYNTHETIC_DATA=1` server-side); `a05` MLS is lab
 /// only. No semantics beyond the contract are invented: an
 /// off flag means the backend op returns `unavailable` and
 /// the UI must hide or label the feature preview/synthetic.
+///
+/// MA66: the mirror is NEVER authority. It can only narrow
+/// (hide/label preview, refuse locally); it cannot widen a
+/// server decision. A server `unavailable` is final and
+/// indistinguishable (flag off / unknown / non-member /
+/// removed / closed room / roster changed) even when the
+/// mirror says on — callers must surface it as unavailable,
+/// never retry around it, guess its cause, or fabricate
+/// local state. Unknown flag ids are off (see
+/// [FlagMirror.effectiveById] and [parseFlagSpec]).
 enum BackendFlag {
   b01('b01', 'Presence'),
   b03('b03', 'Call signalling'),
@@ -51,7 +62,7 @@ class FlagMirror {
 
   /// Staging synthetic-data acknowledgement mirror
   /// (`ADDA_SYNTHETIC_DATA=1`). Without it, staging `core`
-  /// stays off even when requested.
+  /// and `b05` stay off even when requested (MA66).
   final bool syntheticAck;
 
   const FlagMirror({
@@ -70,12 +81,21 @@ class FlagMirror {
     if (flag == BackendFlag.a05 && environment != AddaEnvironment.lab) {
       return false;
     }
-    if (flag == BackendFlag.core &&
+    if ((flag == BackendFlag.core || flag == BackendFlag.b05) &&
         environment == AddaEnvironment.staging &&
         !syntheticAck) {
       return false;
     }
     return true;
+  }
+
+  /// MA66: unknown flag id = off, never an error the caller
+  /// could fall through and never on. Known ids resolve
+  /// exactly like [effective]. This is a local narrowing
+  /// check only; it cannot override a server `unavailable`.
+  bool effectiveById(String id) {
+    final flag = BackendFlag.byId(id);
+    return flag != null && effective(flag);
   }
 
   bool get coreEnabled => effective(BackendFlag.core);
@@ -185,4 +205,31 @@ Set<BackendFlag> parseFlagSpec(String spec) {
     }
   }
   return out;
+}
+
+/// MA66 (audit N5, High): `ORBIT_USB` alpha-UI guard.
+///
+/// The compile-time `ORBIT_USB` define selects the alpha
+/// phone UI, which widens the shipped surface (different
+/// home screen, intro/auth stages skipped). It must never
+/// widen a production or production-approved build: only an
+/// explicit lab environment (`lab`/`debug`, mirroring
+/// `EnvironmentConfig.parse`) with no production approval
+/// may select it. Production, staging, unknown/malformed
+/// environment names, and `ADDA_PRODUCTION_APPROVED=true`
+/// in ANY environment all fail closed to the normal UI —
+/// a stray define in a release/approved build changes
+/// nothing. Stricter-than-contract is intentional here:
+/// the alpha UI is a lab tool, not a staging surface.
+bool usbAlphaEnabled({
+  required bool usbRequested,
+  String environmentName = 'lab',
+  String productionApproved = '',
+}) {
+  if (!usbRequested) return false;
+  if (productionApproved.trim().toLowerCase() == 'true') {
+    return false;
+  }
+  final env = environmentName.trim().toLowerCase();
+  return env == 'lab' || env == 'debug';
 }
