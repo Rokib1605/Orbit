@@ -6,11 +6,28 @@
 /// facade over one shared instance for existing call sites.
 ///
 /// Bounds: at most [DraftStore.maxEntries] drafts are retained;
-/// least-recently-written entries are evicted first. Draft text
-/// itself is never truncated (truncating user input silently
-/// would lose data); durable persistence remains AccountLocalStore.
+/// least-recently-written entries are evicted first.
+///
+/// MA44 draft-bound decision: each draft is capped at
+/// [DraftStore.maxDraftRunes] runes, aligning with the preview
+/// message cap (OrbitStore.maxRunes = 4000). Oversized text is
+/// NEVER silently truncated (that would lose user input without
+/// a signal): [DraftStore.set] rejects it, keeps the prior draft
+/// for that room untouched, and returns false so callers can
+/// surface the rejection. The 200-entry count cap stands.
+/// Durable persistence remains AccountLocalStore, whose restore
+/// drops oversized persisted drafts instead of resurrecting them.
 class DraftStore {
-  DraftStore({this.maxEntries = 200})
+  /// MA42: shared bound so the controller's persisted draft map
+  /// enforces the same cap as this in-session store.
+  static const defaultMaxEntries = 200;
+
+  /// MA44: per-draft cap in runes (see class doc decision).
+  static const maxDraftRunes = 4000;
+
+  static bool isOversized(String text) => text.runes.length > maxDraftRunes;
+
+  DraftStore({this.maxEntries = defaultMaxEntries})
     : assert(maxEntries > 0, 'maxEntries must be positive');
 
   final int maxEntries;
@@ -27,14 +44,19 @@ class DraftStore {
 
   String get(String account, String room) => _drafts[_key(account, room)] ?? '';
 
-  void set(String account, String room, String text) {
+  /// Returns false (keeping any prior draft for [room] exactly
+  /// as it was, including eviction order) when [text] exceeds
+  /// [maxDraftRunes]; true when stored/cleared.
+  bool set(String account, String room, String text) {
+    if (isOversized(text)) return false;
     final key = _key(account, room);
     _drafts.remove(key);
-    if (text.isEmpty) return;
+    if (text.isEmpty) return true;
     _drafts[key] = text;
     while (_drafts.length > maxEntries) {
       _drafts.remove(_drafts.keys.first);
     }
+    return true;
   }
 
   void clearAccount(String account) {
@@ -52,7 +74,7 @@ abstract final class DraftVault {
 
   static String get(String account, String room) => shared.get(account, room);
 
-  static void set(String account, String room, String text) =>
+  static bool set(String account, String room, String text) =>
       shared.set(account, room, text);
 
   static void clearAccount(String account) => shared.clearAccount(account);

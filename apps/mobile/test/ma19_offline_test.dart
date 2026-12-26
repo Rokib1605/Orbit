@@ -310,7 +310,8 @@ void main() {
     };
     final store = AccountLocalStore(InMemoryStorageBackend());
     final c = controller(rpc, store: store);
-    await c.loadInbox(refresh: true);
+    // MA44: 21 rooms need an explicit limit within 1..50.
+    await c.loadInbox(limit: 50, refresh: true);
     await expectLater(c.syncAll(), throwsA(isA<ConnectedFailure>()));
     await c.persistLocal();
     final persisted = (await store.load('me')).state;

@@ -219,11 +219,36 @@ const _months = [
   'Nov',
   'Dec',
 ];
+const _monthsBn = [
+  'জানু',
+  'ফেব্রু',
+  'মার্চ',
+  'এপ্রি',
+  'মে',
+  'জুন',
+  'জুলা',
+  'আগ',
+  'সেপ্টে',
+  'অক্টো',
+  'নভে',
+  'ডিসে',
+];
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const _weekdaysBn = ['সোম', 'মঙ্গল', 'বুধ', 'বৃহঃ', 'শুক্র', 'শনি', 'রবি'];
+const _bnDigitChars = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 
-String _clockTime(DateTime t) {
+String _bnDigits(String value) => value.replaceAllMapped(
+  RegExp(r'[0-9]'),
+  (m) => _bnDigitChars[int.parse(m.group(0)!)],
+);
+
+String _clockTime(DateTime t, bool bangla) {
   final hour = t.hour % 12 == 0 ? 12 : t.hour % 12;
   final minute = t.minute.toString().padLeft(2, '0');
+  if (bangla) {
+    return _bnDigits('$hour:$minute') +
+        (t.hour < 12 ? ' পূর্বাহ্ণ' : ' অপরাহ্ণ');
+  }
   return '$hour:$minute ${t.hour < 12 ? 'AM' : 'PM'}';
 }
 
@@ -231,21 +256,34 @@ String _clockTime(DateTime t) {
 /// `now`, `5m`, same-day clock time, `Yesterday`, weekday
 /// within the last week, then `18 Dec` (with year when different).
 /// Future timestamps (clock skew) clamp to `now`/clock time.
-String formatInboxTime(DateTime time, DateTime now) {
+/// MA49: [bangla] renders bn month/weekday names and Bengali
+/// digits so bn locale does not mix English dates into rows.
+String formatInboxTime(DateTime time, DateTime now, {bool bangla = false}) {
   final t = time.toLocal();
   final n = now.toLocal();
   final diff = n.difference(t);
-  if (!diff.isNegative && diff.inMinutes < 1) return 'now';
-  if (!diff.isNegative && diff.inMinutes < 60) return '${diff.inMinutes}m';
+  if (!diff.isNegative && diff.inMinutes < 1) {
+    return bangla ? 'এখনই' : 'now';
+  }
+  if (!diff.isNegative && diff.inMinutes < 60) {
+    return bangla
+        ? '${_bnDigits('${diff.inMinutes}')} মি.'
+        : '${diff.inMinutes}m';
+  }
   final sameDay = t.year == n.year && t.month == n.month && t.day == n.day;
-  if (sameDay) return _clockTime(t);
+  if (sameDay) return _clockTime(t, bangla);
   final yesterday = DateTime(n.year, n.month, n.day - 1);
   if (t.year == yesterday.year &&
       t.month == yesterday.month &&
       t.day == yesterday.day) {
-    return 'Yesterday';
+    return bangla ? 'গতকাল' : 'Yesterday';
   }
-  if (!diff.isNegative && diff.inDays < 7) return _weekdays[t.weekday - 1];
-  final base = '${t.day} ${_months[t.month - 1]}';
-  return t.year == n.year ? base : '$base ${t.year}';
+  if (!diff.isNegative && diff.inDays < 7) {
+    return bangla ? _weekdaysBn[t.weekday - 1] : _weekdays[t.weekday - 1];
+  }
+  final base = bangla
+      ? '${_bnDigits('${t.day}')} ${_monthsBn[t.month - 1]}'
+      : '${t.day} ${_months[t.month - 1]}';
+  if (t.year == n.year) return base;
+  return bangla ? '$base ${_bnDigits('${t.year}')}' : '$base ${t.year}';
 }

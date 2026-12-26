@@ -254,14 +254,22 @@ void main() {
     expect(other.outboxEntries, isEmpty);
     expect(other.cursorFor('g1'), 0);
 
-    // Switching on one controller also isolates.
-    c.switchAccount('fatima');
-    await Future<void>.delayed(Duration.zero);
+    // MA45: switching purges the previous account (durable
+    // namespace included); the incoming account restores only
+    // its own namespace (empty here — the separate `other`
+    // controller never persisted fatima state).
+    await c.switchAccount('fatima');
     expect(c.rooms, isEmpty);
     expect(c.draftFor('g1'), isEmpty);
+    expect(await store.usageBytes('me'), 0);
+    // Switch-back starts empty: nothing was retained.
+    await c.switchAccount('me');
+    expect(c.rooms, isEmpty);
+    expect(c.draftFor('g1'), isEmpty);
+    expect(c.outboxEntries, isEmpty);
   });
 
-  test('logout wipes only this account; revocation stops outbox', () async {
+  test('logout purges all accounts; revocation stops outbox (MA45)', () async {
     final c = controller('me');
     await c.loadInbox(refresh: true);
     await c.persistLocal();
@@ -272,7 +280,9 @@ void main() {
 
     await c.logoutLocal();
     expect(await store.usageBytes('me'), 0);
-    expect(await store.usageBytes('fatima'), greaterThan(0));
+    // MA45 purge-by-default: no isolated retention — the
+    // other account's durable namespace is purged too.
+    expect(await store.usageBytes('fatima'), 0);
     final restored = controller('me');
     await restored.restoreLocal();
     expect(restored.rooms, isEmpty);

@@ -434,7 +434,7 @@ void main() {
       // Hidden seq 4 renders as a redacted placeholder only.
       expect(msgs.map((m) => m.seq), [4, 5, 9]);
       expect(msgs.first.redacted, isTrue);
-      expect(msgs.first.text, 'Message unavailable (redacted)');
+      expect(msgs.first.text, '— Earlier message hidden —');
       expect(msgs[1].deleted, isTrue);
       expect(msgs[1].text, 'Message deleted');
       expect(msgs.map((m) => m.text), isNot(contains('msg 5')));
