@@ -438,3 +438,111 @@ server value outside these ranges.
   reminder job IDs are hashed; live session families capped at 5
   per device (issuing a sixth ends the oldest). Polls/meetups/
   scheduled remain plaintext-labelled surfaces, never E2EE.
+- **Retention minimization (REV-05, now implemented in cleanup):**
+  message/edit envelopes are compacted to `null` 30 days after
+  their delete tombstone and served as `hidden` stubs (seq/kind
+  preserved, no cursor holes); closed polls past 180 days return
+  `question:null, options:[]` and reject vote/convert as
+  `unavailable`; past/cancelled meetups past 180 days have
+  title/location nulled (list already serves upcoming only;
+  idempotent-create replay after minimization is `id_conflict`).
+  Expired session families, used refresh hashes (30 d), settled
+  reminder jobs (30 d), completed MLS rekey rows (90 d) and
+  expired attachment metadata (90 d, grant-free) are deleted by
+  the same bounded cleanup. Clients must already tolerate
+  `hidden` stubs and null poll question per REV-04 shapes.
+
+## Poll ops exact shapes (MA51, verified vs code 2026-12-26)
+
+All five poll ops are flag `b05` (lab default on for synthetic;
+staging default off, explicit `b05:on` opt-in requires
+`ADDA_SYNTHETIC_DATA=1`; production forced off — flag-off returns
+`unavailable` 403 before auth/rate checks). Polls are
+server-readable plaintext, preview/synthetic only, never E2EE.
+Group rooms only. Every poll is bound to the room roster revision
+at creation: any roster change retires it (`unavailable` for
+get/vote/close/convert thereafter). Acting account/device come
+from the access token only; no op accepts an actor field (exact
+field sets — extra/missing fields are `invalid_request` 400).
+
+### Poll result object (create/vote/close/get all return exactly this)
+
+```json
+{"id":"<uuid>","room":"<uuid>","rev":1,
+ "question":"<string|null>","options":["<string>"],
+ "counts":[0,0],"myVote":null,"closed":false,"closesAt":null}
+```
+
+- `id`, `room`: UUIDs. `rev`: integer roster revision the poll is
+  bound to (equals current room revision whenever returned).
+- `question`: string, or `null` only after retention minimization
+  (below). `options`: 2–8 strings normally; `[]` only after
+  minimization. `counts`: integer array, same length as `options`
+  (so `[]` after minimization — vote totals are NOT preserved in
+  the served shape).
+- `myVote`: **integer option index or `null`** — the calling
+  account's current vote (per account, not per device; same on
+  all the account's devices), `null` if the account has never
+  voted. Changing a vote updates it. It stays set after close.
+  After minimization `myVote` may still be a non-null index while
+  `options`/`counts` are `[]` — clients must not index
+  `options[myVote]` without a bounds check.
+- `closed`: bool, true if explicitly closed OR `closesAt` has
+  passed. `closesAt`: ISO-8601 timestamp string or `null`
+  (note asymmetry: `poll_create` takes `closesAt` as epoch-ms
+  integer; responses serve ISO string).
+
+### poll_get
+
+Data exactly `{"poll":"<uuid v4>"}` (strict v4 UUID format;
+anything else `invalid_request`). Idempotent read, no side
+effects, safe to retry/poll. Rate limit 60/min per
+account+device (`rate_limited` 429).
+
+Errors: `invalid_request` 400 (bad shape/UUID), `sign_in` 401
+(bad/expired token), `unavailable` 403 — deliberately
+indistinguishable for: flag off, unknown poll, non-member or
+removed member, closed room, roster revision changed since
+creation. There is no not-found code; do not probe-distinguish.
+
+### poll_create / poll_vote / poll_close / poll_convert guards
+
+- `poll_create` data exactly `{poll, room, rev, question,
+  options, closesAt?}`: client-generated v4 UUID `poll` makes
+  retries idempotent (identical replay returns the same poll;
+  same UUID with any differing field/creator/room/rev is
+  `id_conflict` 409). `rev` must equal current room revision
+  (`roster_changed` 409). `question` ≤300 chars, 2–8 `options`
+  each ≤80 chars, unique case-insensitively after trim/NFC;
+  control and bidi/format (Unicode Cf, e.g. U+202E) characters
+  are rejected (`invalid_request`) in question and options.
+  `closesAt` optional epoch-ms integer, future, ≤90 days out.
+  Max 100 live (unclosed, unexpired) polls per room
+  (`rate_limited`). Direct rooms: `unavailable`.
+- `poll_vote` data exactly `{poll, option}`: `option` integer in
+  `[0, options.length)` (out of range `invalid_request`).
+  One vote per account; voting again changes it (upsert,
+  idempotent for same option). Closed/expired poll, minimized
+  poll, non-member, retired revision: `unavailable`. Rate 60/min.
+- `poll_close` data exactly `{poll}`: creator or room owner only
+  (others `unavailable`); idempotent — re-close returns the same
+  result with `closed:true`. Rate 20/min.
+- `poll_convert` data exactly `{poll, option, startsAt}`:
+  creator/owner only, poll must be closed, `option` must be a
+  winning option with count > 0 (ties: any tied winner),
+  `startsAt` epoch-ms integer, future, ≤90 days. Minimized poll:
+  `unavailable`. Idempotent per poll: replay with same
+  option/startsAt returns `{id, room, poll, option, startsAt
+  (ISO), duplicate:true}`; differing replay is `id_conflict`.
+  Rate 20/min.
+
+### Retention minimization (REV-05)
+
+Cleanup nulls `question`/`options` 180 days after
+`COALESCE(closed_at, closes_at)`. A minimized poll still answers
+`poll_get` (if roster revision still matches) with
+`question:null, options:[], counts:[], closed:true`, `myVote`
+unchanged (possibly non-null), `closesAt` unchanged. Vote and
+convert on it return `unavailable`. Clients render a
+"results expired" stub; never crash on null question/empty
+options.

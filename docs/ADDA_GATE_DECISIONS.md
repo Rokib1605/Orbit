@@ -14,6 +14,17 @@ still required where marked. Nothing here is deployed or purchased.
   instance; enrollment ceremony stays unwired until owner supplies
   issuer domain, client credentials and App Links domain. No fake
   IdP is shipped; fixture identity remains lab-only.
+- REV-05 (2026-12-26): ceremony proven against a local mock IdP
+  (`services/network/test/oidc-mock.test.mjs`, 3/3): discovery +
+  JWKS + auth-code/PKCE S256, RS256 id_token, (iss,sub) binding;
+  fails closed on forged state/nonce, wrong verifier, expired
+  token, wrong aud/iss, unverified email, unlisted signing key,
+  code reuse and wrong client secret. Plain-HTTP loopback seam
+  (`ADDA_OIDC_ALLOW_HTTP_LOOPBACK=1`) is lab/test-only:
+  `loadConfig` refuses it in staging/production and the provider
+  re-checks loopback + non-deployed mode. Real Zitadel tenant,
+  domain/App Links and credentials remain owner inputs; this
+  proves the client ceremony, not a deployed IdP.
 
 ## MLS/OpenMLS spike plan (flag a05 stays off)
 - Toolchain check 2026-12-25: no Rust/cargo, Docker or Flutter on
@@ -26,6 +37,11 @@ still required where marked. Nothing here is deployed or purchased.
   device-removal + epoch tests on two physical phones, secure local
   store design reviewed, supply-chain pinning of the Dart/FFI
   binding. Until then real messaging stays disabled.
+- REV-05 re-verify (2026-12-26): spike workflow patch-ready file
+  still at `docs/staging/openmls-spike.workflow.yml` (App cannot
+  push workflows; owner/Muse 2 commits it), a05 still off and
+  config-refused in deployed modes, no Rust toolchain appeared on
+  this machine. Exit criteria unchanged; no spike result claimed.
 
 ## Staging / audit status (labelled, not claimed)
 - Docker absent here: compose file YAML-verified only, run

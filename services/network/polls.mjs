@@ -94,6 +94,8 @@ export function polls(database, resolve, clock = Date.now) {
     check(Number.isInteger(data.option));
     return withPoll(credentials,data,true,async(db,poll,principal)=>{
       check(!closed(poll),"unavailable");
+      // REV-05: retention-minimized polls have options=NULL.
+      check(Array.isArray(poll.options),"unavailable");
       check(data.option>=0 && data.option<poll.options.length);
       await db.query(`INSERT INTO orbit_poll_votes(poll_id,account_id,option_index) VALUES($1,$2,$3)
         ON CONFLICT(poll_id,account_id) DO UPDATE SET option_index=EXCLUDED.option_index`, [poll.id,principal.accountId,data.option]);
@@ -123,6 +125,7 @@ export function polls(database, resolve, clock = Date.now) {
     return withPoll(credentials,data,true,async(db,poll,principal,r)=>{
       check(poll.creator===principal.accountId || r.owner===principal.accountId,"unavailable");
       check(closed(poll),"unavailable");
+      check(Array.isArray(poll.options),"unavailable");
       const res = await results(db,poll);
       check(data.option>=0 && data.option<poll.options.length);
       check(res.counts[data.option] === Math.max(...res.counts) &&

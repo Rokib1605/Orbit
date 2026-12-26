@@ -183,7 +183,7 @@ export function sessions(database, clock = Date.now) {
 
   async function renameDevice(access,id,label) {
     if (!uuid(id) || typeof label!=="string" || !label.isWellFormed() ||
-        /[\u0000-\u001f\u007f]/u.test(label) || [...label.trim()].length<1 ||
+        /[\u0000-\u001f\u007f\p{Cf}]/u.test(label) || [...label.trim()].length<1 ||
         [...label.trim()].length>64) throw new NetworkFailure("invalid_request");
     return deviceMutation(access,async(db,principal)=>{
       const result=await one(db,`UPDATE orbit_devices SET label=$3

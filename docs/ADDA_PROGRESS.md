@@ -328,3 +328,30 @@ timeout/log-upload changes still need owner patch (App 403).
 Next: CI readback on new codex head -> REV-05 rebase onto
 backend-next (keep expired-session cleanup semantics) ->
 cifix MA38-46 (@2c0d835b) merge -> integration-next sync.
+
+REV-05R rebase (2026-12-26): REV-05 retention/IdP batch rebased
+onto backend-next 52ed4ed (fix batch). Only overlap cleanup.mjs
++ this doc. Cleanup keeps both semantics/counts: expired
+never-ended families counted as sessionsExpired first, then
+fix-batch long-ended-or-expired clause, counts.sessions = total
+reaped; stricter cleanup-next and REV-05 tests both unmodified.
+Added scripts/backup-drill.mjs (disposable-loopback, ack-gated,
+env credentials, pg_dump/restore + count verification; exits 2
+where pg_dump absent — this machine — so no drill evidence
+claimed) + 4 guard tests. npm audit retry 403 policy_denied:
+dependency status unverified, not clean. Evidence on rebased
+tree: real PostgreSQL 17.5 full suite 131 tests 129 pass/0
+fail/2 skipped (backup container + Dart absent; root
+node_modules symlinked from codex tree for openid-client —
+local deviation only, not pushed); embedded PGlite identical
+131/129/0/2 (TMPDIR on workspace, /tmp tmpfs 91% full);
+backup-drill guards 4/4 targeted (added after full-suite glob).
+Pushed to muse/adda-backend-next only; codex 8ab173b1 NOT
+pushed (CI readback evidence stays clean), integration-next
+821beab2 unchanged. Muse 2 MA47-MA49 ci-fix 1e1af8bd
+(719/37/0 Muse 2-reported); MA50 rebase onto codex is the
+integration vehicle — sequence in
+docs/ADDA_MERGE_REHEARSAL_2026_12_26.md. Progress unchanged
+78/100 overall (backend 90, Android ~80, integration ~65,
+security/E2EE ~55, deployment ~40) until CI green + APK +
+integration readback.
