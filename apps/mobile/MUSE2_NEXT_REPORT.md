@@ -2485,3 +2485,15 @@ Full exact tree: analyze lib+test no issues, flutter test 1215 passed/37 skipped
 - MA112 notification sender/preview bounds fail-closed content-free, 7 tests. MA113 network_ui scheduled lists setter shape/dedupe/cap + unmodifiable, 8 tests (ma24/ma86 .add updated). MA114 core public mutable collections copy/unmodifiable guards, 8 tests. MA115 perf ratio median-of-5 thresholds unchanged + presence heartbeat hide race fixed, 5 tests.
 - MA116 phone/linked EN/BN display-time, 2 tests. MA117 partition a11y 360x720 2x/2.5x >=48dp semantics, 10 tests. MA118 honesty queued-not-delivered/push-not-active/privacy qualifiers EN/BN incl. chrome_l10n offline copy (ma61 expectation updated), 5 tests.
 Full exact tree: bare flutter analyze no issues, dart format lib+test+tool 0 changed, flutter test 1452 passed / 37 skipped / 0 failed (1403+4+28+17). Union/ZIP hashes in handoff. Flags off, apps/mobile only, no GitHub/push, no live/device/APK/CI claim. Gated unchanged.
+
+## MA119 CI pubspec fix (local, base cb1cd184)
+Root: pubspec.yaml/pubspec.lock were not in MA50-118 union; codex
+pubspec lacked flutter_localizations (lib/test import it, 24 refs),
+lock lacked flutter_localizations/intl. Reproduced clean copy with
+codex pubspec: pub get --enforce-lockfile fails, bare flutter
+analyze 192 issues (ma99 undefined Global*Localizations; CI 214
+with exact codex tree). Fix batch includes pubspec.yaml +
+pubspec.lock (local exact) + ma119 guard test. Clean copy with
+fix: prepare.sh 0, format 0, bare analyze no issues, bundle debug
++ ORBIT_USB pass; APK not built locally (no Android SDK/Java).
+Exact tree: analyze no issues, test 1454/37/0. Flags off.
