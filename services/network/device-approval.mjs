@@ -46,6 +46,7 @@ async function publicKey(spki) {
 export function deviceApprovals(database,clock=Date.now) {
   const pending=new Map();
   let starting=0;
+  const startingByAccount=new Map();
   const sweep=()=>{
     for (const [id,item] of pending) if (!item.busy && clock()>=item.deadline) pending.delete(id);
   };
@@ -67,9 +68,11 @@ export function deviceApprovals(database,clock=Date.now) {
     sweep();
     check(clock()<deadline && pending.size+starting<256);
     // A2: per-account pending cap so one account cannot fill all
-    // approval slots. Account id is known only after the lookup
-    // below, so this is rechecked there against live pending.
+    // approval slots. Reserve capacity while the SQL transaction is
+    // active, and retain the reservation until the result is published
+    // in pending. The SQL lock alone cannot cover that JS scheduling gap.
     starting++;
+    let reservedAccount=null;
     try {
       const account=await database.transaction(async db=>{
         await lockIdentity(db,issuer,subject);
@@ -79,7 +82,12 @@ export function deviceApprovals(database,clock=Date.now) {
           JOIN orbit_devices d ON d.id=k.device_id
           WHERE d.account_id=$1 AND d.revoked_at IS NULL LIMIT 1`,[account.id]));
         check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[thumbprint]));
-        check([...pending.values()].filter(i=>i.account===account.id).length<5);
+        sweep();
+        check(clock()<deadline);
+        const reserved=startingByAccount.get(account.id)??0;
+        check([...pending.values()].filter(i=>i.account===account.id).length+reserved<5);
+        startingByAccount.set(account.id,reserved+1);
+        reservedAccount=account.id;
         await audit(db,"device_approval_requested",account.id,null);
         return account.id;
       });
@@ -89,7 +97,14 @@ export function deviceApprovals(database,clock=Date.now) {
       pending.set(id,{account,issuer,subject,key,thumbprint,deadline,claimChallenge,status:"pending"});
       // The public QR may contain id only. Keep claimChallenge on the new device.
       return {id,claimChallenge,expiresAt:new Date(deadline)};
-    } finally { starting--; }
+    } finally {
+      if (reservedAccount!==null) {
+        const remaining=(startingByAccount.get(reservedAccount)??1)-1;
+        if (remaining>0) startingByAccount.set(reservedAccount,remaining);
+        else startingByAccount.delete(reservedAccount);
+      }
+      starting--;
+    }
   }
 
   async function actingDevice(db,access,item,thumbprint) {
