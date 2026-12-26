@@ -287,9 +287,11 @@ try {
   }
   await tap("M02 Spaces",/Spaces/);
   await find("shared meetup",/Friday at the lake/);
-  await tap("open RSVP",/RSVP/);
-  await tap("respond to meetup",/Going/);
-  await find("updated attendance",/2 going/);
+  // MA67 merges the meetup-specific accessible action and excludes the
+  // visual RSVP label. Target this exact plan, then its exact yes choice.
+  await tap("open RSVP for Friday at the lake",/(?:text|content-desc)="Join Friday at the lake"/);
+  await tap("respond to meetup",/(?:text|content-desc)="Going"/);
+  await find("updated attendance for Friday at the lake",/(?:text|content-desc)="[^"]*Friday at the lake[^"]*\b2 going\b/);
   const history=peer({op:"sync",room:group.room,after:0,limit:10}).events;
   assert.equal(project(history,group,Date.now()).plan.votes.get(a.id),"yes");
   await capture("spaces");

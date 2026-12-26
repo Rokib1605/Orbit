@@ -1,5 +1,5 @@
 import * as oidc from "openid-client";
-import { check } from "./store.mjs";
+import { check } from "./provider-support.mjs";
 
 // The fixture module is only loaded when the local lab explicitly requests it.
 export async function provider(fixture, env = process.env) {
