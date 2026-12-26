@@ -1,7 +1,7 @@
 // Synthetic authenticated HTTP adapter. Never expose this listener publicly;
 // managed identity, verified devices, HTTPS and CP02 are separate gates.
 import { createServer } from "node:http";
-import { createHash } from "node:crypto";
+import { createRefreshLimiter } from "./refresh-limiter.mjs";
 import { rpc } from "./rpc.mjs";
 import { NetworkFailure } from "./delivery.mjs";
 
@@ -44,31 +44,10 @@ function bearer(req) {
 export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null} = {}) {
   if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
   const dispatch = rpc(session);
-  // Refresh-endpoint throttle (REV-02, hardened REV-03 review A1):
-  // keyed primarily by a hash of the presented refresh token
-  // (30/min per token), because behind the TLS reverse proxy every
-  // client shares the proxy's loopback address. The old 600/min
-  // per-address aggregate counted unauthenticated garbage, so
-  // 10 req/s of junk refreshes exhausted it and 429'd every real
-  // refresh pilot-wide. Now the aggregate is a high global ceiling
-  // (6000/min, ~100/s) that only bounds CPU/DB load; garbage below
-  // that cannot consume a legitimate token's capacity. Per-client
-  // limiting belongs at the trusted edge (real client IP); XFF is
-  // never trusted here. Token material is never stored, only SHA-256.
-  const refreshBuckets = new Map();
-  const bucketAllowed = (key, limit) => {
-    const now = Date.now();
-    if (refreshBuckets.size > 10000)
-      for (const [k, v] of refreshBuckets)
-        if (now >= v.resetAt) refreshBuckets.delete(k);
-    const b = refreshBuckets.get(key) ?? { count: 0, resetAt: now + 60000 };
-    if (now >= b.resetAt) { b.count = 0; b.resetAt = now + 60000; }
-    refreshBuckets.set(key, b);
-    return ++b.count <= limit;
-  };
-  const refreshAllowed = (addr, token) =>
-    bucketAllowed("tok:" + createHash("sha256").update(token).digest("base64url"), 30) &&
-    bucketAllowed("global", 6000);
+  // Hash-only refresh admission: preserve per-token isolation and cap
+  // the global request budget AND the number of resident token buckets.
+  // Excess global traffic must be rejected before allocating a bucket.
+  const refreshLimiter = createRefreshLimiter();
   let inflight = 0;
   let readyCache = { at: 0, ready: false };
   const server = createServer(async (req, res) => {
@@ -105,7 +84,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 1 || typeof value.refresh !== "string")
           return fail(res, 400, "invalid_request");
-        if (!refreshAllowed(req.socket.remoteAddress ?? "unknown", value.refresh))
+        if (!refreshLimiter.allow(value.refresh))
           return fail(res, 429, "rate_limited");
         const pair = await session.rotate(value.refresh);
         return send(res, 200, {version: 1, result: pair});

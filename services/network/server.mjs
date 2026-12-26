@@ -9,6 +9,7 @@ import { loadConfig, logLine, readiness, workerTickMs } from "./config.mjs";
 import { postgres, migrate } from "./database.mjs";
 import { sessions } from "./sessions.mjs";
 import { createNetworkServer } from "./http.mjs";
+import { startWorkerLoop } from "./worker-loop.mjs";
 
 const config = loadConfig(process.env);
 if (!config.deployed && process.env.ADDA_ALLOW_LAB_SERVER !== "1") {
@@ -31,17 +32,32 @@ const address = await app.listen();
 console.log(logLine("info", "listening", { count: address.port }));
 
 const tickMs = workerTickMs(process.env); // REV-05: NaN-safe, clamped
-const timer = setInterval(() => {
-  session.workers.runOnce({}).catch(() =>
-    console.error(logLine("error", "worker_tick_failed")));
-}, tickMs);
-timer.unref?.();
+const worker = startWorkerLoop({
+  run: () => session.workers.runOnce({}),
+  intervalMs: tickMs,
+  onError: () => console.error(logLine("error", "worker_tick_failed")),
+});
 
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, async () => {
-    clearInterval(timer);
-    await app.close().catch(() => {});
-    await database.close().catch(() => {});
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // No new ticks or requests; drain both before closing the DB pool.
+  // A hard deadline keeps a wedged client/provider from blocking restart.
+  const deadline = setTimeout(() => {
+    console.error(logLine("error", "shutdown_timeout"));
+    process.exit(1);
+  }, 30_000);
+  try {
+    const results = await Promise.allSettled([worker.stop(), app.close()]);
+    await database.close();
+    if (results.some(r => r.status === "rejected")) throw Error("shutdown failed");
+    clearTimeout(deadline);
     process.exit(0);
-  });
+  } catch {
+    clearTimeout(deadline);
+    console.error(logLine("error", "shutdown_failed"));
+    process.exit(1);
+  }
 }
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, shutdown);
