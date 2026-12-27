@@ -6,14 +6,27 @@ export function postgres(connectionString, { schema = "public", poolMax = 8 } = 
   if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 32)
     throw new Error("Invalid poolMax");
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) throw new Error("Invalid schema");
+  // pg applies connection-string parameters after constructor options.
+  // Own these two settings explicitly so a direct snapshot read never
+  // loses its schema boundary or server-side statement timeout.
+  const url = new URL(connectionString);
+  if (!["postgres:", "postgresql:"].includes(url.protocol) ||
+      url.searchParams.has("options") || url.searchParams.has("statement_timeout"))
+    throw new Error("Invalid PostgreSQL URL or application-owned database settings");
   const pool = new pg.Pool({
-    connectionString,
+    connectionString: url.toString(),
     options: "-c search_path=" + schema,
+    statement_timeout: 10000,
     max: poolMax,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
   });
   return {
+    // Source-controlled, parameterized single-statement snapshot reads.
+    // This is not an authorization or general-purpose remote SQL API.
+    // Explicit transactions remain required for every mutation and
+    // security-sensitive lock sequence.
+    snapshot: (sql, params = []) => pool.query(sql, params),
     async transaction(work) {
       const client = await pool.connect();
       let discard = false;
