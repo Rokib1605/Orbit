@@ -49,8 +49,10 @@ export function sessions(database, clock = Date.now) {
     await lockAccount(db, hint.account_id);
     return hint.account_id;
   }
-  async function activeDevice(db, account, device) {
-    return one(db,`SELECT id FROM orbit_devices
+  async function activeDevice(db, account, device, includeActivity = false) {
+    // Only ordinary resolved operations need the activity column. Issuance,
+    // rotation and migration/import paths must not gain this dependency.
+    return one(db,`SELECT ${includeActivity ? "id,last_seen_at" : "id"} FROM orbit_devices
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,[device,account]);
   }
   async function end(db,id,at) {
@@ -92,8 +94,9 @@ export function sessions(database, clock = Date.now) {
     const a = await one(db,`SELECT id,account_id,device_id,access_until,expires_at
       FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR SHARE`,[hash(access)]);
     const at=clock();
-    if (!a || +a.access_until<=at || +a.expires_at<=at ||
-        !await activeDevice(db,a.account_id,a.device_id)) denied();
+    if (!a || +a.access_until<=at || +a.expires_at<=at) denied();
+    const device = await activeDevice(db,a.account_id,a.device_id,recordActivity);
+    if (!device) denied();
     // Best-effort activity is not an auth prerequisite. A contender
     // must never wait to upgrade the device row while holding a
     // session SHARE lock: issue/rotate/logout can hold other rows.
@@ -101,7 +104,10 @@ export function sessions(database, clock = Date.now) {
     // can record activity. Account-wide mutations skip this write
     // altogether so they cannot hold an upgraded device while waiting
     // to update multiple sessions.
-    if (recordActivity) {
+    // The already SHARE-locked device row is enough to skip redundant
+    // activity probes while its timestamp is fresh. For stale/null times
+    // preserve the exact advisory + SKIP LOCKED recheck and update path.
+    if (recordActivity && (device.last_seen_at == null || +device.last_seen_at < at - 60_000)) {
       const {rows:[gate]} = await db.query(
         "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
         [a.device_id]);
@@ -122,16 +128,19 @@ export function sessions(database, clock = Date.now) {
   // device activity here or hold additional row locks ahead of actual work.
   async function admissionIdentity(access) {
     if (!valid(access)) return null;
-    return database.transaction(async db => {
-      const at = new Date(clock());
-      const row = await one(db, `SELECT s.account_id, s.device_id
-        FROM orbit_sessions s JOIN orbit_devices d
-          ON d.id=s.device_id AND d.account_id=s.account_id
-        WHERE s.access_hash=$1 AND s.ended_at IS NULL
-          AND s.access_until>$2 AND s.expires_at>$2 AND d.revoked_at IS NULL`,
-        [hash(access),at]);
-      return row ? {accountId:row.account_id,deviceId:row.device_id} : null;
-    });
+    const sql = `SELECT s.account_id, s.device_id
+      FROM orbit_sessions s JOIN orbit_devices d
+        ON d.id=s.device_id AND d.account_id=s.account_id
+      WHERE s.access_hash=$1 AND s.ended_at IS NULL
+        AND s.access_until>$2 AND s.expires_at>$2 AND d.revoked_at IS NULL`;
+    const params = [hash(access),new Date(clock())];
+    // PostgreSQL can execute this single read in an implicit transaction.
+    // Embedded/test adapters retain an explicit transaction fallback.
+    const {rows} = typeof database.snapshot === "function"
+      ? await database.snapshot(sql,params)
+      : await database.transaction(db => db.query(sql,params));
+    const row = rows[0];
+    return row ? {accountId:row.account_id,deviceId:row.device_id} : null;
   }
 
   const presenceApi = presenceService(database, resolve, clock);
