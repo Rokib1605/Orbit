@@ -10,13 +10,18 @@ const check = (c, code = "invalid_request") => {
 
 export function pushTokens(database, resolve) {
   async function register(access, data) {
+    // B34-B BD2: snapshot provider/token once. data.provider was
+    // re-read after await resolve() and data.token re-read for
+    // hashing, so a getter/mutation between reads stored an
+    // unvalidated provider and a different token's hash.
+    const provider = data?.provider, token = data?.token;
     // B4-B Z4: provider tokens are printable ASCII with no
     // whitespace; a space/control-bearing value can never be a
     // real token and only pollutes the registry/targets.
-    check(data && ["fcm", "apns", "webpush"].includes(data.provider) &&
-      typeof data.token === "string" &&
-      /^[!-~]{16,512}$/.test(data.token));
-    const tokenHash = createHash("sha256").update(data.token).digest("base64url");
+    check(["fcm", "apns", "webpush"].includes(provider) &&
+      typeof token === "string" &&
+      /^[!-~]{16,512}$/.test(token));
+    const tokenHash = createHash("sha256").update(token).digest("base64url");
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // B4-B Z4: serialize registrations of the SAME token.
@@ -38,27 +43,28 @@ export function pushTokens(database, resolve) {
       await db.query(
         `DELETE FROM orbit_push_tokens
          WHERE token_hash=$1 AND NOT (device_id=$2 AND provider=$3)`,
-        [tokenHash, principal.deviceId, data.provider]);
+        [tokenHash, principal.deviceId, provider]);
       await db.query(
         `INSERT INTO orbit_push_tokens(device_id,account_id,provider,token_hash)
          VALUES($1,$2,$3,$4)
          ON CONFLICT(device_id,provider) DO UPDATE
            SET token_hash=$4, account_id=$2, updated_at=clock_timestamp()`,
-        [principal.deviceId, principal.accountId, data.provider, tokenHash],
+        [principal.deviceId, principal.accountId, provider, tokenHash],
       );
-      return { provider: data.provider, registered: true };
+      return { provider, registered: true };
     });
   }
 
   async function unregister(access, data) {
-    check(data && ["fcm", "apns", "webpush"].includes(data.provider));
+    const provider = data?.provider; // BD2 snapshot, as register
+    check(["fcm", "apns", "webpush"].includes(provider));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       await db.query(
         "DELETE FROM orbit_push_tokens WHERE device_id=$1 AND provider=$2",
-        [principal.deviceId, data.provider],
+        [principal.deviceId, provider],
       );
-      return { provider: data.provider, registered: false };
+      return { provider, registered: false };
     });
   }
 

@@ -73,7 +73,13 @@ export function syntheticObjectStore(options = {}) {
   let total = 0;
   return {
     synthetic: true,
-    async put({ accountId, blobRef, sha256, sizeBytes, bytes } = {}) {
+    async put(args = {}) {
+      // B34-B BD3: put(null)/get(null)/remove("x") destructured-
+      // threw TypeError, and a Proxy around a Uint8Array passed
+      // instanceof then threw out of the intrinsic getter.
+      // Shapeless args/bytes are the pinned invalid_request.
+      check(args && typeof args === "object" && !Array.isArray(args));
+      const { accountId, blobRef, sha256, sizeBytes, bytes } = args;
       check(accountOk(accountId) && blobRefOk(blobRef) &&
         digestOk(sha256) && (bytes instanceof Uint8Array));
       // B33-B BC1: bytes.length was read on every check and again
@@ -86,7 +92,9 @@ export function syntheticObjectStore(options = {}) {
       const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
       const intrinsic = (name) =>
         Object.getOwnPropertyDescriptor(typedArray, name).get.call(bytes);
-      const byteLength = intrinsic("byteLength");
+      let byteLength;
+      try { byteLength = intrinsic("byteLength"); }
+      catch { check(false); }
       check(byteLength > 0 && byteLength <= OBJECT_STORE_MAX_BYTES &&
         Number.isSafeInteger(sizeBytes) && sizeBytes === byteLength);
       let copy;
@@ -109,7 +117,9 @@ export function syntheticObjectStore(options = {}) {
       return { accountId, blobRef, sha256,
         sizeBytes: copy.length, duplicate: false };
     },
-    async get({ accountId, blobRef, sha256 } = {}) {
+    async get(args = {}) {
+      check(args && typeof args === "object" && !Array.isArray(args));
+      const { accountId, blobRef, sha256 } = args;
       check(accountOk(accountId) && blobRefOk(blobRef) && digestOk(sha256));
       const existing = blobs.get(keyOf(accountId, blobRef));
       check(existing && existing.sha256 === sha256, "unavailable");
@@ -117,7 +127,9 @@ export function syntheticObjectStore(options = {}) {
       check(digestOf(existing.bytes) === sha256, "unavailable");
       return Buffer.from(existing.bytes);
     },
-    async remove({ accountId, blobRef } = {}) {
+    async remove(args = {}) {
+      check(args && typeof args === "object" && !Array.isArray(args));
+      const { accountId, blobRef } = args;
       check(accountOk(accountId) && blobRefOk(blobRef));
       const existing = blobs.get(keyOf(accountId, blobRef));
       if (!existing) return { removed: false };

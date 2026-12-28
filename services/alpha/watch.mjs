@@ -31,7 +31,11 @@ export function watchers(timeout = 20000) {
       function finish(value, error) {
         if (!waiting.delete(entry)) return;
         clearTimeout(timer);
-        response.off("close", cancel);
+        // B34-B BD1: a throwing off() ran before resolve/reject,
+        // stranding this wait forever and aborting notify()
+        // before later watchers woke. Listener removal is
+        // best-effort; settling is not.
+        try { response.off("close", cancel); } catch { /* ignore */ }
         if (error) reject(error);
         else resolve(value);
       }

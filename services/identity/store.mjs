@@ -192,6 +192,12 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     });
   }
   function actor(access, pending = false) {
+    // B34-B BD4: a non-string/unbounded access token reached
+    // createHash().update() as an opaque TypeError (or a whole
+    // 100k hash) instead of 401 sign_in. Real tokens are the
+    // 43-char secret() shape; 128 is generous.
+    check(typeof access === "string" && access.length <= 128,
+      401, "sign_in");
     prune();
     const a = get(
       "SELECT s.id sid,d.id device,d.uid,d.status,d.deadline,u.alias FROM sessions s JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid WHERE s.access=? AND s.until>? AND d.status IN ('trusted','pending')",
@@ -209,6 +215,8 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     return a;
   }
   function rotate(token) {
+    check(typeof token === "string" && token.length <= 128,
+      401, "sign_in"); // BD4, as actor
     const result = tx(() => {
       prune();
       const hash = digest(token || "");
@@ -355,9 +363,16 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       ...relationships(a.uid),
     };
   }
-  function mutate(access, { op, id, code }) {
+  function mutate(access, data) {
+    // BD4: null/string data destructured-threw TypeError.
+    // Auth still runs first (BC4 pattern); shape is 400 after.
+    const { op, id, code } =
+      data && typeof data === "object" && !Array.isArray(data)
+        ? data : {};
     return tx(() => {
       const a = actor(access, op === "logout");
+      check(data && typeof data === "object" && !Array.isArray(data),
+        400, "invalid_request");
       const uid = a.uid;
       const device = () =>
         get("SELECT * FROM devices WHERE uid=? AND id=?", uid, id);
