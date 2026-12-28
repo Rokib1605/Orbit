@@ -21,12 +21,15 @@ const check = (c, code = "invalid_request") => {
 const KINDS = ["message", "call", "reminder", "meetup"];
 
 export function notificationDispatcher({ database, pushTokens, provider,
-  clock = Date.now, maxAttempts = 5 } = {}) {
+  clock = Date.now, maxAttempts = 5, quietCheck = null } = {}) {
   check(provider && typeof provider.send === "function");
+  // B1-A F09: optional quietCheck(accountId) -> bool (availability
+  // quietInfo). Quiet suppresses dispatch like chat mute and does
+  // not burn the dedup key; retries recheck and drop when quiet.
+  check(quietCheck === null || typeof quietCheck === "function");
   check(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10);
   const seen = new Map(); // dedupKey -> expiresAt
-  const dispatching = new Set(); // reserve in-flight keys before provider I/O
-  let retryRun = null;
+  const inflightDispatch = new Map(); // dedupKey -> Promise<retained>
   // Retries are per-target: only the device whose send threw is
   // retried, never the whole account fan-out (a succeeded device
   // must not be re-notified because a sibling device failed).
@@ -38,46 +41,228 @@ export function notificationDispatcher({ database, pushTokens, provider,
       const { rows } = await db.query(
         "SELECT mute_until FROM orbit_chat_prefs WHERE account_id=$1 AND room_id=$2",
         [accountId, roomId]);
-      return rows[0]?.mute_until && +rows[0].mute_until > clock();
+      // B9-B AE4: mute_until is capped at now+366 d when set,
+      // but a mute set while the clock was stepped forward
+      // kept suppressing dispatch for years after correction
+      // (verified muted at +10 y). Remaining mute beyond the
+      // whole 366 d cap (+60 s skew) is a broken clock, not a
+      // mute; the stored value stays visible/unmutable in
+      // chat prefs, it just no longer suppresses.
+      const muteUntil = rows[0]?.mute_until && +rows[0].mute_until;
+      const at = clock();
+      return Boolean(muteUntil && muteUntil > at &&
+        muteUntil - at <= 366 * 86400_000 + 60_000);
     });
   }
 
-  async function dispatch(accountId, dedupKey, kind, roomId = null) {
-    check(typeof accountId === "string" && typeof dedupKey === "string" &&
-      dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind));
+  async function dispatchAttempt(accountId, dedupKey, kind, roomId = null) {
+    // B7-B AC3: accountId was unbounded (it is retained in the
+    // dedup map key and retry jobs); bound it like dedupKey.
+    check(typeof accountId === "string" && accountId.length >= 1 &&
+      accountId.length <= 128 && typeof dedupKey === "string" &&
+      dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind) &&
+      // B12-B AH4: roomId was unvalidated -- an object/huge
+      // value was retained verbatim in retry jobs and handed
+      // to the mute query (verified dispatch accepted {}).
+      (roomId === null || (typeof roomId === "string" &&
+        roomId.length >= 1 && roomId.length <= 128)));
     const now = clock();
-    // Per account+kind: the same event may wake different accounts.
+    check(Number.isFinite(now), "unavailable");
+    // B-F7: dedup is per account+kind (key=event id fanned out to
+    // all members must notify each), and a muted dispatch must not
+    // burn the dedup key for after unmute.
+    // B2-B: JSON key -- colon-joining let crafted account/dedup
+    // pairs collide across accounts/kinds.
     const seenKey = JSON.stringify([accountId, kind, dedupKey]);
-    for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
-    if (seen.has(seenKey) || dispatching.has(seenKey))
-      return { sent: 0, duplicate: true };
-    // Reserve synchronously before the async mute/target lookup. Never
-    // evict live keys to make room; that would reopen deduplication.
-    check(seen.size + dispatching.size < 10000, "rate_limited");
-    dispatching.add(seenKey);
+    // AUTONOMOUS-NEXT2-A: the full-map expiry scan ran on every
+    // dispatch (10k entries = 10k steps per notification).
+    // Expire the specific key; scan only at capacity.
+    // B8-B AD6: a dedup stamp minted while the clock was
+    // stepped forward (expiry years out) deduped the same
+    // event forever after correction (verified still
+    // duplicate at +2 h; the window is 1 h), and retry jobs
+    // queued then had nextAt years out, occupying retry slots
+    // and never running (verified pending a day later). A
+    // stamp further out than its whole window is a broken
+    // clock, not dedup/backoff.
+    const seenExpiry = seen.get(seenKey);
+    if (seenExpiry !== undefined &&
+        (seenExpiry <= now || seenExpiry - now > 3600_000))
+      seen.delete(seenKey);
+    // B19-B AO5: at capacity the oldest key was evicted even
+    // when unexpired, so flooding 10k distinct dedup keys
+    // evicted a victim's key (possibly the very key being
+    // re-dispatched, as the oldest) and the same event
+    // notified again inside its dedup hour. Never evict an
+    // unexpired key (the bucket-limiter rule): expire dead
+    // stamps, then a genuinely new key fails closed
+    // rate_limited; an existing key still dedups below.
+    if (seen.size >= 10000 && !seen.has(seenKey)) {
+      for (const [k, exp] of seen)
+        if (exp <= now || exp - now > 3600_000) seen.delete(k);
+      check(seen.size < 10000, "rate_limited");
+    }
+    if (seen.has(seenKey)) return { sent: 0, duplicate: true };
+    // B2-B W2: reserve the dedup key BEFORE the mute/quiet
+    // awaits. Previously two concurrent dispatches of the same
+    // event both passed the seen check, both awaited muted(),
+    // and both sent. A muted/quiet/throwing check unburns only
+    // our own reservation, so a later retry still dispatches;
+    // a concurrent duplicate during the check dedups (same
+    // semantics as the target-lookup window below).
+    seen.set(seenKey, now + 3600_000);
+    const unburn = () => {
+      if (seen.get(seenKey) === now + 3600_000) seen.delete(seenKey);
+    };
     try {
-      if (await muted(accountId, roomId))
+      if (await muted(accountId, roomId)) {
+        unburn();
         return { sent: 0, muted: true };
-      const targets = await pushTokens.targets(accountId);
-      seen.set(seenKey, clock() + 3600_000);
-      let sent = 0, expired = 0;
-      for (const target of targets) {
-        try {
-          const result = await provider.send({ deviceId: target.deviceId,
-            provider: target.provider, kind, dedupKey });
-          if (result?.expired) expired++;
-          else if (result?.ok === true) sent++;
-          else throw new Error("provider did not confirm acceptance");
-        } catch {
-          if (retries.length < 1000)
-            retries.push({ accountId, deviceId: target.deviceId,
-              provider: target.provider, kind, dedupKey, roomId,
-              attempt: 1, nextAt: clock() + 60_000 });
+      }
+      if (quietCheck && await quietCheck(accountId)) {
+        unburn();
+        return { sent: 0, quiet: true };
+      }
+    } catch (error) {
+      unburn();
+      throw error;
+    }
+    let targets;
+    try {
+      targets = await pushTokens.targets(accountId);
+      if (!Array.isArray(targets)) throw new Error("invalid targets");
+      // B7-B AC3 (B6 residual): the target list was trusted
+      // verbatim. One malformed entry (null / missing fields)
+      // threw a TypeError mid-fan-out -- after earlier devices
+      // were already sent, with the dedup key burned, so the
+      // remaining devices were never notified and a retry
+      // deduped (verified). Duplicates double-notified, and
+      // the list itself was unbounded. Real targets are
+      // bounded by devices (<=10) x providers (3): keep only
+      // well-formed entries, dedupe by device+provider, cap
+      // at 30. Malformed entries are dropped, never fatal.
+      const seenTargets = new Set();
+      targets = targets.filter((target) => {
+        if (!target || typeof target.deviceId !== "string" ||
+            target.deviceId.length < 1 || target.deviceId.length > 128 ||
+            !["fcm", "apns", "webpush"].includes(target.provider))
+          return false;
+        const key = JSON.stringify([target.deviceId, target.provider]);
+        if (seenTargets.has(key)) return false;
+        seenTargets.add(key);
+        return true;
+      }).slice(0, 30).map((target) => ({
+        // B25-B AU4: tokenHash was the one unvalidated target
+        // field -- a 100k value was retained in retry jobs and
+        // handed to removeTarget on expiry. Real hashes are
+        // 43-char base64url (removeTarget's own shape); drop
+        // anything else, and hand on a copy, not the adapter's
+        // object.
+        deviceId: target.deviceId, provider: target.provider,
+        tokenHash: typeof target.tokenHash === "string" &&
+          /^[A-Za-z0-9_-]{43}$/.test(target.tokenHash)
+          ? target.tokenHash : undefined,
+      }));
+    } catch (error) {
+      // AUTONOMOUS-NEXT2-A: the dedup key was burned before the
+      // target lookup, so a transient DB failure permanently
+      // lost the notification -- the retry returned duplicate.
+      // Unburn (only our own reservation) and rethrow; a
+      // concurrent duplicate during the lookup still dedups.
+      unburn();
+      throw error;
+    }
+    // B14-B AJ6: no targets (no registered device, or every
+    // entry malformed/dropped) sent nothing yet burned the
+    // dedup key for the full hour, so registering a device
+    // and redispatching the same event returned duplicate and
+    // the wake-up was lost. Muted/quiet already unburn for
+    // the same reason -- suppression is temporary; so is
+    // having no device. Unburn only our own reservation.
+    if (targets.length === 0) {
+      unburn();
+      return { sent: 0, expired: 0, targets: 0 };
+    }
+    let sent = 0, expired = 0, queued = 0;
+    for (const target of targets) {
+      try {
+        const result = await provider.send({ deviceId: target.deviceId,
+          provider: target.provider, kind, dedupKey });
+        // B12-B AH4: any non-expired result counted as sent,
+        // so a provider returning {ok:false} (or null/{})
+        // silently lost the wake-up with no retry queued
+        // (verified sent:1, pendingRetries 0). Only ok:true
+        // is a send; expired:true is expiry; anything else
+        // takes the transient-failure retry path below.
+        if (result?.expired === true) {
+          expired++;
+          // B20-B AP4: an expired token stayed registered, so
+          // every later dispatch re-tried the dead target until
+          // 90-day cleanup. Prune it hash-guarded (see
+          // push-tokens.removeTarget); a prune failure never
+          // loses the other targets' results.
+          if (typeof pushTokens.removeTarget === "function" &&
+              typeof target.tokenHash === "string")
+            await pushTokens.removeTarget(target.deviceId,
+              target.provider, target.tokenHash).catch(() => {});
+        }
+        else if (result?.ok === true) sent++;
+        else throw new Error("invalid provider result");
+      } catch {
+        if (retries.length < 1000) {
+          queued++;
+          retries.push({ accountId, deviceId: target.deviceId,
+            provider: target.provider, tokenHash: target.tokenHash,
+            kind, dedupKey, roomId,
+            attempt: 1, nextAt: now + 60_000 });
         }
       }
-      return { sent, expired, targets: targets.length };
-    } finally {
-      dispatching.delete(seenKey);
+    }
+    // B21-B AQ3: all targets expired (or every failure hit a
+    // full retry queue) sent nothing and queued nothing, yet
+    // the dedup key stayed burned for the hour, so
+    // re-registering a device and redispatching the same
+    // event returned duplicate and the wake-up was lost --
+    // the AJ6 no-targets mirror. Unburn only our reservation;
+    // any send or queued retry keeps the key burned.
+    if (sent === 0 && queued === 0) unburn();
+    return { sent, expired, targets: targets.length };
+  }
+
+  // B28-B AX1: the dedup key is burned before the muted/quiet/
+  // target awaits and unburned when nothing sent, but a concurrent
+  // dispatch of the same key during those awaits already returned
+  // duplicate:true -- so when the first attempt unburned, the
+  // wake-up was lost and the second caller believed it had been
+  // sent. Serialize same-key attempts: a concurrent caller waits
+  // for the in-flight attempt and only reports duplicate if that
+  // attempt actually retained the key (sent or queued a retry);
+  // otherwise it makes its own attempt.
+  async function dispatch(accountId, dedupKey, kind, roomId = null) {
+    if (typeof accountId !== "string" || typeof dedupKey !== "string" ||
+        !KINDS.includes(kind))
+      return dispatchAttempt(accountId, dedupKey, kind, roomId);
+    const seenKey = JSON.stringify([accountId, kind, dedupKey]);
+    for (;;) {
+      const existing = inflightDispatch.get(seenKey);
+      if (existing) {
+        if (await existing) return { sent: 0, duplicate: true };
+        continue;
+      }
+      let settle;
+      const attempt = new Promise((resolve) => { settle = resolve; });
+      inflightDispatch.set(seenKey, attempt);
+      try {
+        const result = await dispatchAttempt(accountId, dedupKey, kind, roomId);
+        settle(seen.has(seenKey));
+        return result;
+      } catch (error) {
+        settle(seen.has(seenKey));
+        throw error;
+      } finally {
+        if (inflightDispatch.get(seenKey) === attempt)
+          inflightDispatch.delete(seenKey);
+      }
     }
   }
 
@@ -85,43 +270,73 @@ export function notificationDispatcher({ database, pushTokens, provider,
   // Each job targets exactly one device; the dedup key stays
   // burned from the original dispatch (B-F7), so a retry can
   // never fan out again or double-notify a succeeded device.
-  async function drainRetries() {
+  async function runRetries() {
     const now = clock();
+    check(Number.isFinite(now), "unavailable");
     let attempted = 0, dropped = 0;
-    // Atomically detach this due batch before async I/O; jobs added
-    // while processing remain queued for the next tick.
-    const due = [];
     for (let i = retries.length - 1; i >= 0; i--) {
-      if (retries[i].nextAt <= now) due.push(...retries.splice(i, 1));
-    }
-    for (const job of due) {
+      const job = retries[i];
+      // AD6: max backoff is 1 h; a nextAt further out is a
+      // stepped-clock stamp -- attempt it now (attempts still
+      // bound termination) instead of parking it for years.
+      if (job.nextAt > now && job.nextAt - now <= 3600_000) continue;
+      retries.splice(i, 1);
       if (job.attempt >= maxAttempts) { dropped++; continue; }
+      // Mute is rechecked at retry time: a room muted since the
+      // original dispatch drops the retry unsent.
+      // AUTONOMOUS-NEXT2-A: a throwing mute check (DB down)
+      // lost the already-spliced job and aborted the remaining
+      // retries. Requeue with backoff (attempt counted, so a
+      // permanently broken check still terminates) and continue.
+      let isMuted;
       try {
-        if (await muted(job.accountId, job.roomId ?? null)) {
-          dropped++; continue;
-        }
-        // Re-resolve the current registry, not the stale queued target.
-        // A revoked, unregistered or moved token must not be retried.
-        const current = await pushTokens.targets(job.accountId);
-        if (!current.some(t => t.deviceId === job.deviceId && t.provider === job.provider)) {
-          dropped++; continue;
-        }
-        attempted++;
-        const result = await provider.send({ deviceId: job.deviceId,
-          provider: job.provider, kind: job.kind, dedupKey: job.dedupKey });
-        if (!result?.ok && !result?.expired) throw new Error("provider did not confirm acceptance");
+        isMuted = await muted(job.accountId, job.roomId ?? null);
       } catch {
         if (retries.length < 1000)
           retries.push({ ...job, attempt: job.attempt + 1,
-            nextAt: clock() + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
-        else dropped++;
+            nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
+        continue;
+      }
+      if (isMuted) {
+        dropped++; continue;
+      }
+      // B1-A: quiet at retry time drops the retry unsent (the
+      // wake-up is stale by the time quiet ends; the in-app inbox
+      // remains the source of truth). A throwing check requeues
+      // with backoff like the mute check above.
+      if (quietCheck) {
+        let isQuiet;
+        try { isQuiet = await quietCheck(job.accountId); }
+        catch {
+          if (retries.length < 1000)
+            retries.push({ ...job, attempt: job.attempt + 1,
+              nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
+          continue;
+        }
+        if (isQuiet) { dropped++; continue; }
+      }
+      attempted++;
+      try {
+        const result = await provider.send({ deviceId: job.deviceId,
+          provider: job.provider, kind: job.kind,
+          dedupKey: job.dedupKey });
+        // AH4: same result contract as dispatch -- a
+        // malformed/{ok:false} result requeues with backoff
+        // instead of counting as delivered.
+        if (result?.ok !== true && result?.expired !== true)
+          throw new Error("invalid provider result");
+        if (result?.expired === true &&
+            typeof pushTokens.removeTarget === "function" &&
+            typeof job.tokenHash === "string")
+          await pushTokens.removeTarget(job.deviceId,
+            job.provider, job.tokenHash).catch(() => {});
+      } catch {
+        if (retries.length < 1000)
+          retries.push({ ...job, attempt: job.attempt + 1,
+            nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
       }
     }
     return { attempted, dropped, pending: retries.length };
-  }
-  function runRetries() {
-    if (!retryRun) retryRun = drainRetries().finally(() => { retryRun = null; });
-    return retryRun;
   }
 
   return { dispatch, runRetries,
@@ -134,18 +349,38 @@ export function notificationDispatcher({ database, pushTokens, provider,
 // content-bearing field (title/body/sender/data/...) is refused, so
 // tests prove the no-private-preview rule by construction. The log
 // is bounded; expiredDevices simulates provider token expiry.
-export function syntheticPushProvider({ expiredDevices = [],
-  maxLog = 1000 } = {}) {
+export function syntheticPushProvider(options = {}) {
+  check(options && typeof options === "object" && !Array.isArray(options));
+  const { expiredDevices = [], maxLog = 1000 } = options;
+  // REV-16 adversarial: maxLog:NaN/Infinity made the bounded
+  // log unbounded (log.length > NaN is always false, verified).
+  check(Number.isSafeInteger(maxLog) && maxLog >= 0);
+  // B24-B AT3: a bare-string expiredDevices iterated per
+  // character into the Set, so device "d" read as expired and
+  // the intended device did not; an unbounded/non-string list
+  // retained verbatim. Validate like every other adapter shape.
+  check(Array.isArray(expiredDevices) &&
+    expiredDevices.length <= 10000 &&
+    expiredDevices.every((d) => typeof d === "string" &&
+      d.length >= 1 && d.length <= 128));
   const expired = new Set(expiredDevices);
   const log = [];
   return {
     synthetic: true,
     log,
     async send(message = {}) {
+      // B31-B BA3: a null/non-object message crashed on
+      // Object.keys with a TypeError, and deviceId was any
+      // non-empty string retained verbatim in the bounded-count
+      // log (1000 x 100k chars). Bound it like expiredDevices
+      // (AT3) and the dispatcher's target shape (<=128).
+      check(message && typeof message === "object" &&
+        !Array.isArray(message));
       const keys = Object.keys(message).sort();
       check(JSON.stringify(keys) ===
         JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
-        typeof message.deviceId === "string" && message.deviceId.length > 0 &&
+        typeof message.deviceId === "string" &&
+        message.deviceId.length >= 1 && message.deviceId.length <= 128 &&
         ["fcm", "apns", "webpush"].includes(message.provider) &&
         KINDS.includes(message.kind) &&
         typeof message.dedupKey === "string" &&

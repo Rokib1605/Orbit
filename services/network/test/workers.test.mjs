@@ -60,11 +60,14 @@ test("runOnce dispatches scheduled, sends valid reminder, skips invalid", async 
   const retry=await s.scheduled.schedule(ta2,{room,clientId:uuid(),envelope:env("retry"),sendAt:new Date(now+1000).toISOString()});
   now+=2000;
   for(let count=1;count<=5;count++){
+    // B3-B: internal-error retries back off (30 s doubling via
+    // next_attempt_at); advance past the deferral each tick.
+    now+=16*60000;
     await s.workers.runOnce({credentialsFor:()=>{throw new Error("temporary provider failure");}});
-    const row=(await s.scheduled.list(ta2)).find(r=>r.id===retry.id);
+    const row=(await s.scheduled.list(await issue(a))).find(r=>r.id===retry.id);
     assert.equal(row.attempts,count);
     assert.equal(row.status,count===5?"failed":"pending");
   }
-  assert.equal((await s.workers.runOnce({credentialsFor:()=>ta2})).scheduled.length,0);
-  assert.equal((await s.delivery.sync(tb,{room,after:0})).events.length,1);
+  assert.equal((await s.workers.runOnce({credentialsFor:async()=>issue(a)})).scheduled.length,0);
+  assert.equal((await s.delivery.sync(await issue(b),{room,after:0})).events.length,1);
 });

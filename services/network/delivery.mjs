@@ -30,6 +30,24 @@ const fields = (data, required, optional = []) => {
 };
 
 export function delivery(database, resolve = async (_db, principal) => principal) {
+  // B18-B AN3: received blocks are unbounded (AB2 caps only
+  // issued), and sync/history loaded the account's whole
+  // block set per page to hide heart/unheart from blocked
+  // senders. Only senders on this page can be hidden; scope
+  // the load to them (<= page limit).
+  async function blockedAmong(db, accountId, events) {
+    const senders = [...new Set(events
+      .filter((e) => e.kind === "heart" || e.kind === "unheart")
+      .map((e) => e.sender))];
+    if (!senders.length) return new Set();
+    const { rows } = await db.query(
+      `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
+       FROM orbit_blocks
+       WHERE (actor=$1 AND target=ANY($2::uuid[]))
+          OR (target=$1 AND actor=ANY($2::uuid[]))`,
+      [accountId, senders]);
+    return new Set(rows.map((r) => r.other));
+  }
   async function authorize(db, principal, room, write = false) {
     check(uuid(principal?.accountId) && uuid(principal?.deviceId), "sign_in");
     check(uuid(room));
@@ -148,6 +166,49 @@ export function delivery(database, resolve = async (_db, principal) => principal
             [room, target]);
           check(!deleted, "unavailable");
         }
+        // B6-B AB3: heart/unheart had no state check, so every
+        // fresh clientId appended another reaction event
+        // (verified seq 2,3,4 for three identical hearts) --
+        // unbounded event/seq growth at heart's 120/min and
+        // sync pages full of duplicate reactions. The room
+        // FOR UPDATE lock above serializes appends, so the
+        // latest reaction state is exact: a repeat of the
+        // current state returns that event as duplicate
+        // instead of appending. Only within the join floor:
+        // after a rejoin the old reaction is below the floor
+        // and a fresh one must append to be visible. A first
+        // unheart with no prior heart still appends once
+        // (there is no event to return); repeats dedupe.
+        // B9-B AE5: edit had no state check (the AB3 heart
+        // mirror): every fresh clientId re-appended the
+        // identical edit (verified seq 2,3,4), unbounded
+        // event/seq growth at edit's 60/min and sync pages of
+        // duplicate edits. The room FOR UPDATE lock serializes
+        // appends, so the latest edit is exact: repeating the
+        // current envelope returns it as duplicate. Editing
+        // back to an older envelope still appends (it differs
+        // from the latest). Only within the join floor, like
+        // hearts: after a rejoin the old edit is invisible.
+        if (kind === "edit") {
+          const latest = await one(db, `SELECT ${selectEvent}
+            FROM orbit_events WHERE room_id=$1 AND target=$2
+              AND sender=$3 AND kind='edit'
+            ORDER BY seq DESC LIMIT 1`,
+            [room, target, principal.accountId]);
+          if (latest && latest.envelope === packet &&
+              latest.seq > member.joined_after)
+            return { event: latest, duplicate: true };
+        }
+        if (kind === "heart" || kind === "unheart") {
+          const latest = await one(db, `SELECT ${selectEvent}
+            FROM orbit_events WHERE room_id=$1 AND target=$2
+              AND sender=$3 AND kind IN ('heart','unheart')
+            ORDER BY seq DESC LIMIT 1`,
+            [room, target, principal.accountId]);
+          if (latest && latest.kind === kind &&
+              latest.seq > member.joined_after)
+            return { event: latest, duplicate: true };
+        }
       }
       check(r.last_seq < 2147483647, "room_full");
       const seq = r.last_seq + 1;
@@ -189,11 +250,7 @@ export function delivery(database, resolve = async (_db, principal) => principal
       // to the other party in a shared group (presence/inbox
       // already hide blocked pairs; sync previously leaked read
       // progress and reactions live).
-      const { rows: blockedRows } = await db.query(
-        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
-         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
-        [principal.accountId]);
-      const blockedSet = new Set(blockedRows.map((r) => r.other));
+      const blockedSet = await blockedAmong(db, principal.accountId, rows);
       const events = rows.map(({target_seq, reply_seq, ...event}) => {
         if (target_seq !== null && target_seq <= floor)
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
@@ -230,6 +287,33 @@ export function delivery(database, resolve = async (_db, principal) => principal
     return database.transaction(async db => {
       const principal = await resolve(db, credentials);
       const { r, member } = await authorize(db, principal, room, true);
+      // B15-B AK6: read was not desired-state -- an exact
+      // lost-response retry arriving after a roster change
+      // failed roster_changed although the cursor was already
+      // recorded (the B-F1 send-replay mirror). A through at
+      // or below the stored private cursor replays unchanged,
+      // but only when nothing would be published by running
+      // the full path: receipts disabled, or the published
+      // receipt already covers it. A future/bogus rev is a
+      // protocol error, not a retry (B-F1 guard), and an
+      // advancing read keeps every check below.
+      if (rev <= r.revision) {
+        const stored = await one(db,
+          `SELECT pr.through AS private_through,
+                  rc.through AS receipt_through,
+                  p.read_receipts
+           FROM orbit_private_reads pr
+           LEFT JOIN orbit_receipts rc ON rc.room_id=pr.room_id
+             AND rc.account_id=pr.account_id
+           LEFT JOIN orbit_chat_prefs p ON p.room_id=pr.room_id
+             AND p.account_id=pr.account_id
+           WHERE pr.room_id=$1 AND pr.account_id=$2`,
+          [room, principal.accountId]);
+        if (stored && stored.private_through >= through &&
+            ((stored.read_receipts === false) ||
+             (stored.receipt_through ?? 0) >= through))
+          return { through: stored.private_through };
+      }
       check(r.revision === rev, "roster_changed");
       check(through > member.joined_after && through <= r.last_seq);
       const pref = await one(db, `SELECT read_receipts FROM orbit_chat_prefs
@@ -255,6 +339,56 @@ export function delivery(database, resolve = async (_db, principal) => principal
     check(number(rev,1) && uuid(member));
     return database.transaction(async db => {
       const principal = await resolve(db, credentials);
+      // B16-B AL2: remove/leave was not desired-state -- an
+      // exact lost-response retry could never succeed: the
+      // removal itself bumped the revision (original rev ->
+      // roster_changed), a refreshed rev hit the already-
+      // inactive member row (unavailable), and a self-leave
+      // retry failed authorize()'s active-membership check
+      // outright, all indistinguishable from a refused removal
+      // (the AI5 addMember mirror). Already-inactive is the
+      // desired state: the owner, or the leaver themself, gets
+      // the current {rev, closed} unchanged, no second bump.
+      // Guards: device must be live (authorize's sign_in check,
+      // replicated since authorize cannot run for a leaver),
+      // group rooms only, never the owner, a future/bogus rev
+      // is a protocol error not a retry (B-F1/AK6 guard), and
+      // anyone else falls through to the existing checks and
+      // errors exactly as before. The room row is locked
+      // FOR UPDATE and the inactive state re-verified under
+      // it, so a concurrent re-add cannot be replayed over;
+      // the unlocked pre-read only decides whether to try, so
+      // a non-member who knows the room UUID still cannot
+      // queue on the room lock ahead of legitimate sends (B1).
+      check(uuid(principal?.accountId) && uuid(principal?.deviceId),
+        "sign_in");
+      check(uuid(room));
+      const prior = await one(db,
+        `SELECT r.kind,r.owner,r.revision,r.closed,m.active
+         FROM orbit_rooms r
+         JOIN orbit_members m ON m.room_id=r.id AND m.account_id=$2
+         WHERE r.id=$1`, [room, member]);
+      if (prior && !prior.active && prior.kind === "group" &&
+          member !== prior.owner &&
+          (principal.accountId === prior.owner ||
+           principal.accountId === member)) {
+        const device = await one(db, `SELECT id FROM orbit_devices
+          WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,
+          [principal.deviceId, principal.accountId]);
+        check(device, "sign_in");
+        const r = await one(db,
+          "SELECT * FROM orbit_rooms WHERE id=$1 FOR UPDATE", [room]);
+        const m = await one(db,
+          `SELECT active FROM orbit_members
+           WHERE room_id=$1 AND account_id=$2`, [room, member]);
+        if (r && m && !m.active && r.kind === "group" &&
+            member !== r.owner &&
+            (principal.accountId === r.owner ||
+             principal.accountId === member)) {
+          check(rev <= r.revision, "roster_changed");
+          return { rev: r.revision, closed: r.closed };
+        }
+      }
       const { r } = await authorize(db, principal, room, true);
       check(r.revision === rev, "roster_changed");
       check(r.kind === "group" && member !== r.owner &&
@@ -264,11 +398,55 @@ export function delivery(database, resolve = async (_db, principal) => principal
       check(updated, "unavailable");
       await db.query("DELETE FROM orbit_receipts WHERE room_id=$1 AND account_id=$2", [room,member]);
       const { n } = await one(db, "SELECT count(*)::int AS n FROM orbit_members WHERE room_id=$1 AND active", [room]);
+      // B12-B AH5: removal (owner removes, or self-leave) never
+      // touched MLS state -- the removed account's devices
+      // stayed on the roster, the group stayed unsuspended and
+      // append()'s suspension gate let remaining members keep
+      // sending envelopes a removed roster device could still
+      // decrypt once MLS is real (verified suspended=false,
+      // no rekey queued; device revocation already queues
+      // this via queueDeviceRevocation, member removal was
+      // the missing mirror). Queue a device_removed rekey per
+      // roster device and suspend, in the same transaction.
+      // Only when the room stays open: a closing room's group
+      // is unreachable and a pending rekey there would strand
+      // forever (B4-B Z1). Lock order: room FOR UPDATE (held
+      // by authorize) -> group -> roster rows, matching
+      // queueDeviceRevocation's g-before-m order.
+      if (n >= 2) {
+        const group = await one(db,
+          "SELECT room_id FROM orbit_mls_groups WHERE room_id=$1 FOR UPDATE",
+          [room]);
+        if (group) {
+          const { rows: roster } = await db.query(
+            `SELECT device_id FROM orbit_mls_members
+             WHERE room_id=$1 AND account_id=$2
+               AND removed_epoch IS NULL ORDER BY device_id FOR UPDATE`,
+            [room, member]);
+          for (const { device_id } of roster)
+            await db.query(
+              `INSERT INTO orbit_mls_rekey_queue(id,room_id,device_id,reason)
+               VALUES($1,$2,$3,'device_removed')
+               ON CONFLICT (room_id,device_id,reason)
+                 WHERE status='pending' DO NOTHING`,
+              [randomUUID(), room, device_id]);
+          if (roster.length)
+            await db.query(
+              "UPDATE orbit_mls_groups SET suspended=true WHERE room_id=$1",
+              [room]);
+        }
+      }
       // B2: a group that drops to 2 members stays open and readable
       // (close only below 2). Previously n<3 permanently destroyed
       // history/sync for the remaining pair when one trio member left.
       const closed = n < 2;
-      const row = await one(db, `UPDATE orbit_rooms SET revision=revision+1,closed=$2
+      // REV-08A: stamp closed_at (migration 030) on first close
+      // only. authorize() already required NOT closed, and the
+      // CASE keeps any pre-existing stamp and never clears it on
+      // a stays-open removal, so the stamp is idempotent.
+      const row = await one(db, `UPDATE orbit_rooms SET revision=revision+1,closed=$2,
+          closed_at=CASE WHEN $2 AND closed_at IS NULL THEN now()
+                         ELSE closed_at END
         WHERE id=$1 RETURNING revision AS rev,closed`, [room,closed]);
       return row;
     });
@@ -292,11 +470,7 @@ export function delivery(database, resolve = async (_db, principal) => principal
         FROM orbit_events e WHERE room_id=$1 AND seq>$2 AND seq<$3
         ORDER BY seq DESC LIMIT $4`, [room, floor, upper, limit + 1]);
       const more = rows.length > limit;
-      const { rows: blockedRows } = await db.query(
-        `SELECT CASE WHEN actor=$1 THEN target ELSE actor END AS other
-         FROM orbit_blocks WHERE actor=$1 OR target=$1`,
-        [principal.accountId]);
-      const blockedSet = new Set(blockedRows.map((r) => r.other));
+      const blockedSet = await blockedAmong(db, principal.accountId, rows);
       const page = rows.slice(0, limit).map(({target_seq, reply_seq, ...event}) => {
         if (target_seq !== null && target_seq <= floor)
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};

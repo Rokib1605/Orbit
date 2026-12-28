@@ -2,15 +2,192 @@
 // production process must refuse to start on missing/weak config
 // instead of silently falling back to lab defaults. Secrets are
 // validated for presence/shape only and never logged or returned.
+import { domainToASCII } from "node:url";
 import { schemaVersion } from "./database.mjs";
 import { parseFlags, PROTOTYPE_FEATURES } from "./flags.mjs";
+import { parseTrustedProxies } from "./source-attribution.mjs";
+import { redactForLog } from "./log-redaction.mjs";
 
-const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+// REV-12 adversarial: hostname checks must see through the
+// aliases resolvers/libpq accept but a literal set misses:
+// case (postgres: is a non-special scheme, hostname is NOT
+// lowercased), trailing dot ("localhost.", "x.invalid."),
+// "*.localhost" (loopback by RFC 6761), inet_aton numeric
+// forms ("0x7f000001", "2130706433", "0177.0.0.1", "127.1"),
+// the whole 127/8 and 0/8 ranges, and IPv4-mapped ::ffff:7f00:1.
+function normalizedHost(hostname) {
+  let host = String(hostname ?? "");
+  // REV-13 adversarial: pg-connection-string percent-decodes
+  // postgres: hostnames ("%6cocalhost" connects to localhost,
+  // "127%2e0%2e0%2e1" to 127.0.0.1) while URL keeps them encoded
+  // (non-special scheme); classify the decoded host pg will use.
+  try { host = decodeURIComponent(host); } catch { /* raw: pg refuses */ }
+  host = host.replace(/[\t\r\n]/g, "").trim()
+    .replace(/^\[(.*)\]$/, "$1");
+  // REV-14 adversarial: postgres: is non-special, so URL keeps
+  // unicode hosts raw while the resolver IDNA-normalizes them
+  // ("ｌocalhost" and "127。0。0。1" both resolve to loopback,
+  // verified with dns.lookup). Classify the ASCII form. IP
+  // literals and socket paths yield "" and keep the raw host.
+  const ascii = domainToASCII(host);
+  if (ascii) host = ascii;
+  return host.toLowerCase().replace(/\.$/, "");
+}
+function numericIpv4FirstOctet(host) {
+  if (!/^[0-9a-fx.]+$/i.test(host)) return null;
+  const parts = host.split(".");
+  if (parts.length > 4 || parts.some((p) => p === "")) return null;
+  const nums = [];
+  for (const p of parts) {
+    let n;
+    if (/^0x[0-9a-f]+$/i.test(p)) n = parseInt(p, 16);
+    else if (/^0[0-7]+$/.test(p)) n = parseInt(p, 8);
+    else if (/^\d+$/.test(p)) n = Number(p);
+    else return null;
+    if (!Number.isSafeInteger(n) || n < 0) return null;
+    nums.push(n);
+  }
+  const lastMax = [2 ** 32, 2 ** 24, 2 ** 16, 256][parts.length - 1];
+  if (nums.at(-1) >= lastMax || nums.slice(0, -1).some((n) => n > 255))
+    return null;
+  let addr = nums.at(-1);
+  nums.slice(0, -1).forEach((n, i) => { addr += n * 2 ** (8 * (3 - i)); });
+  return Math.floor(addr / 2 ** 24);
+}
+function isLocalHostname(hostname) {
+  const host = normalizedHost(hostname);
+  // REV-13: "::" (unspecified, connects to loopback like
+  // 0.0.0.0), IPv4-mapped/compatible forms whose first octet is
+  // 0/127 ("::ffff:0:1" = 0.0.0.1, "::7f00:1" = 127.0.0.1; URL
+  // canonicalizes both), and /etc/hosts loopback aliases
+  // (localhost.localdomain, ip6-*, broadcasthost) were accepted
+  // as remote/real hosts in production.
+  // REV-14 adversarial: a percent-encoded unix-socket directory
+  // ("%2Fvar%2Frun%2Fpostgresql") decoded to a host starting
+  // with "/" — pg treats it as a domain socket (isDomainSocket)
+  // on this machine, yet it passed production as a "remote"
+  // host with the TLS ack. A socket path is local by definition.
+  if (host.startsWith("/") ||
+      host === "localhost" || host.endsWith(".localhost") ||
+      host === "localhost.localdomain" ||
+      host.endsWith(".localhost.localdomain") ||
+      host === "ip6-localhost" || host === "ip6-loopback" ||
+      host === "broadcasthost" ||
+      host === "::" || host === "::1" ||
+      host.startsWith("::ffff:127.") || host.startsWith("::127."))
+    return true;
+  const v6 = /^::(?:ffff:)?([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(host);
+  if (v6) {
+    const first = parseInt(v6[1], 16) >> 8;
+    if (first === 127 || first === 0) return true;
+  }
+  const first = numericIpv4FirstOctet(host);
+  return first === 127 || first === 0;
+}
+function isPlaceholderHostname(hostname) {
+  const host = normalizedHost(hostname);
+  // SEC-02 G1/G1c: the staging template's example.com hosts (and
+  // example.net/.org, RFC 2606) plus the reserved .example/.test
+  // TLDs are placeholders exactly like .invalid. Before this, an
+  // unedited template validated in staging+ADDA_IDP and in
+  // production once only DATABASE_URL was added. Callers scope
+  // this to production, deployed+ADDA_IDP, and the deployed
+  // App Links host, so disposable staging without a named IdP
+  // keeps its synthetic .invalid/example.com fixtures.
+  return host === "invalid" || host.endsWith(".invalid") ||
+    host === "example" || host.endsWith(".example") ||
+    host === "test" || host.endsWith(".test") ||
+    ["example.com", "example.net", "example.org"].some(
+      (d) => host === d || host.endsWith("." + d));
+}
+// SEC-02 G1b: template credential placeholders
+// (replace-with-*/replace-via-*). Case/whitespace-insensitive;
+// the value itself is never echoed into an error.
+function isPlaceholderCredential(value) {
+  return typeof value === "string" &&
+    value.trim().toLowerCase().startsWith("replace-");
+}
+
+// SEC-02 G4: an IP-literal App Links / redirect host can never
+// serve assetlinks.json for a verified App Link. Covers dotted
+// IPv4, IPv6 (URL hostname keeps brackets stripped by
+// normalizedHost), and inet_aton numeric forms (2130706433,
+// 0xcb00710a, 203.1) via numericIpv4FirstOctet.
+function isIpLiteralHostname(hostname) {
+  const host = normalizedHost(hostname);
+  return host.includes(":") || numericIpv4FirstOctet(host) !== null;
+}
+// SEC-02 G5b/G6: URL parsing silently normalizes dot segments
+// and percent-encodings, so canonicality must be judged on the
+// raw env string. A canonical path is "/" or unreserved
+// segments joined by single slashes, no trailing slash, no
+// "." / ".." segment, no "%", "\\", whitespace or control.
+function rawUrlPath(raw) {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/i
+    .exec(String(raw ?? ""));
+  return m ? (m[1] ?? "") : null;
+}
+function isCanonicalUrlPath(raw, { rootOnly = false } = {}) {
+  const path = rawUrlPath(raw);
+  if (path === null) return false;
+  if (path === "") return true;
+  if (rootOnly) return false;
+  return /^\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(path) &&
+    !path.split("/").some((s) => s === "." || s === "..");
+}
 const MODES = ["lab", "staging", "production"];
+
+const ENV_KEYS = ["ADDA_MODE", "DATABASE_URL", "PORT", "OIDC_ISSUER",
+  "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI",
+  "ADDA_IDP", "ADDA_APP_LINK_HOST", "ADDA_FLAGS", "ADDA_SYNTHETIC_DATA",
+  "ADDA_ALLOW_LOCAL_DB", "ADDA_DB_TLS_ACK", "ADDA_REGISTRATION",
+  "ADDA_REGISTRATION_ALLOWLIST", "ADDA_OIDC_ALLOW_HTTP_LOOPBACK",
+  "ADDA_LOG_LEVEL", "ADDA_TRUSTED_PROXIES", "ADDA_MLS_RETENTION_DAYS",
+  "ADDA_MLS_RETENTION_DRY_RUN"];
 
 export function loadConfig(env = process.env) {
   const errors = [];
-  const mode = env.ADDA_MODE ?? "lab";
+  // REV-13 adversarial: a non-object env (null, "production",
+  // 123, []) spread to {} and silently selected lab mode with
+  // prototype features on; inherited properties were dropped by
+  // the spread the same way. Env must be an object, and the keys
+  // below are snapshotted by name (inherited values count, a
+  // getter cannot flip a value between checks). PG* keys are
+  // read for the ambient-override check at DATABASE_URL below.
+  if (!env || typeof env !== "object" || Array.isArray(env)) {
+    const err = new Error("Invalid configuration: env must be an object");
+    err.code = "invalid_config";
+    err.errors = ["env must be an object"];
+    throw err;
+  }
+  const source = env;
+  env = {};
+  for (const k of [...ENV_KEYS, "PGPORT", "PGUSER", "PGPASSWORD",
+      "PGSSLMODE", "PGBINARY", "PGCLIENT_ENCODING",
+      "PGREPLICATION", "PGPASSFILE", "PGAPPNAME",
+      "PGSSLNEGOTIATION", "PGHOSTADDR", "PGSSLROOTCERT",
+      // B19-B AO3: remaining libpq service/TLS/auth overrides.
+      "PGSERVICE", "PGSERVICEFILE", "PGSSLCERT", "PGSSLKEY",
+      "PGSSLCRL", "PGSSLCRLDIR", "PGREQUIRESSL",
+      "PGCHANNELBINDING", "PGGSSLIB", "PGKRBSRVNAME", "PGSSLSNI",
+      "PGSSLCERTMODE", "PGREQUIREPEER", "PGSSLCOMPRESSION",
+      "PGSSLMINPROTOCOLVERSION", "PGSSLMAXPROTOCOLVERSION",
+      "PGREALM",
+      "USER", "USERNAME"])
+    env[k] = source[k];
+  // REV-12 adversarial: only undefined is unset. A programmatic
+  // null/non-string (ADDA_IDP: null skipped the IdP tightening
+  // and production App-Link requirement; numeric client id /
+  // secret / allowlist crashed .trim/.split instead of failing
+  // as invalid_config; ADDA_FLAGS: ["a05:on"] coerced) is a
+  // startup error, treated as unset for the remaining checks.
+  for (const k of ENV_KEYS)
+    if (env[k] !== undefined && typeof env[k] !== "string") {
+      errors.push(k + " must be a string when set");
+      env[k] = undefined;
+    }
+  // REV-11: only undefined is unset (lab); null is unknown.
+  const mode = env.ADDA_MODE === undefined ? "lab" : env.ADDA_MODE;
   if (!MODES.includes(mode)) errors.push("ADDA_MODE must be lab|staging|production");
   const deployed = mode !== "lab";
 
@@ -21,23 +198,200 @@ export function loadConfig(env = process.env) {
   // for a private-network hop. Disposable local staging is exempt.
   if (databaseUrl) {
     const db = URL.parse(databaseUrl);
-    if (!db?.hostname || !["postgres:", "postgresql:"].includes(db.protocol) ||
-        db.pathname.length < 2 || db.searchParams.has("host") || db.searchParams.has("hostaddr"))
+    // REV-12 adversarial: duplicate query params are a parser
+    // differential — searchParams.get() reads the FIRST
+    // sslmode while pg-connection-string keeps the LAST, so
+    // "?sslmode=verify-full&sslmode=disable" passed config and
+    // connected with ssl:false. Reject duplicates outright,
+    // plus ssl*/libpq params that can redirect or weaken TLS
+    // (sslcert/sslkey/sslrootcert read local files) and any
+    // fragment.
+    const paramKeys = db ? [...db.searchParams.keys()] : [];
+    // REV-13 adversarial: query params also override the URL
+    // authority in pg-connection-string ("?user=admin",
+    // "?password=…", "?port=1" connect as/to something other
+    // than the reviewed URL; verified against the bundled
+    // parser + ConnectionParameters) and change session
+    // semantics (replication, binary, client_encoding,
+    // statement/lock/idle/query timeouts). Case variants
+    // ("HOST=", "SSLROOTCERT=") are ignored by pg but libpq
+    // keywords are case-insensitive.
+    // REV-14 adversarial: REV-13's ban list still let every
+    // unlisted param ride along ("?sslca=", "?gsslib=",
+    // "?connectionTimeoutMillis=" — which ConnectionParameters
+    // does honour over database.mjs's 5000 — a lone
+    // "?SSLMODE=disable" that libpq honours, and any future
+    // pg/libpq keyword). The comment above always said only
+    // four params may ride along; enforce that as an exact
+    // allowlist (lowercase names only, duplicates refused).
+    const lowerKeys = paramKeys.map((k) => k.toLowerCase());
+    // REV-15 adversarial: port 0 ("...:0", "...:000") passed
+    // as a reviewed port; pg connects to port 0 (never the
+    // reviewed server) and the backup drill's numeric 0 fell
+    // through pg val() to ambient PGPORT. Refuse it outright.
+    // REV-18 adversarial: a comma host ("127.0.0.1,db.example")
+    // is libpq multi-host syntax — psql/pg_dump given this same
+    // DATABASE_URL would try the loopback first — while URL and
+    // node-pg treat it as one literal hostname, so production
+    // reviewed it as a remote TLS host and the local-database
+    // check never saw the loopback. Percent-encoded commas
+    // decode to the same list in pg-connection-string. Refuse.
+    let badHost = false;
+    try {
+      const decoded = decodeURIComponent(db?.hostname ?? "");
+      badHost = decoded.includes(",");
+      // REV-19 adversarial: percent-encoded control/space/colon
+      // in the hostname ("127.0.0.1%00.evil.example",
+      // "localhost%00.…", "127.0.0.1%3a5432.…") decoded to a
+      // host pg/libpq see with an embedded NUL/space/colon —
+      // C-string truncation in libpq tools given the same URL
+      // resolves the loopback prefix — while config reviewed a
+      // remote TLS hostname (verified accepted in production).
+      // A reviewed hostname is a DNS name, a bracketed IP
+      // literal, or a unix-socket path; anything else refuses.
+      if (/[\u0000-\u0020\u007f\\]/.test(decoded) ||
+          (decoded.includes(":") && !decoded.startsWith("[")) ||
+          /[;@#?=&+'"<>\^`{|}~$%()*!]/.test(decoded) ||
+          // REV-20 adversarial: the delimiter set still missed
+          // a mid-host slash ("db.example%2Fevil.example"
+          // accepted in production; only a LEADING slash is
+          // the staging socket path) and malformed brackets
+          // ("%5Bdb.example%5D" reviewed as a remote host no
+          // resolver accepts as written). A bracketed host
+          // must be a bracketed IP literal.
+          (decoded.includes("/") && !decoded.startsWith("/")) ||
+          ((decoded.includes("[") || decoded.includes("]")) &&
+            !/^\[[0-9a-fA-F:.]+\]$/.test(decoded)))
+        badHost = true;
+      // REV-20 adversarial: the same encoded-control alias
+      // class in the OTHER reviewed components — a database
+      // "adda%00evil" or user "admin%00x" passed production
+      // (verified), while libpq C-string truncation connects
+      // to/as the prefix and node-pg sends the full string:
+      // the reviewed database/user is not the connected one.
+      // Control/space/backslash, and a slash inside the
+      // database name or user, refuse like the host.
+      const decodedUser = decodeURIComponent(db?.username ?? "");
+      const decodedDb =
+        decodeURIComponent((db?.pathname ?? "").replace(/^\//, ""));
+      if (/[\u0000-\u0020\u007f\\/]/.test(decodedUser) ||
+          /[\u0000-\u0020\u007f\\/]/.test(decodedDb))
+        badHost = true;
+    } catch { /* malformed encoding: checks below refuse */ }
+    // REV-20 adversarial: the param NAME allowlist never
+    // checked VALUES — "?sslnegotiation=bogus" (pg throws at
+    // connect), "?sslmode=bogus" under the TLS ack, and an
+    // application_name with an embedded NUL all passed
+    // production config (verified), so the reviewed TLS/
+    // session shape was not the connected one. Allowlisted
+    // names carry allowlisted values only.
+    const paramValueBad = db && (
+      (db.searchParams.has("sslmode") &&
+        !["", "disable", "allow", "prefer", "require",
+          "verify-ca", "verify-full"]
+          .includes(db.searchParams.get("sslmode"))) ||
+      (db.searchParams.has("sslnegotiation") &&
+        !["postgres", "direct"]
+          .includes(db.searchParams.get("sslnegotiation"))) ||
+      ["application_name", "fallback_application_name"].some(
+        (k) => db.searchParams.has(k) &&
+          (/[\u0000-\u001f\u007f]/.test(db.searchParams.get(k)) ||
+            db.searchParams.get(k).length > 64)));
+    if (!db?.hostname || badHost || paramValueBad ||
+        !["postgres:", "postgresql:"].includes(db.protocol) ||
+        db.pathname.length < 2 || db.hash ||
+        (db.port && Number(db.port) === 0) ||
+        new Set(lowerKeys).size !== lowerKeys.length ||
+        paramKeys.some((k) => !["sslmode", "application_name",
+          "fallback_application_name", "sslnegotiation"].includes(k)))
       errors.push("DATABASE_URL must specify a PostgreSQL host and database");
-    else if (!deployed && !localHosts.has(db.hostname))
+    else if (!deployed && !isLocalHostname(db.hostname))
       errors.push("lab mode refuses a remote DATABASE_URL (use staging with synthetic-data ack)");
-    else if (deployed && localHosts.has(db.hostname) &&
+    else if (deployed && isLocalHostname(db.hostname) &&
         (mode !== "staging" || env.ADDA_ALLOW_LOCAL_DB !== "1"))
       errors.push("Local databases require explicit disposable staging mode");
-    else if (deployed && !localHosts.has(db.hostname) &&
+    else if (deployed && !isLocalHostname(db.hostname) &&
         db.searchParams.get("sslmode") !== "verify-full" &&
         env.ADDA_DB_TLS_ACK !== "1")
       errors.push("remote DATABASE_URL requires sslmode=verify-full (or ADDA_DB_TLS_ACK=1 for a private-network hop)");
+    // REV-13 adversarial: pg ConnectionParameters falls back to
+    // ambient PG* env for components the URL omits (verified:
+    // no URL port/user/password + PGPORT/PGUSER/PGPASSWORD
+    // connects to/as the ambient values; no sslmode +
+    // PGSSLMODE=no-verify silently weakens TLS). Host/database
+    // are always required above, so PGHOST/PGDATABASE can never
+    // substitute. Refuse the ambiguity: put the component in
+    // DATABASE_URL or unset the PG* variable.
+    // REV-14 adversarial: the ambient set was incomplete.
+    // PGBINARY/PGCLIENT_ENCODING/PGREPLICATION are read by
+    // ConnectionParameters val() exactly like the banned
+    // ?binary/?client_encoding/?replication params (verified);
+    // a URL with no user falls back to the OS USER/USERNAME
+    // captured in pg defaults, not just PGUSER; and an empty
+    // "?sslmode=" leaves ssl unset in pg-connection-string, so
+    // PGSSLMODE applied despite the param being present.
+    // PGOPTIONS/PGCONNECT_TIMEOUT stay overridden by the
+    // explicit options/connectionTimeoutMillis in database.mjs.
+    if (db?.hostname) {
+      const ambient = [];
+      if (!db.port && env.PGPORT) ambient.push("PGPORT");
+      if (!db.username && env.PGUSER) ambient.push("PGUSER");
+      if (!db.username && !env.PGUSER && (env.USER || env.USERNAME))
+        ambient.push(env.USER ? "USER" : "USERNAME");
+      if (!db.password && env.PGPASSWORD) ambient.push("PGPASSWORD");
+      // REV-15 adversarial: a passwordless URL also consults
+      // the pgpass file (pg client _getPassword -> pgpass,
+      // PGPASSFILE or ~/.pgpass, wildcard entries verified);
+      // an ambient PGPASSFILE is the same invisible credential
+      // source as ambient PGPASSWORD above.
+      if (!db.password && env.PGPASSFILE) ambient.push("PGPASSFILE");
+      if (!db.searchParams.get("sslmode") && env.PGSSLMODE)
+        ambient.push("PGSSLMODE");
+      // REV-20 adversarial: the ambient set still missed the
+      // remaining val() fall-throughs database.mjs does not
+      // pin — PGAPPNAME/PGSSLNEGOTIATION reached a pg Client
+      // built exactly as database.mjs builds it (verified
+      // application_name="spoof", sslnegotiation="direct"
+      // under a reviewed verify-full URL; the drill refused
+      // both in REV-19, config never did). PGHOSTADDR/
+      // PGSSLROOTCERT are the libpq equivalents for tools
+      // given the same URL+env: an invisible host-address
+      // override and an invisible TLS trust root, the
+      // PGPASSFILE class. Refuse all four when set.
+      for (const k of ["PGBINARY", "PGCLIENT_ENCODING",
+          "PGREPLICATION", "PGAPPNAME", "PGSSLNEGOTIATION",
+          "PGHOSTADDR", "PGSSLROOTCERT"])
+        if (env[k]) ambient.push(k);
+      // B19-B AO3: the libpq set still missed the service-file
+      // and TLS/auth overrides. PGSERVICE/PGSERVICEFILE can
+      // redirect host/user/password wholesale for libpq tools
+      // given the same URL+env (backup-drill already refuses
+      // PGSERVICE for exactly this), and PGSSLCERT/PGSSLKEY/
+      // PGSSLCRL(DIR)/PGREQUIRESSL/PGCHANNELBINDING/PGGSSLIB/
+      // PGKRBSRVNAME/PGSSLSNI/PGSSLCERTMODE/PGREQUIREPEER/
+      // PGSSLCOMPRESSION/PGSSL{MIN,MAX}PROTOCOLVERSION/PGREALM
+      // silently change the TLS/auth shape reviewed above.
+      // Refuse all when set, like PGHOSTADDR/PGSSLROOTCERT.
+      for (const k of ["PGSERVICE", "PGSERVICEFILE", "PGSSLCERT",
+          "PGSSLKEY", "PGSSLCRL", "PGSSLCRLDIR", "PGREQUIRESSL",
+          "PGCHANNELBINDING", "PGGSSLIB", "PGKRBSRVNAME",
+          "PGSSLSNI", "PGSSLCERTMODE", "PGREQUIREPEER",
+          "PGSSLCOMPRESSION", "PGSSLMINPROTOCOLVERSION",
+          "PGSSLMAXPROTOCOLVERSION", "PGREALM"])
+        if (env[k]) ambient.push(k);
+      if (ambient.length)
+        errors.push("DATABASE_URL omits components that ambient " +
+          ambient.join("/") + " would override (set them in " +
+          "DATABASE_URL or unset the PG* variables)");
+    }
   } else if (deployed) {
     errors.push("DATABASE_URL must specify a PostgreSQL host and database");
   }
 
-  const port = Number(env.PORT ?? 4184);
+  // REV-12: decimal digits only; Number() forms ("0x10",
+  // "4.184e3", " 4184 ", "+4184") are refused, not reinterpreted.
+  const port = env.PORT === undefined ? 4184
+    : /^\d+$/.test(env.PORT) ? Number(env.PORT) : NaN;
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     errors.push("PORT must be 1..65535");
 
@@ -52,14 +406,48 @@ export function loadConfig(env = process.env) {
     if (issuer?.protocol !== "https:" || issuer.username || issuer.password ||
         issuer.search || issuer.hash)
       errors.push("OIDC_ISSUER must be an https URL outside lab mode");
-    if (!oidc.clientId) errors.push("OIDC_CLIENT_ID is required outside lab mode");
+    if (!oidc.clientId.trim()) errors.push("OIDC_CLIENT_ID is required outside lab mode");
+    if (mode === "production" && issuer &&
+        (isPlaceholderHostname(issuer.hostname) ||
+          isLocalHostname(issuer.hostname)))
+      errors.push("OIDC_ISSUER must be a real issuer in production (no placeholder/reserved host or loopback)");
     if (!oidc.hasSecret) errors.push("OIDC_CLIENT_SECRET is required outside lab mode");
-    else if ((env.OIDC_CLIENT_SECRET ?? "").length < 16)
+    else if ((env.OIDC_CLIENT_SECRET ?? "").trim().length < 16)
       errors.push("OIDC_CLIENT_SECRET must be at least 16 characters outside lab mode");
     const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
     if (redirect?.protocol !== "https:" || redirect.username ||
         redirect.password || redirect.search || redirect.hash)
       errors.push("OIDC_REDIRECT_URI must be a fixed https URL outside lab mode");
+    // REV-13 adversarial: the redirect host got none of the
+    // issuer's placeholder/loopback scrutiny, so production
+    // accepted https://foo.localhost/callback (and the IdP arm
+    // below accepted a matching loopback/placeholder App-Link
+    // host) — the hijackable-target shape App Links exist to
+    // prevent. Mirror the issuer rule: production always,
+    // deployed+ADDA_IDP in the arm below.
+    if (mode === "production" && redirect &&
+        (isPlaceholderHostname(redirect.hostname) ||
+          isLocalHostname(redirect.hostname)))
+      errors.push("OIDC_REDIRECT_URI must be a real host in production (no placeholder/reserved host or loopback)");
+    // SEC-02 G7: whitespace anywhere in the client id is an
+    // operator paste error; the raw value is what the provider
+    // sends, so a trimmed-looking id would fail at the IdP.
+    if (/\s/.test(oidc.clientId))
+      errors.push("OIDC_CLIENT_ID must not contain whitespace outside lab mode");
+    // SEC-02 G6: issuer trailing slash / non-canonical path.
+    // iss is re-asserted byte-exact in provider.finish and
+    // discovery returns the canonical issuer, so
+    // "https://id.host/" or "/oidc/" only fails later at
+    // discovery/finish. A canonical path without trailing
+    // slash (Logto-style "/oidc") stays accepted.
+    if (issuer && !isCanonicalUrlPath(oidc.issuer))
+      errors.push("OIDC_ISSUER must be canonical (no trailing slash, dot segment or encoded path) outside lab mode");
+    // SEC-02 G5b: non-canonical redirect path. Enrollment
+    // normalizes silently while Zitadel exact-matches the
+    // registered redirect_uri, so "/auth/../callback" or an
+    // encoded segment is an availability footgun.
+    if (redirect && !isCanonicalUrlPath(env.OIDC_REDIRECT_URI ?? ""))
+      errors.push("OIDC_REDIRECT_URI must be canonical (no trailing slash, dot segment or encoded path) outside lab mode");
   }
 
   // REV-03 IdP selection (gate decision: Zitadel primary, Logto
@@ -75,16 +463,72 @@ export function loadConfig(env = process.env) {
     errors.push("ADDA_IDP must be zitadel|logto when set");
   if (appLinkHost && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(appLinkHost))
     errors.push("ADDA_APP_LINK_HOST must be a bare hostname (no scheme, port or path)");
+  // REV-13: a loopback/placeholder App-Link host (foo.localhost,
+  // 127.0.0.1, app.example.invalid all pass the bare-hostname
+  // shape) defeats the anti-hijack purpose above.
+  if (deployed && appLinkHost &&
+      (isPlaceholderHostname(appLinkHost) || isLocalHostname(appLinkHost)))
+    errors.push("ADDA_APP_LINK_HOST must be a real host (no placeholder/reserved host or loopback)");
+  // SEC-02 G4: IP-literal App Links host (assetlinks.json
+  // verification is hostname-based; an IP can never verify).
+  if (deployed && appLinkHost && isIpLiteralHostname(appLinkHost))
+    errors.push("ADDA_APP_LINK_HOST must be a hostname, not an IP literal");
+  // SEC-02 G1b: replace-* credential placeholders are refused
+  // whenever a real IdP is named, and in production even if
+  // ADDA_IDP was forgotten (G2). Disposable staging without a
+  // named IdP may keep synthetic credentials.
+  if (deployed && (idp || mode === "production")) {
+    if (isPlaceholderCredential(oidc.clientId))
+      errors.push("OIDC_CLIENT_ID must not be a replace-* placeholder when ADDA_IDP is set or in production");
+    if (isPlaceholderCredential(env.OIDC_CLIENT_SECRET ?? ""))
+      errors.push("OIDC_CLIENT_SECRET must not be a replace-* placeholder when ADDA_IDP is set or in production");
+  }
+  // SEC-02 G2: production without ADDA_IDP used to silently drop
+  // the App Links requirement (idp=null, no host accepted), so
+  // forgetting one env var weakened the redirect. Production
+  // must name the IdP or pin the App Links host explicitly;
+  // with a named IdP the host itself is required (below), and
+  // a set host pins the redirect host whether or not ADDA_IDP
+  // is set.
+  if (mode === "production" && !idp && !appLinkHost)
+    errors.push("ADDA_IDP or ADDA_APP_LINK_HOST is required in production (no unnamed IdP with an unpinned redirect)");
+  if (deployed && appLinkHost) {
+    const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
+    if (redirect && redirect.hostname !== appLinkHost)
+      errors.push("OIDC_REDIRECT_URI host must equal ADDA_APP_LINK_HOST");
+    // SEC-02 G5: a verified App Link is https on the default
+    // port; an explicit non-443 port (URL drops ":443") is
+    // not the verified link and Zitadel would need it
+    // registered verbatim.
+    if (redirect?.port)
+      errors.push("OIDC_REDIRECT_URI must use the default https port when ADDA_APP_LINK_HOST is set");
+    // SEC-02 G4 (redirect side).
+    if (redirect && isIpLiteralHostname(redirect.hostname))
+      errors.push("OIDC_REDIRECT_URI host must be a hostname, not an IP literal, when ADDA_APP_LINK_HOST is set");
+  }
   if (deployed && idp) {
     const issuer = URL.parse(oidc.issuer);
-    if (issuer && (issuer.hostname.endsWith(".invalid") ||
-        localHosts.has(issuer.hostname)))
-      errors.push("OIDC_ISSUER must be the real IdP issuer when ADDA_IDP is set (no placeholder/localhost)");
+    if (issuer && (isPlaceholderHostname(issuer.hostname) ||
+        isLocalHostname(issuer.hostname)))
+      errors.push("OIDC_ISSUER must be the real IdP issuer when ADDA_IDP is set (no placeholder/reserved host or loopback)");
     const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
-    if (appLinkHost && redirect && redirect.hostname !== appLinkHost)
-      errors.push("OIDC_REDIRECT_URI host must equal ADDA_APP_LINK_HOST");
+    if (mode !== "production" && redirect &&
+        (isPlaceholderHostname(redirect.hostname) ||
+          isLocalHostname(redirect.hostname)))
+      errors.push("OIDC_REDIRECT_URI must be a real host when ADDA_IDP is set (no placeholder/reserved host or loopback)");
     if (mode === "production" && !appLinkHost)
       errors.push("ADDA_APP_LINK_HOST is required in production when ADDA_IDP is set");
+    // SEC-02 G3: staging with a named IdP used to accept any
+    // redirect host when ADDA_APP_LINK_HOST was forgotten,
+    // unlike production. A named real IdP pins the redirect
+    // in every deployed mode; disposable staging without a
+    // named IdP keeps synthetic fixtures.
+    if (mode === "staging" && !appLinkHost)
+      errors.push("ADDA_APP_LINK_HOST is required in staging when ADDA_IDP is set");
+    if (redirect && isIpLiteralHostname(redirect.hostname))
+      errors.push("OIDC_REDIRECT_URI host must be a hostname, not an IP literal, when ADDA_IDP is set");
+    if (redirect?.port)
+      errors.push("OIDC_REDIRECT_URI must use the default https port when ADDA_IDP is set");
   }
 
   const flags = env.ADDA_FLAGS ?? "";
@@ -107,15 +551,73 @@ export function loadConfig(env = process.env) {
   if (mode === "staging" && (prototypeOn || parsedFlags.get("core") === true) &&
       env.ADDA_SYNTHETIC_DATA !== "1")
     errors.push("prototype/core features in staging require ADDA_SYNTHETIC_DATA=1 (synthetic data only; polls/meetups/core envelopes are plaintext until CP02)");
+  // REV-08/09B: privacy previews / MLS retention / eviction
+  // notice are synthetic-only
+  // opt-ins. flags.mjs already forces them off in production and
+  // in staging without the synthetic ack; refuse to start on an
+  // explicit opt-in there too (a05 pattern), so operator intent
+  // and runtime can never silently disagree.
+  // REV-20 adversarial: p3_* foundations + oidc_ceremony are
+  // synthetic-only like privacy (union of INT-next4 + REV-20B).
+  for (const f of ["privacy", "mls_retention", "eviction_notice", "oidc_ceremony",
+      "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
+      "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+      "p3_vault", "p3_memory", "p3_fair_meet"]) {
+    if (parsedFlags.get(f) !== true) continue;
+    if (mode === "production")
+      errors.push(f + " must stay off in production until its policy gates pass");
+    else if (mode === "staging" && env.ADDA_SYNTHETIC_DATA !== "1")
+      errors.push(f + " in staging requires ADDA_SYNTHETIC_DATA=1 (synthetic data only)");
+  }
   if (mode === "production" && parsedFlags.get("core") === true)
     errors.push("core content ops are hard-off in production until MLS+IdP gates pass (X1)");
+  // REV-08A: privacy previews and MLS retention pruning are
+  // synthetic-only opt-ins (flags.mjs forces them off in
+  // production, in an unrecognised mode coerced to production,
+  // and in staging without the synthetic-data ack). Refuse
+  // startup instead of silently ignoring an explicit ":on" the
+  // runtime would override — same pattern as a05 above (a05 is
+  // already refused in every deployed mode, unknown included,
+  // because deployed = mode !== "lab") and prototype/core.
+  // Lab, and staging with ADDA_SYNTHETIC_DATA=1, may opt in.
+  const syntheticOnlyOn = ["privacy", "mls_retention", "eviction_notice", "oidc_ceremony",
+    "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
+    "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+    "p3_vault", "p3_memory", "p3_fair_meet"]
+    .filter(f => parsedFlags.get(f) === true);
+  if (syntheticOnlyOn.length && mode !== "lab" &&
+      !(mode === "staging" && env.ADDA_SYNTHETIC_DATA === "1"))
+    errors.push(`${syntheticOnlyOn.map(f => f + ":on").join(", ")} ` +
+      "must stay off in production/unknown mode and in staging " +
+      "without ADDA_SYNTHETIC_DATA=1 until promoted");
+  // REV-08A MLS retention policy: retentionDays is owner-set,
+  // required when mls_retention is on, integer 30..3650, and
+  // NEVER defaulted here or in the cleanup caller. Dry-run is
+  // the default; only an explicit "0" arms real pruning.
+  let mlsRetentionDays = null;
+  const rawRetentionDays = env.ADDA_MLS_RETENTION_DAYS;
+  if (rawRetentionDays !== undefined && rawRetentionDays !== "") {
+    if (!/^\d+$/.test(rawRetentionDays) ||
+        Number(rawRetentionDays) < 30 || Number(rawRetentionDays) > 3650)
+      errors.push("ADDA_MLS_RETENTION_DAYS must be an integer 30..3650");
+    else mlsRetentionDays = Number(rawRetentionDays);
+  } else if (parsedFlags.get("mls_retention") === true)
+    errors.push("mls_retention:on requires ADDA_MLS_RETENTION_DAYS " +
+      "(integer 30..3650, owner-set, never defaulted)");
+  const rawRetentionDryRun = env.ADDA_MLS_RETENTION_DRY_RUN;
+  if (rawRetentionDryRun !== undefined && rawRetentionDryRun !== "" &&
+      !["0", "1"].includes(rawRetentionDryRun))
+    errors.push("ADDA_MLS_RETENTION_DRY_RUN must be 0 or 1 when set");
+  const mlsRetentionDryRun = rawRetentionDryRun !== "0";
 
   // A4 registration policy: closed by default outside lab. "open"
   // or an allowlist must be chosen explicitly by the owner.
   const registration = env.ADDA_REGISTRATION ?? (deployed ? "closed" : "open");
   if (!["closed", "open", "allowlist"].includes(registration))
     errors.push("ADDA_REGISTRATION must be closed|open|allowlist");
-  if (registration === "allowlist" && !(env.ADDA_REGISTRATION_ALLOWLIST ?? "").trim())
+  if (registration === "allowlist" &&
+      !(env.ADDA_REGISTRATION_ALLOWLIST ?? "").split(",")
+        .some(v => v.trim()))
     errors.push("ADDA_REGISTRATION=allowlist requires ADDA_REGISTRATION_ALLOWLIST");
 
   // REV-05: the OIDC loopback-HTTP seam exists only so the mock-IdP
@@ -129,6 +631,21 @@ export function loadConfig(env = process.env) {
   if (!["debug", "info", "warn", "error"].includes(logLevel))
     errors.push("ADDA_LOG_LEVEL must be debug|info|warn|error");
 
+  // P01 trusted-proxy wiring: ADDA_TRUSTED_PROXIES is a comma list
+  // of exact proxy IPs whose X-Forwarded-For http.mjs may honour
+  // for ceremony source attribution. Unset/empty = trust nobody
+  // (pre-wiring behaviour: socket peer is the source). Any invalid
+  // entry is a startup error, never a silent widen/narrow of
+  // trust. No CIDR. Caveat: trusting loopback lets any local
+  // process assert XFF; acceptable only while the app stays
+  // loopback-only behind the edge and local processes are trusted.
+  let trustedProxies = new Set();
+  try {
+    trustedProxies = parseTrustedProxies(env.ADDA_TRUSTED_PROXIES ?? "");
+  } catch {
+    errors.push("ADDA_TRUSTED_PROXIES must be a comma list of exact IP addresses");
+  }
+
   if (errors.length) {
     const err = new Error("Invalid configuration: " + errors.join("; "));
     err.code = "invalid_config";
@@ -136,8 +653,10 @@ export function loadConfig(env = process.env) {
     throw err;
   }
   const config = { mode, deployed, port, oidc, flags, logLevel,
-    idp: idp || null, appLinkHost: appLinkHost || null, registration };
+    idp: idp || null, appLinkHost: appLinkHost || null, registration,
+    mlsRetentionDays, mlsRetentionDryRun };
   // Avoid returning credentials from JSON.stringify or console.log.
+  Object.defineProperty(config, "trustedProxies", { value: trustedProxies });
   return Object.defineProperty(config, "databaseUrl", { value: databaseUrl });
 }
 
@@ -146,23 +665,40 @@ export function loadConfig(env = process.env) {
 // every ~1 ms — a self-inflicted database hammer. Parse strictly:
 // finite integer clamped to 1 s..1 h, anything else is the default.
 export function workerTickMs(env = process.env) {
+  // REV-13: non-object env crashed instead of defaulting.
+  if (!env || typeof env !== "object") return 5000;
   const raw = env.ADDA_WORKER_TICK_MS;
-  if (raw === undefined || raw === "") return 5000;
+  // REV-12: decimal-digit strings only. Number() coercion made
+  // null/true/[] clamp to the 1 s floor and ["2000"]/"0x1000"
+  // parse as ticks; anything else is the default.
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return 5000;
   const n = Number(raw);
-  if (!Number.isFinite(n)) return 5000;
   return Math.min(3_600_000, Math.max(1000, Math.floor(n)));
 }
 
 // Privacy-preserving structured log line: fixed fields only, never
-// message text, tokens, envelopes or request bodies.
+// message text, tokens, envelopes or request bodies. P01 defence
+// in depth: fields pass redactForLog() before the allowlist, so a
+// sensitive key (code/token/state/sub/...) is redacted first and
+// then dropped by the safe-shape check; error codes log as
+// error_code, never code (ceremony code is the auth code).
+// level/event are pinned to safe shapes (previously passed raw).
 export function logLine(level, event, fields = {}) {
+  const safeLevel = ["debug", "info", "warn", "error"].includes(level)
+    ? level : "info";
+  const safeEvent = typeof event === "string" &&
+    /^[a-z0-9_]{1,64}$/.test(event) ? event : "invalid_event";
+  const redacted = redactForLog(
+    fields && typeof fields === "object" && !Array.isArray(fields)
+      ? fields : {});
   const safe = {};
-  for (const [k, v] of Object.entries(fields))
-    if (["op", "code", "status", "ms", "count", "epoch"].includes(k) &&
+  for (const [k, v] of Object.entries(redacted))
+    if (["op", "error_code", "status", "ms", "count", "epoch"].includes(k) &&
         (typeof v === "number" || typeof v === "boolean" ||
          (typeof v === "string" && /^[a-z0-9_:-]{1,64}$/.test(v))))
       safe[k] = v;
-  return JSON.stringify({ ts: new Date().toISOString(), level, event, ...safe });
+  return JSON.stringify(
+    { ts: new Date().toISOString(), level: safeLevel, event: safeEvent, ...safe });
 }
 
 // Readiness: database reachable + migrations applied. Liveness is
@@ -172,7 +708,18 @@ export async function readiness(database) {
     return await database.transaction(async (db) => {
       const { rows } = await db.query(
         "SELECT count(*)::int AS n, min(version) AS first, max(version) AS v FROM orbit_migrations");
-      const { n, first, v } = rows[0];
+      // B32-B BB3: n rode verbatim into the result (and the
+      // readiness HTTP body), so a broken adapter could embed
+      // an arbitrary blob where a count belongs. Only a sane
+      // count row is reported; anything else fails closed.
+      const row = Array.isArray(rows) && rows.length === 1
+        ? rows[0] : null;
+      const countOk = (x) => Number.isSafeInteger(x) && x >= 0;
+      if (!row || !countOk(row.n) ||
+          !(row.first === null || countOk(row.first)) ||
+          !(row.v === null || countOk(row.v)))
+        return { ready: false, migrations: 0 };
+      const { n, first, v } = row;
       return { ready: first === 1 && n === schemaVersion && v === schemaVersion,
         migrations: n };
     });
@@ -183,10 +730,21 @@ export async function readiness(database) {
 
 // Never migrate an arbitrary DATABASE_URL inherited from an operator's shell.
 export function disposableStagingUrl(env) {
+  // REV-13: capture the ack once (getter cannot flip it between
+  // loadConfig's snapshot and this check); loadConfig refuses
+  // non-object env as invalid_config.
+  const ack = env && typeof env === "object"
+    ? env.ADDA_ALLOW_LOCAL_DB : undefined;
   const config = loadConfig(env);
   const db = URL.parse(config.databaseUrl);
-  if (config.mode !== "staging" || env.ADDA_ALLOW_LOCAL_DB !== "1" ||
-      !db || !localHosts.has(db.hostname) || db.pathname !== "/adda_staging" ||
+  // REV-14: a unix-socket host is local (above) but is not the
+  // disposable TCP staging database this guard exists to pin.
+  let socketHost = false;
+  try {
+    socketHost = decodeURIComponent(db?.hostname ?? "").startsWith("/");
+  } catch { /* malformed encoding: checks below refuse */ }
+  if (config.mode !== "staging" || ack !== "1" || socketHost ||
+      !db || !isLocalHostname(db.hostname) || db.pathname !== "/adda_staging" ||
       db.search || db.hash || db.port !== "54329")
     throw new Error("Expected local disposable adda_staging database on port 54329");
   return config.databaseUrl;

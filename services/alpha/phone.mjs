@@ -11,9 +11,16 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
     );
   `);
   const valid = (ok) => check(ok,400,"invalid_request");
+  // B33-B BC4: manage/redeem/control dereferenced data before
+  // any shape check, so null data was an opaque TypeError
+  // (500-class) and an array/string read as session_changed.
+  // Auth still runs first; shapeless data is invalid_request.
+  const dataOk = (data) => data && typeof data === "object" &&
+    !Array.isArray(data);
   function manage(access,data) {
     return tx(() => {
       const a = actor(access);
+      valid(dataOk(data));
       check(data.session === a.sid,409,"session_changed");
       valid(["issue","disconnect","status"].includes(data.op) &&
         Object.keys(data).length === 2);
@@ -38,7 +45,7 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
   }
   function redeem(data) {
     return tx(() => {
-      valid(data.op === "pair" && typeof data.code === "string" &&
+      valid(dataOk(data) && data.op === "pair" && typeof data.code === "string" &&
         /^[0-9A-F]{16}$/.test(data.code) && Object.keys(data).length === 2);
       const p = get(`SELECT p.sid, s.expires, d.uid, u.alias
         FROM alpha_phones p JOIN sessions s ON s.id=p.parent
@@ -63,6 +70,7 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
   function control(token,data) {
     return tx(() => {
       const p = linked(token);
+      valid(dataOk(data));
       check(data.session === p.sid,409,"session_changed");
       const fields = (...allowed) => valid(data && typeof data === "object" &&
         !Array.isArray(data) && Object.keys(data).length === 2 + allowed.length &&

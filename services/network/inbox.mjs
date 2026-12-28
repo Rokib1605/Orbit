@@ -157,6 +157,13 @@ export function inbox(database, resolve, deliveryApi = null,
     for (const [room, after] of entries)
       check(uuid(room) && Number.isInteger(after) && after >= 0 && after <= 2147483647);
     const start=nowFn(), deadline=start+waitMs;
+    // B3-B: a non-finite clock made deadline/remaining NaN, so
+    // the long-poll loop never exited (sleep(NaN) returns at
+    // once: a busy loop holding a poll slot and hammering sync
+    // transactions, verified). Fail closed like the other
+    // clock guards; a clock that breaks mid-poll also exits.
+    check(Number.isFinite(start) && Number.isFinite(deadline),
+      "unavailable");
     let pollKey = null;
     try {
     for (;;) {
@@ -173,7 +180,78 @@ export function inbox(database, resolve, deliveryApi = null,
       for (const [room, after] of entries) {
         try {
           const page = await deliveryApi.sync(access, { room, after, limit });
-          rooms[room] = page;
+          // B11-B AG6: the adapter page was trusted verbatim, so
+          // a page with more events than the requested limit
+          // defeated the entries*limit <= 200 response bound
+          // (verified 5,000 events returned at limit 50) and a
+          // non-array events value was handed to the client
+          // as-is. A malformed page is a per-room internal
+          // error (wakes the caller), never a partial success.
+          // B22-B AR5: AG6 capped events, but the page object
+          // itself was handed to the client verbatim, so a huge
+          // extra field or a 5,000-entry receipts list defeated
+          // the entries*limit response bound just the same.
+          // Receipts are per active member (<=32); only the
+          // known page fields are copied through.
+          // B31-B BA4: AR5 copied only known page fields, but
+          // each event/receipt object and the rev/floor/next
+          // scalars still rode verbatim, so one bloated event
+          // defeated the response bound just the same. Copy
+          // only the known event/receipt fields (delivery's
+          // selectEvent + hidden stub; receipts accountId/
+          // through), bound their shapes, and validate the
+          // scalars; unknown fields drop like AR5's page blob.
+          const intOk = (v) => Number.isSafeInteger(v) && v >= 0;
+          const strOk = (v, max) => v === null ||
+            (typeof v === "string" && v.length <= max);
+          const eventOk = (e) => e && typeof e === "object" &&
+            !Array.isArray(e) &&
+            ["seq", "rev"].every((k) => !(k in e) || intOk(e[k])) &&
+            ["id", "room", "sender", "deviceId", "clientId",
+              "reply", "target"].every((k) =>
+              !(k in e) || strOk(e[k], 128)) &&
+            (!("envelope" in e) || strOk(e.envelope, 16384)) &&
+            (!("kind" in e) || strOk(e.kind, 32)) &&
+            (!("at" in e) || e.at === null ||
+              (typeof e.at === "string" && e.at.length <= 64) ||
+              (e.at instanceof Date && Number.isFinite(+e.at)) ||
+              Number.isFinite(e.at));
+          const pick = (obj, keys) => Object.fromEntries(
+            keys.filter((k) => k in obj).map((k) => [k, obj[k]]));
+          if (!page || typeof page !== "object" || Array.isArray(page) ||
+              !Array.isArray(page.events) ||
+              page.events.length > limit ||
+              page.events.some((e) => !eventOk(e)) ||
+              ["rev", "floor", "next"].some((k) =>
+                k in page && !intOk(page[k])) ||
+              ("more" in page && typeof page.more !== "boolean") ||
+              (page.receipts !== undefined &&
+                (!Array.isArray(page.receipts) ||
+                 page.receipts.length > 32 ||
+                 page.receipts.some((r) => !r ||
+                   typeof r !== "object" || Array.isArray(r) ||
+                   ("accountId" in r && !strOk(r.accountId, 128)) ||
+                   ("through" in r && !intOk(r.through)))))) {
+            rooms[room] = { error: "internal_error" };
+            ready = true;
+            continue;
+          }
+          rooms[room] = {
+            ...pick(page, ["rev", "floor", "next", "more"]),
+            events: page.events.map((e) => pick(e,
+              ["id", "room", "seq", "rev", "sender", "deviceId",
+                "clientId", "envelope", "reply", "kind", "target",
+                "at"])),
+            ...(page.receipts !== undefined ? {
+              receipts: page.receipts.map((r) =>
+                pick(r, ["accountId", "through"])),
+            } : {}),
+          };
+          // Keep the AR5 field order/shape for sane pages.
+          rooms[room] = Object.fromEntries(
+            ["rev", "floor", "events", "next", "receipts", "more"]
+              .filter((k) => k in rooms[room])
+              .map((k) => [k, rooms[room][k]]));
           if (page.events.length) ready = true;
         } catch (error) {
           if (error instanceof NetworkFailure && error.code==="sign_in") throw error;
@@ -184,6 +262,16 @@ export function inbox(database, resolve, deliveryApi = null,
         }
       }
       const remaining=deadline-nowFn();
+      check(Number.isFinite(remaining), "unavailable");
+      // B18-B AN5: a start stamped while the clock was stepped
+      // forward, then corrected, made remaining ~the step size,
+      // so the poll slept/re-synced in 2 s steps toward a
+      // deadline years out, holding its poll slot (Y4 bounded
+      // only the NaN arm). Remaining beyond the requested wait
+      // (+5 s skew for a small backward step) is a broken
+      // clock: fail closed like the NaN arm.
+      if (!ready && waitMs > 0 && remaining > 0)
+        check(remaining <= waitMs + 5000, "unavailable");
       if (ready || remaining<=0) {
         await database.transaction(db=>resolve(db,access));
         return { rooms, waitedMs: Math.max(0,nowFn()-start) };

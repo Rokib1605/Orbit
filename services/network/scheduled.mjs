@@ -2,21 +2,49 @@
 // Content stays on device until due; an offline phone delays delivery.
 // A job must never silently send to a changed group: room revision
 // mismatch at dispatch marks it failed for user review.
-export function scheduleJob({ id, room, rev, clientId, envelope, sendAt }, now = Date.now()) {
-  if (![id,room,clientId,envelope].every(v=>typeof v==="string" && v.length)) throw new Error("invalid_job");
-  if (!Number.isInteger(rev) || rev < 1) throw new Error("invalid_job");
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(sendAt) || sendAt <= now) throw new Error("invalid_time");
+// B9-B AE6: the pure device-queue helpers were unbounded and
+// shape-unsafe while the service queue caps envelope at
+// 16384, ids are uuids and sendAt at now+366 d: scheduleJob
+// accepted a 100k id, a 1M envelope and a sendAt 100 years
+// out (verified; retained on device, never due), and
+// dueJobs/cancelJob/dispatchDecision crashed with TypeError
+// on null/non-array input instead of failing closed.
+const PURE_MAX_AHEAD_MS = 366 * 86400_000;
+const pureId = (v) => typeof v === "string" && v.length >= 1 &&
+  v.length <= 128;
+export function scheduleJob(input, now = Date.now()) {
+  const { id, room, rev, clientId, envelope, sendAt } = input ?? {};
+  // B26-B AV5: envelope was any <=16384-char string and rev any
+  // integer, so a non-base64url envelope (refused by the
+  // service queue and delivery at dispatch) or an
+  // unsafe-integer rev minted a device job that could never
+  // dispatch or match a room revision. Charset mirrors
+  // scheduledEnvelopeOk below (canonical round-trip stays a
+  // service-side check; short opaque placeholders remain valid
+  // here); rev must be a safe integer like every other stamp.
+  if (![id,room,clientId].every(pureId) ||
+      typeof envelope !== "string" || envelope.length < 1 ||
+      envelope.length > 16384 || !/^[A-Za-z0-9_-]+$/.test(envelope))
+    throw new Error("invalid_job");
+  if (!Number.isSafeInteger(rev) || rev < 1) throw new Error("invalid_job");
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(sendAt) ||
+      sendAt <= now || sendAt - now > PURE_MAX_AHEAD_MS)
+    throw new Error("invalid_time");
   return { id, room, rev, clientId, envelope, sendAt, status: "pending" };
 }
 
 export function dueJobs(jobs, now = Date.now()) {
+  if (!Array.isArray(jobs) || jobs.length > 10000 ||
+      !Number.isFinite(now)) return [];
   return jobs
-    .filter((j) => j.status === "pending" && j.sendAt <= now)
+    .filter((j) => j && j.status === "pending" &&
+      Number.isSafeInteger(j.sendAt) && j.sendAt <= now)
     .sort((a, b) => a.sendAt - b.sendAt);
 }
 
 /// Decide dispatch outcome against current room state.
 export function dispatchDecision(job, roomState, now = Date.now()) {
+  if (!job || typeof job !== "object") return { action: "fail", reason: "invalid_time" };
   if (job.status !== "pending") return { action: "skip" };
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(job.sendAt))
     return { action: "fail", reason: "invalid_time" };
@@ -24,25 +52,50 @@ export function dispatchDecision(job, roomState, now = Date.now()) {
   if (!roomState || roomState.room !== job.room || roomState.closed !== false || roomState.member !== true) {
     return { action: "fail", reason: "unavailable" };
   }
-  if (roomState.rev !== job.rev) {
+  // B32-B BB5: rev equality was the only check, so a shapeless
+  // revision on both sides (undefined, "3", 0, unsafe integer)
+  // decided send for a job that can never match a real room
+  // revision (scheduleJob/rescheduleJob require safe rev >= 1).
+  if (!Number.isSafeInteger(job.rev) || job.rev < 1 ||
+      !Number.isSafeInteger(roomState.rev) || roomState.rev < 1 ||
+      roomState.rev !== job.rev) {
     return { action: "fail", reason: "roster_changed" };
   }
   return { action: "send" };
 }
 
 export function cancelJob(job) {
-  return job.status === "pending" ? { ...job, status: "cancelled" } : job;
+  return job?.status === "pending" ? { ...job, status: "cancelled" } : job;
 }
 
 export function rescheduleJob(job, sendAt, now = Date.now()) {
-  if (job.status !== "pending") throw new Error("not_pending");
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(sendAt) || sendAt <= now) throw new Error("invalid_time");
+  if (job?.status !== "pending") throw new Error("not_pending");
+  // B31-B BA5: only status was checked, so a shapeless pending
+  // object (no id/room/clientId, a non-base64url envelope, an
+  // unsafe rev) was rescheduled and retained as a device job
+  // that could never dispatch -- the scheduleJob shape rules
+  // (AE6/AV5) apply to the job being rescheduled too.
+  if (![job.id, job.room, job.clientId].every(pureId) ||
+      typeof job.envelope !== "string" || job.envelope.length < 1 ||
+      job.envelope.length > 16384 ||
+      !/^[A-Za-z0-9_-]+$/.test(job.envelope) ||
+      !Number.isSafeInteger(job.rev) || job.rev < 1)
+    throw new Error("invalid_job");
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(sendAt) ||
+      sendAt <= now || sendAt - now > PURE_MAX_AHEAD_MS)
+    throw new Error("invalid_time");
   return { ...job, sendAt };
 }
 
 // --- B06 session-bound protected queue (appended; pure logic above kept) ---
 import { randomUUID as scheduledUuid } from "node:crypto";
 import { delivery, NetworkFailure as ScheduledFailure } from "./delivery.mjs";
+import {
+  ISO_WITH_OFFSET_RE,
+  MAX_AHEAD_366D_MS,
+  parseIsoInstantMs,
+  parseIsoWithOffsetMs,
+} from "./time.mjs";
 const scheduledUuidOk = (v) =>
   typeof v === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
@@ -53,6 +106,20 @@ const scheduledEnvelopeOk = (v) =>
 const scheduledCheck = (c, code = "invalid_request") => {
   if (!c) throw new ScheduledFailure(code);
 };
+// D8 Option A: sendAt is ISO-8601 with offset only. The grammar,
+// offset bounds, calendar round-trip and window now live in the
+// shared time.mjs helper (INT-next9-A) so sendAt / muteUntil /
+// startsAt cannot drift; these aliases keep the D8 exports and
+// behaviour byte-identical for existing callers/tests.
+export const MAX_SEND_AHEAD_MS = MAX_AHEAD_366D_MS;
+export const SEND_AT_RE = ISO_WITH_OFFSET_RE;
+// Returns the epoch-ms instant, or null for ANY rejection (callers
+// map null to the existing invalid_request). Window unchanged:
+// strictly future, <= now + 366 days, against the single nowMs
+// read passed in by the caller.
+export function parseSendAt(value, nowMs) {
+  return parseIsoWithOffsetMs(value, nowMs, MAX_SEND_AHEAD_MS);
+}
 const scheduledOne = async (db, sql, params = []) =>
   (await db.query(sql, params)).rows[0];
 const scheduledView = (row) => ({
@@ -78,9 +145,18 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     scheduledCheck(data && scheduledUuidOk(data.room) &&
       scheduledUuidOk(data.clientId) && scheduledEnvelopeOk(data.envelope) &&
       (data.reply === undefined || data.reply === null || scheduledUuidOk(data.reply)));
-    const sendAt = new Date(data.sendAt);
-    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock() &&
-      sendAt.getTime() <= clock() + 366 * 86400_000);
+    // D8: validated here, before the transaction/auth resolution,
+    // preserving schedule's existing error ordering.
+    const nowMs = clock();
+    // B13-B AI1: grammar only here. The future window was
+    // enforced before the clientId replay lookup below, so an
+    // exact lost-response retry arriving after sendAt failed
+    // invalid_request instead of returning duplicate:true --
+    // pushing clients to mint a new clientId and double-send.
+    // Window is enforced after the replay return, for new jobs.
+    const sendAtMs = parseIsoInstantMs(data.sendAt);
+    scheduledCheck(sendAtMs !== null);
+    const sendAt = new Date(sendAtMs);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // B-F6: serialize the pending-cap count per account so
@@ -88,23 +164,19 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       await db.query(
         "SELECT pg_advisory_xact_lock(246187107, hashtext($1))",
         [principal.accountId]);
-      const pending = await scheduledOne(db,
-        `SELECT count(*)::int AS n FROM orbit_scheduled
-         WHERE account_id=$1 AND status IN ('pending','sending')`,
-        [principal.accountId]);
-      if (pending.n >= 100) {
-        const existing = await scheduledOne(db,
-          "SELECT id FROM orbit_scheduled WHERE account_id=$1 AND client_id=$2",
-          [principal.accountId, data.clientId]);
-        scheduledCheck(existing, "rate_limited");
-      }
-      const { revision: rev, floor } =
-        await memberRoom(db, principal, data.room);
-      // Idempotent retry / conflict detection precedes reply
-      // validation: a conflicting reuse of clientId is id_conflict
-      // even if its (different) reply target is also invalid, and a
-      // settled job's envelope is nulled (B-F6) so equality on it
-      // only applies while the job is still pending/sending.
+      // B22-B AR3: the clientId replay lookup sat below both
+      // the pending-cap count and memberRoom(), so an exact
+      // lost-response retry after leaving the room (or room
+      // closure) failed unavailable although the job was
+      // already stored, pushing clients to mint a new clientId
+      // and double-send if they rejoin. The row is
+      // account-scoped and every field must match exactly, so
+      // replaying it leaks nothing new; conflicting reuse is
+      // id_conflict, and a genuinely new job keeps the cap +
+      // membership checks below. (Idempotent retry / conflict
+      // detection also precedes reply validation, as before,
+      // and a settled job's envelope is nulled (B-F6) so
+      // equality on it only applies while pending/sending.)
       const prior = await scheduledOne(db,
         "SELECT * FROM orbit_scheduled WHERE account_id=$1 AND client_id=$2",
         [principal.accountId, data.clientId]);
@@ -117,6 +189,41 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
           "id_conflict");
         return { ...scheduledView(prior), duplicate: true };
       }
+      // B10-B AF3: sendAt is capped at now+366 d when scheduled,
+      // but jobs scheduled while the clock was stepped forward
+      // stayed pending (envelope retained, cap slots burned)
+      // for years after correction -- 100 such jobs made every
+      // sane schedule rate_limited (verified). Future-dated
+      // rows beyond the whole cap (+60 s skew) do not count
+      // toward the cap; dispatchDue settles them failed.
+      // B12-B AH2: a pending job whose room revision moved,
+      // whose room closed, whose owner was removed or whose
+      // device was revoked can never dispatch (delivery
+      // re-checks revision/membership, dispatch re-checks the
+      // device; revision only moves forward, closed rooms
+      // never reopen, revoked devices never un-revoke), yet
+      // it burned a cap slot until its send_at -- up to
+      // 366 days (verified: 100 doomed jobs rate_limited
+      // every fresh schedule, dispatchDue returned []).
+      // Count only viable jobs; dispatchDue settles doomed
+      // pending jobs visibly below.
+      const pending = await scheduledOne(db,
+        `SELECT count(*)::int AS n FROM orbit_scheduled j
+         JOIN orbit_rooms r ON r.id=j.room_id AND NOT r.closed
+           AND r.revision=j.revision
+         JOIN orbit_members m ON m.room_id=j.room_id
+           AND m.account_id=j.account_id AND m.active
+         JOIN orbit_devices d ON d.id=j.device_id
+           AND d.account_id=j.account_id AND d.revoked_at IS NULL
+         WHERE j.account_id=$1 AND j.status IN ('pending','sending')
+           AND j.send_at<=$2`,
+        [principal.accountId,
+         new Date(nowMs + MAX_SEND_AHEAD_MS + 60_000)]);
+      scheduledCheck(pending.n < 100, "rate_limited");
+      const { revision: rev, floor } =
+        await memberRoom(db, principal, data.room);
+      scheduledCheck(sendAtMs > nowMs &&
+        sendAtMs <= nowMs + MAX_SEND_AHEAD_MS);
       // B-F6: validate the reply target now, not at dispatch.
       if (data.reply != null)
         scheduledCheck(await scheduledOne(db,
@@ -159,18 +266,54 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     });
   }
   const reschedule = (access, data) => mutate(access, data, async (db, row, principal) => {
-    scheduledCheck(["pending", "sending"].includes(row.status), "unavailable");
+    // B21-B AQ1: AK3's replay sat below the pending/sending
+    // status check, so an exact retry landing after the job
+    // settled (sent/cancelled/failed) failed unavailable
+    // although the stored send_at already equalled the
+    // requested instant. Same-instant replay returns the
+    // stored view truthfully (status included, never revived)
+    // whatever the status; a different instant on a settled
+    // job keeps the unavailable below.
+    const settledReplayMs = parseIsoInstantMs(data.sendAt);
+    if (!["pending", "sending"].includes(row.status)) {
+      scheduledCheck(settledReplayMs !== null &&
+        settledReplayMs === +row.send_at, "unavailable");
+      return scheduledView(row);
+    }
+    // B15-B AK3: reschedule was not desired-state -- an exact
+    // lost-response retry arriving after the new sendAt (or
+    // after a roster move) failed invalid_request /
+    // roster_changed although the job already sat at that
+    // instant, and a same-instant retry that did land reset
+    // the attempt budget and cleared any dispatch claim.
+    // Grammar-parse only: an instant equal to the stored
+    // send_at is a no-op replay (attempts/claim untouched).
+    // Anything else falls through to the existing membership,
+    // roster and future-window checks in their old order.
+    const replayMs = parseIsoInstantMs(data.sendAt);
+    if (replayMs !== null && replayMs === +row.send_at)
+      return scheduledView(row);
     // B-F6: reschedule revalidates membership and roster revision;
     // a job for a changed roster must be reviewed, not silently
     // moved. (Dispatch rechecks again.)
     const { revision } = await memberRoom(db, principal, row.room_id);
     scheduledCheck(revision === row.revision, "roster_changed");
-    const sendAt = new Date(data.sendAt);
-    scheduledCheck(Number.isFinite(sendAt.getTime()) && sendAt.getTime() > clock() &&
-      sendAt.getTime() <= clock() + 366 * 86400_000);
+    // D8: validated here, after resolve + row lock + membership +
+    // roster-revision check, preserving reschedule's existing
+    // error ordering (unavailable/roster_changed mask a bad sendAt).
+    const sendAtMs = parseSendAt(data.sendAt, clock());
+    scheduledCheck(sendAtMs !== null);
+    const sendAt = new Date(sendAtMs);
+    // B5-B AA6: reschedule kept the old attempts/failure, so a
+    // job the user explicitly moved after 4 transient failures
+    // terminally retry_exhausted on its next single failure
+    // (and listed as pending+internal_error meanwhile). A
+    // user reschedule is a fresh dispatch budget.
     return scheduledView(await scheduledOne(db,
       `UPDATE orbit_scheduled SET send_at=$2,status='pending',
-         claim_id=NULL,claimed_at=NULL WHERE id=$1 RETURNING *`,
+         attempts=0,failure=NULL,
+         claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+         WHERE id=$1 RETURNING *`,
       [row.id, sendAt]));
   });
   const cancel = (access, data) => mutate(access, data, async (db, row) => {
@@ -178,15 +321,24 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     return scheduledView(await scheduledOne(db,
       `UPDATE orbit_scheduled SET status='cancelled',envelope=NULL,
          settled_at=clock_timestamp(),
-         claim_id=NULL,claimed_at=NULL WHERE id=$1 RETURNING *`,
+         claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+         WHERE id=$1 RETURNING *`,
       [row.id]));
   });
   async function list(access) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
+        // B19-B AO6: pending ordered send_at DESC returned the
+        // furthest-future jobs first and, past 100 pending rows
+        // (doomed/legacy rows accumulate until dispatch sweeps
+        // them), hid the nearest-due job entirely. Pending is
+        // nearest-first; settled stays most-recent-first.
         `SELECT * FROM orbit_scheduled WHERE account_id=$1
-         ORDER BY (status IN ('pending','sending')) DESC, send_at DESC
+         ORDER BY (status IN ('pending','sending')) DESC,
+           CASE WHEN status IN ('pending','sending')
+             THEN send_at END ASC,
+           send_at DESC, id
          LIMIT 100`,
         [principal.accountId]);
       return rows.map(scheduledView);
@@ -195,13 +347,77 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
   async function dispatchDue(credentialsFor, now = clock()) {
     // Recover unfinished claims left by older workers. The existing sender +
     // clientId constraint makes replay safe if an earlier append committed.
-    const due = `send_at <= $1 AND ((status='pending' AND attempts < ${MAX_SCHEDULED_ATTEMPTS})
+    // Deferral applies to pending retries only; 'sending' /
+    // sent-inflight recovery is immediate (a crashed claim must
+    // not wait out a backoff meant for a pending job).
+    // B11-B AG4: AF3 bounded send_at, but a next_attempt_at
+    // stamped while the clock was stepped forward parked a due
+    // job pending (envelope retained, cap slot burned) for
+    // years after correction (verified dispatchDue returned
+    // []). No legit deferral exceeds the 15-minute backoff cap
+    // (MLS defer is 60 s), so a stamp further out (+60 s skew)
+    // is a broken clock and the job is due now.
+    const due = `send_at <= $1
+      AND ((status='pending' AND attempts < ${MAX_SCHEDULED_ATTEMPTS}
+             AND (next_attempt_at IS NULL OR next_attempt_at <= $1
+                  OR next_attempt_at > $1 + interval '16 minutes'))
       OR status='sending' OR (status='sent' AND failure='inflight'))`;
+    // B3-B: non-finite clock/now made cutoff an Invalid Date
+    // and the due query failed opaquely every tick; refuse
+    // like reminders.claimDue (worker stage isolation surfaces
+    // it, no job state is touched).
+    if (!Number.isFinite(now) || !Number.isFinite(clock()))
+      throw new Error("invalid clock");
     const cutoff = new Date(Math.min(now, clock()));
+    // B10-B AF3: settle future-dated pending jobs (see schedule)
+    // visibly as failed/invalid_clock, envelope dropped, in
+    // bounded batches -- never silently sent years late and
+    // never retained pending forever. A legit job can only be
+    // caught by a backward clock step larger than the 60 s
+    // skew after scheduling near the 366 d horizon (the same
+    // fail-closed bound AE1/AE2 accept); it shows in list().
+    const future = await database.transaction(db => db.query(
+      `UPDATE orbit_scheduled SET status='failed',
+         failure='invalid_clock',envelope=NULL,
+         settled_at=clock_timestamp(),
+         claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+       WHERE id IN (SELECT id FROM orbit_scheduled
+         WHERE status='pending' AND send_at>$1
+         ORDER BY send_at,id LIMIT 50)
+       RETURNING id`,
+      [new Date(cutoff.getTime() + MAX_SEND_AHEAD_MS + 60_000)]));
+    // B12-B AH2: settle deterministically doomed pending jobs
+    // (see schedule cap) now, in bounded batches, instead of
+    // retaining their envelopes and cap slots until send_at.
+    // A job that could still send is untouched: revision
+    // match + open room + active member + live device is
+    // exactly the dispatch viability set.
+    const doomed = await database.transaction(db => db.query(
+      `UPDATE orbit_scheduled j SET status='failed',
+         failure=CASE WHEN EXISTS (SELECT 1 FROM orbit_rooms r
+             WHERE r.id=j.room_id AND NOT r.closed
+               AND r.revision<>j.revision)
+           THEN 'roster_changed' ELSE 'unavailable' END,
+         envelope=NULL,settled_at=clock_timestamp(),
+         claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+       WHERE j.id IN (SELECT j2.id FROM orbit_scheduled j2
+         WHERE j2.status='pending' AND NOT EXISTS (
+           SELECT 1 FROM orbit_rooms r
+           JOIN orbit_members m ON m.room_id=r.id
+             AND m.account_id=j2.account_id AND m.active
+           JOIN orbit_devices d ON d.id=j2.device_id
+             AND d.account_id=j2.account_id AND d.revoked_at IS NULL
+           WHERE r.id=j2.room_id AND NOT r.closed
+             AND r.revision=j2.revision)
+         ORDER BY j2.send_at,j2.id LIMIT 50)
+       RETURNING j.id, j.failure`));
     const { rows } = await database.transaction(db => db.query(
       `SELECT id,attempts,send_at::text AS send_at FROM orbit_scheduled WHERE ${due} ORDER BY send_at,id LIMIT 50`,
       [cutoff]));
-    const results = [];
+    const results = future.rows.map(({ id }) =>
+      ({ id, status: "failed", failure: "invalid_clock" }));
+    for (const { id, failure } of doomed.rows)
+      results.push({ id, status: "failed", failure });
     for (const { id,attempts,send_at } of rows) {
       try {
         const result = await database.transaction(async db => {
@@ -237,20 +453,23 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
               "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1",
               [job.room_id]);
             if (mls?.suspended) {
+              // B3-B: suspension is not a dispatch failure and
+              // must not burn attempts -- previously 5 worker
+              // ticks (~25 s at the 5 s default) terminally
+              // failed the job and nulled its envelope while
+              // the rekey was still pending (verified), and
+              // suspended jobs head-of-line blocked the
+              // LIMIT 50 due scan for every later job. Defer
+              // 60 s via next_attempt_at (migration 032);
+              // attempts/envelope untouched, a later tick
+              // after the rekey commit sends.
               outcome = { id, status: "pending", failure: "mls_suspended" };
               await db.query(
-                `UPDATE orbit_scheduled SET attempts=attempts+1,
-                   status=CASE WHEN attempts+1 >= $2 THEN 'failed'
-                               ELSE 'pending' END,
-                   failure=CASE WHEN attempts+1 >= $2
-                                THEN 'retry_exhausted'
-                                ELSE 'mls_suspended' END,
-                   envelope=CASE WHEN attempts+1 >= $2 THEN NULL
-                                 ELSE envelope END,
-                   settled_at=CASE WHEN attempts+1 >= $2
-                                   THEN clock_timestamp() ELSE settled_at END,
+                `UPDATE orbit_scheduled SET status='pending',
+                   failure='mls_suspended',
+                   next_attempt_at=$2,
                    claim_id=NULL,claimed_at=NULL WHERE id=$1`,
-                [id, MAX_SCHEDULED_ATTEMPTS]);
+                [id, new Date(cutoff.getTime() + 60_000)]);
               return outcome;
             }
             // Reuse the normal send checks and room lock. Append and completion
@@ -269,7 +488,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
                 `UPDATE orbit_scheduled SET attempts=attempts+1,
                    status='sent',failure=NULL,
                    settled_at=clock_timestamp(),
-                   claim_id=NULL,claimed_at=NULL WHERE id=$1`, [id]);
+                   claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+                   WHERE id=$1`, [id]);
               return outcome;
             }
             const writer = delivery({ transaction: work => work(db) });
@@ -289,7 +509,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
           await db.query(
             `UPDATE orbit_scheduled SET attempts=attempts+1,status=$2,
                failure=$3,envelope=NULL,settled_at=clock_timestamp(),
-               claim_id=NULL,claimed_at=NULL WHERE id=$1`,
+               claim_id=NULL,claimed_at=NULL,next_attempt_at=NULL
+               WHERE id=$1`,
             [id, outcome.status, outcome.failure ?? null]);
           return outcome;
         });
@@ -300,15 +521,23 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
         // reschedule or an ambiguous commit must not be overwritten.
         let state;
         try {
+          // B3-B: bounded exponential backoff (30 s doubling,
+          // 15 min cap) via next_attempt_at; without it a
+          // transient internal error exhausted all 5 attempts
+          // in 5 worker ticks (~25 s) and nulled the envelope.
+          const backoffMs = Math.min(30_000 * 2 ** attempts, 900_000);
+          const retryAt = new Date(Math.max(cutoff.getTime(),
+            Number.isFinite(clock()) ? clock() : cutoff.getTime()) + backoffMs);
           state=await database.transaction(db=>scheduledOne(db,
             `UPDATE orbit_scheduled SET attempts=attempts+1,
                status=CASE WHEN attempts+1 >= $4 THEN 'failed' ELSE 'pending' END,
                failure=CASE WHEN attempts+1 >= $4 THEN 'retry_exhausted' ELSE 'internal_error' END,
                envelope=CASE WHEN attempts+1 >= $4 THEN NULL ELSE envelope END,
                settled_at=CASE WHEN attempts+1 >= $4 THEN clock_timestamp() ELSE settled_at END,
+               next_attempt_at=CASE WHEN attempts+1 >= $4 THEN NULL ELSE $5::timestamptz END,
                claim_id=NULL,claimed_at=NULL WHERE id=$1 AND attempts=$2 AND send_at=$3
                AND status IN ('pending','sending') RETURNING status,failure`,
-            [id,attempts,send_at,MAX_SCHEDULED_ATTEMPTS]));
+            [id,attempts,send_at,MAX_SCHEDULED_ATTEMPTS,retryAt]));
         } catch {
           // If even the failure record cannot commit, retain the old state.
         }

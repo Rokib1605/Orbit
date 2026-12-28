@@ -1,39 +1,136 @@
 // B01 typing + presence: ephemeral, in-memory only, never persisted.
 // Visibility is opt-in per account; typing expires after inactivity
 // and clears on send/leave/disconnect (caller invokes clear()).
+// REV-16 adversarial: an Infinity TTL made expiresAt Infinity,
+// so opt-in online/typing visibility never expired (verified);
+// string TTLs coerced. Sibling factories (calls, attachments,
+// object-store) already validate numeric options — do the same.
+const ttlOk = (v) => Number.isInteger(v) && v >= 1 && v <= 86_400_000;
 export function presence({ typingTtlMs = 6000, presenceTtlMs = 45000 } = {}) {
+  if (!ttlOk(typingTtlMs) || !ttlOk(presenceTtlMs))
+    throw new Error("presence TTLs must be integers 1..86400000");
   const typing = new Map(); // room -> Map(accountId -> expiresAt)
   const online = new Map(); // accountId -> {expiresAt, visible}
+  // B10-B AF5: the pure factory retained unbounded ids and
+  // unbounded maps -- a 100k-char account/room id and 20,000
+  // typing rooms were all kept (verified), and expired entries
+  // are only reclaimed when that exact room/account is read
+  // again, so write-only churn grew memory forever. Bound ids
+  // like every other layer (<=128) and cap both maps, pruning
+  // expired entries at capacity before dropping a new signal
+  // (typing/presence is ephemeral; dropping beats OOM). The
+  // session-bound service below is membership-bounded already.
+  const idOk = (v) => typeof v === "string" && v.length >= 1 &&
+    v.length <= 128;
+  const MAX_PURE_ENTRIES = 10000;
+  // Prune scans are throttled: at capacity, write churn must
+  // not turn every insert into an O(cap) scan (quadratic).
+  // Dropping an ephemeral signal for <=1 s is the cheaper fail.
+  let lastPruneOnline = -Infinity, lastPruneTyping = -Infinity;
+  // B25-B AU1: rooms (10000) x per-room typists (1000) capped
+  // separately still retained up to 10M live typing entries.
+  // Bound the total too; typing is ephemeral, dropping beats OOM.
+  let typingEntries = 0;
+  function pruneOnline(now) {
+    if (!(now - lastPruneOnline >= 1000)) return;
+    lastPruneOnline = now;
+    for (const [id, entry] of online)
+      if (!stampLive(entry.expiresAt, now, presenceTtlMs))
+        online.delete(id);
+  }
+  function pruneTyping(now) {
+    if (!(now - lastPruneTyping >= 1000)) return;
+    lastPruneTyping = now;
+    for (const [room, entries] of typing) {
+      for (const [id, expiresAt] of entries)
+        if (!stampLive(expiresAt, now, typingTtlMs)) {
+          entries.delete(id); typingEntries--;
+        }
+      if (!entries.size) typing.delete(room);
+    }
+  }
 
   function setVisible(accountId, visible, now = Date.now()) {
+    if (!idOk(accountId) || !Number.isFinite(now)) return;
     if (visible !== true) online.delete(accountId);
-    else online.set(accountId, { expiresAt: now + presenceTtlMs, visible });
+    else {
+      if (!online.has(accountId) && online.size >= MAX_PURE_ENTRIES) {
+        pruneOnline(now);
+        if (online.size >= MAX_PURE_ENTRIES) return;
+      }
+      online.set(accountId, { expiresAt: now + presenceTtlMs, visible });
+    }
   }
+  // B3-B: a stamp further out than the whole TTL (clock stepped
+  // forward at set time, then corrected) or a non-finite stamp
+  // (NaN clock) is a broken clock, not presence: it previously
+  // kept the account "online" for years / forever in the
+  // service form below (verified). Fail closed like calls.
+  const stampLive = (expiresAt, now, ttl) =>
+    Number.isFinite(now) && Number.isFinite(expiresAt) &&
+    expiresAt > now && expiresAt - now <= ttl;
   function heartbeat(accountId, now = Date.now()) {
+    // B20-B AP5: a NaN clock read as expired and deleted the
+    // entry; a broken-clock signal must not destroy live state.
+    if (!Number.isFinite(now)) return;
     const entry = online.get(accountId);
-    if (entry && entry.expiresAt > now) entry.expiresAt = now + presenceTtlMs;
+    if (entry && stampLive(entry.expiresAt, now, presenceTtlMs))
+      entry.expiresAt = now + presenceTtlMs;
     else online.delete(accountId);
   }
   function isOnline(accountId, now = Date.now()) {
     const entry = online.get(accountId);
     // Hidden or expired users never appear online from a cached session.
-    return !!entry && entry.visible && entry.expiresAt > now;
+    return !!entry && entry.visible &&
+      stampLive(entry.expiresAt, now, presenceTtlMs);
   }
   function setTyping(room, accountId, now = Date.now()) {
-    if (!typing.has(room)) typing.set(room, new Map());
-    typing.get(room).set(accountId, now + typingTtlMs);
+    if (!idOk(room) || !idOk(accountId) || !Number.isFinite(now)) return;
+    let entries = typing.get(room);
+    if (!entries?.has(accountId)) {
+      // AU1 total cap (see typingEntries above), pruned first.
+      if (typingEntries >= MAX_PURE_ENTRIES) {
+        pruneTyping(now);
+        entries = typing.get(room);
+        if (typingEntries >= MAX_PURE_ENTRIES &&
+            !entries?.has(accountId)) return;
+      }
+      if (!entries) {
+        if (typing.size >= MAX_PURE_ENTRIES) {
+          pruneTyping(now);
+          if (typing.size >= MAX_PURE_ENTRIES) return;
+        }
+        entries = new Map();
+        typing.set(room, entries);
+      }
+      if (!entries.has(accountId) && entries.size >= 1000) {
+        for (const [id, expiresAt] of entries)
+          if (!stampLive(expiresAt, now, typingTtlMs)) {
+            entries.delete(id); typingEntries--;
+          }
+        if (entries.size >= 1000) return;
+      }
+      if (!entries.has(accountId)) typingEntries++;
+    }
+    entries.set(accountId, now + typingTtlMs);
   }
   function clearTyping(room, accountId) {
     const entries=typing.get(room);
-    if (entries?.delete(accountId) && !entries.size) typing.delete(room);
+    if (entries?.delete(accountId)) {
+      typingEntries--;
+      if (!entries.size) typing.delete(room);
+    }
   }
   function typingIn(room, now = Date.now()) {
+    // B20-B AP5: NaN read as expired for every entry and the
+    // read deleted them; fail closed empty, delete nothing.
+    if (!idOk(room) || !Number.isFinite(now)) return [];
     const roomMap = typing.get(room);
     if (!roomMap) return [];
     const active = [];
     for (const [accountId, expiresAt] of roomMap) {
-      if (expiresAt > now) active.push(accountId);
-      else roomMap.delete(accountId);
+      if (stampLive(expiresAt, now, typingTtlMs)) active.push(accountId);
+      else { roomMap.delete(accountId); typingEntries--; }
     }
     if (!roomMap.size) typing.delete(room);
     return active.sort();
@@ -64,8 +161,21 @@ export function presenceService(database, resolve, clock = Date.now, {
   typingTtlMs = 6000,
   presenceTtlMs = 45000,
 } = {}) {
+  if (!ttlOk(typingTtlMs) || !ttlOk(presenceTtlMs))
+    throw new Error("presence TTLs must be integers 1..86400000");
   const typing = new Map(); // room -> account -> device -> expiresAt
   const online = new Map(); // account -> device -> {visible, expiresAt}
+  // B3-B: see stampLive above. A non-finite clock must not mint
+  // immortal signals, and a future-dated stamp must not survive
+  // clock correction; sweep/roomState reclaim both.
+  const stampLive = (expiresAt, now, ttl) =>
+    Number.isFinite(now) && Number.isFinite(expiresAt) &&
+    expiresAt > now && expiresAt - now <= ttl;
+  const saneClock = () => {
+    const now = clock();
+    presenceCheck(Number.isFinite(now), "unavailable");
+    return now;
+  };
 
   async function authorizeRoom(db, principal, room) {
     presenceCheck(presenceUuid(room));
@@ -93,9 +203,19 @@ export function presenceService(database, resolve, clock = Date.now, {
       Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // B30-B AZ5: visible:false stored a hidden entry until
+      // expiry (the pure factory deletes); roomState paid a
+      // device query for it per read and sweep later counted
+      // removing a signal that was never visible. Delete it.
+      if (!data.visible) {
+        const devices = online.get(principal.accountId);
+        devices?.delete(principal.deviceId);
+        if (devices && !devices.size) online.delete(principal.accountId);
+        return { visible: false };
+      }
       if (!online.has(principal.accountId)) online.set(principal.accountId, new Map());
       online.get(principal.accountId).set(principal.deviceId, {
-        visible: data.visible, expiresAt: clock() + presenceTtlMs,
+        visible: data.visible, expiresAt: saneClock() + presenceTtlMs,
       });
       return { visible: data.visible };
     });
@@ -110,7 +230,7 @@ export function presenceService(database, resolve, clock = Date.now, {
       const roomMap = typing.get(data.room);
       if (!roomMap.has(principal.accountId)) roomMap.set(principal.accountId, new Map());
       roomMap.get(principal.accountId).set(
-        principal.deviceId, clock() + typingTtlMs);
+        principal.deviceId, saneClock() + typingTtlMs);
       return {};
     });
   }
@@ -119,8 +239,20 @@ export function presenceService(database, resolve, clock = Date.now, {
     presenceCheck(data && presenceUuid(data.room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      await authorizeRoom(db, principal, data.room);
-      typing.get(data.room)?.get(principal.accountId)?.delete(principal.deviceId);
+      // B21-B AQ5: clearTyping required current membership,
+      // so an exact lost-response retry (or clear-on-leave)
+      // after leaving / room closure / a block failed
+      // unavailable although clearing one's own device signal
+      // is the desired state and can only lower state (the
+      // AJ3 unblock mirror); it also made clearTyping a
+      // membership oracle. Deleting only the caller's own
+      // device entry needs no room access and leaks nothing:
+      // the response is identical for every room id.
+      const roomMap = typing.get(data.room);
+      const devices = roomMap?.get(principal.accountId);
+      devices?.delete(principal.deviceId);
+      if (devices && !devices.size) roomMap.delete(principal.accountId);
+      if (roomMap && !roomMap.size) typing.delete(data.room);
       return {};
     });
   }
@@ -130,14 +262,25 @@ export function presenceService(database, resolve, clock = Date.now, {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       await authorizeRoom(db, principal, data.room);
-      const now = clock();
+      // B20-B AP5: roomState was the one service read without
+      // the finite-clock guard -- under NaN every stamp read
+      // expired and the read DELETED live typing/online entries
+      // for the room's members. Fail closed like setTyping.
+      const now = saneClock();
       const { rows: members } = await db.query(
         "SELECT account_id FROM orbit_members WHERE room_id=$1 AND active",
         [data.room]);
       const memberIds = new Set(members.map((m) => m.account_id));
+      // B18-B AN3: AB2 capped blocks ISSUED per account, but
+      // the received side is unbounded (600 strangers blocking
+      // one account, each within their cap), and this loaded
+      // the whole set per roomState. Only blocks against room
+      // members can hide a signal here; scope to them (<=32).
       const { rows: blocks } = await db.query(
         `SELECT actor,target FROM orbit_blocks
-         WHERE actor=$1 OR target=$1`, [principal.accountId]);
+         WHERE (actor=$1 AND target=ANY($2::uuid[]))
+            OR (target=$1 AND actor=ANY($2::uuid[]))`,
+        [principal.accountId, [...memberIds]]);
       const blockedIds = new Set(blocks.map((b) =>
         b.actor === principal.accountId ? b.target : b.actor));
       const deviceActive = async (accountId, deviceId) => Boolean(
@@ -151,7 +294,8 @@ export function presenceService(database, resolve, clock = Date.now, {
         if (!memberIds.has(accountId)) { roomMap.delete(accountId); continue; }
         let live = false;
         for (const [deviceId, expiresAt] of devices) {
-          if (expiresAt <= now || !(await deviceActive(accountId, deviceId))) {
+          if (!stampLive(expiresAt, now, typingTtlMs) ||
+              !(await deviceActive(accountId, deviceId))) {
             devices.delete(deviceId);
           } else live = true;
         }
@@ -165,7 +309,7 @@ export function presenceService(database, resolve, clock = Date.now, {
         if (!devices) continue;
         let live = false;
         for (const [deviceId, entry] of devices) {
-          if (entry.expiresAt <= now ||
+          if (!stampLive(entry.expiresAt, now, presenceTtlMs) ||
               !(await deviceActive(accountId, deviceId))) {
             devices.delete(deviceId);
           } else if (entry.visible) live = true;
@@ -191,16 +335,23 @@ export function presenceService(database, resolve, clock = Date.now, {
   // Remove expired signals and prune empty maps so idle rooms and
   // accounts do not accumulate. Returns entries removed.
   function sweep(now = clock()) {
+    // B20-B AP5: sweep(NaN) deleted every signal (stampLive
+    // false read as expired); a broken clock reclaims nothing.
+    if (!Number.isFinite(now)) return 0;
     let removed = 0;
     for (const [accountId, devices] of online) {
       for (const [deviceId, entry] of devices)
-        if (entry.expiresAt <= now) { devices.delete(deviceId); removed++; }
+        if (!stampLive(entry.expiresAt, now, presenceTtlMs)) {
+          devices.delete(deviceId); removed++;
+        }
       if (!devices.size) online.delete(accountId);
     }
     for (const [room, roomMap] of typing) {
       for (const [accountId, devices] of roomMap) {
         for (const [deviceId, expiresAt] of devices)
-          if (expiresAt <= now) { devices.delete(deviceId); removed++; }
+          if (!stampLive(expiresAt, now, typingTtlMs)) {
+            devices.delete(deviceId); removed++;
+          }
         if (!devices.size) roomMap.delete(accountId);
       }
       if (!roomMap.size) typing.delete(room);

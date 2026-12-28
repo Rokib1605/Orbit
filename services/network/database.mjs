@@ -2,7 +2,70 @@ import { readFile } from "node:fs/promises";
 import pg from "pg";
 
 // Internal database boundary, never take configuration from a request.
-export function postgres(connectionString, { schema = "public", poolMax = 8 } = {}) {
+export function postgres(connectionString, options = {}) {
+  const { schema = "public", poolMax = 8 } = options ?? {};
+  // B18-B AN4: an empty/undefined/non-string connectionString
+  // made pg fall back to ambient PG* env / OS defaults, so a
+  // lab server with no DATABASE_URL (config allows empty in
+  // lab) silently connected to whatever database the ambient
+  // environment named -- bypassing every reviewed-config
+  // local/remote/TLS check, which only run when a URL is set.
+  // The reviewed URL is the only connection source.
+  if (typeof connectionString !== "string" ||
+      !/^postgres(ql)?:\/\//.test(connectionString))
+    throw new Error("Invalid connection string: expected a postgres:// URL");
+  // B24-B AT6: config.mjs allowlists DATABASE_URL params, but
+  // postgres() itself accepted "?host=evil", "?options=-c
+  // search_path=evil", duplicate sslmode (parser differential)
+  // and fragments, so a direct caller connected to/as something
+  // unreviewed. Mirror the config allowlist at this boundary:
+  // reviewed host/database/port, no fragment, no duplicates,
+  // only sslmode/sslnegotiation/application_name params with
+  // allowlisted values.
+  const url = URL.parse(connectionString);
+  const paramKeys = url ? [...url.searchParams.keys()] : [];
+  const paramValueBad = url && (
+    (url.searchParams.has("sslmode") &&
+      !["", "disable", "allow", "prefer", "require",
+        "verify-ca", "verify-full"]
+        .includes(url.searchParams.get("sslmode"))) ||
+    (url.searchParams.has("sslnegotiation") &&
+      !["postgres", "direct"]
+        .includes(url.searchParams.get("sslnegotiation"))) ||
+    ["application_name", "fallback_application_name"].some(
+      (k) => url.searchParams.has(k) &&
+        (/[\u0000-\u001f\u007f]/.test(url.searchParams.get(k)) ||
+          url.searchParams.get(k).length > 64)));
+  // B26-B AV2: AT6 mirrored the param allowlist but not
+  // config.mjs's bad-host refusal (REV-18/19/20), so a direct
+  // caller could still connect via a comma multi-host or an
+  // encoded-NUL/slash host/user/database that pg/libpq read
+  // differently from the reviewed URL. Mirror it exactly,
+  // including the leading-slash socket host config allows for
+  // reviewed staging-local URLs (server.mjs passes those here).
+  let badHost = false;
+  try {
+    const decoded = decodeURIComponent(url?.hostname ?? "");
+    badHost = decoded.includes(",") ||
+      /[\u0000-\u0020\u007f\\]/.test(decoded) ||
+      (decoded.includes(":") && !decoded.startsWith("[")) ||
+      /[;@#?=&+'"<>\^`{|}~$%()*!]/.test(decoded) ||
+      (decoded.includes("/") && !decoded.startsWith("/")) ||
+      ((decoded.includes("[") || decoded.includes("]")) &&
+        !/^\[[0-9a-fA-F:.]+\]$/.test(decoded));
+    const decodedUser = decodeURIComponent(url?.username ?? "");
+    const decodedDb =
+      decodeURIComponent((url?.pathname ?? "").replace(/^\//, ""));
+    if (/[\u0000-\u0020\u007f\\/]/.test(decodedUser) ||
+        /[\u0000-\u0020\u007f\\/]/.test(decodedDb))
+      badHost = true;
+  } catch { badHost = true; }
+  if (!url?.hostname || badHost || url.pathname.length < 2 || url.hash ||
+      (url.port && Number(url.port) === 0) || paramValueBad ||
+      new Set(paramKeys).size !== paramKeys.length ||
+      paramKeys.some((k) => !["sslmode", "application_name",
+        "fallback_application_name", "sslnegotiation"].includes(k)))
+    throw new Error("Invalid connection string: expected a postgres:// URL");
   if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 32)
     throw new Error("Invalid poolMax");
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) throw new Error("Invalid schema");
@@ -34,7 +97,7 @@ export function postgres(connectionString, { schema = "public", poolMax = 8 } = 
   };
 }
 
-const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql"];
+const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql", "030-rev07.sql", "031-reminder-retry.sql", "032-scheduled-next-attempt.sql"];
 export const schemaVersion = files.length;
 
 export async function migrate(database) {
@@ -49,7 +112,18 @@ export async function migrate(database) {
     for (const [i, sql] of migrations.entries()) {
       const version = i + 1;
       const prior = await db.query("SELECT version FROM orbit_migrations WHERE version=$1", [version]);
-      if (prior.rows.length) continue;
+      // B33-B BC6: prior.rows was trusted by length, so a
+      // malformed adapter result (rows:"x", a row for another
+      // version, duplicates) skipped every migration and
+      // migrate() resolved as if the schema were applied.
+      // Exactly zero rows, or one row for this version.
+      const rows = prior?.rows;
+      if (!Array.isArray(rows) || rows.length > 1 ||
+          (rows.length === 1 &&
+            (!rows[0] || typeof rows[0] !== "object" ||
+             rows[0].version !== version)))
+        throw new Error("migration_state_invalid");
+      if (rows.length) continue;
       // Source-controlled SQL, no user interpolation. Apply migration atomically.
       for (const statement of sql.split(";").filter(v => v.trim()))
         await db.query(statement);

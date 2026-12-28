@@ -20,18 +20,18 @@ test("complete requires matching digest; grant redeems once, bound to device", a
   const s = sessions(db);
   const A = (await s.issue({ issuer: "test", subject: a, deviceId: da })).access;
   const B = (await s.issue({ issuer: "test", subject: b, deviceId: dbd })).access;
-  const digest = "C".repeat(43);
+  const digest = "A".repeat(43);
   const reserved = await s.attachments.reserve(A, { room, blobRef: "blob_next_1",
     sizeBytes: 2048, kind: "video", sha256: digest });
   await assert.rejects(s.attachments.complete(A, { id: reserved.id }),
     (e) => e.code === "invalid_request");
   await assert.rejects(s.attachments.complete(A,
-    { id: reserved.id, sha256: "D".repeat(43) }), (e) => e.code === "id_conflict");
+    { id: reserved.id, sha256: "E".repeat(43) }), (e) => e.code === "id_conflict");
   await s.attachments.complete(A, { id: reserved.id, sha256: digest });
   assert.equal((await s.attachments.complete(A, {id: reserved.id, sha256: digest})).status,
     "ready");
   await assert.rejects(s.attachments.reserve(A, {room, blobRef: "blob_next_1",
-    sizeBytes: 2048, kind: "video", sha256: "D".repeat(43)}), e => e.code === "id_conflict");
+    sizeBytes: 2048, kind: "video", sha256: "E".repeat(43)}), e => e.code === "id_conflict");
   const { grant } = await s.attachments.grant(B, { id: reserved.id });
   // Grant is bound to B's account/device; A cannot redeem it.
   await assert.rejects(s.attachments.redeemGrant(A, { grant }),

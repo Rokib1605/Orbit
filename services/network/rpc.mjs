@@ -71,7 +71,7 @@ export function rpc(session, flags = featureFlags()) {
     ["call_signal_poll", [null,(access,p)=>session.calls.signalPoll(access,p)]],
     ["call_reconnect", [null,(access,p)=>session.calls.reconnect(access,p)]],
     ["availability_set", [null,(access,p)=>session.availability.set(access,p)]],
-    ["availability_clear", [[],access=>session.availability.clear(access)]],
+    ["availability_clear", [null,(access,p)=>session.availability.clear(access,p)]],
     ["availability_friends", [[],access=>session.availability.friends(access)]],
     ["attachment_reserve", [null,(access,p)=>session.attachments.reserve(access,p)]],
     ["attachment_complete", [null,(access,p)=>session.attachments.complete(access,p)]],
@@ -90,6 +90,31 @@ export function rpc(session, flags = featureFlags()) {
     ["mls_welcome_claim", [[],access=>session.mls.claimWelcomes(access)]],
     ["mls_key_package_status", [[],access=>session.mls.keyPackageStatus(access)]],
     ["mls_commit_fetch", [null,(access,p)=>session.mls.fetchCommits(access,p)]],
+    // REV-07 privacy previews: exact-field (data must be {}),
+    // auth required inside the service, gated by the `privacy`
+    // flag (default off, staging synthetic only, production
+    // forced off). Fail closed `unavailable` until sessions.mjs
+    // wires session.privacy (integrator one-liner, see
+    // privacy.mjs); never fall back to an unauthenticated count.
+    ["account_export_preview", [[],access=>{
+      if(!session.privacy?.exportPreview) reject("unavailable");
+      return session.privacy.exportPreview(access);
+    }]],
+    ["account_deletion_preview", [[],access=>{
+      if(!session.privacy?.deletionPreview) reject("unavailable");
+      return session.privacy.deletionPreview(access);
+    }]],
+    // REV-08 next preview step, same contract: exact-field {},
+    // auth inside the service, privacy flag, preview-only (no
+    // export file, no deletion, no schedule is created).
+    ["account_export_manifest_preview", [[],access=>{
+      if(!session.privacy?.exportManifestPreview) reject("unavailable");
+      return session.privacy.exportManifestPreview(access);
+    }]],
+    ["account_deletion_schedule_preview", [[],access=>{
+      if(!session.privacy?.deletionSchedulePreview) reject("unavailable");
+      return session.privacy.deletionSchedulePreview(access);
+    }]],
     ["logout", [[],async access=>{await session.logout(access);return {}; }]],
     ["logout_all", [[],access=>session.logoutAll(access)]],
     ["sessions_list", [[],access=>session.listSessions(access)]],
@@ -112,6 +137,11 @@ export function rpc(session, flags = featureFlags()) {
     chat_pref_list: 60, saved_set: 60, saved_list: 60, typing_clear: 60,
     block: 20, unblock: 20, transfer_owner: 20, devices: 60,
     device_rename: 20, logout_all: 10, sessions_list: 60, scope: 120,
+    // AUTONOMOUS-NEXT2-A: logout was the only one of 81 ops
+    // with no limit, so unauthenticated garbage logout hit the
+    // session DB lookup unbounded (rateCheck returns early
+    // when an op has no limit). Same class as logout_all.
+    logout: 20,
     attachment_list: 60, attachment_complete: 30, attachment_remove: 30,
     push_register: 20, push_unregister: 20, mls_state: 60,
     mls_group_create: 10, mls_welcome_queue: 30, mls_welcome_claim: 60,
@@ -119,8 +149,13 @@ export function rpc(session, flags = featureFlags()) {
     call_accept: 30, call_decline: 30, call_cancel: 30,
     call_hangup: 30, call_reconnect: 30, availability_set: 60,
     availability_clear: 60, availability_friends: 60,
+    // REV-07: preview counts scan many tables; keep them rare.
+    account_export_preview: 5, account_deletion_preview: 5,
+    account_export_manifest_preview: 5,
+    account_deletion_schedule_preview: 5,
   }));
   const buckets = new Map();
+  let lastBucketPrune = 0;
   // Key buckets by resolved account+device so refresh-token rotation
   // cannot reset limits. REV-03 review B3: unauthenticated garbage
   // must NOT get per-token buckets — 10k distinct junk tokens filled
@@ -128,33 +163,75 @@ export function rpc(session, flags = featureFlags()) {
   // Garbage shares ONE bucket per op (high ceiling, bounds DB scope
   // lookups); it can never consume an authenticated identity's bucket
   // or grow the map.
+  // REV-08: the four privacy previews share ONE 5/min bucket per
+  // identity; per-op buckets would let a caller run 20 multi-table
+  // count scans a minute by rotating ops.
+  const PRIVACY_PREVIEW_OPS = new Set(["account_export_preview",
+    "account_deletion_preview", "account_export_manifest_preview",
+    "account_deletion_schedule_preview"]);
   const rateCheck = async (access, op) => {
     const limit = limits.get(op);
+    const bucketOp = PRIVACY_PREVIEW_OPS.has(op)
+      ? "account_privacy_preview" : op;
     if (!limit || typeof access !== "string") return;
     let identity = null;
+    let malformedIdentity = false;
     try {
       const principal = await session.scope(access);
-      if (principal?.accountId && principal?.deviceId)
-        identity = principal.accountId + ":" + principal.deviceId;
+      // B25-B AU6: AT5 bounded http limiter keys, but this
+      // bucket map keyed on the resolved ids verbatim, so a
+      // broken scope adapter's oversize ids were retained per
+      // bucket. Real ids are uuids; a present-but-malformed
+      // identity is a broken adapter -- fail closed below
+      // instead of retaining it or sharing the garbage bucket.
+      if (principal?.accountId && principal?.deviceId) {
+        if (typeof principal.accountId !== "string" ||
+            principal.accountId.length > 128 ||
+            typeof principal.deviceId !== "string" ||
+            principal.deviceId.length > 128)
+          malformedIdentity = true;
+        // B28-B AX4: colon-joining collided ("a:b","c") with
+        // ("a","b:c") into one bucket, so one identity could
+        // exhaust another's allowance. JSON key, like the
+        // notification dedup key.
+        else identity = JSON.stringify(
+          [principal.accountId, principal.deviceId]);
+      }
     } catch { /* auth failure is reported by the handler */ }
+    if (malformedIdentity) reject("rate_limited");
     if (!identity) {
-      const key = op + ":unauthenticated";
+      const key = bucketOp + ":unauthenticated";
       const now = Date.now();
       const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
-      if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+      // B9-B AE3: future-dated resetAt (stepped clock, then
+      // corrected) pinned the bucket count for years; a reset
+      // further out than the 60 s window starts fresh.
+      if (now >= bucket.resetAt || bucket.resetAt - now > 60000) {
+        bucket.count = 0; bucket.resetAt = now + 60000;
+      }
       buckets.set(key, bucket);
       if (++bucket.count > 6000) reject("rate_limited");
       return;
     }
-    const key = op + ":" + identity;
+    const key = bucketOp + ":" + identity;
     const now = Date.now();
     const bucket = buckets.get(key) ?? { count: 0, resetAt: now + 60000 };
-    if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
+    if (now >= bucket.resetAt || bucket.resetAt - now > 60000) {
+      bucket.count = 0; bucket.resetAt = now + 60000;
+    }
     if (++bucket.count > limit) reject("rate_limited");
     const isNew = !buckets.has(key);
     buckets.set(key, bucket);
     if (buckets.size > 10000) {
-      for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+      // AUTONOMOUS-NEXT2-A: prune scan is rate-limited like
+      // http.mjs createBucketLimiter; past 10k unexpired
+      // buckets every request otherwise paid an O(n) scan.
+      if (now - lastBucketPrune >= 1000 || lastBucketPrune > now) {
+        lastBucketPrune = now;
+        for (const [k, b] of buckets)
+          if (now >= b.resetAt || b.resetAt - now > 60000)
+            buckets.delete(k);
+      }
       // Never evict an unexpired bucket: flooding distinct identities
       // must not reset an existing bucket. New identities beyond the
       // cap are rate-limited until windows expire.
@@ -181,7 +258,8 @@ export function rpc(session, flags = featureFlags()) {
     call_decline: ["id"], call_cancel: ["id"], call_hangup: ["id"],
     call_state: ["id"], call_reconnect: ["id"],
     call_signal: ["id","kind","payload"], call_signal_poll: ["id","after"],
-    availability_set: ["status","ttlMinutes","quietStart","quietEnd"],
+    availability_set: ["status","ttlMinutes","quietStart","quietEnd","clientAt"],
+    availability_clear: ["clientAt"],
     attachment_reserve: ["room","blobRef","sizeBytes","kind","sha256"],
     attachment_complete: ["id","sha256"], attachment_list: ["room","afterId"],
     attachment_remove: ["id"], attachment_grant: ["id"],
@@ -203,14 +281,21 @@ export function rpc(session, flags = featureFlags()) {
       const method=methods.get(request.op);
       if(!method) reject("unsupported_operation");
       const [schema,handler]=method;
+      // B13-B AI2: flags before shape validation, not only
+      // before rateCheck. Shape-first made a disabled op a
+      // schema oracle in production (malformed -> 400
+      // invalid_request, well-formed -> 403 unavailable),
+      // leaking which ops/fields exist while the feature is
+      // off -- the ceremony routes already 404 flag-off
+      // indistinguishably. Disabled is now uniformly
+      // unavailable; enabled ops validate shape as before.
+      if(!flags.opEnabled(request.op)) reject("unavailable");
       if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
       const allowed = allowedFields.get(request.op);
       if (allowed && !(request.data && typeof request.data === "object" &&
           !Array.isArray(request.data) &&
           Object.keys(request.data).every(k => allowed.includes(k))))
         reject("invalid_request");
-      // Flags before rateCheck: disabled ops cost no bucket/DB lookup.
-      if(!flags.opEnabled(request.op)) reject("unavailable");
       await rateCheck(access, request.op);
       const result = await handler(access,request.data);
       count(request.op, "ok");

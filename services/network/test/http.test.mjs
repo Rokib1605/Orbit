@@ -107,7 +107,9 @@ test("two clients: invite, accept, direct room, Bangla send, sync, refresh, logo
     "শুক্রবার দেখা হবে?",
   );
 
-  // Refresh rotates; old refresh reuse kills the family.
+  // Refresh rotates; REV-07 grace: replaying the just-used token
+  // once within 10 s mints one grace pair, a second replay is reuse
+  // and kills the whole family.
   const refreshed = await fetch(`${base}/v1/session/refresh`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -116,6 +118,14 @@ test("two clients: invite, accept, direct room, Bangla send, sync, refresh, logo
   assert.equal(refreshed.status, 200);
   const pair = (await refreshed.json()).result;
   assert.notEqual(pair.access, a.access);
+  const grace = await fetch(`${base}/v1/session/refresh`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ refresh: a.refresh }),
+  });
+  assert.equal(grace.status, 200);
+  const gracePair = (await grace.json()).result;
+  assert.notEqual(gracePair.access, pair.access);
   const reuse = await fetch(`${base}/v1/session/refresh`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -123,6 +133,7 @@ test("two clients: invite, accept, direct room, Bangla send, sync, refresh, logo
   });
   assert.equal(reuse.status, 401);
   assert.equal((await rpc(pair.access, "rooms")).status, 401);
+  assert.equal((await rpc(gracePair.access, "rooms")).status, 401);
 
   // B can still log out cleanly; token then dead.
   assert.equal((await rpc(b.access, "logout")).status, 200);

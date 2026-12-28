@@ -1,7 +1,7 @@
 // Synthetic authorization server. Network calls are intercepted, never forwarded.
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import * as oidc from "openid-client";
-import { check, secret, digest } from "./provider-support.mjs";
+import { check, secret, digest } from "./store.mjs";
 export async function fixture(id, issuer) {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk = {
@@ -18,6 +18,10 @@ export async function fixture(id, issuer) {
       token_endpoint: issuer + "/token",
       jwks_uri: issuer + "/keys",
       id_token_signing_alg_values_supported: ["RS256"],
+      // SEC-02 G10: advertise the S256 PKCE this stub enforces
+      // (verifier digest checked at the token endpoint below),
+      // so provider()'s discovery check applies uniformly.
+      code_challenge_methods_supported: ["S256"],
     },
     id,
     undefined,

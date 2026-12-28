@@ -11,16 +11,16 @@ test("lab defaults pass; deployed mode fails closed", () => {
   const ok = loadConfig({
     ADDA_MODE: "staging",
     DATABASE_URL: "postgres://u:p@db.internal:5432/adda?sslmode=verify-full",
-    OIDC_ISSUER: "https://id.example.com",
+    OIDC_ISSUER: "https://id.adda-sec02-synthetic.com",
     OIDC_CLIENT_ID: "adda", OIDC_CLIENT_SECRET: "x".repeat(32),
-    OIDC_REDIRECT_URI: "https://app.example.com/callback",
+    OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
   });
   assert.equal(ok.deployed, true);
   assert.equal(ok.oidc.hasSecret, true);
   assert.throws(() => loadConfig({
     ADDA_MODE: "production",
     DATABASE_URL: "postgres://u:p@db.internal/adda?sslmode=verify-full",
-    OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "a",
+    OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "a",
     OIDC_CLIENT_SECRET: "x".repeat(32), ADDA_FLAGS: "a05:on",
   }), /a05/);
 });

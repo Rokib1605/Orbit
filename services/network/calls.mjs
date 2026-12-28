@@ -11,10 +11,21 @@ const TRANSITIONS = {
   ended: [],
 };
 
+// Absolute call lifetime: max ring (below) + connected ceiling
+// (CALL_STALE_MS), enforced in transition()/expireIfStale().
+export const CALL_MAX_LIFETIME_MS = 300_000 + 4 * 3600_000;
+
+// REV-17 adversarial: ringMs was any positive safe integer, so
+// a caller could ring (and hold both parties busy / retain the
+// call state) effectively forever, bypassing the ring timeout
+// the stale-state expiry above relies on. Cap at 5 minutes;
+// the service path uses the 45 s default.
 export function createCall({ id, caller, callee, video = false, now = Date.now(), ringMs = 45000 }) {
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(ringMs) || ringMs<=0 ||
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(ringMs) ||
+      ringMs<=0 || ringMs>300_000 ||
       !Number.isSafeInteger(now+ringMs) || typeof video!=="boolean" ||
-      ![id,caller,callee].every(v=>typeof v==="string" && v.length) || caller === callee) throw new Error("invalid_call");
+      // B23-B AS3: ids were unbounded retained strings.
+      ![id,caller,callee].every(v=>typeof v==="string" && v.length>=1 && v.length<=128) || caller === callee) throw new Error("invalid_call");
   return {
     id, caller, callee, video,
     state: "inviting",
@@ -27,12 +38,44 @@ export function createCall({ id, caller, callee, video = false, now = Date.now()
 
 export function transition(call, next, { now = Date.now(), reason = null } = {}) {
   if (call.state === "ended") return call; // idempotent hang-up
-  if (!Number.isSafeInteger(now) || now < call.createdAt) throw new Error("invalid_time");
-  if (!TRANSITIONS[call.state].includes(next)) {
+  // REV-19 adversarial: a future-dated createdAt (clock stepped
+  // forward at invite, then corrected) made every deadline
+  // comparison negative, so the call never expired, and this
+  // invalid_time throw also blocked hangup/disconnect/block
+  // endings — both parties busy indefinitely (verified). Ending
+  // a call must always be possible; only forward transitions
+  // require a sane clock.
+  if (next !== "ended" &&
+      (!Number.isSafeInteger(now) || now < call.createdAt))
+    throw new Error("invalid_time");
+  // A broken clock must not block ending either; stamp the end
+  // at the last sane state time so retention still reclaims it.
+  if (!Number.isSafeInteger(now))
+    now = call.stateSince ?? call.createdAt;
+  // B23-B AS3: reason was an unbounded retained string, and a
+  // bogus/prototype state name ("__proto__") resolved through
+  // Object.prototype and crashed with a TypeError, blocking
+  // even hangup. Bound the reason; unknown states are an
+  // invalid transition, never a crash.
+  if (reason !== null && (typeof reason !== "string" ||
+      reason.length < 1 || reason.length > 64))
+    throw new Error("invalid_call");
+  if (!Object.hasOwn(TRANSITIONS, call.state) ||
+      !TRANSITIONS[call.state].includes(next)) {
     throw new Error(`invalid_transition:${call.state}->${next}`);
   }
   if (next !== "ended" && now >= call.ringDeadline &&
       (call.state === "inviting" || call.state === "ringing")) return expireIfRinging(call,now);
+  // REV-18 adversarial: the stale limits below are per-state,
+  // so toggling connected <-> reconnecting reset stateSince
+  // forever (verified still connected after ~6.6 h of 119 s
+  // toggles; either party can drive reconnect alone), holding
+  // both parties busy and retaining the signal queue past the
+  // 4 h connected ceiling. An absolute lifetime from creation
+  // (max ring + connected ceiling) cannot be reset.
+  if (next !== "ended" && now - call.createdAt >= CALL_MAX_LIFETIME_MS)
+    return { ...call, state: "ended", stateSince: now,
+      endedAt: now, endReason: "timeout" };
   return {
     ...call,
     state: next,
@@ -43,6 +86,28 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
 }
 
 export function expireIfRinging(call, now = Date.now()) {
+  // B26-B AV3: an unknown state matched no expiry arm and was
+  // returned unchanged until the absolute lifetime, so sweep
+  // never reclaimed it. Unknown state is a broken record: end
+  // it now, like the broken-clock arms below.
+  if (!Object.hasOwn(TRANSITIONS, call.state))
+    return { ...call, state: "ended",
+      stateSince: call.stateSince ?? call.createdAt,
+      endedAt: call.stateSince ?? call.createdAt,
+      endReason: "timeout" };
+  // REV-18 adversarial: a non-integer now (NaN from a broken
+  // clock) made every deadline comparison false, so ringing
+  // and stale calls never expired. Fail closed like
+  // transition()'s invalid_time, by ending the call.
+  if (!Number.isSafeInteger(now) && call.state !== "ended")
+    return { ...call, state: "ended", stateSince: call.stateSince,
+      endedAt: call.ringDeadline, endReason: "timeout" };
+  // REV-19 adversarial: future-dated createdAt (see transition)
+  // — now - createdAt is negative, so ring/stale/lifetime
+  // deadlines never fired. Fail closed and end the call.
+  if (call.state !== "ended" && now < call.createdAt)
+    return { ...call, state: "ended", stateSince: now,
+      endedAt: now, endReason: "timeout" };
   if ((call.state === "inviting" || call.state === "ringing") && now >= call.ringDeadline) {
     return { ...call, state: "ended", stateSince: now, endedAt: now, endReason: "timeout" };
   }
@@ -55,13 +120,20 @@ export function expireIfRinging(call, now = Date.now()) {
 // recovered) kept both parties "busy" and the call+signal queue in
 // memory forever. Connected calls get a generous 4h ceiling so
 // abandoned state is always reclaimed; clients may simply re-call.
-export const CALL_STALE_MS = {
+// REV-18 adversarial: this exported table was mutable, so any
+// importer could set CALL_STALE_MS.connected = Infinity (or
+// delete a state) and disable stale expiry process-wide
+// (verified). Freeze it; the limits are policy, not config.
+export const CALL_STALE_MS = Object.freeze({
   accepted: 120_000, connecting: 120_000,
   reconnecting: 120_000, connected: 4 * 3600_000,
-};
+});
 export function expireIfStale(call, now = Date.now()) {
   const ringing = expireIfRinging(call, now);
   if (ringing !== call || call.state === "ended") return ringing;
+  if (now - call.createdAt >= CALL_MAX_LIFETIME_MS)
+    return { ...call, state: "ended", stateSince: now,
+      endedAt: now, endReason: "timeout" };
   const limit = CALL_STALE_MS[call.state];
   const since = call.stateSince ?? call.createdAt;
   if (limit && now - since >= limit)
@@ -104,7 +176,16 @@ export function callService(database, resolve, clock = Date.now) {
       // ones still allow idempotent hang-up/state reads.
       const endedAt = call.state === "ended"
         ? (call.endedAt ?? call.ringDeadline) : null;
-      if (call.state === "ended" && now > endedAt + 300_000) {
+      // REV-20 adversarial: REV-19 handled a future-dated
+      // createdAt, but a call ENDED while the clock was stepped
+      // forward stamps a future endedAt; after correction the
+      // retention comparison stays negative and the ended call
+      // + signal queue are retained indefinitely (verified
+      // sweep removed 0, state still readable). A retention
+      // stamp further in the future than the whole retention
+      // window is a broken clock: reclaim, fail closed.
+      if (call.state === "ended" &&
+          (now > endedAt + 300_000 || endedAt - now > 300_000)) {
         calls.delete(id); signals.delete(id); removed++;
       } else if (current !== call) calls.set(id, call);
     }
@@ -155,20 +236,32 @@ export function callService(database, resolve, clock = Date.now) {
       // loops cannot fill the global table or harass callees;
       // ended-retained calls no longer count toward the global cap.
       const nowMs = clock();
+      // REV-20 adversarial: invite timestamps recorded while
+      // the clock was stepped forward stay "recent" forever
+      // after correction (nowMs - t negative < 60000), so 10
+      // invites permanently rate-limit the account (verified).
+      // Future-dated entries are a broken clock, not a rate.
       const recent = (inviteLog.get(principal.accountId) ?? [])
-        .filter(t => nowMs - t < 60000);
+        .filter(t => t <= nowMs && nowMs - t < 60000);
       callCheck(recent.length < 10, "rate_limited");
-      recent.push(nowMs);
-      inviteLog.set(principal.accountId, recent);
       if (inviteLog.size > 10000)
         for (const [k, v] of inviteLog)
-          if (!v.some(t => nowMs - t < 60000)) inviteLog.delete(k);
+          if (!v.some(t => t <= nowMs && nowMs - t < 60000))
+            inviteLog.delete(k);
       const live = [...calls.values()].filter(c => c.state !== "ended").length;
       callCheck(live < 10000, "rate_limited");
       // Recheck busy synchronously with the map write below: no await
       // between this check and calls.set, so concurrent invites
       // cannot both pass.
       callCheck(!busy(principal.accountId) && !busy(data.callee), "unavailable");
+      // B3-B: record the invite only once it will actually ring.
+      // Recording before the busy/live-cap checks burned the
+      // 10/min allowance on invites that never rang (10 busy
+      // retries rate-limited the caller after hangup, verified).
+      // This segment is synchronous with calls.set below, so
+      // concurrent invites cannot both slip past the count.
+      recent.push(nowMs);
+      inviteLog.set(principal.accountId, recent);
       let call = createCall({
         id: callUuid(), caller: principal.accountId, callee: data.callee,
         video: data.video ?? false, now: clock(),
@@ -183,32 +276,59 @@ export function callService(database, resolve, clock = Date.now) {
     callCheck(data && callUuidOk(data.id));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      let call = calls.get(data.id);
-      callCheck(call, "unavailable");
-      callCheck([call.caller, call.callee].includes(principal.accountId),
-        "unavailable");
-      // C-F5: bind actions to the call's devices, not just the
-      // account. Caller acts only from callerDevice. Callee may
-      // ring/accept/decline from any own device (that device
-      // becomes calleeDevice on accept); after accept, callee
-      // actions (signal/poll/hangup/state/reconnect) require it.
-      // SDP/ICE therefore never reach the account's other devices.
-      if (principal.accountId === call.caller)
-        callCheck(principal.deviceId === call.callerDevice, "unavailable");
-      else if (call.calleeDevice)
-        callCheck(principal.deviceId === call.calleeDevice, "unavailable");
-      call = await currentCall(db, data.id);
-      callCheck(call, "unavailable");
-      if (call.state === "ended") signals.delete(call.id);
-      return work(principal, call);
+      // B3-B: the device-binding check and the work below must
+      // run against the SAME call object that is still current
+      // after the currentCall() await. Previously both callee
+      // devices could accept concurrently (each checked before
+      // calleeDevice was set, each worked on its stale ringing
+      // snapshot; the second overwrote calleeDevice), and an
+      // accept racing a hangup resurrected the ended call --
+      // verified with concurrent transactions (a real pg pool;
+      // embedded PGlite serializes and masks it). Loop: re-read
+      // and re-check binding whenever the map entry changed
+      // under us. The final identity check and work() run in
+      // one synchronous segment (every work fn is sync), so no
+      // concurrent act can interleave between them.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let call = calls.get(data.id);
+        callCheck(call, "unavailable");
+        callCheck([call.caller, call.callee].includes(principal.accountId),
+          "unavailable");
+        // C-F5: bind actions to the call's devices, not just the
+        // account. Caller acts only from callerDevice. Callee may
+        // ring/accept/decline from any own device (that device
+        // becomes calleeDevice on accept); after accept, callee
+        // actions (signal/poll/hangup/state/reconnect) require it.
+        // SDP/ICE therefore never reach the account's other devices.
+        if (principal.accountId === call.caller)
+          callCheck(principal.deviceId === call.callerDevice, "unavailable");
+        else if (call.calleeDevice)
+          callCheck(principal.deviceId === call.calleeDevice, "unavailable");
+        call = await currentCall(db, data.id);
+        callCheck(call, "unavailable");
+        if (calls.get(data.id) !== call) continue; // changed: re-validate
+        if (call.state === "ended") signals.delete(call.id);
+        return work(principal, call);
+      }
+      callCheck(false, "unavailable");
     });
   }
 
   const accept = (access, data) => act(access, data, (principal, call) => {
     callCheck(principal.accountId === call.callee, "unavailable");
-    callCheck(call.state === "ringing", "unavailable");
     // Video requires explicit callee consent; default camera off.
     if (call.video) callCheck(data.cameraConsent === true);
+    // B15-B AK5: accept was not desired-state -- an exact
+    // lost-response retry failed unavailable although this
+    // device had already accepted, indistinguishable from a
+    // lost/ended call (hangup/decline/cancel already replay
+    // via the ended return). act() binds callee actions to
+    // calleeDevice once set, so a replay here can only come
+    // from the accepting device; return the live view
+    // unchanged. Ended calls still fail below.
+    if (["accepted", "connecting", "connected", "reconnecting"]
+        .includes(call.state)) return view(call);
+    callCheck(call.state === "ringing", "unavailable");
     let next = transition(call, "accepted", { now: clock() });
     next = { ...next, calleeDevice: principal.deviceId };
     calls.set(call.id, next);
@@ -259,6 +379,19 @@ export function callService(database, resolve, clock = Date.now) {
     if (data.kind === "answer")
       callCheck(principal.accountId === call.callee, "unavailable");
     const queue = signals.get(call.id) ?? [];
+    // B16-B AL5: offer/answer are one-shot (REV-03 below), but
+    // an exact lost-response retry appended a second copy --
+    // burning the 4-per-kind cap and re-delivering the SDP to
+    // the peer with a new seq. An identical offer/answer from
+    // the same party is that retry: return its original seq
+    // and the current state, appending nothing. ICE is
+    // deliberately excluded: identical ICE candidates append
+    // per send (existing pagination contract).
+    if (data.kind !== "ice") {
+      const prior = queue.find(s2 => s2.from === principal.accountId &&
+        s2.kind === data.kind && s2.payload === data.payload);
+      if (prior) return { seq: prior.seq, state: call.state };
+    }
     // REV-02 per-sender quota: neither party can fill the whole
     // queue (200 x 16 KiB) and starve the other's ICE candidates.
     callCheck(queue.length < 200 &&
@@ -286,13 +419,23 @@ export function callService(database, resolve, clock = Date.now) {
   const signalPoll = (access, data) => act(access, data, (principal, call) => {
     const after = data.after ?? 0;
     callCheck(Number.isInteger(after) && after >= 0);
-    const queue = (signals.get(call.id) ?? [])
+    const all = signals.get(call.id) ?? [];
+    const queue = all
       .filter(s => s.seq > after && s.from !== principal.accountId);
-    const page = queue.slice(0, 50);
+    // B20-B AP3: page entries were the internal queue objects,
+    // so a caller mutating a returned signal rewrote the stored
+    // SDP payload, seq cursor and sender in place. Hand out
+    // copies; the queue stays private to the service.
+    const page = queue.slice(0, 50).map((s) => ({ ...s }));
     // next is the last RETURNED seq; using the queue tail would
     // silently skip signals 51+ for the polling party.
+    // B13-B AI3: an after beyond the queue tail echoed back as
+    // next, so the cursor stuck ahead and every future signal
+    // (seq <= after) was silently never delivered. Clamp an
+    // empty page's next to the tail; a sane after is unchanged.
     return { signals: page,
-      next: page.at(-1)?.seq ?? after, state: call.state };
+      next: page.at(-1)?.seq ?? Math.min(after, all.length),
+      state: call.state };
   });
 
   const reconnect = (access, data) => act(access, data, (principal, call) => {
