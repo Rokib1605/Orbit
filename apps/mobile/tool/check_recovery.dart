@@ -1,0 +1,60 @@
+// Standalone Dart contract check. No Flutter engine or device required.
+import '../lib/core/production_p13.dart';
+
+void check(bool ok, String label) {
+  if (!ok) throw StateError(label);
+}
+
+void main() {
+  const queued = OutboxEntry(
+    clientId: 'client-001',
+    roomId: 'room-a',
+    createdAtMs: 10,
+  );
+  const ack = OutboxEntry(
+    clientId: 'client-001',
+    roomId: 'room-a',
+    createdAtMs: 11,
+    state: OutboxState.acked,
+  );
+  const pending = OutboxEntry(
+    clientId: 'client-002',
+    roomId: 'room-a',
+    createdAtMs: 12,
+  );
+  for (final records in [
+    [queued, pending, ack],
+    [ack, queued, pending],
+  ]) {
+    final result = normalizeOutbox(records, cap: 1);
+    check(result.single == pending, 'acknowledged send resurrected');
+  }
+  check(normalizeOutbox([pending], cap: -1).isEmpty, 'invalid cap');
+
+  const partial = AttachmentTransfer(
+    sizeBytes: 20,
+    offsetBytes: 19,
+    state: TransferState.verifying,
+  );
+  check(!partial.wellFormed, 'partial verification restored');
+  check(
+    partial.advance(TransferState.done, digestOk: true) == null,
+    'partial transfer completed',
+  );
+  const start = AttachmentTransfer(sizeBytes: 20);
+  check(
+    start.advance(TransferState.transferring, digestOk: true) == null,
+    'premature digest accepted',
+  );
+  final verifying = start
+      .advance(TransferState.transferring)!
+      .advance(TransferState.verifying, newOffsetBytes: 20)!;
+  final failed = verifying.advance(TransferState.failed, digestOk: false)!;
+  check(failed.canResume && failed.offsetBytes == 0, 'bad bytes reused');
+  final done = failed
+      .advance(TransferState.transferring)!
+      .advance(TransferState.verifying, newOffsetBytes: 20)!
+      .advance(TransferState.done, digestOk: true)!;
+  check(done.digestVerified && done.wellFormed, 'valid retry rejected');
+  print('recovery contracts passed');
+}

@@ -29,3 +29,12 @@ Sync latency was 18.0 ms median and 214.3 ms at the 95th percentile.
 This short local test exercises synthetic sessions, HTTP, workers and durable
 ordering. It does not establish sustained production capacity, encrypted device
 interoperability, mobile latency, media throughput or external provider delivery.
+
+## Two-minute repeat
+
+The [120-second repeat](ADDA_REV15_LOAD_120S.json) used the same driver
+and settings with `--duration 120`. All 30,056 timed RPCs succeeded without
+rate limiting. All 7,514 direct sends returned through sync. All 3,514 token
+rotations and 32 scheduled messages succeeded. Every reader completed at
+least 15 cycles. After 405 final probes, all 500 readers agreed within their
+32 rooms. Send p95 was 172.5 ms and sync p95 was 151.3 ms on loopback.

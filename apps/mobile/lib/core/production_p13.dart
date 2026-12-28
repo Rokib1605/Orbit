@@ -161,10 +161,15 @@ class OutboxEntry {
   }
 }
 
-/// Dedupe by clientId (first wins), drop malformed/acked,
+/// An acknowledgment wins over stale copies in either order. For other
+/// duplicates keep the first valid entry. Drop malformed records,
 /// cap total, stable order: room, then createdAt, then id.
 List<OutboxEntry> normalizeOutbox(List<OutboxEntry> entries, {int cap = 500}) {
-  final seen = <String>{};
+  if (cap <= 0) return <OutboxEntry>[];
+  final seen = <String>{
+    for (final e in entries)
+      if (e.wellFormed && e.state == OutboxState.acked) e.clientId,
+  };
   final kept = <OutboxEntry>[];
   for (final e in entries) {
     if (!e.wellFormed || e.state == OutboxState.acked) continue;
@@ -228,7 +233,10 @@ class AttachmentTransfer {
       sizeBytes > 0 &&
       sizeBytes <= maxSizeBytes &&
       offsetBytes >= 0 &&
-      offsetBytes <= sizeBytes;
+      offsetBytes <= sizeBytes &&
+      (state != TransferState.verifying || offsetBytes == sizeBytes) &&
+      (state != TransferState.done || offsetBytes == sizeBytes) &&
+      digestVerified == (state == TransferState.done);
 
   double get progress =>
       wellFormed && sizeBytes > 0 ? offsetBytes / sizeBytes : 0;
@@ -247,6 +255,7 @@ class AttachmentTransfer {
     if (state == TransferState.done || state == TransferState.cancelled) {
       return null;
     }
+    if (digestOk != null && state != TransferState.verifying) return null;
     final offset = newOffsetBytes ?? offsetBytes;
     if (offset < offsetBytes || offset > sizeBytes) return null;
     final legal = switch ((state, next)) {
@@ -269,8 +278,9 @@ class AttachmentTransfer {
     return AttachmentTransfer(
       sizeBytes: sizeBytes,
       state: next,
-      offsetBytes: offset,
-      digestVerified: digestVerified || (digestOk ?? false),
+      // A digest mismatch invalidates the entire partial file.
+      offsetBytes: digestOk == false ? 0 : offset,
+      digestVerified: next == TransferState.done,
     );
   }
 }
