@@ -3,6 +3,7 @@
 // schema is used per run; no production credentials, content or endpoints.
 // Example: ADDA_DISPOSABLE_LOAD_ACK=1 ORBIT_TEST_DATABASE_URL=postgresql://...@127.0.0.1:55432/postgres \
 //   node scripts/load-soak-pg.mjs --clients 500 --duration 30 --interval-ms 10000 --json out.json
+import { validReply, checkEcho, stream, converged } from "./load-soak-checks.mjs";
 import { randomUUID as uuid } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
@@ -101,6 +102,9 @@ async function run() {
         const body=await response.json();
         if (body?.error?.code==="rate_limited") {limited++;return null;}
         if (!response.ok || body?.error) {error(op+":"+(body?.error?.code??response.status));return null;}
+        if (response.status!==200 || !validReply(op,data,body)) {
+          error(op+":invalid_reply");return null;
+        }
         samples[op].push(performance.now()-started);
         return body.result;
       } catch {error(op+":network");return null;}
@@ -113,8 +117,7 @@ async function run() {
         const body=await response.json();
         if (body?.error?.code==="rate_limited") {limited++;error("refresh:rate_limited");return null;}
         const next=body.result;
-        if (!response.ok || body?.error || typeof next?.access!=="string" || typeof next?.refresh!=="string" ||
-            next.access===pair.access || next.refresh===pair.refresh) {error("refresh:"+(body?.error?.code??response.status));return null;}
+        if (response.status!==200 || !validReply("refresh",pair,body)) {error("refresh:"+(body?.error?.code??response.status));return null;}
         refreshSamples.push(performance.now()-started);
         return next;
       } catch {error("refresh:network");return null;}
@@ -125,28 +128,48 @@ async function run() {
     const observe=()=>{peakRss=Math.max(peakRss,process.memoryUsage().rss);};
     timer=setInterval(observe,1000);
     if (workerMs) worker=startWorkerLoop({intervalMs:workerMs,run:async()=>{await s.workers.runOnce({});workerTicks++;},onError:()=>{workerErrors++;error("worker:tick");}});
+    let verifiedEchoes=0;
+    const readers=person.map(()=>({cursor:0,history:stream()}));
+    const counts=new Map(rooms.map(room=>[room.id,workerMs?1:0]));
     const cycles=Array(clients).fill(0);
     await Promise.all(person.map(async (p,i)=>{
       const room=roomByAccount.get(p.accountId);
-      let cursor=0,pair=tokens[i];
+      const pending=[];
+      const reader=readers[i];
+      let pair=tokens[i];
       await sleep(Math.floor(i*intervalMs/clients));
       while (performance.now()<deadline) {
         const cycle=performance.now();
         if (refreshEvery && (cycles[i]+1)%refreshEvery===0) {
           const next=await rotate(pair);
           if (!next) break; // never replay an ambiguously consumed refresh token
-          pair=next;rotations[i]++;
+          pair=next;tokens[i]=next;rotations[i]++;
         }
         const access=pair.access;
         await request(access,"typing_set",{room});
-        await request(access,"send",{room,rev:1,clientId:uuid(),envelope});
-        const page=await request(access,"sync",{room,after:cursor,limit:50});
-        if (page && Number.isInteger(page.next)) cursor=page.next;
+        const sent=await request(access,"send",{room,rev:1,clientId:uuid(),envelope});
+        if (sent) {
+          pending.push(sent.event);
+          counts.set(room,counts.get(room)+1);
+        }
+        const page=await request(access,"sync",{room,after:reader.cursor,limit:50});
+        if (page) {
+          reader.cursor=page.next;
+          page.events.forEach(reader.history.append);
+          while (pending.length) {
+            const status=checkEcho(pending[0],page);
+            if (status==="pending") break;
+            if (status==="matched") verifiedEchoes++;
+            else error("sync:missing_echo");
+            pending.shift();
+          }
+        }
         await request(access,"room_state",{room});
         cycles[i]++;
         const delay=Math.min(intervalMs-(performance.now()-cycle),deadline-performance.now());
         if (delay>0) await sleep(delay);
       }
+      if (pending.length) error("sync:unverified_echo");
     }));
     await worker?.stop();worker=null;
     let scheduledSent=0,scheduledFailed=0;
@@ -160,7 +183,38 @@ async function run() {
     clearInterval(timer);timer=null;observe();
     const elapsedMs=Math.round(performance.now()-start),cpu=process.cpuUsage(cpu0);
     const successful=Object.values(samples).reduce((n,v)=>n+v.length,0);
-    const report={synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,successfulRpc:successful,rateLimited:limited,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
+    // Drain the final tail after all writers and workers stop. Keep these
+    // probes separate from timed RPC latency, throughput and CPU samples.
+    const drainStart=performance.now();
+    let probes=0,verifiedRooms=0,verifiedReaders=0;
+    const index=new Map(person.map((p,i)=>[p.accountId,i]));
+    for (const room of rooms) {
+      const expected=counts.get(room.id);
+      const views=await Promise.all(room.members.map(async member=>{
+        const i=index.get(member.accountId),reader=readers[i];
+        while (reader.cursor<expected) {
+          const data={room:room.id,after:reader.cursor,limit:100};
+          probes++;
+          try {
+            const response=await fetch(base+"/v1/rpc",{method:"POST",signal:AbortSignal.timeout(15000),
+              headers:{"content-type":"application/json",authorization:"Bearer "+tokens[i].access},
+              body:JSON.stringify({version:1,op:"sync",data})});
+            const body=await response.json();
+            if (response.status!==200 || !validReply("sync",data,body) || body.result.next<=reader.cursor) {
+              error("drain:invalid_sync");break;
+            }
+            body.result.events.forEach(reader.history.append);
+            reader.cursor=body.result.next;
+            if (!body.result.more) break;
+          } catch {error("drain:network");break;}
+        }
+        return reader.history.finish();
+      }));
+      if (converged(views,expected)) {verifiedRooms++;verifiedReaders+=views.length;}
+      else error("drain:divergence");
+    }
+    const convergence={verifiedRooms,verifiedReaders,probes,elapsedMs:Math.round(performance.now()-drainStart)};
+    const report={convergence,synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,verifiedEchoes,successfulRpc:successful,rateLimited:limited,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
     console.log(JSON.stringify(report,null,2));
     if (json) await writeFile(json,JSON.stringify(report,null,2)+"\n");
     if (Object.keys(errors).length || limited || successful!==attempted || refreshAttempted!==refreshSamples.length || report.clientsExercised!==clients) process.exitCode=1;
