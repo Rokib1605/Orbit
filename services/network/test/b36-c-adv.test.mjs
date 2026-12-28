@@ -22,6 +22,8 @@ test("BF1 presence snapshots room/visible across the resolve await", async () =>
       if (sql.includes("SELECT account_id FROM orbit_members"))
         return { rows: [{ account_id: A }, { account_id: B }] };
       if (sql.includes("orbit_blocks")) return { rows: [] };
+      if (sql.includes("orbit_devices"))
+        return { rows: [{ id: U(5), account_id: A }, { id: U(6), account_id: B }] };
       return { rows: [{}] };
     } };
     return presenceService(

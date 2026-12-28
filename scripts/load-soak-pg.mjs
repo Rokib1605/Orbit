@@ -92,6 +92,13 @@ async function run() {
     const base=`http://127.0.0.1:${port}`;
     const samples={send:[],sync:[],typing_set:[],room_state:[]},errors={},refreshSamples=[];
     let limited=0,attempted=0,refreshAttempted=0;
+    const limitByStatus={};
+    function recordLimit(op,status) {
+      // Distinguish per-operation quota responses from HTTP backpressure.
+      limited++;
+      const key=op+":"+status;
+      limitByStatus[key]=(limitByStatus[key]??0)+1;
+    }
     const rotations=Array(clients).fill(0);
     const error=(key)=>errors[key]=(errors[key]??0)+1;
     async function request(access,op,data) {
@@ -100,7 +107,7 @@ async function run() {
       try {
         const response=await fetch(base+"/v1/rpc",{method:"POST",signal:AbortSignal.timeout(15000),headers:{"content-type":"application/json",authorization:`Bearer ${access}`},body:JSON.stringify({version:1,op,data})});
         const body=await response.json();
-        if (body?.error?.code==="rate_limited") {limited++;return null;}
+        if (body?.error?.code==="rate_limited") {recordLimit(op,response.status);return null;}
         if (!response.ok || body?.error) {error(op+":"+(body?.error?.code??response.status));return null;}
         if (response.status!==200 || !validReply(op,data,body)) {
           error(op+":invalid_reply");return null;
@@ -115,7 +122,7 @@ async function run() {
       try {
         const response=await fetch(base+"/v1/session/refresh",{method:"POST",signal:AbortSignal.timeout(15000),headers:{"content-type":"application/json"},body:JSON.stringify({refresh:pair.refresh})});
         const body=await response.json();
-        if (body?.error?.code==="rate_limited") {limited++;error("refresh:rate_limited");return null;}
+        if (body?.error?.code==="rate_limited") {recordLimit("refresh",response.status);error("refresh:rate_limited");return null;}
         const next=body.result;
         if (response.status!==200 || !validReply("refresh",pair,body)) {error("refresh:"+(body?.error?.code??response.status));return null;}
         refreshSamples.push(performance.now()-started);
@@ -214,7 +221,7 @@ async function run() {
       else error("drain:divergence");
     }
     const convergence={verifiedRooms,verifiedReaders,probes,elapsedMs:Math.round(performance.now()-drainStart)};
-    const report={convergence,synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,verifiedEchoes,successfulRpc:successful,rateLimited:limited,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
+    const report={limitByStatus,convergence,synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,verifiedEchoes,successfulRpc:successful,rateLimited:limited,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
     console.log(JSON.stringify(report,null,2));
     if (json) await writeFile(json,JSON.stringify(report,null,2)+"\n");
     if (Object.keys(errors).length || limited || successful!==attempted || refreshAttempted!==refreshSamples.length || report.clientsExercised!==clients) process.exitCode=1;

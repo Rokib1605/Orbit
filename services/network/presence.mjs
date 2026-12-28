@@ -276,7 +276,7 @@ export function presenceService(database, resolve, clock = Date.now, {
       // the finite-clock guard -- under NaN every stamp read
       // expired and the read DELETED live typing/online entries
       // for the room's members. Fail closed like setTyping.
-      const now = saneClock();
+      saneClock();
       const { rows: members } = await db.query(
         "SELECT account_id FROM orbit_members WHERE room_id=$1 AND active",
         [room]);
@@ -293,19 +293,33 @@ export function presenceService(database, resolve, clock = Date.now, {
         [principal.accountId, [...memberIds]]);
       const blockedIds = new Set(blocks.map((b) =>
         b.actor === principal.accountId ? b.target : b.actor));
-      const deviceActive = async (accountId, deviceId) => Boolean(
-        await presenceOne(db,
-          `SELECT 1 FROM orbit_devices WHERE id=$1 AND account_id=$2
-           AND revoked_at IS NULL`, [deviceId, accountId]));
-
-      const typingNow = [];
+      // One revocation snapshot for both signal types. Query only devices
+      // with signals in this room, and bind each result to its owner.
       const roomMap = typing.get(room) ?? new Map();
+      const candidates = new Set();
+      for (const id of memberIds) {
+        for (const device of roomMap.get(id)?.keys() ?? []) candidates.add(device);
+        for (const device of online.get(id)?.keys() ?? []) candidates.add(device);
+      }
+      const active = new Map();
+      if (candidates.size) {
+        const { rows } = await db.query(
+          `SELECT id, account_id FROM orbit_devices
+           WHERE id=ANY($1::uuid[]) AND account_id=ANY($2::uuid[])
+             AND revoked_at IS NULL`, [[...candidates], [...memberIds]]);
+        for (const row of rows) active.set(row.id, row.account_id);
+      }
+      // A new device may have signalled during the query. Leave it for
+      // the next snapshot, without exposing it or deleting its signal.
+      const observedAt = saneClock();
+      const typingNow = [];
       for (const [accountId, devices] of roomMap) {
         if (!memberIds.has(accountId)) { roomMap.delete(accountId); continue; }
         let live = false;
         for (const [deviceId, expiresAt] of devices) {
-          if (!stampLive(expiresAt, now, typingTtlMs) ||
-              !(await deviceActive(accountId, deviceId))) {
+          if (!candidates.has(deviceId)) continue;
+          if (!stampLive(expiresAt, observedAt, typingTtlMs) ||
+              active.get(deviceId) !== accountId) {
             devices.delete(deviceId);
           } else live = true;
         }
@@ -319,8 +333,9 @@ export function presenceService(database, resolve, clock = Date.now, {
         if (!devices) continue;
         let live = false;
         for (const [deviceId, entry] of devices) {
-          if (!stampLive(entry.expiresAt, now, presenceTtlMs) ||
-              !(await deviceActive(accountId, deviceId))) {
+          if (!candidates.has(deviceId)) continue;
+          if (!stampLive(entry.expiresAt, observedAt, presenceTtlMs) ||
+              active.get(deviceId) !== accountId) {
             devices.delete(deviceId);
           } else if (entry.visible) live = true;
         }
