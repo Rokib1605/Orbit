@@ -10,7 +10,8 @@ permissions:
 jobs:
   embedded:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # Embedded runs initialize a fresh PGlite database for each scenario.
+    timeout-minutes: 16
     defaults:
       run:
         working-directory: services/network

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 // Use the same Dart SDK gate as the two-client transport contract.
-test("Dart recovery respects send acknowledgments and verified attachment completion", {
+test("Dart validates sign-in callbacks, send acknowledgments and transfer completion", {
   skip: process.env.ORBIT_DART_CONTRACT !== "1" && "requires Dart contract runner",
   timeout: 30000,
 }, async () => {

@@ -1,4 +1,5 @@
 // Standalone Dart contract check. No Flutter engine or device required.
+import '../lib/core/production_p09.dart';
 import '../lib/core/production_p13.dart';
 
 void check(bool ok, String label) {
@@ -6,6 +7,30 @@ void check(bool ok, String label) {
 }
 
 void main() {
+  const state = '0123456789abcdef0123';
+  const link = 'https://adda.example/auth/callback';
+  const query = 'code=abc&state=$state';
+  bool accepted(String raw) => validateOidcCallback(
+    raw,
+    expectedHost: 'adda.example',
+    expectedPath: '/auth/callback',
+    expectedState: state,
+  ).isEmpty;
+  check(accepted('$link?$query'), 'valid callback rejected');
+  for (final raw in [
+    '$link?$query&code=xyz',
+    '$link?$query&%73tate=$state',
+    '$link?$query#other',
+    '$link?code=%00&state=$state',
+    '$link?code=%ZZ&state=$state',
+    '$link?code=%FF&state=$state',
+    'https://user@adda.example/auth/callback?$query',
+    'https://adda.example:8443/auth/callback?$query',
+    'https://adda.example/other/../auth/callback?$query',
+  ]) {
+    check(!accepted(raw), 'ambiguous callback accepted');
+  }
+
   const queued = OutboxEntry(
     clientId: 'client-001',
     roomId: 'room-a',
