@@ -1,20 +1,11 @@
 import { installPhone } from "../alpha/phone.mjs";
 import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-export const secret = () => randomBytes(32).toString("base64url");
-export const digest = (x) => createHash("sha256").update(x).digest("base64url");
+import { randomInt, randomUUID } from "node:crypto";
+import { secret, digest, Rejected, check } from "./provider-support.mjs";
+export { secret, digest, Rejected, check };
 const minute = 60_000,
   ttl = 10 * minute;
-export class Rejected extends Error {
-  constructor(status, code) {
-    super(code);
-    this.status = status;
-  }
-}
-export function check(ok, status = 403, code = "unavailable") {
-  if (!ok) throw new Rejected(status, code);
-}
 export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}) {
   // REV-15 adversarial: only exact true installs the alpha
   // phone/delivery lab; a truthy "false" previously did.

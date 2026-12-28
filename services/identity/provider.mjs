@@ -1,5 +1,5 @@
 import * as oidc from "openid-client";
-import { check } from "./store.mjs";
+import { check } from "./provider-support.mjs";
 import { discoveryGuard } from "./discovery-guard.mjs";
 import { timedFetch } from "./idp-fetch.mjs";
 

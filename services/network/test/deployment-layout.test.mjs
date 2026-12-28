@@ -38,13 +38,29 @@ test("isolated production runtime resolves locked OIDC and database dependencies
   for(const file of await readdir(network))if(file.endsWith(".mjs")&&file!=="enrollment-lab.mjs")
     await cp(join(network,file),join(root,"services","network",file));
   await cp(join(network,"migrations"),join(root,"services","network","migrations"),{recursive:true});
-  for(const file of ["provider.mjs","provider-support.mjs"])
+  const identity=["provider.mjs","provider-support.mjs","discovery-guard.mjs","idp-fetch.mjs"];
+  const docker=await readFile(join(network,"Dockerfile"),"utf8");
+  const ignore=await readFile(join(network,"Dockerfile.dockerignore"),"utf8");
+  const sources=identity.map(file=>"services/identity/"+file);
+  assert.ok(docker.split("\n").includes("COPY "+sources.join(" ")+" ./services/identity/"));
+  assert.deepEqual(ignore.split(/\r?\n/).filter(line=>line.startsWith("!services/identity/")&&line!=="!services/identity/").sort(),
+    sources.map(path=>"!"+path).sort());
+  for(const file of identity)
     await cp(join(repo,"services","identity",file),join(root,"services","identity",file));
   assert.equal(await exists(join(root,"services","identity","store.mjs")),false);
   assert.equal(await exists(join(root,"services","identity","fixture.mjs")),false);
   assert.equal(await exists(join(root,"services","network","enrollment-lab.mjs")),false);
+  // Exercise the real entrypoint in a clean environment. Missing runtime
+  // modules must not be mistaken for the intentional lab-mode refusal.
+  await assert.rejects(execFile(process.execPath,["services/network/server.mjs"],{
+    cwd:root,env:{NODE_ENV:"production",ADDA_MODE:"lab"},timeout:10000
+  }),error=>error.code===2&&error.stderr.includes("refusing_lab_server"));
   const result=await execFile(process.execPath,["--input-type=module","-e",`
     import assert from 'node:assert/strict';
+    import {createAuthCeremony} from './services/network/auth-ceremony.mjs';
+    import {createB37Integrator} from './services/network/b37-integrator.mjs';
+    assert.equal(typeof createAuthCeremony,'function');
+    assert.equal(typeof createB37Integrator,'function');
     import {provider} from './services/identity/provider.mjs';
     import {enrollment} from './services/network/enrollment.mjs';
     import {sessions} from './services/network/sessions.mjs';

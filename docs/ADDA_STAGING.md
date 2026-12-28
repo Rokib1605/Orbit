@@ -21,14 +21,22 @@ explicit `ADDA_ALLOW_LOCAL_DB=1` (disposable local staging only).
 
 ```sh
 export ADDA_DB_PASSWORD="$(openssl rand -hex 16)"   # disposable only
-docker compose -f docs/staging/docker-compose.yml up -d
-export ADDA_MODE=staging ADDA_ALLOW_LOCAL_DB=1
+export OIDC_CLIENT_SECRET="$(openssl rand -hex 32)"
+export OIDC_REDIRECT_URI=https://client.example.invalid/callback
+docker compose -f docs/staging/docker-compose.yml up -d --wait db
+export ADDA_MODE=staging ADDA_ALLOW_LOCAL_DB=1 ADDA_SYNTHETIC_DATA=1 PORT=4184
 export DATABASE_URL="postgres://adda:$ADDA_DB_PASSWORD@127.0.0.1:54329/adda_staging"
 # Synthetic configuration for the validator only, no provider connection
 export OIDC_ISSUER=https://id.example.invalid OIDC_CLIENT_ID=fixture
-export OIDC_CLIENT_SECRET="$(openssl rand -hex 24)"
 node scripts/staging-smoke.mjs   # local migrations and schema readiness only
-docker compose -f docs/staging/docker-compose.yml down -v  # destroy
+# Optional local HTTP check after the smoke test succeeds
+node services/network/server.mjs &
+app_pid=$!
+curl --retry 5 --retry-connrefused --fail http://127.0.0.1:4184/healthz
+curl --fail http://127.0.0.1:4184/readyz
+kill -TERM "$app_pid"
+wait "$app_pid"
+docker compose -f docs/staging/docker-compose.yml down  # preserve data
 ```
 
 Docker was not available on the authoring machine, so this compose file
@@ -106,10 +114,14 @@ unless `ADDA_ALLOW_LAB_SERVER=1`, check readiness before
 listening, run the worker tick, and shut down cleanly on
 SIGTERM/SIGINT. `GET /healthz` is liveness; `GET /readyz`
 reports migration readiness. Migrations run only with explicit
-`ADDA_MIGRATE=1`. Image: `docker build -t adda-network
-services/network` (Node 24 Alpine, non-root, healthcheck, no
-baked secrets). Compose app service is behind the `app` profile
-and loopback-only. Docker was not available on the authoring
+`ADDA_MIGRATE=1`. Build from the repository root with
+`docker build -f services/network/Dockerfile -t adda-network .` (Node 24 Alpine, non-root, healthcheck, no
+baked secrets). Use Compose for the database only and run Node on the host
+as shown above. The optional app profile remains unverified and
+blocked. Bridge forwarding cannot reach the container's loopback
+listener, and the bridge database address requires verified TLS.
+Do not enable host networking or disable database TLS to work around
+these checks. Docker was not available on the authoring
 machine, so the image/compose are reviewed templates, not a
 verified run. A modest VPS (2 vCPU / 2–4 GB) is plausible for
 500 registered users, but that is an unmeasured estimate until

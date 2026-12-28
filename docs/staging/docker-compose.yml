@@ -16,7 +16,9 @@ services:
       timeout: 3s
       retries: 10
   # App service is opt-in (profile) and loopback-only. Build first:
-  # docker build -t adda-network services/network
+  # docker build -f services/network/Dockerfile -t adda-network .
+  # The profile is a template only. Use the documented native loopback
+  # startup until bridge routing and database TLS are provisioned.
   app:
     profiles: ["app"]
     image: adda-network

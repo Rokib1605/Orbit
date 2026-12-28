@@ -1,7 +1,7 @@
 // Synthetic authorization server. Network calls are intercepted, never forwarded.
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import * as oidc from "openid-client";
-import { check, secret, digest } from "./store.mjs";
+import { check, secret, digest } from "./provider-support.mjs";
 export async function fixture(id, issuer) {
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk = {
