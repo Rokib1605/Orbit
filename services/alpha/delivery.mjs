@@ -206,6 +206,11 @@ export function installDelivery({ db, get, all, run, check, actor, now, tx }) {
       return { event: prior };
     }
     const id = randomUUID(), seq = r.seq + 1, at = now();
+    // B34-B BD6: now() was stamped unchecked -- a NaN clock
+    // bound NULL against at NOT NULL (opaque constraint abort)
+    // and a fractional/negative stamp broke ordering. Fail
+    // closed before any write, like transfer.mjs nowMs.
+    check(Number.isSafeInteger(at) && at >= 0, 500, "unavailable");
     run("UPDATE alpha_rooms SET seq=? WHERE id=?", seq, room);
     run(`INSERT INTO alpha_events(room,seq,id,sender,client_id,rev,payload,reply,at)
          VALUES(?,?,?,?,?,?,?,?,?)`, room, seq, id, uid, clientId, rev, payload, reply, at);

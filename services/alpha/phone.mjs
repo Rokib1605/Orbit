@@ -11,9 +11,27 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
     );
   `);
   const valid = (ok) => check(ok,400,"invalid_request");
+  // B33-B BC4: manage/redeem/control dereferenced data before
+  // any shape check, so null data was an opaque TypeError
+  // (500-class) and an array/string read as session_changed.
+  // Auth still runs first; shapeless data is invalid_request.
+  const dataOk = (data) => data && typeof data === "object" &&
+    !Array.isArray(data);
+  // B36-C BF3: BD6 fixed alpha delivery's send stamp; phone
+  // issue/redeem still wrote until/expires from an unchecked
+  // now() -- NaN binds NULL against NOT NULL (opaque abort),
+  // fractional/negative stamps break expiry ordering. Refuse
+  // before any write. Status/disconnect keep working under a
+  // broken clock (read/lower state only).
+  const saneNow = () => {
+    const at = now();
+    check(Number.isSafeInteger(at) && at >= 0, 500, "unavailable");
+    return at;
+  };
   function manage(access,data) {
     return tx(() => {
       const a = actor(access);
+      valid(dataOk(data));
       check(data.session === a.sid,409,"session_changed");
       valid(["issue","disconnect","status"].includes(data.op) &&
         Object.keys(data).length === 2);
@@ -26,7 +44,7 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
         return {linked:!!p,expires:p?.expires};
       }
       const code = randomBytes(8).toString("hex").toUpperCase();
-      const until = now()+120000;
+      const until = saneNow()+120000;
       // Preserve the queue namespace for a re-link to the same parent only.
       // Issuing a fresh code immediately invalidates its predecessor and token.
       run(`INSERT INTO alpha_phones(parent,sid,code,until,expires)
@@ -38,15 +56,18 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
   }
   function redeem(data) {
     return tx(() => {
-      valid(data.op === "pair" && typeof data.code === "string" &&
+      valid(dataOk(data) && data.op === "pair" && typeof data.code === "string" &&
         /^[0-9A-F]{16}$/.test(data.code) && Object.keys(data).length === 2);
+      const at = saneNow();
       const p = get(`SELECT p.sid, s.expires, d.uid, u.alias
         FROM alpha_phones p JOIN sessions s ON s.id=p.parent
         JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid
         WHERE p.code=? AND p.until>? AND s.expires>? AND d.status='trusted'`,
-        digest(data.code),now(),now());
+        digest(data.code),at,at);
       check(p,401,"invalid_code");
-      const token = secret(), expires = Math.min(p.expires,now()+3600000);
+      check(Number.isSafeInteger(p.expires) && p.expires >= 0,
+        500,"unavailable");
+      const token = secret(), expires = Math.min(p.expires,at+3600000);
       run("UPDATE alpha_phones SET bearer=?,expires=?,code=NULL,until=0 WHERE sid=?",
         digest(token),expires,p.sid);
       return {token,session:p.sid,uid:p.uid,alias:p.alias,expires};
@@ -63,6 +84,7 @@ export function installPhone({db,get,all,run,check,actor,now,tx,digest,secret,re
   function control(token,data) {
     return tx(() => {
       const p = linked(token);
+      valid(dataOk(data));
       check(data.session === p.sid,409,"session_changed");
       const fields = (...allowed) => valid(data && typeof data === "object" &&
         !Array.isArray(data) && Object.keys(data).length === 2 + allowed.length &&

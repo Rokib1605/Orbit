@@ -12,3 +12,5 @@ services/network/enrollment-lab.mjs
 !services/identity/
 !services/identity/provider.mjs
 !services/identity/provider-support.mjs
+!services/identity/discovery-guard.mjs
+!services/identity/idp-fetch.mjs

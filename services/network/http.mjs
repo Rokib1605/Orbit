@@ -1,16 +1,80 @@
 // Synthetic authenticated HTTP adapter. Never expose this listener publicly;
 // managed identity, verified devices, HTTPS and CP02 are separate gates.
 import { createServer } from "node:http";
-import { performance } from "node:perf_hooks";
-import { createRefreshLimiter } from "./refresh-limiter.mjs";
 import { rpc } from "./rpc.mjs";
 import { NetworkFailure } from "./delivery.mjs";
+import { attributeSource, parseTrustedProxies } from "./source-attribution.mjs";
+import { safeLogLine } from "./log-redaction.mjs";
+import { createRefreshLimiter } from "./refresh-limiter.mjs";
 
 const MAX_BODY = 64 * 1024;
+// AUTONOMOUS-B adversarial: throttle buckets keyed by rotating
+// values (refresh-token hash, attributed ceremony source) grew
+// without bound inside their 60 s window -- cleanup only removed
+// EXPIRED entries once size passed 10000, so >10k distinct keys/min
+// meant unbounded memory plus an O(n) prune scan per request.
+// Cap distinct keys: a NEW key at capacity fails closed (429)
+// until entries expire; existing keys keep their allowance.
+// Pruning is itself rate-limited so a flood of new keys cannot
+// force repeated full scans. Exported for unit tests.
+export function createBucketLimiter({maxKeys = 10000, windowMs = 60000,
+  now = Date.now} = {}) {
+  // AUTONOMOUS-NEXT2-A adversarial: unvalidated options failed
+  // open -- maxKeys:NaN made the distinct-key cap comparison
+  // always false (unbounded map, the exact AUTONOMOUS-B bug),
+  // and windowMs<=0 reset the bucket on every call so a single
+  // key was never limited. Validate like the sibling factories.
+  if (!Number.isSafeInteger(maxKeys) || maxKeys < 1 ||
+      !Number.isFinite(windowMs) || windowMs <= 0 ||
+      typeof now !== "function")
+    throw new Error("invalid bucket limiter options");
+  const buckets = new Map();
+  let lastPrune = 0;
+  const allowed = (key, limit) => {
+    // B24-B AT5: maxKeys bounds the entry count, not retained
+    // bytes -- 10000 distinct 100k-char keys retained ~1 GB in
+    // one window. Real keys are hashes/sources/op names (<=64);
+    // refuse anything longer instead of retaining it.
+    if (typeof key !== "string" || key.length > 256 ||
+        !Number.isSafeInteger(limit) || limit < 1) return false;
+    let t;
+    try { t = now(); } catch { return false; }
+    // A broken clock fails closed: NaN resetAt never expires
+    // and never prunes, pinning buckets forever.
+    if (!Number.isFinite(t)) return false;
+    let b = buckets.get(key);
+    if (!b) {
+      if (buckets.size >= maxKeys) {
+        // B9-B AE3: a lastPrune stamped while the clock was
+        // stepped forward made t-lastPrune negative for years,
+        // so pruning never ran again after correction.
+        if (t - lastPrune >= 1000 || lastPrune > t) {
+          lastPrune = t;
+          for (const [k, v] of buckets)
+            if (t >= v.resetAt || v.resetAt - t > windowMs)
+              buckets.delete(k);
+        }
+        if (buckets.size >= maxKeys) return false;
+      }
+      b = { count: 0, resetAt: t + windowMs };
+      buckets.set(key, b);
+    }
+    // B9-B AE3: a bucket minted while the clock was stepped
+    // forward kept a resetAt years out after correction, so
+    // its count never reset and the key stayed rate-limited
+    // (verified still refused an hour after correction). A
+    // reset further out than the whole window is a broken
+    // clock: start a fresh window.
+    if (t >= b.resetAt || b.resetAt - t > windowMs) {
+      b.count = 0; b.resetAt = t + windowMs;
+    }
+    return ++b.count <= limit;
+  };
+  return { allowed, size: () => buckets.size };
+}
 const LOOPBACK = new Set(["127.0.0.1", "::1"]);
 const fail = (res, status, code) => send(res, status, {version: 1, error: {code}});
 function send(res, status, body) {
-  if (res.destroyed) return;
   const text = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
@@ -43,43 +107,201 @@ async function readJson(req) {
 function bearer(req) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? "")?.[1];
 }
-export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, maxInflight = 256} = {}) {
-  if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
+export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, maxInflight = 256, flags = undefined, ceremony = null, trustedProxies = undefined, logger = null} = {}) {
+  // Codex HTTP lifecycle: configurable admission cap (default is
+  // union's hardcoded 256); invalid values fail at construction.
   if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 256)
     throw new TypeError("Invalid HTTP admission limit");
-  const dispatch = rpc(session);
-  // Hash-only refresh admission: preserve per-token isolation and cap
-  // the global request budget AND the number of resident token buckets.
-  // Excess global traffic must be rejected before allocating a bucket.
+  // P01 trusted-proxy wiring: default (undefined/empty) trusts
+  // nobody, so ceremony source is the socket peer exactly as
+  // before wiring and every forwarded header is ignored. A
+  // configured set (config.mjs ADDA_TRUSTED_PROXIES, passed by
+  // server.mjs) honours XFF only from those peers. Invalid
+  // config throws here, at construction, fail-closed.
+  const trusted = parseTrustedProxies(trustedProxies ?? []);
+  // Optional error logger (server.mjs passes console.error).
+  // Default null = no logging, exactly as before wiring. Lines
+  // go through safeLogLine redaction; a throwing logger must
+  // never break the response path.
+  const logError = (event, fields) => {
+    if (typeof logger !== "function") return;
+    try { logger(safeLogLine("error", event, fields)); } catch { /* ignore */ }
+  };
+  if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
+  // REV-15 adversarial: a string port is a unix-socket path to
+  // Node listen(), silently replacing the loopback TCP bind
+  // above with an IPC socket (verified); null meant ephemeral.
+  // Only an integer TCP port (0 = ephemeral, tests) may bind.
+  if (!Number.isInteger(port) || port < 0 || port > 65535)
+    throw new Error("Refusing non-integer/out-of-range port in synthetic network lab");
+  // REV-11 adversarial: the deployed entrypoint (server.mjs)
+  // passes its validated-config flags explicitly. Omitting flags
+  // keeps the rpc() lab-test default (env-derived, lab when
+  // ADDA_MODE is unset) for embedded tests only; a deployed
+  // caller must never rely on that re-derivation.
+  const dispatch = rpc(session, flags);
+  // INT-next4 SEC-02 ceremony wiring (synthetic, flag-off):
+  // enrollment begin/finish + device-approval routes exist ONLY
+  // when the entrypoint passes a ceremony object AND the
+  // oidc_ceremony flag is enabled (default off everywhere;
+  // staging synthetic-ack only; production/unknown forced off in
+  // flags.mjs, explicit ":on" startup-refused in config.mjs).
+  // Flag-off / no ceremony => 404 not_found, indistinguishable
+  // from an unknown path, exactly as before this wiring. The
+  // fixture enrollment lab (enrollment-lab.mjs) is never wired
+  // here: no sample identities, no fixture provider. Field
+  // shapes mirror enrollment-lab.mjs minus the lab-only sample.
+  // INT-next5 adversarial: malformed wiring (ceremony missing the
+  // op's method, flags without a callable enabled(), an enabled()
+  // that throws) previously 500'd on ceremony paths while unknown
+  // paths 404'd -- an existence oracle for a broken deploy, and
+  // the opposite of the flag-off indistinguishability above.
+  // Any wiring defect is now simply "route does not exist".
+  const ceremonyEnabled = (op) => {
+    try {
+      return ceremony !== null && typeof ceremony === "object" &&
+        typeof ceremony[op.method] === "function" &&
+        flags !== undefined && typeof flags?.enabled === "function" &&
+        flags.enabled("oidc_ceremony") === true;
+    } catch { return false; }
+  };
+  const tok = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{43}$/.test(v);
+  const spkiShape = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{122}$/.test(v);
+  const sigShape = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(v);
+  const callbackShape = (v) => typeof v === "string" && v.length <= 8192;
+  const exactFields = (obj, fields) =>
+    obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === Object.keys(fields).length &&
+    Object.entries(fields).every(([k, valid]) =>
+      Object.hasOwn(obj, k) && valid(obj[k]));
+  // INT-next5 adversarial: throttle buckets are per op class
+  // (begin / exchange / auth / claim, see the dispatch below) so
+  // unauthenticated junk in one class cannot 429 the others.
+  // B37-B canonical /v1/auth/* names (start = PKCE ceremony
+  // begin, callback = App Link callback + device-proof
+  // signature, approval/* = device approval, recovery =
+  // OIDC re-proof routing to session or approval). The
+  // /v1/enrollment/* names remain as aliases for existing
+  // clients; both spellings share fields, buckets and gates.
+  const ceremonyOpDefs = [
+    [["/v1/auth/start", "/v1/enrollment/begin"],
+      {method: "begin", bucket: "begin",
+       fields: {spki: spkiShape},
+       fn: (access, d, source) => ceremony.begin(d.spki, undefined, source)}],
+    [["/v1/auth/callback", "/v1/enrollment/finish"],
+      {method: "finish", bucket: "exchange",
+       fields: {handle: tok, callback: callbackShape, signature: sigShape},
+       fn: (access, d) => ceremony.finish(d.handle, d.callback, d.signature)}],
+    [["/v1/auth/approval/request", "/v1/enrollment/request-approval"],
+      {method: "requestDeviceApproval", bucket: "exchange",
+       fields: {handle: tok, callback: callbackShape, signature: sigShape},
+       fn: (access, d) => ceremony.requestDeviceApproval(d.handle, d.callback, d.signature)}],
+    [["/v1/auth/approval/review", "/v1/enrollment/review"],
+      {method: "reviewDevice", bucket: "auth",
+       protected: true, fields: {id: tok, spki: spkiShape},
+       fn: (access, d) => ceremony.reviewDevice(access, d.id, d.spki)}],
+    [["/v1/auth/approval/decide", "/v1/enrollment/decide"],
+      {method: "decideDevice", bucket: "auth",
+       protected: true,
+       fields: {id: tok, handle: tok, approve: (v) => typeof v === "boolean", signature: sigShape},
+       fn: (access, d) => ceremony.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
+    [["/v1/auth/approval/claim", "/v1/enrollment/claim"],
+      {method: "claimDevice", bucket: "claim",
+       fields: {id: tok, signature: sigShape},
+       fn: (access, d) => ceremony.claimDevice(d.id, d.signature)}],
+    [["/v1/auth/recovery"],
+      {method: "recover", bucket: "exchange",
+       fields: {handle: tok, callback: callbackShape, signature: sigShape},
+       fn: (access, d) => ceremony.recover(d.handle, d.callback, d.signature)}],
+  ];
+  const ceremonyOps = new Map(ceremonyOpDefs.flatMap(
+    ([paths, op]) => paths.map((path) => [path, op])));
+  // Refresh-endpoint throttle (REV-02, hardened REV-03 review A1):
+  // keyed primarily by a hash of the presented refresh token
+  // (30/min per token), because behind the TLS reverse proxy every
+  // client shares the proxy's loopback address. The old 600/min
+  // per-address aggregate counted unauthenticated garbage, so
+  // 10 req/s of junk refreshes exhausted it and 429'd every real
+  // refresh pilot-wide. Now the aggregate is a high global ceiling
+  // (6000/min, ~100/s) that only bounds CPU/DB load; garbage below
+  // that cannot consume a legitimate token's capacity. Per-client
+  // limiting belongs at the trusted edge (real client IP); XFF is
+  // never trusted here. Token material is never stored, only SHA-256.
+  const bucketAllowed = createBucketLimiter().allowed;
+  // Codex refresh-limiter preserved (same 30/token + 6000 global
+  // ceilings): global ceiling checked before hashing/allocating a
+  // token bucket, monotonic clock, dedicated 12000-key cap that
+  // never evicts an unexpired bucket. Ceremony classes keep the
+  // union bucket limiter above.
   const refreshLimiter = createRefreshLimiter();
-  let inflight = 0, closing = false, closePromise = null;
+  const refreshAllowed = (addr, token) => refreshLimiter.allow(token);
+  let inflight = 0, closingGate = false;
   let drainResolve = null;
-  // Single-flight readiness: concurrent cache misses must share one
-  // database probe, including a negative result on exceptions.
-  let readyValue = false, readyUntil = -1, readyPending = null;
-  function ready() {
-    if (performance.now() < readyUntil) return Promise.resolve(readyValue);
-    if (!readyPending) {
-      readyPending = Promise.resolve().then(() => readiness ? readiness() : null)
-        .then(r => r?.ready === true, () => false)
-        .then(value => {
-          readyValue = value;
-          readyUntil = performance.now() + 5000;
-          return value;
-        }).finally(() => { readyPending = null; });
+  const drained = () => inflight === 0
+    ? Promise.resolve()
+    : new Promise(resolve => { drainResolve = resolve; });
+  // B29-B AY6: track accepted sockets and how many handlers
+  // each is running, so close() can drop sockets with no
+  // handler (idle / partial-header slow drip) instead of
+  // waiting out headersTimeout, while in-flight work drains.
+  const sockets = new Map(); // socket -> active handler count
+  let closing = null;
+  let readyCache = { at: -Infinity, ready: false };
+  let readyInflight = null;
+  // AUTONOMOUS-NEXT2-A adversarial: a throwing/null readiness
+  // probe 500'd and was never cached, so every unauthenticated
+  // /readyz hit the database (the 5 s cache comment was false
+  // exactly when the DB was down); concurrent probes also
+  // thundering-herded past the cache check. Single-flight the
+  // refresh, cache failure as not-ready for the same 5 s, and
+  // answer 503 -- readiness failure is not an internal error.
+  const refreshReady = () => {
+    // B18-B AN1: a cache stamped while the clock was stepped
+    // forward made Date.now()-at hugely negative (<= 5000) for
+    // years after correction, pinning stale ready/not-ready
+    // with no re-probe (verified ready:true served after the
+    // DB dropped). A stamp in the future is a broken clock:
+    // re-probe, like the AE3 bucket resets.
+    const now = Date.now();
+    if (Number.isFinite(now) && now >= readyCache.at &&
+        now - readyCache.at <= 5000)
+      return Promise.resolve(readyCache.ready);
+    if (!readyInflight) {
+      readyInflight = (async () => {
+        let ready = false;
+        try {
+          const r = readiness ? await readiness() : null;
+          ready = r?.ready === true;
+        } catch { ready = false; }
+        readyCache = { at: Date.now(), ready };
+        readyInflight = null;
+        return ready;
+      })();
     }
-    return readyPending;
-  }
-  function drained() {
-    return inflight === 0 ? Promise.resolve() : new Promise(resolve => { drainResolve = resolve; });
-  }
+    return readyInflight;
+  };
   const server = createServer(async (req, res) => {
     // A9: bound concurrent work so slow-drip/flood cannot queue
     // unboundedly behind the DB pool; excess gets a fast 503.
-    if (closing || inflight >= maxInflight) return fail(res, 503, "rate_limited");
+    if (closingGate || inflight >= maxInflight) return fail(res, 503, "rate_limited");
     inflight++;
-    // The socket can close before async DB/RPC work settles. Hold the
-    // slot until the actual handler finishes, not until res.close.
+    sockets.set(req.socket, (sockets.get(req.socket) ?? 0) + 1);
+    // Codex lifecycle: hold the admission slot (and socket handler
+    // count) until the handler settles, not until res.close -- an
+    // aborted client must not free capacity while RPC/DB work is
+    // still running, and close() must drain that work before the
+    // owner tears down the database pool.
+    let released = false;
+    const release = () => {
+      if (released) return; released = true;
+      inflight--;
+      if (sockets.has(req.socket))
+        sockets.set(req.socket, sockets.get(req.socket) - 1);
+      if (inflight === 0 && drainResolve) {
+        const resolve = drainResolve; drainResolve = null; resolve();
+      }
+    };
+    res.on("close", () => { if (res.writableEnded) release(); });
     try {
       const address = server.address();
       const expectedHost = `${host === "::1" ? "[::1]" : host}:${address.port}`;
@@ -89,8 +311,62 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       if (req.method === "GET" && req.url === "/healthz")
         return send(res, 200, {version: 1, ok: true});
       if (req.method === "GET" && req.url === "/readyz") {
-        const isReady = await ready();
-        return send(res, isReady ? 200 : 503, {version: 1, ready: isReady});
+        // Cached 5s (success and failure, single-flight):
+        // unauthenticated readiness must not hit DB per hit.
+        const ready = await refreshReady();
+        return send(res, ready ? 200 : 503,
+          {version: 1, ready});
+      }
+      const ceremonyOp = ceremonyOps.get(req.url);
+      if (ceremonyOp) {
+        // Flag-off (or no ceremony wired): route does not exist.
+        if (!ceremonyEnabled(ceremonyOp)) return fail(res, 404, "not_found");
+        if (req.method !== "POST") return fail(res, 405, "method_not_allowed");
+        const access = bearer(req);
+        if (ceremonyOp.protected && !access) return fail(res, 401, "sign_in");
+        if (!ceremonyOp.protected && req.headers.authorization !== undefined)
+          return fail(res, 400, "invalid_request");
+        const {value, error, status} = await readJson(req);
+        if (error) return fail(res, status, error);
+        if (!exactFields(value, {version: (v) => v === 1, data: () => true}) ||
+            !exactFields(value.data, ceremonyOp.fields))
+          return fail(res, 400, "invalid_request");
+        // Re-check after body upload: a flag object is immutable
+        // in practice, but a swapped/mutated one must not widen
+        // a request already in flight.
+        if (!ceremonyEnabled(ceremonyOp)) return fail(res, 404, "not_found");
+        // Ceremony throttle: finish() costs a discovery GET +
+        // token exchange at the IdP, so bound per-source and
+        // global rates (shared bucket map, hashed keys only for
+        // refresh; source is the attributed address above --
+        // socket peer by default, XFF only via a configured
+        // trusted proxy). INT-next5 adversarial:
+        // this previously ran before auth/body validation in one
+        // shared bucket, so 60 malformed junk POSTs (bad
+        // content-type, rotating XFF) exhausted it and 429'd
+        // every legitimate ceremony -- including the
+        // authenticated review/decide and the claim -- for a
+        // minute behind the shared proxy source (the exact
+        // failure the refresh throttle above was hardened
+        // against). Only well-formed attempts count now, in
+        // per-class buckets (begin/exchange/auth/claim), so
+        // junk cannot cross classes. Residual: well-formed
+        // junk can still 429 its own class behind a shared
+        // proxy source; per-client limiting belongs at the
+        // trusted edge, as with refresh. A 429 here never
+        // burns a handle/id, so the legitimate retry works.
+        // P01: attributed source (socket peer unless a configured
+        // trusted proxy asserted XFF; spoofed/untrusted XFF is
+        // ignored). Same value keys the throttle bucket and is
+        // passed to ceremony.begin for per-source pending caps.
+        const source = attributeSource(
+          { remoteAddress: req.socket.remoteAddress, headers: req.headers },
+          trusted).source;
+        if (!bucketAllowed(`ceremony-${ceremonyOp.bucket}-src:` + source, 60) ||
+            !bucketAllowed(`ceremony-${ceremonyOp.bucket}-global`, 600))
+          return fail(res, 429, "rate_limited");
+        const result = await ceremonyOp.fn(access, value.data, source);
+        return send(res, 200, {version: 1, result});
       }
       if (req.url !== "/v1/rpc" && req.url !== "/v1/session/refresh")
         return fail(res, 404, "not_found");
@@ -103,7 +379,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 1 || typeof value.refresh !== "string")
           return fail(res, 400, "invalid_request");
-        if (!refreshLimiter.allow(value.refresh))
+        if (!refreshAllowed(req.socket.remoteAddress ?? "unknown", value.refresh))
           return fail(res, 429, "rate_limited");
         const pair = await session.rotate(value.refresh);
         return send(res, 200, {version: 1, result: pair});
@@ -114,33 +390,35 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       if (res.destroyed || res.headersSent) return res.destroy();
       if (error instanceof NetworkFailure && error.code === "sign_in")
         return fail(res, 401, "sign_in");
-      return fail(res, 500, "internal_error");
-    } finally {
-      inflight--;
-      if (inflight === 0 && drainResolve) {
-        drainResolve();
-        drainResolve = null;
+      // B37-B fail-closed auth: provider absent/misconfigured/
+      // unreachable (auth-ceremony.mjs) or a discovery failure
+      // mid-ceremony is 503 auth_unavailable -- never a 500,
+      // never a session, and no provider detail in the body.
+      if (["auth_unavailable", "discovery_unavailable",
+           "missing_config", "pkce_s256_not_advertised"]
+          .includes(error?.code)) {
+        logError("auth_unavailable", { error });
+        return fail(res, 503, "auth_unavailable");
       }
-    }
+      // Redacted structured line only (name/safe error_code/
+      // scrubbed message; no tokens, callback URLs or bodies).
+      logError("http_internal_error", { error });
+      return fail(res, 500, "internal_error");
+    } finally { release(); }
+  });
+  server.on("connection", (socket) => {
+    if (!sockets.has(socket)) sockets.set(socket, 0);
+    socket.on("close", () => sockets.delete(socket));
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 30_000;
-  function close() {
-    if (!closePromise) {
-      closing = true;
-      const sockets = new Promise((resolve, reject) =>
-        server.close(error => error ? reject(error) : resolve()));
-      // Node server.close() drains sockets, not necessarily application
-      // promises which outlive a disconnected client. Drain both before
-      // the owner may close the database pool. The entrypoint supplies
-      // a hard shutdown deadline for a wedged handler.
-      closePromise = Promise.allSettled([sockets, drained()]).then(results => {
-        const failure = results.find(r => r.status === "rejected");
-        if (failure) throw failure.reason;
-      });
-    }
-    return closePromise;
-  }
+  // B28-B AX3: the inflight>=256 cap bounds handler work, but
+  // accepted sockets were unbounded (Node default), so a flood
+  // of slow header/body drips behind the proxy each retained a
+  // socket+buffers for the full timeout with no socket bound.
+  // Cap sockets at 2x the handler cap; excess connections are
+  // refused by Node instead of queueing in-process.
+  server.maxConnections = 512;
   return {
     server,
     listen: () => new Promise((resolve, reject) => {
@@ -151,6 +429,29 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
         resolve(server.address());
       });
     }),
-    close,
+    // B29-B AY6: bare server.close() waited for every socket,
+    // so one partial-header drip held shutdown (and server.mjs
+    // SIGTERM database close/exit) until the 10 s
+    // headersTimeout. Stop accepting, destroy sockets running
+    // no handler, and let in-flight handlers drain (their
+    // responses carry connection: close). Idempotent: a
+    // second signal reuses the same closing promise.
+    close: () => {
+      if (!closing) {
+        closingGate = true;
+        const socketDrain = new Promise((resolve, reject) => {
+          server.close((error) => error ? reject(error) : resolve());
+          for (const [socket, active] of sockets)
+            if (active <= 0) socket.destroy();
+        });
+        // Drain sockets AND disconnected async handlers (codex);
+        // entrypoint supplies the hard shutdown deadline.
+        closing = Promise.allSettled([socketDrain, drained()]).then(results => {
+          const failure = results.find(r => r.status === "rejected");
+          if (failure) throw failure.reason;
+        });
+      }
+      return closing;
+    },
   };
 }

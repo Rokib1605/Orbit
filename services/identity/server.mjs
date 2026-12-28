@@ -19,8 +19,12 @@ const sessionCookies = (t) => [
 export async function identity(options = {}) {
   const { provider } = await import("./provider.mjs");
   const webauthn = await import("@simplewebauthn/server");
-  const auth = await provider(options.fixture ?? false);
-  return listenLab(options, auth, webauthn);
+  // REV-16 adversarial: snapshot options once. fixture was read
+  // here for provider() and again in listenLab(), so a getter
+  // could flip it between the provider gate and the lab wiring.
+  const snapshot = { ...options };
+  const auth = await provider(snapshot.fixture ?? false);
+  return listenLab(snapshot, auth, webauthn);
 }
 
 // Transport tests use pre-enrolled fixture credentials in a disposable store.
@@ -29,7 +33,19 @@ export async function listenLab(
   auth,
   webauthn,
 ) {
-  check(!alpha1 || fixture === true, 400, "fixture_required");
+  // REV-16 adversarial: REV-15 made store() alpha1 exact-true,
+  // but this server still treated alpha1:"false" as truthy and
+  // enabled the /alpha pages, phone/delivery routes and
+  // watchers (with db.phone undefined); fixture:"false"
+  // likewise selected the fixture cookie scope/label. Only
+  // exact true enables either, matching provider/enrollment.
+  alpha1 = alpha1 === true;
+  fixture = fixture === true;
+  check(!alpha1 || fixture, 400, "fixture_required");
+  // REV-15 adversarial: string port = unix-socket path to
+  // listen(), bypassing the loopback TCP bind (see http.mjs).
+  check(Number.isInteger(port) && port >= 0 && port <= 65535,
+    400, "invalid_port");
   const {
     generateRegistrationOptions,
     verifyRegistrationResponse,
@@ -43,7 +59,13 @@ export async function listenLab(
   const expiry = () => Date.now() + 300000;
   function rate(key, max) {
     const now = Date.now();
-    for (const [k, v] of rates) if (v.until <= now) rates.delete(k);
+    // B18-B AN6: a bucket minted while the clock was stepped
+    // forward kept an until years out after correction, so it
+    // never pruned and the key stayed rate-limited forever
+    // (verified ip bucket pinned at cap). A remaining window
+    // longer than the whole 60 s window is a broken clock.
+    for (const [k, v] of rates)
+      if (v.until <= now || v.until - now > 60000) rates.delete(k);
     const val = rates.get(key) ?? { until: now + 60000, n: 0 };
     rates.set(key, val);
     check(++val.n <= max, 429, "slow_down");
@@ -56,7 +78,13 @@ export async function listenLab(
   function take(key, type, consume = true) {
     const k = digest(key || ""),
       f = flows.get(k);
-    check(f?.type === type && f.until > Date.now(), 401, "expired");
+    // B18-B AN6: same stepped-clock arm for ceremony flows --
+    // a flow minted at +10y was still redeemable after
+    // correction. Flows live 300 s; a longer remaining life
+    // is a broken clock, not a ceremony.
+    const takeNow = Date.now();
+    check(f?.type === type && f.until > takeNow &&
+      f.until - takeNow <= 300000, 401, "expired");
     if (consume) flows.delete(k);
     return f.value;
   }
@@ -93,7 +121,9 @@ export async function listenLab(
       const url = new URL(req.url, origin);
       check(url.origin === origin);
       const route = url.pathname;
-      for (const [k, f] of flows) if (f.until <= Date.now()) flows.delete(k);
+      for (const [k, f] of flows)
+        if (f.until <= Date.now() || f.until - Date.now() > 300000)
+          flows.delete(k);
       if (req.method === "GET") {
         if (route === "/callback") {
           try {
@@ -214,7 +244,8 @@ export async function listenLab(
         const user = take(key("flow"), "enroll", false),
           ch = user.challenge;
         delete user.challenge;
-        check(ch && ch.until > Date.now(), 410, "expired");
+        check(ch && ch.until > Date.now() &&
+          ch.until - Date.now() <= 90000, 410, "expired");
         const common = {
           response: data.response,
           expectedOrigin: origin,

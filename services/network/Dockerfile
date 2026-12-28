@@ -9,7 +9,7 @@ COPY services/network/package.json services/network/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev && npm cache clean --force
 COPY services/network/*.mjs ./services/network/
 COPY services/network/migrations ./services/network/migrations
-COPY services/identity/provider.mjs services/identity/provider-support.mjs ./services/identity/
+COPY services/identity/provider.mjs services/identity/provider-support.mjs services/identity/discovery-guard.mjs services/identity/idp-fetch.mjs ./services/identity/
 # Exclude even the loopback fixture adapter from the shipped runtime.
 RUN rm -f ./services/network/enrollment-lab.mjs
 USER node

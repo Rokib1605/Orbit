@@ -18,6 +18,10 @@ export async function fixture(id, issuer) {
       token_endpoint: issuer + "/token",
       jwks_uri: issuer + "/keys",
       id_token_signing_alg_values_supported: ["RS256"],
+      // SEC-02 G10: advertise the S256 PKCE this stub enforces
+      // (verifier digest checked at the token endpoint below),
+      // so provider()'s discovery check applies uniformly.
+      code_challenge_methods_supported: ["S256"],
     },
     id,
     undefined,
@@ -60,9 +64,30 @@ export async function fixture(id, issuer) {
     config,
     redirect(params, account) {
       check(["Rokib", "Nila", "Maya", "Farhan", "Ayan"].includes(account));
+      // B34-B BD5: params were trusted wholesale -- an arbitrary
+      // redirect_uri received a live code (open redirect), a
+      // missing state coerced to "undefined", null params threw
+      // TypeError. Only the two legitimate fixture redirects
+      // (enrollment placeholder, identity-lab loopback) and
+      // bounded string proof fields may mint a code.
+      check(params && typeof params === "object" &&
+        !Array.isArray(params) &&
+        ["state", "nonce", "code_challenge"].every((k) =>
+          typeof params[k] === "string" && params[k].length >= 1 &&
+          params[k].length <= 512));
+      const target = URL.parse(params.redirect_uri);
+      check(target && !target.username && !target.password &&
+        !target.search && !target.hash &&
+        ((target.protocol === "https:" &&
+          target.hostname === "client.invalid") ||
+         (target.protocol === "http:" &&
+          ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname))));
       for (const [k, v] of codes) if (v.until <= Date.now()) codes.delete(k);
       const code = secret();
-      codes.set(code, { ...params, account, until: Date.now() + 90000 });
+      codes.set(code, { redirect_uri: params.redirect_uri,
+        state: params.state, nonce: params.nonce,
+        code_challenge: params.code_challenge,
+        account, until: Date.now() + 90000 });
       const url = new URL(params.redirect_uri);
       url.search = new URLSearchParams({
         code,

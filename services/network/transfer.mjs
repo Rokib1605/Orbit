@@ -5,6 +5,11 @@
 // (encrypted by clients once CP02 passes); this layer validates size,
 // chunking, authorization hooks, expiry, cancellation and orphan
 // cleanup. Real media stays disabled until CP02 + provider selection.
+// B1-B: this store is OWNER-only (range/status/cancel all require
+// the uploading owner) -- it is an upload-staging prototype, NOT a
+// recipient download path. Recipient fetch must go through the
+// grant-authorized P04 byte endpoint (per-fetch re-authorization),
+// never by handing a recipient this handle or the object id.
 import { createHash, randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 
@@ -18,20 +23,63 @@ export const CHUNK_BYTES = 256 * 1024;
 // field. Only the service receives the global cleanup capability.
 export function memoryObjectStore({clock = Date.now, maxObjects = 128,
   maxBytes = 64 * 1024 * 1024, maxObjectsPerOwner = 16,
-  maxBytesPerOwner = 16 * 1024 * 1024} = {}) {
+  // B1-B: default per-owner byte quota (16 MiB) was below the
+  // manifest/object maximum (25 MiB), so a max-size attachment
+  // could never begin with defaults. One max object per owner.
+  maxBytesPerOwner = MAX_OBJECT_BYTES,
+  // B1-B: completed-object retention, separate from the <=1 h
+  // incomplete-upload TTL (see complete()).
+  completedTtlMs = 30 * 24 * 3600_000} = {}) {
+  // REV-16 adversarial: the per-owner quotas were unvalidated,
+  // so Infinity/"999" silently bypassed the per-owner cap
+  // (verified: 20 begins past the default 16; the global caps
+  // still bounded the store). Validate all four quotas.
   check(Number.isSafeInteger(maxObjects) && maxObjects > 0 &&
-    Number.isSafeInteger(maxBytes) && maxBytes > 0);
+    Number.isSafeInteger(maxBytes) && maxBytes > 0 &&
+    Number.isSafeInteger(maxObjectsPerOwner) && maxObjectsPerOwner > 0 &&
+    Number.isSafeInteger(maxBytesPerOwner) && maxBytesPerOwner > 0 &&
+    Number.isSafeInteger(completedTtlMs) && completedTtlMs > 0 &&
+    completedTtlMs <= 30 * 24 * 3600_000 &&
+    typeof clock === "function");
+  // B1-B: a NaN clock made expiresAt NaN -- lookup always failed
+  // yet sweep never freed the reserved bytes (permanent quota
+  // leak, reproduced). Fail closed on a non-finite clock read.
+  const nowMs = () => {
+    const now = clock();
+    check(Number.isFinite(now), "unavailable");
+    return now;
+  };
   const objects = new Map();
+  // B22-B AR2: bounded tombstones of cancelled own objects so
+  // an exact cancel retry can return false (desired state)
+  // while foreign/unknown ids keep the pinned unavailable
+  // (transfer.test.mjs owner isolation). Server-minted ids
+  // only; oldest evicted past 1000.
+  const cancelled = new Map(); // id -> owner
   let reserved = 0;
   function discard(id, object) {
     reserved -= object.sizeBytes;
     return objects.delete(id);
   }
+  // B7-B AC5: an object begun while the clock was stepped
+  // forward carried a far-future expiresAt; after correction
+  // it stayed readable and held its quota for years (verified:
+  // a 60 s incomplete upload survived correction and sweep,
+  // bricking a maxObjectsPerOwner=1 owner with rate_limited).
+  // An expiry further out than the object's whole possible
+  // lifetime (+60 s skew) is a broken clock, not retention:
+  // incomplete uploads live <=1 h, completed ones at most
+  // max(completedTtlMs, the incomplete hour they may retain).
+  const live = (object, now) => {
+    const bound = (object.body
+      ? Math.max(completedTtlMs, 3600_000) : 3600_000) + 60_000;
+    return object.expiresAt > now && object.expiresAt - now <= bound;
+  };
   function sweep() {
-    const now = clock();
+    const now = nowMs();
     let removed = 0;
     for (const [id, object] of objects) {
-      if (object.expiresAt <= now && discard(id, object)) removed++;
+      if (!live(object, now) && discard(id, object)) removed++;
     }
     return removed;
   }
@@ -39,7 +87,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
     check(typeof owner === "string" && owner.length > 0 && owner.length <= 128);
     function lookup(id) {
       const object = objects.get(id);
-      check(object && object.owner === owner && object.expiresAt > clock(), "unavailable");
+      check(object && object.owner === owner && live(object, nowMs()), "unavailable");
       return object;
     }
     return {
@@ -59,7 +107,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
         const id = randomUUID();
         const total = Math.ceil(sizeBytes / CHUNK_BYTES);
         objects.set(id, { owner, sizeBytes, total, chunks: new Map(),
-          body: null, downloaded: 0, expiresAt: clock() + ttlMs });
+          body: null, downloaded: 0, expiresAt: nowMs() + ttlMs });
         reserved += sizeBytes;
         return { id, chunkBytes: CHUNK_BYTES, chunks: total };
       },
@@ -81,7 +129,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
           for (let i = 0; i < o.total; i++) if (!o.chunks.has(i)) missing.push(i);
         }
         return { complete: Boolean(o.body), received: o.total - missing.length,
-          total: o.total, missing };
+          total: o.total, missing, expiresAt: o.expiresAt };
       },
       complete(id, expectedSha256) {
         const o = lookup(id);
@@ -93,10 +141,16 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
           o.digest = digest;
           o.body = body;
           o.chunks.clear();
+          // B1-B adversarial: ttlMs is the INCOMPLETE-upload TTL
+          // (<=1 h), but a completed object kept that expiry, so
+          // a finished voice note vanished <=1 h after begin --
+          // vs the manifest's 30-day life. Completion extends
+          // retention (never shortens it).
+          o.expiresAt = Math.max(o.expiresAt, nowMs() + completedTtlMs);
         } else {
           check(o.digest === expectedSha256, "id_conflict");
         }
-        return { id, sizeBytes: o.sizeBytes };
+        return { id, sizeBytes: o.sizeBytes, expiresAt: o.expiresAt };
       },
       range(id, start, end) {
         const o = lookup(id);
@@ -105,11 +159,36 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
           start >= 0 && end >= start && end < o.sizeBytes);
         // C-F7: download budget 4x object size (resume-friendly,
         // not an unbounded re-read oracle).
+        // AUTONOMOUS-NEXT2-A: check before charging -- a
+        // rejected over-budget range previously burned budget
+        // for bytes never returned, permanently denying a
+        // later in-budget resume range.
+        check(o.downloaded + (end - start + 1) <= o.sizeBytes * 4,
+          "rate_limited");
         o.downloaded += end - start + 1;
-        check(o.downloaded <= o.sizeBytes * 4, "rate_limited");
         return Buffer.from(o.body.subarray(start, end + 1));
       },
-      cancel(id) { return discard(id, lookup(id)); },
+      // B22-B AR2: cancel was not desired-state -- an exact
+      // lost-response retry threw unavailable, and an
+      // expired-but-unswept object could not be cancelled by
+      // its owner to free the quota slot (lookup's live
+      // check). Deleting one's own object can only lower
+      // state: own object (live or expired) discards and
+      // returns true, its exact retry returns false via the
+      // bounded tombstone above; foreign/unknown ids keep
+      // the pinned unavailable, indistinguishable as before.
+      cancel(id) {
+        const object = objects.get(id);
+        if (!object || object.owner !== owner) {
+          check(cancelled.get(id) === owner, "unavailable");
+          return false;
+        }
+        const removed = discard(id, object);
+        if (cancelled.size >= 1000)
+          cancelled.delete(cancelled.keys().next().value);
+        cancelled.set(id, owner);
+        return removed;
+      },
     };
   }
   return { forOwner, sweep };
@@ -117,26 +196,72 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
 
 // Content-free notification queue: wake-up only, deduplicated by key,
 // revoked devices dropped at dispatch time by the caller's target list.
-export function notificationQueue({ maxPerAccount = 100 } = {}) {
+export function notificationQueue({ maxPerAccount = 100,
+  maxAccounts = 10000, ttlMs = 24 * 3600_000, clock = Date.now } = {}) {
+  // REV-16 adversarial: maxPerAccount:Infinity made the
+  // per-account queue unbounded (verified 150 enqueues past
+  // the default 100); validate like the quotas above.
+  // AUTONOMOUS-NEXT2-A: the account map itself was unbounded
+  // and accountId/dedupKey shape unchecked (empty and 100k-char
+  // account ids accepted; 20k distinct accounts retained).
+  // Cap distinct accounts; existing accounts keep enqueueing.
+  check(Number.isSafeInteger(maxPerAccount) && maxPerAccount > 0 &&
+    Number.isSafeInteger(maxAccounts) && maxAccounts > 0 &&
+    Number.isSafeInteger(ttlMs) && ttlMs > 0 &&
+    ttlMs <= 7 * 24 * 3600_000 && typeof clock === "function");
   const queues = new Map(); // accountId -> Map(dedupKey -> item)
+  // B4-B Z5: queued wake-ups never expired, so maxAccounts
+  // distinct accounts that never drained permanently bricked
+  // enqueue for every new account (rate_limited forever) and
+  // stale wake-ups were delivered arbitrarily late. Items now
+  // expire after ttlMs (default 24 h); a future/non-finite
+  // stamp (clock stepped) expires too, fail-closed like
+  // presence. The target account is swept on every enqueue/
+  // drain; all accounts are swept only when a new account
+  // needs a slot at capacity, so the common path stays O(1)
+  // in distinct accounts.
+  const sweepAccount = (accountId, now) => {
+    const q = queues.get(accountId);
+    if (!q) return;
+    for (const [key, item] of q)
+      if (!Number.isFinite(item.at) || item.at > now ||
+          item.at <= now - ttlMs) q.delete(key);
+    if (q.size === 0) queues.delete(accountId);
+  };
   return {
     enqueue(accountId, dedupKey, kind) {
-      check(typeof accountId === "string" && typeof dedupKey === "string" &&
-        dedupKey.length <= 128 &&
+      check(typeof accountId === "string" && accountId.length >= 1 &&
+        accountId.length <= 128 && typeof dedupKey === "string" &&
+        dedupKey.length >= 1 && dedupKey.length <= 128 &&
         ["message", "call", "reminder", "meetup"].includes(kind));
-      if (!queues.has(accountId)) queues.set(accountId, new Map());
+      const now = clock();
+      check(Number.isFinite(now), "unavailable");
+      sweepAccount(accountId, now);
+      if (!queues.has(accountId)) {
+        if (queues.size >= maxAccounts)
+          for (const id of [...queues.keys()]) sweepAccount(id, now);
+        check(queues.size < maxAccounts, "rate_limited");
+        queues.set(accountId, new Map());
+      }
       const q = queues.get(accountId);
-      if (q.has(dedupKey)) return { queued: false, duplicate: true };
+      // B25-B AU5: dedup was key-alone, so a message wake-up
+      // silently swallowed a call wake-up with the same key.
+      // The dispatcher dedups per account+kind (B-F7); match it.
+      const queueKey = JSON.stringify([kind, dedupKey]);
+      if (q.has(queueKey)) return { queued: false, duplicate: true };
       check(q.size < maxPerAccount, "rate_limited");
       // No title/body/content fields by construction.
-      q.set(dedupKey, { kind, at: Date.now() });
+      q.set(queueKey, { dedupKey, kind, at: now });
       return { queued: true, duplicate: false };
     },
     drain(accountId) {
+      const now = clock();
+      if (!Number.isFinite(now)) return [];
+      sweepAccount(accountId, now);
       const q = queues.get(accountId);
       if (!q) return [];
-      const items = [...q.entries()].map(([dedupKey, v]) =>
-        ({ dedupKey, kind: v.kind }));
+      const items = [...q.values()].map((v) =>
+        ({ dedupKey: v.dedupKey, kind: v.kind }));
       queues.delete(accountId);
       return items;
     },

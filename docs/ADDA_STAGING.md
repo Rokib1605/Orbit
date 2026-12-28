@@ -12,8 +12,7 @@ not capacity proof.
 
 `loadConfig(env)` rejects configuration outside lab mode unless set:
 `ADDA_MODE=staging|production`, `DATABASE_URL=postgres://…`,
-`OIDC_ISSUER=https://…`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`,
-`OIDC_REDIRECT_URI=https://…`.
+`OIDC_ISSUER=https://…`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`.
 `ADDA_FLAGS=a05:on` is rejected outside lab (CP02 gate). Secrets are
 validated for presence only, never logged. Localhost DB requires
 explicit `ADDA_ALLOW_LOCAL_DB=1` (disposable local staging only).
@@ -22,15 +21,22 @@ explicit `ADDA_ALLOW_LOCAL_DB=1` (disposable local staging only).
 
 ```sh
 export ADDA_DB_PASSWORD="$(openssl rand -hex 16)"   # disposable only
-docker compose -f docs/staging/docker-compose.yml up -d
-export ADDA_MODE=staging ADDA_ALLOW_LOCAL_DB=1
+export OIDC_CLIENT_SECRET="$(openssl rand -hex 32)"
+export OIDC_REDIRECT_URI=https://client.example.invalid/callback
+docker compose -f docs/staging/docker-compose.yml up -d --wait db
+export ADDA_MODE=staging ADDA_ALLOW_LOCAL_DB=1 ADDA_SYNTHETIC_DATA=1 PORT=4184
 export DATABASE_URL="postgres://adda:$ADDA_DB_PASSWORD@127.0.0.1:54329/adda_staging"
 # Synthetic configuration for the validator only, no provider connection
 export OIDC_ISSUER=https://id.example.invalid OIDC_CLIENT_ID=fixture
-export OIDC_CLIENT_SECRET="$(openssl rand -hex 24)"
-export OIDC_REDIRECT_URI=https://client.example.invalid/callback
 node scripts/staging-smoke.mjs   # local migrations and schema readiness only
-docker compose -f docs/staging/docker-compose.yml down  # keep data; destroy a disposable volume explicitly only if intended
+# Optional local HTTP check after the smoke test succeeds
+node services/network/server.mjs &
+app_pid=$!
+curl --retry 5 --retry-connrefused --fail http://127.0.0.1:4184/healthz
+curl --fail http://127.0.0.1:4184/readyz
+kill -TERM "$app_pid"
+wait "$app_pid"
+docker compose -f docs/staging/docker-compose.yml down  # preserve data
 ```
 
 Docker was not available on the authoring machine, so this compose file
@@ -95,7 +101,7 @@ deleted by cleanup. Backup: `pg_dump -Fc`; restore into a fresh
 database, verify migration version + readiness, then cut over
 (drill in `test/backup-restore.test.mjs`, real PostgreSQL only).
 Embedded PGlite tests do not prove PostgreSQL compatibility;
-real-PostgreSQL evidence is available in CI and the independent local synthetic load report, not on the target host. Storage growth is dominated
+real-PostgreSQL evidence is CI-only. Storage growth is dominated
 by events (≤16 KiB envelope each) and attachment metadata;
 500 registered users is a planning target, not a measured claim.
 
@@ -108,36 +114,17 @@ unless `ADDA_ALLOW_LAB_SERVER=1`, check readiness before
 listening, run the worker tick, and shut down cleanly on
 SIGTERM/SIGINT. `GET /healthz` is liveness; `GET /readyz`
 reports migration readiness. Migrations run only with explicit
-`ADDA_MIGRATE=1`. Image (build from repository root):
-```sh
-docker build -f services/network/Dockerfile -t adda-network .
-```
-The production dependency lock explicitly pins pg, jose, and openid-client.
-The image includes the network runtime and isolated identity provider
-utilities, not the legacy browser/SQLite server or synthetic enrollment
-fixture. The Dockerfile-specific context allowlist excludes credentials
-and unrelated files. Node is non-root. Docker was not available on the
-review machine, so the actual image build and Compose run must still be
-verified.
-
-The optional `app` profile uses **Linux host networking** intentionally:
-both the application and the published disposable PostgreSQL port remain
-on loopback (127.0.0.1:4184 and 127.0.0.1:54329 respectively).
-A bridge-container app bound to its own loopback cannot be reached via
-ordinary published ports, and the previous db bridge hostname also failed
-deployed DB validation. No non-loopback application bind or TLS bypass
-is needed. PostgreSQL 17 uses a distinct disposable volume name; never
-attach an existing PostgreSQL 16 data directory to 17 or delete it to
-resolve an upgrade.
-
-After the local staging DB migration/readiness smoke above:
-```sh
-docker compose -f docs/staging/docker-compose.yml --profile app up -d app
-curl --fail http://127.0.0.1:4184/readyz
-```
-Use explicit `ADDA_MIGRATE=1` only for a controlled disposable migration.
-The TLS proxy template sets the upstream Host to the exact loopback
-authority required by the HTTP adapter. Real domain/TLS/IdP configuration,
-verified container execution and owner approval remain separate gates. The target production host remains unmeasured; the independent local real PostgreSQL load results are synthetic loopback evidence, not hosting certification. Rollback: redeploy
+`ADDA_MIGRATE=1`. Build from the repository root with
+`docker build -f services/network/Dockerfile -t adda-network .` (Node 24 Alpine, non-root, healthcheck, no
+baked secrets). Use Compose for the database only and run Node on the host
+as shown above. The optional app profile remains unverified and
+blocked. Bridge forwarding cannot reach the container's loopback
+listener, and the bridge database address requires verified TLS.
+Do not enable host networking or disable database TLS to work around
+these checks. Docker was not available on the authoring
+machine, so the image/compose are reviewed templates, not a
+verified run. A modest VPS (2 vCPU / 2–4 GB) is plausible for
+500 registered users, but that is an unmeasured estimate until
+MB20 staging runs on real PostgreSQL exist. Rollback: redeploy
 previous image/commit; migrations are additive; restore the
 pre-deploy dump into a fresh database and cut over.

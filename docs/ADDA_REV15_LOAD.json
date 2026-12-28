@@ -1,0 +1,78 @@
+{
+  "convergence": {
+    "verifiedRooms": 32,
+    "verifiedReaders": 500,
+    "probes": 299,
+    "elapsedMs": 741
+  },
+  "synthetic": true,
+  "loopbackOnly": true,
+  "database": "real disposable PostgreSQL",
+  "clients": 500,
+  "rooms": 32,
+  "durationS": 35,
+  "intervalMs": 8000,
+  "elapsedMs": 35379,
+  "attemptedRpc": 8776,
+  "verifiedEchoes": 2194,
+  "successfulRpc": 8776,
+  "rateLimited": 0,
+  "errors": {},
+  "clientsExercised": 500,
+  "minCycles": 4,
+  "rpcPerSecond": 248.1,
+  "latencyMs": {
+    "send": {
+      "n": 2194,
+      "p50": 25.6,
+      "p95": 247.6,
+      "p99": 380.7,
+      "max": 516.2
+    },
+    "sync": {
+      "n": 2194,
+      "p50": 18,
+      "p95": 214.3,
+      "p99": 308.2,
+      "max": 429.4
+    },
+    "typing_set": {
+      "n": 2194,
+      "p50": 14.6,
+      "p95": 225.4,
+      "p99": 337,
+      "max": 480.3
+    },
+    "room_state": {
+      "n": 2194,
+      "p50": 23,
+      "p95": 201.2,
+      "p99": 284.8,
+      "max": 449.3
+    }
+  },
+  "applicationPeakRssMb": 293,
+  "applicationCpuMs": 32063,
+  "refresh": {
+    "everyCycles": 2,
+    "attempted": 1000,
+    "successful": 1000,
+    "clientsRotated": 500,
+    "minRotations": 2,
+    "latencyMs": {
+      "n": 1000,
+      "p50": 11.3,
+      "p95": 123.4,
+      "p99": 263.1,
+      "max": 323.5
+    }
+  },
+  "worker": {
+    "intervalMs": 2000,
+    "ticks": 14,
+    "errors": 0,
+    "scheduledSeeded": 32,
+    "scheduledSent": 32,
+    "scheduledFailed": 0
+  }
+}

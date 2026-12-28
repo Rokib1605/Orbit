@@ -1,0 +1,398 @@
+// B37-C WebRTC signaling hardening + TURN config contract.
+//
+// calls.mjs relays SDP/ICE as opaque base64url payloads (parties
+// only, device-bound, bounded queue). Opaque relay means a malformed
+// or hostile payload reaches the peer's WebRTC stack unexamined.
+// This slice adds the validation layer the integrator runs BEFORE
+// enqueueing a signal (and the client contract for what it may
+// send), plus the TURN configuration contract around turn.mjs:
+//
+// - SDP: structural parse (RFC 4566 line grammar), DTLS-SRTP only
+//   (a=fingerprint sha-256 required, a=crypto SDES refused), ICE
+//   ufrag/pwd shape, a=setup role, m= sections limited to
+//   audio/video/application with sane ports/protos, embedded ICE
+//   candidates validated, no credential/URL-bearing lines, size and
+//   line caps. Returns a summary (media kinds, fingerprint, ufrag,
+//   setup) — never echoes the raw SDP into logs/results.
+// - ICE candidates: full candidate grammar (foundation, component,
+//   protocol, priority, address, port, typ, raddr/rport, tcptype,
+//   generation, ufrag), address must be a real IP (no hostnames —
+//   mDNS .local candidates are refused at this boundary until a
+//   privacy policy decides otherwise), multicast/reserved refused,
+//   optional policy to refuse private/loopback host candidates so
+//   LAN addresses are not relayed to the peer.
+// - Signal payload contract: base64url(JSON) exactly as calls.mjs
+//   transports, decoded and validated per kind (offer/answer/ice),
+//   with the offer/answer role binding left to calls.mjs.
+// - TURN config contract: relay-required deployments must configure
+//   at least one turn:/turns: URL (stun-only fails closed), secret
+//   and TTL rules inherited from turn.mjs, credentials minted only
+//   through turnCredentials(); static long-lived username/password
+//   ICE entries are refused by validateIceServers().
+//
+// No media is handled and no NAT traversal is claimed: this is
+// validation + config contract only, gated by b37_webrtc_hardening
+// at the integrator (validators themselves are pure functions).
+import { isIP } from "node:net";
+import { NetworkFailure } from "./delivery.mjs";
+import { turnCredentials } from "./turn.mjs";
+
+const check = (c, code = "invalid_request") => {
+  if (!c) throw new NetworkFailure(code);
+};
+// B47-C: snapshot validator options once; only exact true
+// allows private hosts (a truthy "false" previously did), and
+// unreadable options fail pinned instead of crashing raw.
+const privateHostAllowed = (options) => {
+  if (options === undefined) return false;
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    check(false);
+  try { return options.allowPrivateHost === true; }
+  catch { check(false); }
+};
+
+export const SDP_MAX_BYTES = 16384;
+const FINGERPRINT = /^a=fingerprint:sha-256 ((?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})$/;
+
+// B38-C adversarial: the previous classifier matched only the
+// canonical spellings ("::1", "fe8...", "fc/fd..."), so
+// IPv4-mapped (::ffff:127.0.0.1, ::ffff:7f00:1), expanded
+// (0:0:0:0:0:0:0:1) and benchmarking (198.18.0.0/15)
+// addresses all classified "public" and bypassed the
+// private-host / relay policy. Parse to numeric groups first.
+function ipv4Class([a, b, c]) {
+  if (a === 0 || a >= 240) return "reserved";
+  if (a >= 224) return "multicast";
+  if (a === 127) return "loopback";
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127))
+    return "private";
+  if ((a === 192 && b === 0 && c === 0) ||
+      (a === 198 && (b === 18 || b === 19)))
+    return "reserved"; // special-purpose / benchmarking
+  // Documentation ranges (192.0.2.0/24, 198.51.100.0/24,
+  // 203.0.113.0/24, 2001:db8::/32) stay "public": they are
+  // this codebase's example-public fixture convention and
+  // never route to a LAN peer.
+  return "public";
+}
+function ipv6Groups(ip) {
+  let rest = ip.toLowerCase();
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(rest);
+  let tail = [];
+  if (v4) {
+    const n = v4.slice(1).map(Number);
+    if (n.some((x) => x > 255)) return null;
+    tail = [(n[0] << 8) | n[1], (n[2] << 8) | n[3]];
+    rest = rest.slice(0, v4.index).replace(/:$/, "");
+    if (rest === "") rest = "::";
+  }
+  const halves = rest.split("::");
+  if (halves.length > 2) return null;
+  const parse = (h) => h === "" ? [] :
+    h.split(":").map((g) => /^[0-9a-f]{1,4}$/.test(g)
+      ? parseInt(g, 16) : NaN);
+  const head = parse(halves[0]);
+  const last = halves.length === 2 ? parse(halves[1]) : [];
+  if ([...head, ...last].some(Number.isNaN)) return null;
+  const groups = halves.length === 2
+    ? [...head,
+       ...Array(8 - head.length - last.length - tail.length)
+         .fill(0),
+       ...last, ...tail]
+    : [...head, ...tail];
+  return groups.length === 8 ? groups : null;
+}
+function ipClass(ip) {
+  const v = isIP(ip);
+  if (!v) return null;
+  if (v === 4) return ipv4Class(ip.split(".").map(Number));
+  const g = ipv6Groups(ip);
+  if (!g) return null;
+  const isMapped = g.slice(0, 5).every((x) => x === 0) &&
+    g[5] === 0xffff;
+  const isCompat = g.slice(0, 6).every((x) => x === 0);
+  if (isMapped || (isCompat && (g[6] !== 0 || g[7] > 1)))
+    return ipv4Class([g[6] >> 8, g[6] & 255, g[7] >> 8, g[7] & 255]);
+  if (g.every((x) => x === 0)) return "reserved"; // ::
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1)
+    return "loopback"; // ::1 in any spelling
+  if ((g[0] & 0xff00) === 0xff00) return "multicast";
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xfe00) === 0xfc00 ||
+      (g[0] & 0xffc0) === 0xfec0)
+    return "private"; // link-local, unique-local, site-local
+  if ((g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) ||
+      (g[0] === 0x0064 && g[1] === 0xff9b))
+    return "reserved"; // discard, NAT64 embed
+  return "public";
+}
+
+// candidate: "candidate:<foundation> <component> <proto> <priority>
+// <addr> <port> typ <type> [raddr <addr> rport <port>]
+// [tcptype <t>] [generation <n>] [ufrag <u>] [network-id <n>] ..."
+export function validateIceCandidate(candidate, options) {
+  const allowPrivateHost = privateHostAllowed(options);
+  check(typeof candidate === "string" && candidate.length >= 1 &&
+    candidate.length <= 512 && !/[\r\n]/.test(candidate));
+  const body = candidate.startsWith("a=") ? candidate.slice(2) : candidate;
+  check(body.startsWith("candidate:"));
+  const parts = body.slice("candidate:".length).trim().split(/\s+/);
+  check(parts.length >= 8 && parts.length <= 24);
+  const [foundation, component, proto, priority, address, port,
+    typKw, type, ...rest] = parts;
+  check(/^[A-Za-z0-9+/]{1,32}$/.test(foundation));
+  check(component === "1" || component === "2");
+  check(["udp", "tcp"].includes(proto.toLowerCase()));
+  check(/^\d{1,10}$/.test(priority) &&
+    Number(priority) <= 4294967295);
+  const cls = ipClass(address);
+  check(cls !== null && cls !== "multicast" && cls !== "reserved");
+  check(/^\d{1,5}$/.test(port) && Number(port) >= 1 &&
+    Number(port) <= 65535);
+  check(typKw === "typ" &&
+    ["host", "srflx", "prflx", "relay"].includes(type));
+  if (type === "host" && !allowPrivateHost)
+    check(cls === "public");
+  // Reflexive/relay addresses are public by definition; a
+  // private srflx/prflx is a LAN leak or a forged candidate.
+  if (type !== "host") check(cls === "public");
+  // Extension pairs: known keys only, each with a bounded value.
+  check(rest.length % 2 === 0);
+  const ext = {};
+  for (let i = 0; i < rest.length; i += 2) {
+    const [k, v] = [rest[i], rest[i + 1]];
+    check(["raddr", "rport", "tcptype", "generation", "ufrag",
+      "network-id", "network-cost"].includes(k) && !(k in ext) &&
+      /^[A-Za-z0-9+/._-]{1,64}$/.test(v));
+    ext[k] = v;
+  }
+  // B39-A adversarial: the related address was only checked
+  // for multicast/reserved, so a relay/srflx candidate with
+  // raddr 192.168.x.x (or a host candidate carrying a private
+  // raddr extension) relayed the LAN address to the peer
+  // verbatim past the private-host policy. raddr obeys the
+  // same policy as the candidate address itself.
+  if (ext.raddr !== undefined) {
+    const rcls = ipClass(ext.raddr);
+    check(rcls !== null && rcls !== "multicast" &&
+      rcls !== "reserved");
+    if (!allowPrivateHost) check(rcls === "public");
+  }
+  if (type === "srflx" || type === "prflx" || type === "relay") {
+    check(ext.raddr !== undefined);
+    check(ext.rport !== undefined && /^\d{1,5}$/.test(ext.rport) &&
+      Number(ext.rport) >= 1 && Number(ext.rport) <= 65535);
+  }
+  if (proto.toLowerCase() === "tcp")
+    check(["active", "passive", "so"].includes(ext.tcptype));
+  if (ext.ufrag !== undefined)
+    check(/^[A-Za-z0-9+/]{4,256}$/.test(ext.ufrag));
+  return { foundation, component: Number(component),
+    protocol: proto.toLowerCase(), type, addressClass: cls,
+    port: Number(port) };
+}
+
+export function validateSdp(args = {}, options) {
+  const allowPrivateHost = privateHostAllowed(options);
+  let type, sdp;
+  try { type = args?.type; sdp = args?.sdp; }
+  catch { check(false); }
+  check(["offer", "answer"].includes(type));
+  check(typeof sdp === "string" && sdp.length >= 1 &&
+    Buffer.byteLength(sdp) <= SDP_MAX_BYTES && !sdp.includes("\0"));
+  const lines = sdp.split(/\r\n|\n/).filter((l) => l.length > 0);
+  check(lines.length >= 5 && lines.length <= 256);
+  // Every line is <type>=<value> with a single-letter RFC 4566 type;
+  // free-form lines (header injection into a peer parser) refuse.
+  check(lines.every((l) => /^[a-z]=[^\r\n]{0,1024}$/.test(l)));
+  check(lines[0] === "v=0");
+  check(lines.some((l) => /^o=- \d{1,20} \d{1,20} IN IP[46] \S{1,64}$/.test(l)));
+  check(lines.includes("s=-"));
+  check(lines.some((l) => /^t=\d{1,20} \d{1,20}$/.test(l)));
+  // DTLS-SRTP only: SDES keying and plaintext RTP profiles refuse.
+  check(!lines.some((l) => l.startsWith("a=crypto:")));
+  check(!lines.some((l) => /^m=\S+ \d+ RTP\/AVP( |$)/.test(l)));
+  const fingerprints = lines.filter((l) => l.startsWith("a=fingerprint:"));
+  check(fingerprints.length >= 1 &&
+    fingerprints.every((l) => FINGERPRINT.test(l)));
+  const ufrags = lines.filter((l) => l.startsWith("a=ice-ufrag:"));
+  const pwds = lines.filter((l) => l.startsWith("a=ice-pwd:"));
+  check(ufrags.length >= 1 && ufrags.every((l) =>
+    /^a=ice-ufrag:[A-Za-z0-9+/]{4,256}$/.test(l)));
+  check(pwds.length >= 1 && pwds.every((l) =>
+    /^a=ice-pwd:[A-Za-z0-9+/]{22,256}$/.test(l)));
+  const setups = lines.filter((l) => l.startsWith("a=setup:"));
+  check(setups.length >= 1 && setups.every((l) =>
+    ["a=setup:actpass", "a=setup:active", "a=setup:passive"]
+      .includes(l)));
+  // B38-C adversarial: distinct fingerprints/ufrags/pwds/setups
+  // across m-sections made the returned summary (first value)
+  // ambiguous -- the integrator could pin one DTLS identity
+  // while another m-section used a different one. WebRTC
+  // bundle shares one value; refuse ambiguity.
+  for (const group of [fingerprints, ufrags, pwds, setups])
+    check(new Set(group.map((l) => l.toLowerCase())).size === 1);
+  // B38-C adversarial: c=/o= addresses were unexamined, so a
+  // LAN address leaked there past the candidate policy.
+  // Loopback/unspecified placeholders (Chrome o=127.0.0.1,
+  // c=0.0.0.0) and public addresses pass; private/reserved/
+  // multicast connection/origin addresses refuse unless the
+  // caller explicitly allows private host candidates.
+  // B39-A adversarial: the check covered only c=/o= lines,
+  // so a=rtcp:9 IN IP4 192.168.x.x leaked the LAN address
+  // the same way. Any IN IP4/IP6 address anywhere in the SDP
+  // obeys the policy (placeholders still pass).
+  if (!allowPrivateHost)
+    for (const l of lines) {
+      const m = /(?:^|[= ])IN IP[46] (\S+)/.exec(l) ??
+        (l.startsWith("c=") ? [null, ""] : null);
+      if (!m) continue;
+      const cls = ipClass(m[1]);
+      check(cls === "public" || cls === "loopback" ||
+        m[1] === "0.0.0.0" || m[1] === "::");
+    }
+  if (type === "offer")
+    check(setups.every((l) => l === "a=setup:actpass"));
+  else // answer picks the DTLS role; actpass is offer-only
+    check(setups.every((l) => l !== "a=setup:actpass"));
+  // No URL/credential-bearing attributes reach the peer.
+  check(!lines.some((l) =>
+    /(?:https?|turns?|stuns?):|password|credential/i.test(l) &&
+    !l.startsWith("a=ice-pwd:")));
+  const media = [];
+  for (const l of lines.filter((x) => x.startsWith("m="))) {
+    const m = /^m=(audio|video|application) (\d{1,5}) (\S{1,32})(?: .*)?$/
+      .exec(l);
+    check(m !== null);
+    check(Number(m[2]) <= 65535);
+    check(["UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF",
+      "UDP/DTLS/SCTP", "TCP/DTLS/SCTP"].includes(m[3]));
+    media.push(m[1]);
+  }
+  check(media.length >= 1 && media.length <= 8);
+  check(lines.filter((l) => l.startsWith("a=mid:")).length >= media.length);
+  const candidates = lines.filter((l) => l.startsWith("a=candidate:"));
+  check(candidates.length <= 64);
+  for (const c of candidates)
+    validateIceCandidate(c, { allowPrivateHost });
+  return { type, media,
+    fingerprint: FINGERPRINT.exec(fingerprints[0])[1].toUpperCase(),
+    iceUfrag: ufrags[0].slice("a=ice-ufrag:".length),
+    setup: setups[0].slice("a=setup:".length),
+    candidateCount: candidates.length };
+}
+
+// calls.mjs transport contract: payload is base64url(JSON).
+// offer/answer: {type, sdp}; ice: {candidate, sdpMid, sdpMLineIndex}
+// or end-of-candidates {candidate: null} / {candidate: ""}.
+export function validateSignalPayload(kind, payload, options = {}) {
+  check(["offer", "answer", "ice"].includes(kind));
+  check(typeof payload === "string" && payload.length >= 1 &&
+    payload.length <= 16384 && /^[A-Za-z0-9_-]+$/.test(payload));
+  let decoded;
+  try {
+    decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch { check(false); }
+  check(decoded && typeof decoded === "object" && !Array.isArray(decoded));
+  if (kind === "ice") {
+    check(Object.keys(decoded).every((k) =>
+      ["candidate", "sdpMid", "sdpMLineIndex", "usernameFragment"]
+        .includes(k)));
+    if (decoded.candidate === null || decoded.candidate === "")
+      return { kind, endOfCandidates: true };
+    const summary = validateIceCandidate(decoded.candidate, options);
+    check(decoded.sdpMid === undefined || decoded.sdpMid === null ||
+      (typeof decoded.sdpMid === "string" && decoded.sdpMid.length <= 64));
+    check(decoded.sdpMLineIndex === undefined ||
+      decoded.sdpMLineIndex === null ||
+      (Number.isInteger(decoded.sdpMLineIndex) &&
+        decoded.sdpMLineIndex >= 0 && decoded.sdpMLineIndex <= 16));
+    return { kind, endOfCandidates: false, candidate: summary };
+  }
+  check(decoded.type === kind &&
+    Object.keys(decoded).every((k) => ["type", "sdp"].includes(k)));
+  return { kind, sdp: validateSdp(decoded, options) };
+}
+
+// TURN config contract. relayRequired (default true for 1:1 calls
+// behind carrier NAT): at least one turn:/turns: URL is mandatory;
+// stun-only config fails closed instead of silently degrading to
+// host/srflx-only connectivity. Credentials come only from
+// turn.mjs short-lived HMAC minting.
+export function turnConfigContract(args = {}) {
+  // B47-C: snapshot args + urls once; the urls relay-checked
+  // are the urls minted (a flipping element getter previously
+  // minted stun-only under relayRequired). Only exact false
+  // disables the relay requirement.
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    check(false, "unavailable");
+  let enabled, urls, secret, accountId, ttlSeconds, relayRequired, now;
+  try {
+    enabled = args.enabled;
+    urls = Array.isArray(args.urls) ? [...args.urls] : args.urls;
+    secret = args.secret; accountId = args.accountId;
+    ttlSeconds = args.ttlSeconds === undefined ? 600 : args.ttlSeconds;
+    relayRequired = args.relayRequired !== false;
+    now = args.now === undefined ? Date.now() : args.now;
+  } catch { check(false, "unavailable"); }
+  check(enabled === true, "unavailable");
+  check(Array.isArray(urls) && urls.length >= 1 && urls.length <= 4 &&
+    urls.every((u) => typeof u === "string"));
+  if (relayRequired)
+    check(urls.some((u) => u.startsWith("turn:") ||
+      u.startsWith("turns:")), "unavailable");
+  // turnCredentials validates URL grammar/host/port, secret length,
+  // account id, TTL 60..600 and clock; failures propagate fail-closed.
+  const minted = turnCredentials({ urls, secret, accountId,
+    ttlSeconds, now });
+  return { iceServers: minted.iceServers, expiresAt: minted.expiresAt,
+    relayRequired,
+    credentialTtlSeconds: ttlSeconds,
+    // Deployment must also deny private relay ranges in coturn and
+    // rate-limit minting behind call-party authorization (turn.mjs).
+    deploymentRequirements: Object.freeze([
+      "coturn deny private/loopback relay ranges",
+      "mint only for authorized call parties, rate-limited",
+      "secret from secret management, never committed",
+    ]) };
+}
+
+// Validate an ICE server list about to be handed to a client:
+// short-lived TURN entries only (username is <expiry>:<opaque> per
+// turn.mjs), no static credentials, bounded entries/urls.
+export function validateIceServers(iceServers, options = {}) {
+  // B47-C: snapshot list, options and each entry once; the
+  // username/credential validated are never re-read.
+  let now, entries;
+  try {
+    now = options?.now === undefined ? Date.now() : options.now;
+    entries = Array.isArray(iceServers) ? [...iceServers] : iceServers;
+  } catch { check(false); }
+  check(Array.isArray(entries) && entries.length >= 1 &&
+    entries.length <= 8 && Number.isFinite(now));
+  for (const entry of entries) {
+    check(entry && typeof entry === "object" && !Array.isArray(entry));
+    let urls, username, credential;
+    try {
+      urls = Array.isArray(entry.urls) ? [...entry.urls] : [entry.urls];
+      username = entry.username; credential = entry.credential;
+    } catch { check(false); }
+    check(urls.length >= 1 && urls.length <= 4 &&
+      urls.every((u) => typeof u === "string" && u.length <= 256 &&
+        /^(?:turns?|stuns?):/.test(u) && !u.includes("@")));
+    const isTurn = urls.some((u) => u.startsWith("turn"));
+    if (isTurn) {
+      check(typeof username === "string" &&
+        typeof credential === "string" &&
+        credential.length >= 16);
+      const m = /^(\d{1,12}):[A-Za-z0-9_-]{1,64}$/.exec(username);
+      check(m !== null, "unavailable"); // static username = long-lived cred
+      const expiryMs = Number(m[1]) * 1000;
+      check(expiryMs > now && expiryMs <= now + 3600_000, "unavailable");
+    } else {
+      check(username === undefined && credential === undefined);
+    }
+  }
+  return { ok: true, entries: entries.length };
+}
