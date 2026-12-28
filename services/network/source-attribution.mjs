@@ -117,6 +117,17 @@ export function normalizeIp(value) {
 // narrow trust. CIDR ranges are deliberately unsupported; list
 // exact proxy addresses (the edge is one known host).
 export function parseTrustedProxies(config) {
+  // B35-C BE5: the entry list was unbounded -- a 20k-entry
+  // array/string/Set was normalised whole and retained as the
+  // trust set. The edge is one known host (above); 64 exact
+  // addresses is generous headroom, and the raw string is
+  // bounded before split work on operator input.
+  if (config instanceof Set && config.size > 64)
+    throw new TypeError("trusted_proxies_config_invalid");
+  if (Array.isArray(config) && config.length > 64)
+    throw new TypeError("trusted_proxies_config_invalid");
+  if (typeof config === "string" && config.length > 8192)
+    throw new TypeError("trusted_proxies_config_invalid");
   const entries = Array.isArray(config) || config instanceof Set
     ? [...config]
     : typeof config === "string"
@@ -124,7 +135,8 @@ export function parseTrustedProxies(config) {
       : config == null
         ? []
         : null;
-  if (!entries) throw new TypeError("trusted_proxies_config_invalid");
+  if (!entries || entries.length > 64)
+    throw new TypeError("trusted_proxies_config_invalid");
   const trusted = new Set();
   for (const entry of entries) {
     const ip = normalizeIp(entry);

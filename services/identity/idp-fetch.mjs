@@ -34,12 +34,21 @@ export function timedFetch(fetchImpl, timeoutMs = IDP_FETCH_DEFAULT_TIMEOUT_MS) 
     if (opts !== undefined &&
         (!opts || typeof opts !== "object" || Array.isArray(opts)))
       throw new TypeError("idp_fetch_options_invalid");
-    const caller = opts?.signal;
+    // B47-C: snapshot opts once (string + symbol keys); a
+    // throwing/flipping getter is the pinned options error,
+    // and fetch receives exactly the validated snapshot.
+    let snap;
+    try {
+      snap = {};
+      for (const k of Reflect.ownKeys(opts ?? {}))
+        snap[k] = opts[k];
+    } catch { throw new TypeError("idp_fetch_options_invalid"); }
+    const caller = snap.signal;
     if (caller !== undefined && !(caller instanceof AbortSignal))
       throw new TypeError("idp_fetch_options_invalid");
     const deadline = AbortSignal.timeout(timeoutMs);
     return fetchImpl(url, {
-      ...opts,
+      ...snap,
       signal: caller ? AbortSignal.any([caller, deadline]) : deadline,
     });
   };

@@ -145,7 +145,13 @@ test("BA6 privacy preview refuses a counts row with missing fields", async () =>
     "mlsRosterMemberships", "mlsWelcomesPending", "mlsWelcomes",
     "mlsCommitsSent", "mlsClaimsMade", "mlsSoleRosterOpenGroups",
     "securityAuditEvents", "refreshTokens", "scheduledSettled",
-    "directPairs", "mlsRekeyPending"];
+    "directPairs", "mlsRekeyPending", "availability",
+    "moodPrefs", "branchesCreated", "branchEventsSent",
+    "pushVault", "fairMeetsCreated", "fairMeetReports",
+    "datesOwned", "dateReminders", "dateTimezone",
+    "digestChanges", "digestState", "covers",
+    "universeConsents", "universeAppearance", "homeCircles",
+    "circleCheckins", "skyPref", "focusSessions"]; // +B47-B
   const full = { account: 1, attachmentBytes: "0",
     ...Object.fromEntries(fields.map((f) => [f, 0])) };
   const ok = await exportPreview(stub(full), accountId, T);

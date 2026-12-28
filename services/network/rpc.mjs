@@ -29,6 +29,38 @@ export function rpc(session, flags = featureFlags()) {
     ["edit", [null,(access,p)=>d.edit(access,p)]],
     ["delete", [null,(access,p)=>d.delete(access,p)]],
     ["heart", [null,(access,p)=>d.heart(access,p)]],
+    // B40-B F14: fail closed unavailable if the delivery wiring
+    // predates reactionSet, never fall back to heart.
+    ["reaction_set", [null,(access,p)=>{
+      if(!d.reactionSet) reject("unavailable");
+      return d.reactionSet(access,p);
+    }]],
+    // B41-B F07: fail closed unavailable if sessions wiring
+    // predates branchService, never fall back to the main log.
+    ["branch_create", [null,(access,p)=>{
+      if(!session.branches?.create) reject("unavailable");
+      return session.branches.create(access,p);
+    }]],
+    ["branch_list", [null,(access,p)=>{
+      if(!session.branches?.list) reject("unavailable");
+      return session.branches.list(access,p);
+    }]],
+    ["branch_close", [null,(access,p)=>{
+      if(!session.branches?.close) reject("unavailable");
+      return session.branches.close(access,p);
+    }]],
+    ["branch_send", [null,(access,p)=>{
+      if(!session.branches?.send) reject("unavailable");
+      return session.branches.send(access,p);
+    }]],
+    ["branch_sync", [null,(access,p)=>{
+      if(!session.branches?.sync) reject("unavailable");
+      return session.branches.sync(access,p);
+    }]],
+    ["branch_history", [null,(access,p)=>{
+      if(!session.branches?.history) reject("unavailable");
+      return session.branches.history(access,p);
+    }]],
     ["sync", [null,(access,p)=>d.sync(access,p)]],
     ["history", [null,(access,p)=>d.history(access,p)]],
     ["read", [null,(access,p)=>d.read(access,p)]],
@@ -44,6 +76,174 @@ export function rpc(session, flags = featureFlags()) {
     ["meetup_list", [null,(access,p)=>session.meetups.list(access,p)]],
     ["meetup_rsvp", [null,(access,p)=>session.meetups.rsvp(access,p)]],
     ["meetup_cancel", [null,(access,p)=>session.meetups.cancel(access,p)]],
+    // B42-B F31: fail closed unavailable if sessions wiring
+    // predates fairMeetService, never fall back to meetups.
+    ["fairmeet_create", [null,(access,p)=>{
+      if(!session.fairMeet?.create) reject("unavailable");
+      return session.fairMeet.create(access,p);
+    }]],
+    ["fairmeet_list", [null,(access,p)=>{
+      if(!session.fairMeet?.list) reject("unavailable");
+      return session.fairMeet.list(access,p);
+    }]],
+    ["fairmeet_report", [null,(access,p)=>{
+      if(!session.fairMeet?.report) reject("unavailable");
+      return session.fairMeet.report(access,p);
+    }]],
+    ["fairmeet_get", [null,(access,p)=>{
+      if(!session.fairMeet?.get) reject("unavailable");
+      return session.fairMeet.get(access,p);
+    }]],
+    ["fairmeet_cancel", [null,(access,p)=>{
+      if(!session.fairMeet?.cancel) reject("unavailable");
+      return session.fairMeet.cancel(access,p);
+    }]],
+    // B43-B F44: fail closed unavailable if sessions wiring
+    // predates dateKeeperService, never fall back to meetups.
+    ["date_set", [null,(access,p)=>{
+      if(!session.dateKeeper?.set) reject("unavailable");
+      return session.dateKeeper.set(access,p);
+    }]],
+    ["date_list", [[],access=>{
+      if(!session.dateKeeper?.list) reject("unavailable");
+      return session.dateKeeper.list(access);
+    }]],
+    ["date_delete", [null,(access,p)=>{
+      if(!session.dateKeeper?.delete) reject("unavailable");
+      return session.dateKeeper.delete(access,p);
+    }]],
+    ["date_remind_set", [null,(access,p)=>{
+      if(!session.dateKeeper?.remindSet) reject("unavailable");
+      return session.dateKeeper.remindSet(access,p);
+    }]],
+    ["date_timezone_set", [null,(access,p)=>{
+      if(!session.dateKeeper?.timezoneSet) reject("unavailable");
+      return session.dateKeeper.timezoneSet(access,p);
+    }]],
+    // B44-B F30: fail closed unavailable if sessions wiring
+    // predates sinceLeftService, never fall back to inbox.
+    ["digest_get", [null,(access,p)=>{
+      if(!session.sinceLeft?.get) reject("unavailable");
+      return session.sinceLeft.get(access,p);
+    }]],
+    ["digest_ack", [null,(access,p)=>{
+      if(!session.sinceLeft?.ack) reject("unavailable");
+      return session.sinceLeft.ack(access,p);
+    }]],
+    // B45-B F32: fail closed unavailable if sessions wiring
+    // predates claimCoverService, never fall back to meetups.
+    ["cover_offer", [null,(access,p)=>{
+      if(!session.claimCover?.offer) reject("unavailable");
+      return session.claimCover.offer(access,p);
+    }]],
+    ["cover_claim", [null,(access,p)=>{
+      if(!session.claimCover?.claim) reject("unavailable");
+      return session.claimCover.claim(access,p);
+    }]],
+    ["cover_accept", [null,(access,p)=>{
+      if(!session.claimCover?.accept) reject("unavailable");
+      return session.claimCover.accept(access,p);
+    }]],
+    ["cover_decline", [null,(access,p)=>{
+      if(!session.claimCover?.decline) reject("unavailable");
+      return session.claimCover.decline(access,p);
+    }]],
+    ["cover_end", [null,(access,p)=>{
+      if(!session.claimCover?.end) reject("unavailable");
+      return session.claimCover.end(access,p);
+    }]],
+    ["cover_list", [null,(access,p)=>{
+      if(!session.claimCover?.list) reject("unavailable");
+      return session.claimCover.list(access,p);
+    }]],
+    // B46-B F10: fail closed unavailable if sessions wiring
+    // predates universeService, never scrape presence/friends.
+    ["universe_consent_set", [null,(access,p)=>{
+      if(!session.universe?.consentSet) reject("unavailable");
+      return session.universe.consentSet(access,p);
+    }]],
+    ["universe_consent_list", [[],access=>{
+      if(!session.universe?.consentList) reject("unavailable");
+      return session.universe.consentList(access);
+    }]],
+    ["universe_view", [[],access=>{
+      if(!session.universe?.view) reject("unavailable");
+      return session.universe.view(access);
+    }]],
+    ["universe_appearance_set", [null,(access,p)=>{
+      if(!session.universe?.appearanceSet) reject("unavailable");
+      return session.universe.appearanceSet(access,p);
+    }]],
+    ["universe_appearance_list", [[],access=>{
+      if(!session.universe?.appearanceList) reject("unavailable");
+      return session.universe.appearanceList(access);
+    }]],
+    // B46-B F36: fail closed unavailable if sessions wiring
+    // predates homeCircleService, never fall back to presence.
+    ["circle_create", [null,(access,p)=>{
+      if(!session.homeCircle?.create) reject("unavailable");
+      return session.homeCircle.create(access,p);
+    }]],
+    ["circle_invite", [null,(access,p)=>{
+      if(!session.homeCircle?.invite) reject("unavailable");
+      return session.homeCircle.invite(access,p);
+    }]],
+    ["circle_respond", [null,(access,p)=>{
+      if(!session.homeCircle?.respond) reject("unavailable");
+      return session.homeCircle.respond(access,p);
+    }]],
+    ["circle_leave", [null,(access,p)=>{
+      if(!session.homeCircle?.leave) reject("unavailable");
+      return session.homeCircle.leave(access,p);
+    }]],
+    ["circle_pause", [null,(access,p)=>{
+      if(!session.homeCircle?.pause) reject("unavailable");
+      return session.homeCircle.pause(access,p);
+    }]],
+    ["circle_checkin", [null,(access,p)=>{
+      if(!session.homeCircle?.checkin) reject("unavailable");
+      return session.homeCircle.checkin(access,p);
+    }]],
+    ["circle_list", [[],access=>{
+      if(!session.homeCircle?.list) reject("unavailable");
+      return session.homeCircle.list(access);
+    }]],
+    ["circle_view", [null,(access,p)=>{
+      if(!session.homeCircle?.view) reject("unavailable");
+      return session.homeCircle.view(access,p);
+    }]],
+    ["circle_remind_set", [null,(access,p)=>{
+      if(!session.homeCircle?.remindSet) reject("unavailable");
+      return session.homeCircle.remindSet(access,p);
+    }]],
+    ["circle_delete", [null,(access,p)=>{
+      if(!session.homeCircle?.delete) reject("unavailable");
+      return session.homeCircle.delete(access,p);
+    }]],
+    // B47-B F51: fail closed unavailable if sessions wiring
+    // predates skyClockService; no coordinate fallback exists.
+    ["sky_pref_set", [null,(access,p)=>{
+      if(!session.sky?.set) reject("unavailable");
+      return session.sky.set(access,p);
+    }]],
+    ["sky_pref_get", [[],access=>{
+      if(!session.sky?.get) reject("unavailable");
+      return session.sky.get(access);
+    }]],
+    // B47-B F47: fail closed unavailable if sessions wiring
+    // predates focusOrbitService, never fall back to presence.
+    ["focus_start", [null,(access,p)=>{
+      if(!session.focus?.start) reject("unavailable");
+      return session.focus.start(access,p);
+    }]],
+    ["focus_end", [null,(access,p)=>{
+      if(!session.focus?.end) reject("unavailable");
+      return session.focus.end(access,p);
+    }]],
+    ["focus_state", [[],access=>{
+      if(!session.focus?.state) reject("unavailable");
+      return session.focus.state(access);
+    }]],
     ["scope", [[],access=>session.scope(access)]],
     ["devices", [[],access=>session.devices(access)]],
     ["device_rename", [["id","label"],(access,p)=>session.renameDevice(access,p.id,p.label)]],
@@ -60,6 +260,16 @@ export function rpc(session, flags = featureFlags()) {
     ["chat_pref_list", [[],access=>session.chatControls.list(access)]],
     ["saved_set", [null,(access,p)=>session.chatControls.save(access,p)]],
     ["saved_list", [[],access=>session.chatControls.savedList(access)]],
+    // B39-B F20: fail closed unavailable if sessions.mjs wiring
+    // is absent, never fall back to an unauthenticated pref.
+    ["mood_set", [null,(access,p)=>{
+      if(!session.mood?.set) reject("unavailable");
+      return session.mood.set(access,p);
+    }]],
+    ["mood_list", [[],access=>{
+      if(!session.mood?.list) reject("unavailable");
+      return session.mood.list(access);
+    }]],
     ["call_incoming", [[],access=>session.calls.incoming(access)]],
     ["call_invite", [null,(access,p)=>session.calls.invite(access,p)]],
     ["call_accept", [null,(access,p)=>session.calls.accept(access,p)]],
@@ -70,6 +280,14 @@ export function rpc(session, flags = featureFlags()) {
     ["call_signal", [null,(access,p)=>session.calls.signal(access,p)]],
     ["call_signal_poll", [null,(access,p)=>session.calls.signalPoll(access,p)]],
     ["call_reconnect", [null,(access,p)=>session.calls.reconnect(access,p)]],
+    // B43-C: TURN minting, gated by b37_webrtc_hardening in
+    // flags.mjs (flag-off = uniform unavailable, no schema
+    // oracle); fail closed if sessions wiring predates it,
+    // never fall back to static ICE credentials.
+    ["call_ice_servers", [null,(access,p)=>{
+      if(!session.calls?.iceServers) reject("unavailable");
+      return session.calls.iceServers(access,p);
+    }]],
     ["availability_set", [null,(access,p)=>session.availability.set(access,p)]],
     ["availability_clear", [null,(access,p)=>session.availability.clear(access,p)]],
     ["availability_friends", [[],access=>session.availability.friends(access)]],
@@ -133,8 +351,27 @@ export function rpc(session, flags = featureFlags()) {
     // poll/meetup/schedule/chat-pref reads and mutations).
     read: 120, remove: 20, poll_get: 60, poll_close: 20, poll_convert: 20,
     meetup_list: 60, meetup_rsvp: 60, meetup_cancel: 20,
+    fairmeet_create: 10, fairmeet_list: 60, fairmeet_report: 60,
+    fairmeet_get: 60, fairmeet_cancel: 20,
+    date_set: 20, date_list: 60, date_delete: 20,
+    date_remind_set: 60, date_timezone_set: 20,
+    digest_get: 60, digest_ack: 60,
+    cover_offer: 20, cover_claim: 20, cover_accept: 20,
+    cover_decline: 20, cover_end: 20, cover_list: 60,
+    universe_consent_set: 20, universe_consent_list: 60,
+    universe_view: 60, universe_appearance_set: 60,
+    universe_appearance_list: 60,
+    circle_create: 10, circle_invite: 20, circle_respond: 20,
+    circle_leave: 20, circle_pause: 20, circle_checkin: 60,
+    circle_list: 60, circle_view: 60, circle_remind_set: 20,
+    circle_delete: 10,
+    sky_pref_set: 60, sky_pref_get: 60,
+    focus_start: 20, focus_end: 20, focus_state: 60,
     schedule_reschedule: 20, schedule_cancel: 20, schedule_list: 60,
     chat_pref_list: 60, saved_set: 60, saved_list: 60, typing_clear: 60,
+    mood_set: 60, mood_list: 60, reaction_set: 60,
+    branch_create: 20, branch_list: 60, branch_close: 20,
+    branch_send: 60, branch_sync: 60, branch_history: 60,
     block: 20, unblock: 20, transfer_owner: 20, devices: 60,
     device_rename: 20, logout_all: 10, sessions_list: 60, scope: 120,
     // AUTONOMOUS-NEXT2-A: logout was the only one of 81 ops
@@ -147,7 +384,8 @@ export function rpc(session, flags = featureFlags()) {
     mls_group_create: 10, mls_welcome_queue: 30, mls_welcome_claim: 60,
     mls_key_package_status: 60, mls_commit_fetch: 60,
     call_accept: 30, call_decline: 30, call_cancel: 30,
-    call_hangup: 30, call_reconnect: 30, availability_set: 60,
+    call_hangup: 30, call_reconnect: 30, call_ice_servers: 10,
+    availability_set: 60,
     availability_clear: 60, availability_friends: 60,
     // REV-07: preview counts scan many tables; keep them rare.
     account_export_preview: 5, account_deletion_preview: 5,
@@ -177,7 +415,7 @@ export function rpc(session, flags = featureFlags()) {
     let identity = null;
     let malformedIdentity = false;
     try {
-      const principal = await session.scope(access);
+      const principal = await (session.admissionIdentity ?? session.scope)(access);
       // B25-B AU6: AT5 bounded http limiter keys, but this
       // bucket map keyed on the resolved ids verbatim, so a
       // broken scope adapter's oversize ids were retained per
@@ -197,7 +435,13 @@ export function rpc(session, flags = featureFlags()) {
         else identity = JSON.stringify(
           [principal.accountId, principal.deviceId]);
       }
-    } catch { /* auth failure is reported by the handler */ }
+    } catch (error) {
+      // REV12 hand-port: only an auth refusal falls through to the
+      // shared unauthenticated bucket; DB/other failures are 500s,
+      // never silently downgraded to a garbage-token 401.
+      if (!(error instanceof NetworkFailure) || error.code !== "sign_in")
+        throw error;
+    }
     if (malformedIdentity) reject("rate_limited");
     if (!identity) {
       const key = bucketOp + ":unauthenticated";
@@ -211,7 +455,9 @@ export function rpc(session, flags = featureFlags()) {
       }
       buckets.set(key, bucket);
       if (++bucket.count > 6000) reject("rate_limited");
-      return;
+      // REV12 hand-port: no admission identity on a rate-limited op
+      // is a 401 here; the handler (and its DB work) never runs.
+      reject("sign_in");
     }
     const key = bucketOp + ":" + identity;
     const now = Date.now();
@@ -252,12 +498,20 @@ export function rpc(session, flags = featureFlags()) {
     schedule: ["room","clientId","envelope","reply","sendAt"],
     schedule_reschedule: ["id","sendAt"], schedule_cancel: ["id"],
     chat_pref_set: ["room","pinned","archived","muteUntil","readReceipts","expectedVersion"],
+    mood_set: ["scope","room","mood","expectedVersion"],
+    reaction_set: ["room","rev","clientId","target","reaction","active"],
+    branch_create: ["room","rev","clientId","anchor"],
+    branch_list: ["room"], branch_close: ["room","branch"],
+    branch_send: ["room","branch","rev","clientId","envelope","reply"],
+    branch_sync: ["room","branch","after","limit"],
+    branch_history: ["room","branch","before","limit"],
     saved_set: ["room","eventId","saved"],
     call_invite: ["callee","video"],
     call_accept: ["id","cameraConsent"],
     call_decline: ["id"], call_cancel: ["id"], call_hangup: ["id"],
     call_state: ["id"], call_reconnect: ["id"],
     call_signal: ["id","kind","payload"], call_signal_poll: ["id","after"],
+    call_ice_servers: ["id"],
     availability_set: ["status","ttlMinutes","quietStart","quietEnd","clientAt"],
     availability_clear: ["clientAt"],
     attachment_reserve: ["room","blobRef","sizeBytes","kind","sha256"],
@@ -268,6 +522,28 @@ export function rpc(session, flags = featureFlags()) {
     meetup_create: ["room","startsAt","title","location","clientId"],
     meetup_list: ["room"], meetup_rsvp: ["id","going"],
     meetup_cancel: ["id"],
+    fairmeet_create: ["room","clientId","candidates"],
+    fairmeet_list: ["room"], fairmeet_report: ["id","reports"],
+    fairmeet_get: ["id"], fairmeet_cancel: ["id"],
+    date_set: ["id","kind","label","month","day","year",
+      "visibility","rooms","remindDaysBefore","clientId"],
+    date_delete: ["id"], date_remind_set: ["id","on"],
+    digest_get: ["sinceCursor"], digest_ack: ["cursor"],
+    cover_offer: ["room","meetupId","taskLabel","to","expiresAt","clientId"],
+    cover_claim: ["id"], cover_accept: ["id"],
+    cover_decline: ["id"], cover_end: ["id"], cover_list: ["room"],
+    universe_consent_set: ["source","scope","rooms","clientId"],
+    universe_appearance_set: ["kind","target","appearance","expectedVersion"],
+    circle_create: ["label","clientId"], circle_invite: ["id","to"],
+    circle_respond: ["id","accept"], circle_leave: ["id"],
+    circle_pause: ["id","paused"],
+    circle_checkin: ["id","clientId","status","clientAt"],
+    circle_view: ["id"], circle_remind_set: ["id","on"],
+    circle_delete: ["id"],
+    sky_pref_set: ["zone","overrideMinutes","clientAt"],
+    focus_start: ["clientId","minutes","clientAt"],
+    focus_end: ["session"],
+    date_timezone_set: ["timezone"],
     mls_commit: ["room","commitId","epoch","commit","add","remove"],
     mls_welcome_queue: ["room","deviceId","epoch","welcome"],
     mls_group_create: ["room"], mls_state: ["room"],
@@ -275,10 +551,25 @@ export function rpc(session, flags = featureFlags()) {
     mls_commit_fetch: ["room","afterEpoch","limit"],
   }));
   const handler = async (access,request)=>{
+    // B44-A adversarial: version/op/data were re-read at every
+    // step, so an op getter returning a disabled op for method
+    // dispatch and an always-on account op for the flag check
+    // executed the disabled handler with the flag off (and a
+    // throwing request Proxy threw raw out of the catch path's
+    // metrics re-read). Snapshot each field exactly once; a
+    // throwing getter/Proxy is the pinned invalid_request.
+    let op;
     try {
-      if(!exact(request,["version","op","data"])) reject("invalid_request");
-      if(request.version!==1) reject("unsupported_version");
-      const method=methods.get(request.op);
+      let version, data;
+      try {
+        if(!exact(request,["version","op","data"])) reject("invalid_request");
+        version=request.version; op=request.op; data=request.data;
+      } catch(error) {
+        if(error instanceof NetworkFailure) throw error;
+        reject("invalid_request");
+      }
+      if(version!==1) reject("unsupported_version");
+      const method=methods.get(op);
       if(!method) reject("unsupported_operation");
       const [schema,handler]=method;
       // B13-B AI2: flags before shape validation, not only
@@ -289,21 +580,26 @@ export function rpc(session, flags = featureFlags()) {
       // off -- the ceremony routes already 404 flag-off
       // indistinguishably. Disabled is now uniformly
       // unavailable; enabled ops validate shape as before.
-      if(!flags.opEnabled(request.op)) reject("unavailable");
-      if(schema!==null && !exact(request.data,schema)) reject("invalid_request");
-      const allowed = allowedFields.get(request.op);
-      if (allowed && !(request.data && typeof request.data === "object" &&
-          !Array.isArray(request.data) &&
-          Object.keys(request.data).every(k => allowed.includes(k))))
+      if(!flags.opEnabled(op)) reject("unavailable");
+      try {
+        if(schema!==null && !exact(data,schema)) reject("invalid_request");
+        const allowed = allowedFields.get(op);
+        if (allowed && !(data && typeof data === "object" &&
+            !Array.isArray(data) &&
+            Object.keys(data).every(k => allowed.includes(k))))
+          reject("invalid_request");
+      } catch(error) {
+        if(error instanceof NetworkFailure) throw error;
         reject("invalid_request");
-      await rateCheck(access, request.op);
-      const result = await handler(access,request.data);
-      count(request.op, "ok");
+      }
+      await rateCheck(access, op);
+      const result = await handler(access,data);
+      count(op, "ok");
       return {status:200,body:{version:1,result}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
         ? error.code : "internal_error";
-      count(request?.op, code);
+      count(op, code);
       // Do not serialize stack traces, queries, credentials or packet content.
       return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
     }

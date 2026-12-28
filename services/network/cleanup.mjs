@@ -92,7 +92,12 @@ export function databaseCleanup(database, clock = Date.now,
       keyPackages: 0, welcomes: 0, grants: 0, claimAudit: 0,
       pushTokens: 0, audit: 0, scheduledSettled: 0, attachments: 0,
       eventsCompacted: 0, pollsMinimized: 0, pollVotes: 0,
-      meetupsMinimized: 0, meetupRsvps: 0, refreshUsed: 0,
+      meetupsMinimized: 0, meetupRsvps: 0, fairMeetsExpired: 0,
+      digestChangesExpired: 0, digestCursorsExpired: 0,
+      coversExpired: 0, coverAuditExpired: 0,
+      circleCheckinsExpired: 0, circleDeclinedExpired: 0,
+      focusSessionsExpired: 0,
+      refreshUsed: 0,
       reminderJobs: 0, rekeyDone: 0, attachmentRows: 0,
       closedRoomPrefs: 0,
       // Additive REV-08A: pruneMlsRetention result, or the
@@ -285,6 +290,99 @@ export function databaseCleanup(database, clock = Date.now,
              WHERE m.title IS NULL AND m.location IS NULL
                AND COALESCE(m.cancelled_at, m.starts_at) < $1 LIMIT $2)`,
           [cut(180), batch]);
+      }],
+      ["fairMeets", async (del) => {
+        // B43-A (B42-B blocker): comparisons expire at 180 d
+        // in fairmeet.mjs but no cleanup section reaped them,
+        // so candidate labels + per-account minutes (plaintext
+        // metadata) were retained forever past the promised
+        // expiry. Tombstone like cancel: delete reports +
+        // candidates, stamp cancelled_at, keep only ids.
+        // Future-dated rows are NOT reaped here (a JS clock
+        // behind the DB would make live rows look future);
+        // fairmeet.mjs refuses them and creator cancel deletes.
+        const expired = `SELECT id FROM orbit_fairmeets
+             WHERE cancelled_at IS NULL AND created_at < $1
+             ORDER BY created_at, id LIMIT $2`;
+        await del(`DELETE FROM orbit_fairmeet_reports
+           WHERE fairmeet_id IN (${expired})`, [cut(180), batch]);
+        await del(`DELETE FROM orbit_fairmeet_candidates
+           WHERE fairmeet_id IN (${expired})`, [cut(180), batch]);
+        counts.fairMeetsExpired = await del(
+          `UPDATE orbit_fairmeets SET cancelled_at=$3
+           WHERE id IN (${expired})`,
+          [cut(180), batch, new Date(now)]);
+      }],
+      ["digest", async (del) => {
+        // B44-B F30: change log retained <=180 days (meetup/
+        // poll minimisation parity); issued cursors expire on
+        // the same horizon (an expired cursor is cursor_ahead,
+        // client re-baselines). Ack state is kept: it is one
+        // row per account and deleting it would re-baseline
+        // silently. Future-dated rows are not reaped (a JS
+        // clock behind the DB makes live rows look future).
+        counts.digestChangesExpired = await del(
+          `DELETE FROM orbit_digest_changes WHERE seq IN (
+             SELECT seq FROM orbit_digest_changes
+             WHERE at < $1 ORDER BY at, seq LIMIT $2)`,
+          [cut(180), batch]);
+        counts.digestCursorsExpired = await del(
+          `DELETE FROM orbit_digest_cursors WHERE id IN (
+             SELECT id FROM orbit_digest_cursors
+             WHERE created_at < $1 ORDER BY created_at, id
+             LIMIT $2)`,
+          [cut(180), batch]);
+      }],
+      ["covers", async (del) => {
+        // B45-B F32: covers + append-only audit retained
+        // <=180 days from creation (meetup minimisation
+        // parity; an active cover lasts <=30 d, so anything
+        // this old is terminal). Audit first (FK), then rows.
+        // Future-dated rows are not reaped (digest parity).
+        counts.coverAuditExpired = await del(
+          `DELETE FROM orbit_cover_audit WHERE seq IN (
+             SELECT a.seq FROM orbit_cover_audit a
+             JOIN orbit_covers c ON c.id=a.cover_id
+             WHERE c.created_at < $1 ORDER BY a.seq LIMIT $2)`,
+          [cut(180), batch]);
+        counts.coversExpired = await del(
+          `DELETE FROM orbit_covers WHERE id IN (
+             SELECT c.id FROM orbit_covers c
+             WHERE c.created_at < $1 AND NOT EXISTS (
+               SELECT 1 FROM orbit_cover_audit a
+               WHERE a.cover_id=c.id)
+             ORDER BY c.created_at, c.id LIMIT $2)`,
+          [cut(180), batch]);
+      }],
+      ["circles", async (del) => {
+        // B46-B F36: check-in history retained <=30 days, then
+        // deleted; declined invite rows reaped at 180 days.
+        // Circles/memberships themselves persist while they
+        // exist (privacy-counted). Future-dated rows not reaped.
+        counts.circleCheckinsExpired = await del(
+          `DELETE FROM orbit_circle_checkins WHERE id IN (
+             SELECT id FROM orbit_circle_checkins
+             WHERE at < $1 ORDER BY at, id LIMIT $2)`,
+          [cut(30), batch]);
+        counts.circleDeclinedExpired = await del(
+          `DELETE FROM orbit_circle_members
+           WHERE (circle_id, account_id) IN (
+             SELECT circle_id, account_id FROM orbit_circle_members
+             WHERE state='declined' AND updated_at < $1
+             ORDER BY updated_at, circle_id, account_id LIMIT $2)`,
+          [cut(180), batch]);
+      }],
+      ["focus", async (del) => {
+        // B47-B F47: focus session rows retained <=90 days
+        // from start (daily-limit audit), then deleted. Sky
+        // prefs are own prefs retained like mood (no expiry).
+        // Future-dated rows are not reaped.
+        counts.focusSessionsExpired = await del(
+          `DELETE FROM orbit_focus_sessions WHERE id IN (
+             SELECT id FROM orbit_focus_sessions
+             WHERE started_at < $1 ORDER BY started_at, id
+             LIMIT $2)`,
+          [cut(90), batch]);
       }],
       ["refreshUsed", async (del) => {
         // (sessionsExpired reaped above with counts.sessions.)

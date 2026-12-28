@@ -156,8 +156,8 @@ test("BC6 migrate fails closed on a malformed applied-version row", async () => 
     /migration_state_invalid/);
   const applied = stub((v) => [{ version: v }]);
   await migrate(applied);
-  assert.equal(applied.queries(), 34); // lock + create + 32 checks
+  assert.equal(applied.queries(), 47); // lock + create + 45 checks (+044/+045 B47-B) (+042/+043 B46-B) (+041 claim-cover B45-B) (035 reactions B40-B, 036 branches B41-B, 037 push vault B41-C, 038 fair meet B42-B, 039 date keeper B43-B, 040 since-left B44-B)
   const fresh = stub(() => []);
   await migrate(fresh);
-  assert.ok(fresh.queries() > 34);
+  assert.ok(fresh.queries() > 47);
 });

@@ -10,7 +10,18 @@ import { presenceService } from "./presence.mjs";
 import { chatControls } from "./chat-controls.mjs";
 import { callService } from "./calls.mjs";
 import { availabilityService } from "./availability.mjs";
+import { moodService } from "./mood.mjs";
+import { branchService } from "./branches.mjs";
+import { fairMeetService } from "./fairmeet.mjs";
+import { dateKeeperService } from "./datekeeper.mjs";
+import { sinceLeftService } from "./since-left.mjs";
+import { claimCoverService } from "./claim-cover.mjs";
+import { universeService } from "./universe.mjs";
+import { homeCircleService } from "./home-circle.mjs";
+import { skyClockService } from "./sky-clock.mjs";
+import { focusOrbitService } from "./focus-orbit.mjs";
 import { attachments } from "./attachments.mjs";
+import { mediaGrants as createMediaGrants } from "./media-grants.mjs";
 import { pushTokens } from "./push-tokens.mjs";
 import { inbox } from "./inbox.mjs";
 import { reminderWorker, validateReminderJob,
@@ -80,6 +91,105 @@ export function sessions(database, clock = Date.now,
     // delivery or OS alarm is claimed. reminderMaxAttempts bounds
     // job-level retries (1..10, default 5).
     f26Reminders = false, reminderProvider = null,
+    // B38-B IQ-06/F09: exact-true only, entrypoint passes
+    // flags.enabled("f09_durable_availability") &&
+    // flags.enabled("b05") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off). When on,
+    // availability entry/tombstone/version persist in
+    // orbit_availability (migration 033) instead of process
+    // memory; ops and semantics are unchanged.
+    durableAvailability = false,
+    // B40-C: exact-true only, entrypoint passes
+    // flags.enabled("b37_webrtc_hardening") && flags.enabled("b03")
+    // (default OFF everywhere; staging synthetic-ack only;
+    // production forced off). When on, call_signal payloads must
+    // pass webrtc-signaling validation before enqueue; off is
+    // today's opaque relay. No allowPrivateHost path exists here.
+    webrtcSignalHardening = false,
+    // B43-C: TURN credential minting behind call-party
+    // authorization, exact-true only: turnConfig = { enabled,
+    // mode, urls, secret, ttlSeconds?, relayRequired? } where
+    // the entrypoint passes enabled =
+    // flags.enabled("b37_webrtc_hardening") &&
+    // flags.enabled("b03") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off), mode =
+    // config.mode, and urls/secret are the integrator-injected
+    // coturn deployment config (server.mjs has none yet and
+    // passes nulls: enabling the flag alone mints nothing,
+    // call_ice_servers fails closed `unavailable`). Only
+    // lab/staging mint even if handed in directly; config is
+    // snapshotted in callService. See calls.mjs.
+    turnConfig = null,
+    // B41-C: durable sealed push-token vault, exact-true only:
+    // pushVault = { enabled, key } where the entrypoint passes
+    // enabled = flags.enabled("b37_push_vault") &&
+    // flags.enabled("a07") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off) and key is the
+    // integrator-injected 32-byte vault key (KMS custody is an
+    // owner gate; server.mjs has no key source yet). Enabled
+    // without a valid key fails push_register closed; off is
+    // today's hash-only registry. See push-tokens.mjs.
+    pushVault = null,
+    // B42-C: encrypted media grants wired to the durable
+    // attachment manifest, exact-true only: mediaGrants =
+    // { enabled, mode, objectStore } where the entrypoint passes
+    // enabled = flags.enabled("b37_media_grants") &&
+    // flags.enabled("a07") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off), mode =
+    // config.mode, and objectStore is the integrator-injected
+    // provider (server.mjs has none yet and passes null).
+    // Enabled + valid store + lab/staging mode exposes the
+    // internal session.media facade (no RPC op) authorized by
+    // attachments.authorizeMedia and makes attachment_complete
+    // byte-verified; enabled without that fails complete closed
+    // and session.media is null; off is today's metadata-only
+    // lifecycle. See attachments.mjs / media-grants.mjs.
+    mediaGrants = null,
+    // B44-B F30 Since You Left, exact-true only: entrypoint
+    // passes flags.enabled("f30_since_left") &&
+    // flags.enabled("b05") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off). When on,
+    // meetup/poll/member transitions write the digest change
+    // log in-transaction; off, source ops write nothing there
+    // and digest ops stay flag-gated unavailable in rpc.
+    f30SinceLeft = false,
+    // B45-B F32 Claim & Cover, exact-true only: entrypoint
+    // passes flags.enabled("f32_claim_cover") &&
+    // flags.enabled("b05") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off). When on, an
+    // active meetup cover grants that meetup's cancel right
+    // in meetups.mjs; off, no cover right exists and cover
+    // ops stay flag-gated unavailable in rpc.
+    f32ClaimCover = false,
+    // B47-B F47 Focus Orbit quietCheck composition, exact-true
+    // only: entrypoint passes flags.enabled("f47_focus_orbit")
+    // && flags.enabled("b05") (default OFF everywhere; staging
+    // synthetic-ack only; production forced off). When on, an
+    // active focus session suppresses synthetic message/call
+    // dispatch and defers/suppresses reminder validation like
+    // F09 quiet; off, dispatch ignores focus entirely and
+    // focus ops stay flag-gated unavailable in rpc.
+    f47FocusOrbit = false,
+    // B44-C: content-free push dispatch wiring, exact-true only:
+    // pushDispatch = { enabled, mode, provider } where the
+    // entrypoint passes enabled =
+    // flags.enabled("b37_push_dispatch") && flags.enabled("a07")
+    // (default OFF everywhere; staging synthetic-ack only;
+    // production forced off), mode = config.mode, and provider
+    // is the integrator-injected dispatch adapter (e.g.
+    // push-vault.mjs fcmDispatchAdapter over the durable vault;
+    // server.mjs has no FCM/APNs credentials yet and passes
+    // null). Wired (enabled + lab/staging + provider.send):
+    // notificationDispatcher + its retries tick in
+    // workers.runOnce({}) even without f26, validated f26
+    // reminders dispatch through the provider instead of the
+    // synthetic one, and session.pushDispatch.dispatchWakeup
+    // sends content-free message/call wake-ups. Enabled but
+    // unwired (no/invalid provider, production/unknown mode):
+    // dispatchWakeup fails closed `unavailable` and reminders
+    // are never settled via the synthetic provider. Off/truthy:
+    // today's behaviour, facade null. See below.
+    pushDispatch = null,
     reminderMaxAttempts = 5,
     // REV-09C: redeem replay window, default 0 (strict one-time).
     // No env/flag path; server.mjs does not set it. See
@@ -99,8 +209,29 @@ export function sessions(database, clock = Date.now,
     const access = token(), refresh = token();
     return { access, refresh, accessUntil: new Date(Math.min(at+accessMs,deadline)), expiresAt: new Date(deadline) };
   }
-  async function activeDevice(db, account, device) {
-    return one(db,`SELECT id FROM orbit_devices
+  // Codex lock discipline (would be reverted by PR #18 as-is):
+  // every account-wide session/device mutation takes advisory
+  // 246187103 before any session/device row lock. Token discovery
+  // is a non-locking hint only; resolve() still authenticates
+  // under lock after it. Union issue() keeps its documented
+  // per-account+device 246187109 instead of 103 (enrollment
+  // identity->thumbprint->device-SHARE->issue cycle analysis).
+  async function lockAccount(db, accountId) {
+    await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
+      [accountId]);
+  }
+  async function lockAccessAccount(db, access) {
+    if (!valid(access)) denied();
+    const hint = await one(db, `SELECT account_id FROM orbit_sessions
+      WHERE access_hash=$1 AND ended_at IS NULL`, [hash(access)]);
+    if (!hint) denied();
+    await lockAccount(db, hint.account_id);
+    return hint.account_id;
+  }
+  async function activeDevice(db, account, device, includeActivity = false) {
+    // REV13: only ordinary resolved operations need the activity
+    // column; issuance/rotation/import paths must not gain it.
+    return one(db,`SELECT ${includeActivity ? "id,last_seen_at" : "id"} FROM orbit_devices
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,[device,account]);
   }
   async function end(db,id,at) {
@@ -177,14 +308,15 @@ export function sessions(database, clock = Date.now,
     });
   }
 
-  async function resolve(db, access) {
+  async function resolve(db, access, recordActivity = true) {
     if (!valid(access)) denied();
     const a = await one(db,`SELECT id,account_id,device_id,access_until,expires_at
       FROM orbit_sessions WHERE access_hash=$1 AND ended_at IS NULL FOR SHARE`,[hash(access)]);
     const at=nowMs();
     if (!a || +a.access_until<=at || +a.expires_at<=at ||
-        futureDated(at,+a.access_until,+a.expires_at) ||
-        !await activeDevice(db,a.account_id,a.device_id)) denied();
+        futureDated(at,+a.access_until,+a.expires_at)) denied();
+    const device = await activeDevice(db,a.account_id,a.device_id,recordActivity);
+    if (!device) denied();
     // Device activity for the trusted-device list, throttled to one
     // write per minute per device. Timestamp only, no IP/location.
     // A7: this UPDATE runs while the txn holds FOR SHARE on the
@@ -196,19 +328,71 @@ export function sessions(database, clock = Date.now,
     // others skip (their SHARE locks release at commit, so the
     // winner's UPDATE cannot cycle). Hash collisions only skip an
     // occasional activity write.
-    const {rows:[gate]} = await db.query(
-      "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
-      [a.device_id]);
-    if (gate.locked)
-      await db.query(`UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1
-        AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')`,
-        [a.device_id,new Date(at)]);
+    // REV13: the SHARE-locked row's timestamp lets fresh activity
+    // skip both probes (exact 60 s still fresh). Stale/null keeps
+    // codex discipline: advisory try-lock, then a SKIP LOCKED
+    // NO KEY UPDATE stale recheck -- a contender must never wait
+    // to upgrade the device row while holding session SHARE.
+    // Account-wide mutations pass recordActivity=false and skip
+    // the write entirely (no upgraded device held while updating
+    // many sessions).
+    if (recordActivity &&
+        (device.last_seen_at == null || +device.last_seen_at < at - 60_000)) {
+      const {rows:[gate]} = await db.query(
+        "SELECT pg_try_advisory_xact_lock(246187106, hashtext($1)) AS locked",
+        [a.device_id]);
+      if (gate.locked) {
+        const stale = await one(db, `SELECT id FROM orbit_devices WHERE id=$1
+          AND (last_seen_at IS NULL OR last_seen_at < $2::timestamptz - interval '60 seconds')
+          FOR NO KEY UPDATE SKIP LOCKED`, [a.device_id,new Date(at)]);
+        if (stale) await db.query("UPDATE orbit_devices SET last_seen_at=$2 WHERE id=$1",
+          [a.device_id,new Date(at)]);
+      }
+    }
     return {accountId:a.account_id,deviceId:a.device_id,sessionId:a.id};
   }
 
+  // REV12 hand-port (B36-B): rate admission only -- one read-only
+  // snapshot query, not an authorization capability. Every operation
+  // must still resolve under its own SQL locks; this hint cannot
+  // confer access after rotate/revoke/expiry. No device-activity
+  // write, no row locks ahead of actual work. Union AB1 guard kept:
+  // future-dated (broken-clock) sessions get no admission identity.
+  async function admissionIdentity(access) {
+    if (!valid(access)) return null;
+    const at = nowMs();
+    const sql = `SELECT s.account_id, s.device_id,
+        s.access_until, s.expires_at
+      FROM orbit_sessions s JOIN orbit_devices d
+        ON d.id=s.device_id AND d.account_id=s.account_id
+      WHERE s.access_hash=$1 AND s.ended_at IS NULL
+        AND s.access_until>$2 AND s.expires_at>$2 AND d.revoked_at IS NULL`;
+    const params = [hash(access),new Date(at)];
+    // REV13: PostgreSQL runs this single read in an implicit
+    // transaction (no BEGIN/COMMIT, no row locks); embedded/test
+    // adapters without snapshot keep the explicit-transaction path.
+    const {rows} = typeof database.snapshot === "function"
+      ? await database.snapshot(sql,params)
+      : await database.transaction(db => db.query(sql,params));
+    const row = rows[0];
+    if (!row || futureDated(at,+row.access_until,+row.expires_at))
+      return null;
+    return {accountId:row.account_id,deviceId:row.device_id};
+  }
+
   const presenceApi = presenceService(database, resolve, clock);
-  const callsApi = callService(database, resolve, clock);
-  const availabilityApi = availabilityService(database, resolve, clock);
+  // B44-A: a throwing turnConfig getter crashed sessions()
+  // construction outright (media wiring parity, B43-A).
+  // Unreadable TURN wiring fails closed: no minting.
+  let turnForCalls = null;
+  try {
+    turnForCalls = turnConfig?.enabled === true ? turnConfig : null;
+  } catch { turnForCalls = null; }
+  const callsApi = callService(database, resolve, clock,
+    { signalHardening: webrtcSignalHardening === true,
+      turn: turnForCalls });
+  const availabilityApi = availabilityService(database, resolve, clock,
+    { durable: durableAvailability === true });
   const mlsApi = mlsService(database, resolve, clock);
 
   async function rotate(refresh) {
@@ -359,7 +543,7 @@ export function sessions(database, clock = Date.now,
     });
     presenceApi.disconnect(principal.accountId, principal.deviceId);
     callsApi.disconnect(principal.accountId, principal.deviceId);
-    if (lastLiveSession) availabilityApi.disconnect(principal.accountId);
+    if (lastLiveSession) await availabilityApi.disconnect(principal.accountId);
   }
 
   // Internal account-scoped device management. An external provider and
@@ -398,10 +582,13 @@ export function sessions(database, clock = Date.now,
       // scoped identity/thumbprint locks and take this same
       // account-device lock in claim/review/decide; see
       // docs/ADDA_LOCK_ORDERING.md for the global order.
-      const first=await resolve(db,access);
-      await db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",
-        [first.accountId]);
-      const principal=await resolve(db,access);
+      // Codex: do not resolve (holding SHARE locks) before waiting
+      // for the account lock -- two devices revoking each other
+      // form an account-lock/device-row cycle. Hint is never
+      // authority; verify token + active device after the lock.
+      const accountId = await lockAccessAccount(db, access);
+      const principal=await resolve(db,access,false);
+      if (principal.accountId !== accountId) denied();
       return work(db,principal);
     });
   }
@@ -481,7 +668,7 @@ export function sessions(database, clock = Date.now,
     presenceApi.disconnect(result.accountId, id);
     callsApi.disconnect(result.accountId, id);
     if (result.lastLiveSession)
-      availabilityApi.disconnect(result.accountId);
+      await availabilityApi.disconnect(result.accountId);
     const {accountId, lastLiveSession, ...view} = result;
     return view;
   }
@@ -507,7 +694,9 @@ export function sessions(database, clock = Date.now,
   async function logoutAll(access) {
     let principal, deviceIds=[];
     await database.transaction(async db=>{
-      principal=await resolve(db,access);
+      const accountId = await lockAccessAccount(db, access);
+      principal=await resolve(db,access,false);
+      if (principal.accountId !== accountId) denied();
       const {rows}=await db.query(`UPDATE orbit_sessions
         SET ended_at=$2,access_hash=NULL
         WHERE account_id=$1 AND ended_at IS NULL RETURNING device_id`,
@@ -522,67 +711,279 @@ export function sessions(database, clock = Date.now,
       callsApi.disconnect(principal.accountId, deviceId);
     }
     // logout_all always clears account-wide availability.
-    availabilityApi.disconnect(principal.accountId);
+    await availabilityApi.disconnect(principal.accountId);
     return {ended:deviceIds.length};
   }
 
   // The authenticated entry resolves the token while the same SQL transaction
   // owns the membership and room locks. It accepts no acting account field.
-  const deliveryApi = delivery(database, resolve);
+  const deliveryApi = delivery(database, resolve,
+    { digestEnabled: f30SinceLeft === true });
   const scheduledApi = scheduledQueue(database, resolve, clock);
   const remindersApi = reminderWorker(database, clock);
-  const pushTokensApi = pushTokens(database, resolve);
+  // B45-A BA45-5: pushVault.enabled was read twice (and a
+  // throwing enabled/key getter crashed sessions()
+  // construction -- the media/TURN/pushDispatch parity was
+  // missed here). Snapshot enabled+key exactly once;
+  // unreadable wiring fails closed as enabled-without-key,
+  // so register refuses instead of storing hash-only.
+  let vaultEnabled = false, vaultKey = null;
+  try {
+    vaultEnabled = pushVault?.enabled === true;
+    vaultKey = vaultEnabled ? pushVault.key : null;
+  } catch { vaultEnabled = true; vaultKey = null; }
+  const pushTokensApi = pushTokens(database, resolve,
+    { vaultEnabled, vaultKey });
+  // B42-C (see option note above): snapshot the store's methods
+  // once, bound, and only for lab/staging -- a production/unknown
+  // mode handed in directly still fails complete closed instead
+  // of byte-verifying against a synthetic store. The same frozen
+  // snapshot feeds attachments (verify/delete) and media-grants
+  // (put/get), so swapping methods on the injected object after
+  // wiring retargets neither.
+  // B43-A: a throwing options/store getter crashed sessions()
+  // construction outright. Unreadable wiring fails closed:
+  // media stays enabled-for-complete (pending completion
+  // unavailable, never silently metadata-only), no facade.
+  let mediaEnabled = false, mediaMode = null, injectedStore = null;
+  let storePut = null, storeGet = null, storeRemove = null;
+  try {
+    mediaEnabled = mediaGrants?.enabled === true;
+    mediaMode = mediaEnabled ? mediaGrants.mode : null;
+    injectedStore = mediaEnabled &&
+      (mediaMode === "lab" || mediaMode === "staging")
+      ? mediaGrants.objectStore : null;
+    storePut = injectedStore &&
+      typeof injectedStore === "object" ? injectedStore.put : null;
+    storeGet = injectedStore &&
+      typeof injectedStore === "object" ? injectedStore.get : null;
+    storeRemove = injectedStore &&
+      typeof injectedStore === "object" ? injectedStore.remove : null;
+  } catch {
+    mediaEnabled = true; mediaMode = null; injectedStore = null;
+    storePut = storeGet = storeRemove = null;
+  }
+  const mediaStore = typeof storePut === "function" &&
+    typeof storeGet === "function" &&
+    typeof storeRemove === "function"
+    ? Object.freeze({ put: storePut.bind(injectedStore),
+        get: storeGet.bind(injectedStore),
+        remove: storeRemove.bind(injectedStore) })
+    : null;
+  const attachmentsApi = attachments(database, resolve, clock,
+    { redeemReplayMs: attachmentRedeemReplayMs,
+      mediaEnabled, mediaObjectStore: mediaStore });
+  const mediaApi = mediaStore
+    ? createMediaGrants({ enabled: true, mode: mediaMode,
+        objectStore: mediaStore,
+        authorize: attachmentsApi.authorizeMedia, clock })
+    : null;
+  // B44-C: snapshot the injected provider once (send bound,
+  // synthetic captured) so mutating/swapping methods on the
+  // injected object after wiring cannot retarget dispatch
+  // (B42-C media-store rule). A throwing getter fails closed:
+  // enabled-but-unwired, nothing sent, no synthetic settle.
+  let pushEnabled = false, pushMode = null, pushProvider = null;
+  try {
+    pushEnabled = pushDispatch?.enabled === true;
+    pushMode = pushEnabled ? pushDispatch.mode : null;
+    const injected = pushEnabled &&
+      (pushMode === "lab" || pushMode === "staging")
+      ? pushDispatch.provider : null;
+    const send = injected && typeof injected === "object"
+      ? injected.send : null;
+    if (typeof send === "function")
+      pushProvider = Object.freeze({
+        synthetic: injected.synthetic === true,
+        send: send.bind(injected) });
+  } catch {
+    pushEnabled = true; pushMode = null; pushProvider = null;
+  }
+  const pushWired = pushProvider !== null;
+  // B47-B F51/F47 services (rpc flag-gates their ops,
+  // fail-closed if absent). Focus quietInfo is composed into
+  // dispatch only under the exact-true f47FocusOrbit option.
+  const skyApi = skyClockService(database, resolve, clock);
+  const focusApi = focusOrbitService(database, resolve, clock);
+  const dispatchQuietInfo = async (accountId, now) => {
+    const quiet = await availabilityApi.quietInfo(accountId, now);
+    if (f47FocusOrbit !== true) return quiet;
+    const focus = await focusApi.quietInfo(accountId, now);
+    if (!focus.quiet) return quiet;
+    if (!quiet.quiet) return focus;
+    return { quiet: true,
+      until: quiet.until === null || focus.until === null
+        ? null : Math.max(quiet.until, focus.until) };
+  };
   // B1-A: synthetic-only dispatch stack, constructed only when the
   // flag is on. notificationDispatcher gets the F09 quietCheck so
   // message/call wake-ups also respect quiet; its retries tick
-  // with the worker. Nothing here can reach a real provider.
+  // with the worker. B44-C: a wired pushDispatch provider
+  // replaces the synthetic one (and constructs the dispatcher
+  // even without f26, so retries tick); enabled-but-unwired
+  // constructs nothing and reminders throw unavailable into the
+  // bounded retry path instead of synthetic-settling.
   let reminderDispatch = null;
   let notificationRetries = null;
   let notificationsApi = null;
-  if (f26Reminders === true) {
-    if (!Number.isInteger(reminderMaxAttempts) ||
-        reminderMaxAttempts < 1 || reminderMaxAttempts > 10)
-      throw new Error("reminderMaxAttempts must be an integer 1..10");
-    const provider = reminderProvider ?? syntheticPushProvider();
+  if (f26Reminders === true &&
+      (!Number.isInteger(reminderMaxAttempts) ||
+       reminderMaxAttempts < 1 || reminderMaxAttempts > 10))
+    throw new Error("reminderMaxAttempts must be an integer 1..10");
+  // B45-A BA45-5: the f26 synthetic reminderProvider was
+  // handed to both dispatchers unsnapshotted, so swapping
+  // provider.send (or flipping synthetic) after wiring
+  // retargeted dispatch, and a throwing send getter crashed
+  // construction. Snapshot send+synthetic once, bound;
+  // unreadable/invalid fails closed like enabled-but-unwired
+  // pushDispatch (reminders unavailable, never synthetic-
+  // settled). A readable non-synthetic provider still hits
+  // createReminderDispatcher's pinned refusal below.
+  let reminderSnapshot = null;
+  if (f26Reminders === true && !pushWired && !pushEnabled &&
+      reminderProvider != null) {
+    try {
+      const send = typeof reminderProvider === "object"
+        ? reminderProvider.send : null;
+      if (typeof send === "function")
+        reminderSnapshot = Object.freeze({
+          synthetic: reminderProvider.synthetic === true,
+          send: send.bind(reminderProvider) });
+    } catch { reminderSnapshot = null; }
+  }
+  const dispatchProvider = pushWired ? pushProvider
+    : pushEnabled ? null
+    : f26Reminders === true
+      ? (reminderProvider == null
+          ? syntheticPushProvider() : reminderSnapshot) : null;
+  if (dispatchProvider) {
     notificationsApi = notificationDispatcher({ database,
-      pushTokens: pushTokensApi, provider, clock,
-      quietCheck: (accountId) =>
-        availabilityApi.quietInfo(accountId, clock()).quiet });
+      pushTokens: pushTokensApi, provider: dispatchProvider, clock,
+      quietCheck: async (accountId) =>
+        (await dispatchQuietInfo(accountId, clock())).quiet });
     notificationRetries = () => notificationsApi.runRetries();
+  }
+  if (f26Reminders === true) {
     reminderDispatch = {
       validateReminder: validateReminderJob({ database,
-        availability: availabilityApi, clock }),
-      notify: createReminderDispatcher({ pushTokens: pushTokensApi,
-        provider }),
+        availability: { quietInfo: dispatchQuietInfo }, clock }),
+      notify: dispatchProvider
+        ? createReminderDispatcher({ pushTokens: pushTokensApi,
+            provider: dispatchProvider,
+            allowProviderDispatch: pushWired })
+        : async () => { throw new NetworkFailure("unavailable"); },
       maxAttempts: reminderMaxAttempts,
-      synthetic: true,
+      synthetic: dispatchProvider
+        ? dispatchProvider.synthetic === true : false,
     };
   }
+  // B44-C internal wake-up facade (no RPC op): message/call only
+  // -- reminder/meetup wake-ups go through the validated worker
+  // tick, never this facade. Exact fields, so no content-bearing
+  // extra (title/body/sender/data) can ride along; mute/quiet/
+  // dedup/target rules are notificationDispatcher's.
+  const pushDispatchApi = !pushEnabled ? null : {
+    status: () => ({ enabled: true, wired: pushWired,
+      synthetic: pushWired ? pushProvider.synthetic : false }),
+    async dispatchWakeup(args) {
+      if (!pushWired || !notificationsApi)
+        throw new NetworkFailure("unavailable");
+      // B45-A BA45-4: kind was validated then re-read for the
+      // dispatch, so a getter returning "message" for the
+      // check and "reminder" after sent a reminder wake-up
+      // through this facade, bypassing the validated tick.
+      // Snapshot every field exactly once; throwing
+      // getter/Proxy is the pinned invalid_request.
+      let snap;
+      try {
+        const keys = args && typeof args === "object" &&
+          !Array.isArray(args) ? Object.keys(args).sort() : null;
+        const shape = JSON.stringify(keys);
+        if (shape !== '["accountId","dedupKey","kind"]' &&
+            shape !== '["accountId","dedupKey","kind","roomId"]')
+          throw new NetworkFailure("invalid_request");
+        snap = { accountId: args.accountId,
+          dedupKey: args.dedupKey, kind: args.kind,
+          roomId: args.roomId ?? null };
+        if (!["message", "call"].includes(snap.kind))
+          throw new NetworkFailure("invalid_request");
+      } catch (error) {
+        if (error instanceof NetworkFailure) throw error;
+        throw new NetworkFailure("invalid_request");
+      }
+      const result = await notificationsApi.dispatch(
+        snap.accountId, snap.dedupKey, snap.kind, snap.roomId);
+      return { ...result, synthetic: pushProvider.synthetic };
+    },
+  };
   return {
     issue, rotate, logout, logoutAll, listSessions, devices, renameDevice, revokeDevice,
     // Stable across token rotation. Never sufficient for authentication.
     scope: access => database.transaction(db=>resolve(db,access)),
+    admissionIdentity,
     delivery: deliveryApi,
-    relationships: relationships(database, resolve, clock),
+    relationships: relationships(database, resolve, clock,
+      { digestEnabled: f30SinceLeft === true }),
     polls: polls(database, resolve, clock,
-      { remindersEnabled: f26Reminders === true }),
+      { remindersEnabled: f26Reminders === true,
+        digestEnabled: f30SinceLeft === true }),
     meetups: meetups(database, resolve, clock,
-      { remindersEnabled: f26Reminders === true }),
+      { remindersEnabled: f26Reminders === true,
+        digestEnabled: f30SinceLeft === true,
+        coverEnabled: f32ClaimCover === true }),
     scheduled: scheduledApi,
     presence: presenceApi,
     chatControls: chatControls(database, resolve, clock),
+    // B41-A fold fix: B40 merged271 took B40-C sessions.mjs
+    // wholesale and dropped B39-B mood wiring; restore it
+    // alongside B40-C signal hardening (f20_mood default OFF,
+    // rpc flag-gates mood_set/mood_list).
+    mood: moodService(database, resolve),
+    // B41-B F07 branches (p3_parallel_chat default OFF; rpc
+    // flag-gates branch_* ops, fail-closed if absent).
+    branches: branchService(database, resolve),
+    // B42-B F31 fair meet (p3_fair_meet default OFF; rpc
+    // flag-gates fairmeet_* ops, fail-closed if absent).
+    fairMeet: fairMeetService(database, resolve, clock),
+    // B43-B F44 date keeper (f44_date_keeper default OFF; rpc
+    // flag-gates date_* ops, fail-closed if absent).
+    dateKeeper: dateKeeperService(database, resolve, clock),
+    // B44-B F30 since-you-left digest (f30_since_left default
+    // OFF; rpc flag-gates digest_* ops, fail-closed if absent).
+    sinceLeft: sinceLeftService(database, resolve, clock),
+    // B45-B F32 claim & cover (f32_claim_cover default OFF;
+    // rpc flag-gates cover_* ops, fail-closed if absent).
+    claimCover: claimCoverService(database, resolve, clock),
+    // B46-B F10 universe consent/view (f10_universe default
+    // OFF; rpc flag-gates universe_* ops, fail-closed absent).
+    universe: universeService(database, resolve, clock),
+    // B46-B F36 home circle (f36_home_circle default OFF; rpc
+    // flag-gates circle_* ops, fail-closed if absent).
+    homeCircle: homeCircleService(database, resolve, clock),
+    // B47-B F51 sky pref sync (f51_sky_clock default OFF; rpc
+    // flag-gates sky_* ops, fail-closed if absent).
+    sky: skyApi,
+    // B47-B F47 focus orbit (f47_focus_orbit default OFF; rpc
+    // flag-gates focus_* ops, fail-closed if absent).
+    focus: focusApi,
     calls: callsApi,
     availability: availabilityApi,
     mls: mlsApi,
-    attachments: attachments(database, resolve, clock,
-      { redeemReplayMs: attachmentRedeemReplayMs }),
+    attachments: attachmentsApi,
+    // B42-C: internal media-grants facade or null (see above).
+    // Deliberately no RPC op maps to it; a byte transport is a
+    // provider/owner gate, and handing this out promotes nothing.
+    media: mediaApi,
     pushTokens: pushTokensApi,
     inbox: inbox(database, resolve, deliveryApi),
     privacy: privacyService(database, resolve, clock),
     reminders: remindersApi,
     // B1-A: null unless f26Reminders; synthetic-labelled when set.
+    // B44-C: also non-null when pushDispatch is wired.
     notifications: notificationsApi,
     reminderDispatch,
+    // B44-C: null unless pushDispatch enabled exact-true.
+    pushDispatch: pushDispatchApi,
     workers: workers({ database, scheduled: scheduledApi, reminders: remindersApi,
       reminderDispatch, notificationRetries,
       sweeps: [presenceApi.sweep, callsApi.sweep, availabilityApi.sweep],

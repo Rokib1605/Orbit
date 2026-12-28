@@ -45,9 +45,20 @@ const digestOf = (bytes) => createHash("sha256").update(bytes).digest("base64url
 export const OBJECT_STORE_MAX_BYTES = 25 * 1024 * 1024;
 
 export function syntheticObjectStore(options = {}) {
-  const { mode, syntheticAck = false,
-    maxTotalBytes = 256 * 1024 * 1024,
-    maxBlobs = 10000 } = options ?? {};
+  // B47-C: snapshot options once; unreadable options get the
+  // same synthetic-store refusal, never a raw getter crash.
+  let mode, syntheticAck, maxTotalBytes, maxBlobs;
+  try {
+    const o = options ?? {};
+    mode = o.mode;
+    syntheticAck = o.syntheticAck === undefined ? false : o.syntheticAck;
+    maxTotalBytes = o.maxTotalBytes === undefined
+      ? 256 * 1024 * 1024 : o.maxTotalBytes;
+    maxBlobs = o.maxBlobs === undefined ? 10000 : o.maxBlobs;
+  } catch {
+    throw new Error(
+      "synthetic object store refused outside lab/synthetic-ack staging");
+  }
   // REV-12 adversarial: unknown/case/null mode and truthy
   // non-boolean syntheticAck ("false", 1) previously fell
   // through both arms and minted the synthetic store. Only
@@ -79,7 +90,12 @@ export function syntheticObjectStore(options = {}) {
       // instanceof then threw out of the intrinsic getter.
       // Shapeless args/bytes are the pinned invalid_request.
       check(args && typeof args === "object" && !Array.isArray(args));
-      const { accountId, blobRef, sha256, sizeBytes, bytes } = args;
+      let accountId, blobRef, sha256, sizeBytes, bytes;
+      try {
+        accountId = args.accountId; blobRef = args.blobRef;
+        sha256 = args.sha256; sizeBytes = args.sizeBytes;
+        bytes = args.bytes;
+      } catch { check(false); }
       check(accountOk(accountId) && blobRefOk(blobRef) &&
         digestOk(sha256) && (bytes instanceof Uint8Array));
       // B33-B BC1: bytes.length was read on every check and again
@@ -119,7 +135,11 @@ export function syntheticObjectStore(options = {}) {
     },
     async get(args = {}) {
       check(args && typeof args === "object" && !Array.isArray(args));
-      const { accountId, blobRef, sha256 } = args;
+      let accountId, blobRef, sha256;
+      try {
+        accountId = args.accountId; blobRef = args.blobRef;
+        sha256 = args.sha256;
+      } catch { check(false); }
       check(accountOk(accountId) && blobRefOk(blobRef) && digestOk(sha256));
       const existing = blobs.get(keyOf(accountId, blobRef));
       check(existing && existing.sha256 === sha256, "unavailable");
@@ -129,7 +149,9 @@ export function syntheticObjectStore(options = {}) {
     },
     async remove(args = {}) {
       check(args && typeof args === "object" && !Array.isArray(args));
-      const { accountId, blobRef } = args;
+      let accountId, blobRef;
+      try { accountId = args.accountId; blobRef = args.blobRef; }
+      catch { check(false); }
       check(accountOk(accountId) && blobRefOk(blobRef));
       const existing = blobs.get(keyOf(accountId, blobRef));
       if (!existing) return { removed: false };

@@ -21,10 +21,35 @@ export async function provider(fixture, env = process.env, options = {}) {
   // count, a getter cannot flip ADDA_MODE mid-check).
   check(env && typeof env === "object" && !Array.isArray(env),
     500, "missing_config");
-  env = Object.fromEntries(
-    ["ADDA_MODE", "OIDC_CLIENT_ID", "OIDC_ISSUER",
-      "OIDC_CLIENT_SECRET", "ADDA_OIDC_ALLOW_HTTP_LOOPBACK"]
-      .map((k) => [k, env[k]]));
+  // B47-C: unreadable env/options are missing_config, never a
+  // raw getter crash; options are snapshotted once so mutating
+  // the wiring object cannot retarget timeouts/guard later.
+  try {
+    env = Object.fromEntries(
+      ["ADDA_MODE", "OIDC_CLIENT_ID", "OIDC_ISSUER",
+        "OIDC_CLIENT_SECRET", "ADDA_OIDC_ALLOW_HTTP_LOOPBACK"]
+        .map((k) => [k, env[k]]));
+  } catch { check(false, 500, "missing_config"); }
+  check(options && typeof options === "object" &&
+    !Array.isArray(options), 500, "missing_config");
+  let idpFetchTimeoutMs, guardOptions;
+  try {
+    idpFetchTimeoutMs = options.idpFetchTimeoutMs;
+    const g = options.discoveryGuard;
+    check(g === undefined ||
+      (g && typeof g === "object" && !Array.isArray(g)),
+      500, "missing_config");
+    guardOptions = g === undefined ? {} : {
+      timeoutMs: g.timeoutMs,
+      failureThreshold: g.failureThreshold,
+      cooldownMs: g.cooldownMs,
+      maxCooldownMs: g.maxCooldownMs,
+      now: g.now, schedule: g.schedule, cancel: g.cancel,
+    };
+  } catch (e) {
+    if (e && e.message === "missing_config") throw e;
+    check(false, 500, "missing_config");
+  }
   // REV-06 ID-1 + REV-10 adversarial: fixture identities must
   // never load outside explicit lab mode; an unrecognised
   // ADDA_MODE (typo/case) fails closed like production, whatever
@@ -88,9 +113,9 @@ export async function provider(fixture, env = process.env, options = {}) {
   // The guard AbortSignal is merged into the discovery fetch via
   // customFetch; it is reset on the resolved Configuration so a
   // later token/JWKS request never inherits a discovery signal.
-  timedFetch(fetch, options?.idpFetchTimeoutMs); // validate eagerly
+  timedFetch(fetch, idpFetchTimeoutMs); // validate eagerly
   const guard = discoveryGuard({
-    ...(options?.discoveryGuard ?? {}),
+    ...guardOptions,
     discover: async (signal) => {
       const fresh = await oidc.discovery(
         issuerUrl,
@@ -113,7 +138,7 @@ export async function provider(fixture, env = process.env, options = {}) {
       // reused (it is already spent/aborted by then). No retry:
       // the code is single-use. See idp-fetch.mjs.
       fresh[oidc.customFetch] =
-        timedFetch(fetch, options?.idpFetchTimeoutMs);
+        timedFetch(fetch, idpFetchTimeoutMs);
       return fresh;
     },
   });
@@ -219,7 +244,15 @@ export async function provider(fixture, env = process.env, options = {}) {
         proof: { state, nonce, verifier },
       };
     },
-    async finish(url, { state, nonce, verifier }) {
+    async finish(url, proof) {
+      // B47-C: snapshot proof once; unreadable = unavailable.
+      let state, nonce, verifier;
+      try {
+        state = proof?.state; nonce = proof?.nonce;
+        verifier = proof?.verifier;
+      } catch { check(false); }
+      check([state, nonce, verifier].every((v) =>
+        typeof v === "string" && v.length >= 1 && v.length <= 512));
       // G8: fresh discovery/JWKS before the single-use code
       // exchange (see discover() above). Capture the refreshed
       // configuration so a concurrent refresh cannot swap it
@@ -231,7 +264,21 @@ export async function provider(fixture, env = process.env, options = {}) {
         pkceCodeVerifier: verifier,
         idTokenExpected: true,
       });
-      const claims = result.claims();
+      // B47-C: snapshot claims once; validated fields are the
+      // returned fields, never a second getter read.
+      const rawClaims = result.claims();
+      let claims;
+      try {
+        claims = {
+          iss: rawClaims?.iss, sub: rawClaims?.sub,
+          aud: Array.isArray(rawClaims?.aud)
+            ? [...rawClaims.aud] : rawClaims?.aud,
+          exp: rawClaims?.exp, iat: rawClaims?.iat,
+          email: rawClaims?.email,
+          email_verified: rawClaims?.email_verified,
+          given_name: rawClaims?.given_name,
+        };
+      } catch { check(false); }
       // openid-client verifies signature, issuer, audience, expiry and
       // nonce. Re-assert the identity-binding claims here so a library
       // or provider change cannot silently weaken account identity:

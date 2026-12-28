@@ -10,8 +10,55 @@
 // gated by the `privacy` flag (default off everywhere, staging
 // synthetic-ack only, production forced off in flags.mjs).
 //
-// Presence/availability/call state is in-memory only (no tables),
-// so it has no preview category; it dies with the process/session.
+// Presence/call state is in-memory only (no tables) and dies
+// with the process/session. Availability is process-local by
+// default; behind f09_durable_availability (B38-B, default OFF)
+// one orbit_availability row per account persists, so it is
+// counted below (0/1) and listed under wouldDelete. F20 mood
+// prefs (B39-B, f20_mood default OFF) persist one self row plus
+// per-room chat rows in orbit_mood_prefs, counted as moodPrefs
+// and listed under wouldDelete. F07 branches (B41-B,
+// p3_parallel_chat default OFF) persist orbit_branches plus
+// orbit_branch_events, counted as branchesCreated /
+// branchEventsSent and listed under retainedOrAnonymized
+// (shared-room history, eventsSent/pollsCreated parity). The
+// sealed push-token vault (B41-C, b37_push_vault default OFF)
+// persists one orbit_push_vault row per sealed provider token,
+// counted as pushVault and listed under wouldDelete (B42-A fold
+// fix: B41-C never touched this module and B41-B's privacy fold
+// predates the vault, so sealed-token rows were invisible to
+// every preview; token VALUES stay excluded, counts only).
+// (shared-room history, eventsSent/pollsCreated parity).
+// F31 fair meet (B42-B, p3_fair_meet default OFF) persists
+// orbit_fairmeets/candidates/reports, counted as
+// fairMeetsCreated (retainedOrAnonymized, meetupsCreated
+// parity) / fairMeetReports (wouldDelete, meetupRsvps
+// parity: own self-reported minutes). F44 date keeper (B43-B,
+// f44_date_keeper default OFF) persists orbit_dates (+rooms,
+// opt-ins, reminder jobs, timezone, delete tombstones),
+// counted as datesOwned (live + tombstones) / dateReminders
+// (own opt-ins) / dateTimezone, all wouldDelete (own data;
+// shared visibility does not retain the date itself). F30
+// since-you-left (B44-B, f30_since_left default OFF) persists
+// orbit_digest_changes (metadata only) plus own ack/cursor
+// rows, counted as digestChanges (retainedOrAnonymized,
+// pollsCreated parity: shared-room history) / digestState
+// (wouldDelete: own ack position + issued cursors). F32 claim
+// & cover (B45-B, f32_claim_cover default OFF) persists
+// orbit_covers + orbit_cover_audit, counted as covers (rows
+// where the account is owner or coverer; retainedOrAnonymized,
+// meetupsCreated parity: shared-room history). F10 universe
+// (B46-B, f10_universe default OFF) persists consent rows
+// (+room scopes) / appearance overrides, counted as
+// universeConsents / universeAppearance, both wouldDelete
+// (own data). F36 home circle (B46-B, f36_home_circle default
+// OFF) persists circles/members/check-ins, counted as
+// homeCircles (owned; retainedOrAnonymized, shared history) /
+// circleCheckins (own; wouldDelete). F51 sky clock (B47-B,
+// f51_sky_clock default OFF) persists one coarse-zone/override
+// pref row, counted as skyPref (wouldDelete). F47 focus orbit
+// (B47-B, f47_focus_orbit default OFF) persists own focus
+// session rows, counted as focusSessions (wouldDelete).
 // The security audit trail stores deterministic SHA-256 hashes of
 // account/device ids (audit.mjs), so own audit rows are countable
 // by hash; whether they are retained after deletion is a policy
@@ -138,7 +185,51 @@ async function counts(db, accountId, now) {
       (SELECT count(*)::int FROM orbit_mls_rekey_queue q
         JOIN orbit_devices d ON d.id=q.device_id
         WHERE d.account_id=$1 AND q.status='pending')
-        AS "mlsRekeyPending"`,
+        AS "mlsRekeyPending",
+      (SELECT count(*)::int FROM orbit_availability
+        WHERE account_id=$1) AS availability,
+      (SELECT count(*)::int FROM orbit_mood_prefs
+        WHERE account_id=$1) AS "moodPrefs",
+      (SELECT count(*)::int FROM orbit_branches
+        WHERE created_by=$1) AS "branchesCreated",
+      (SELECT count(*)::int FROM orbit_branch_events
+        WHERE sender=$1) AS "branchEventsSent",
+      (SELECT count(*)::int FROM orbit_push_vault
+        WHERE account_id=$1) AS "pushVault",
+      (SELECT count(*)::int FROM orbit_fairmeets
+        WHERE created_by=$1) AS "fairMeetsCreated",
+      (SELECT count(*)::int FROM orbit_fairmeet_reports
+        WHERE account_id=$1) AS "fairMeetReports",
+      ((SELECT count(*)::int FROM orbit_dates WHERE owner=$1)
+        + (SELECT count(*)::int FROM orbit_date_tombstones
+             WHERE owner=$1)) AS "datesOwned",
+      (SELECT count(*)::int FROM orbit_date_remind_optins
+        WHERE account_id=$1) AS "dateReminders",
+      (SELECT count(*)::int FROM orbit_date_timezones
+        WHERE account_id=$1) AS "dateTimezone",
+      (SELECT count(*)::int FROM orbit_digest_changes
+        WHERE actor=$1 OR subject_id=$1) AS "digestChanges",
+      ((SELECT count(*)::int FROM orbit_digest_state
+          WHERE account_id=$1)
+        + (SELECT count(*)::int FROM orbit_digest_cursors
+             WHERE account_id=$1)) AS "digestState",
+      (SELECT count(*)::int FROM orbit_covers
+        WHERE owner=$1 OR coverer=$1) AS covers,
+      ((SELECT count(*)::int FROM orbit_universe_consents
+          WHERE owner=$1)
+        + (SELECT count(*)::int FROM orbit_universe_consent_rooms
+             WHERE owner=$1)) AS "universeConsents",
+      (SELECT count(*)::int FROM orbit_universe_appearance
+        WHERE viewer=$1) AS "universeAppearance",
+      ((SELECT count(*)::int FROM orbit_circles WHERE owner=$1)
+        + (SELECT count(*)::int FROM orbit_circle_tombstones
+             WHERE owner=$1)) AS "homeCircles",
+      (SELECT count(*)::int FROM orbit_circle_checkins
+        WHERE account_id=$1) AS "circleCheckins",
+      (SELECT count(*)::int FROM orbit_sky_prefs
+        WHERE account_id=$1) AS "skyPref",
+      (SELECT count(*)::int FROM orbit_focus_sessions
+        WHERE account_id=$1) AS "focusSessions"`,
     [accountId, now, auditHash(accountId)]);
   check(row && row.account === 1, "unavailable");
   // B31-B BA6: AV4 validated count fields present in the row,
@@ -159,7 +250,13 @@ async function counts(db, accountId, now) {
     "mlsWelcomesPending", "mlsWelcomes", "mlsCommitsSent",
     "mlsClaimsMade", "mlsSoleRosterOpenGroups",
     "securityAuditEvents", "refreshTokens", "scheduledSettled",
-    "directPairs", "mlsRekeyPending"];
+    "directPairs", "mlsRekeyPending", "availability", "moodPrefs",
+    "branchesCreated", "branchEventsSent", "pushVault",
+    "fairMeetsCreated", "fairMeetReports", "datesOwned",
+    "dateReminders", "dateTimezone", "digestChanges",
+    "digestState", "covers", "universeConsents",
+    "universeAppearance", "homeCircles", "circleCheckins",
+    "skyPref", "focusSessions"];
   check(COUNT_KEYS.every((k) => Object.hasOwn(row, k)),
     "unavailable");
   row.attachmentBytes = Number(row.attachmentBytes);
@@ -224,6 +321,25 @@ const categoriesOf = (c) => ({
   scheduledSettled: c.scheduledSettled,
   directPairs: c.directPairs,
   mlsRekeyPending: c.mlsRekeyPending,
+  availability: c.availability,
+  moodPrefs: c.moodPrefs,
+  branchesCreated: c.branchesCreated,
+  branchEventsSent: c.branchEventsSent,
+  pushVault: c.pushVault,
+  fairMeetsCreated: c.fairMeetsCreated,
+  fairMeetReports: c.fairMeetReports,
+  datesOwned: c.datesOwned,
+  dateReminders: c.dateReminders,
+  dateTimezone: c.dateTimezone,
+  digestChanges: c.digestChanges,
+  digestState: c.digestState,
+  covers: c.covers,
+  universeConsents: c.universeConsents,
+  universeAppearance: c.universeAppearance,
+  homeCircles: c.homeCircles,
+  circleCheckins: c.circleCheckins,
+  skyPref: c.skyPref,
+  focusSessions: c.focusSessions,
 });
 const blockersOf = (c) => {
   const blockers = [];
@@ -267,11 +383,32 @@ const wouldDeleteOf = (c) => ({
   scheduledSettled: c.scheduledSettled,
   directPairs: c.directPairs,
   mlsRekeyPending: c.mlsRekeyPending,
+  availability: c.availability,
+  moodPrefs: c.moodPrefs,
+  // B42-A: sealed vault rows cascade from the hash row on
+  // deletion (migration 037 FK), so they would not survive it.
+  pushVault: c.pushVault,
+  fairMeetReports: c.fairMeetReports,
+  datesOwned: c.datesOwned,
+  dateReminders: c.dateReminders,
+  dateTimezone: c.dateTimezone,
+  digestState: c.digestState,
+  universeConsents: c.universeConsents,
+  universeAppearance: c.universeAppearance,
+  circleCheckins: c.circleCheckins,
+  skyPref: c.skyPref,
+  focusSessions: c.focusSessions,
 });
 const retainedOf = (c) => ({
   eventsSent: c.eventsSent,
+  branchesCreated: c.branchesCreated,
+  branchEventsSent: c.branchEventsSent,
+  fairMeetsCreated: c.fairMeetsCreated,
   pollsCreated: c.pollsCreated,
   meetupsCreated: c.meetupsCreated,
+  digestChanges: c.digestChanges,
+  covers: c.covers,
+  homeCircles: c.homeCircles,
   mlsCommitsSent: c.mlsCommitsSent,
   mlsClaimsMade: c.mlsClaimsMade,
   securityAuditEvents: c.securityAuditEvents,
@@ -332,7 +469,10 @@ export async function exportManifestPreview(db, accountId, now) {
         counts: pick("devices", "activeDevices", "deviceKeys",
           "liveSessions", "refreshTokens") },
       { name: "social_graph", format: "application/json",
-        counts: pick("friends", "blocksIssued") },
+        // B39-A: B38-B added the availability category but no
+        // section picked it, so section counts no longer
+        // partitioned categories exactly (REV-08 full-run fail).
+        counts: pick("friends", "blocksIssued", "availability") },
       { name: "rooms_and_memberships", format: "application/json",
         counts: pick("activeMemberships", "roomsOwned",
           "openRoomsOwned", "directPairs") },
@@ -340,13 +480,36 @@ export async function exportManifestPreview(db, accountId, now) {
         counts: pick("eventsSent", "pollsCreated", "pollVotes",
           "meetupsCreated", "meetupRsvps", "scheduledPending",
           "scheduledSettled",
-          "chatPrefs", "savedMessages") },
+          // B40-A: B39-B added the moodPrefs category but no
+          // section picked it, so section counts no longer
+          // partitioned categories exactly (REV-08 fold fail).
+          "chatPrefs", "savedMessages", "moodPrefs",
+          // B41-B: F07 branch counts picked here so section
+          // counts keep partitioning categories (REV-08).
+          "branchesCreated", "branchEventsSent",
+          // B42-B: F31 fair-meet counts picked here so section
+          // counts keep partitioning categories (REV-08).
+          "fairMeetsCreated", "fairMeetReports",
+          // B43-B: F44 date counts picked here (REV-08 partition).
+          "datesOwned", "dateReminders", "dateTimezone",
+          // B44-B: F30 digest counts picked here (REV-08).
+          "digestChanges", "digestState",
+          // B45-B: F32 cover counts picked here (REV-08).
+          "covers",
+          // B46-B: F10/F36 counts picked here (REV-08).
+          "universeConsents", "universeAppearance",
+          "homeCircles", "circleCheckins",
+          // B47-B: F51/F47 counts picked here (REV-08).
+          "skyPref", "focusSessions") },
       { name: "attachments", format: "application/zip",
         counts: pick("attachments", "attachmentBytes",
           "attachmentGrants") },
       { name: "notifications_and_invites",
         format: "application/json",
-        counts: pick("pushTokens", "reminderJobs", "invitesIssued") },
+        // B42-A: pushVault picked here so section counts keep
+        // partitioning categories (REV-08).
+        counts: pick("pushTokens", "pushVault", "reminderJobs",
+          "invitesIssued") },
       { name: "mls_coordination", format: "application/json",
         counts: pick("mlsKeyPackagesLive", "mlsRosterMemberships",
           "mlsWelcomesPending", "mlsClaimsMade",

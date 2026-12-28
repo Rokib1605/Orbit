@@ -33,6 +33,11 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
          WHERE status='pending' AND attempts >= $1 RETURNING id`,
         [MAX_SCHEDULED_ATTEMPTS],
       );
+      // B36-C BF4: rows was trusted by .length alone, so a
+      // shapeless adapter result ("abc") counted as settled
+      // jobs; BE3's health rule applies here too.
+      if (!Array.isArray(rows))
+        throw new Error("scheduled exhausted count invalid");
       return rows.length;
     });
   }
@@ -72,7 +77,10 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
       const n = await stage("sweep" + i, async () => {
         const value = await sweep();
         if (value === null || value === undefined) return 0;
-        if (!Number.isFinite(value) || value < 0)
+        // B36-C BF4: a count is a safe integer (AU2/AW4
+        // rule); fractional/huge sweep counts rode verbatim
+        // into the tick result.
+        if (!Number.isSafeInteger(value) || value < 0)
           throw new Error("sweep returned an invalid count");
         return value;
       }, 0);
@@ -318,8 +326,19 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
   // MB05 worker health: queue depths only, no content.
   async function health() {
     return database.transaction(async (db) => {
-      const one = async (sql) =>
-        Number((await db.query(sql)).rows[0].n);
+      // B35-C BE3: BB3 validated readiness' count row, but
+      // health() Number()-coerced the adapter result ("12" ->
+      // 12, null -> 0, a toString object -> 1e20) and crashed
+      // TypeError on an empty row set. A count is a safe
+      // integer >= 0 or the health read fails visibly.
+      const one = async (sql) => {
+        const rows = (await db.query(sql))?.rows;
+        const n = Array.isArray(rows) && rows.length === 1 &&
+          rows[0] && typeof rows[0] === "object" ? rows[0].n : undefined;
+        if (!Number.isSafeInteger(n) || n < 0)
+          throw new Error("worker health count invalid");
+        return n;
+      };
       return {
         scheduledPending: await one(
           "SELECT count(*)::int AS n FROM orbit_scheduled WHERE status='pending'"),

@@ -22,7 +22,26 @@ const KINDS = ["message", "call", "reminder", "meetup"];
 
 export function notificationDispatcher({ database, pushTokens, provider,
   clock = Date.now, maxAttempts = 5, quietCheck = null } = {}) {
-  check(provider && typeof provider.send === "function");
+  // B45-A BA45-5: snapshot provider.send and the pushTokens
+  // methods once, bound (media/TURN/pushDispatch parity).
+  // Re-reading them per dispatch let swapping methods after
+  // construction retarget sends/targets; a throwing getter
+  // is the pinned invalid_request, not a raw crash.
+  let providerSend = null, targetsFn = null, removeFn = null;
+  try {
+    providerSend = provider && typeof provider === "object"
+      ? provider.send : null;
+    targetsFn = pushTokens && typeof pushTokens === "object"
+      ? pushTokens.targets : null;
+    removeFn = pushTokens && typeof pushTokens === "object"
+      ? pushTokens.removeTarget : null;
+  } catch { providerSend = targetsFn = removeFn = null; }
+  check(typeof providerSend === "function" &&
+    typeof targetsFn === "function");
+  providerSend = providerSend.bind(provider);
+  targetsFn = targetsFn.bind(pushTokens);
+  removeFn = typeof removeFn === "function"
+    ? removeFn.bind(pushTokens) : null;
   // B1-A F09: optional quietCheck(accountId) -> bool (availability
   // quietInfo). Quiet suppresses dispatch like chat mute and does
   // not burn the dedup key; retries recheck and drop when quiet.
@@ -129,7 +148,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
     }
     let targets;
     try {
-      targets = await pushTokens.targets(accountId);
+      targets = await targetsFn(accountId);
       if (!Array.isArray(targets)) throw new Error("invalid targets");
       // B7-B AC3 (B6 residual): the target list was trusted
       // verbatim. One malformed entry (null / missing fields)
@@ -142,27 +161,33 @@ export function notificationDispatcher({ database, pushTokens, provider,
       // well-formed entries, dedupe by device+provider, cap
       // at 30. Malformed entries are dropped, never fatal.
       const seenTargets = new Set();
-      targets = targets.filter((target) => {
-        if (!target || typeof target.deviceId !== "string" ||
-            target.deviceId.length < 1 || target.deviceId.length > 128 ||
-            !["fcm", "apns", "webpush"].includes(target.provider))
-          return false;
-        const key = JSON.stringify([target.deviceId, target.provider]);
-        if (seenTargets.has(key)) return false;
+      const cleanTargets = [];
+      for (const target of targets) {
+        // B45-A BA45-5: read each target field exactly once;
+        // filter/key/map re-reads let a getter validate one
+        // deviceId/provider and dispatch to another.
+        let deviceId, targetProvider, tokenHash;
+        try {
+          if (!target || typeof target !== "object") continue;
+          deviceId = target.deviceId;
+          targetProvider = target.provider;
+          tokenHash = target.tokenHash;
+        } catch { continue; }
+        if (typeof deviceId !== "string" ||
+            deviceId.length < 1 || deviceId.length > 128 ||
+            !["fcm", "apns", "webpush"].includes(targetProvider))
+          continue;
+        const key = JSON.stringify([deviceId, targetProvider]);
+        if (seenTargets.has(key)) continue;
         seenTargets.add(key);
-        return true;
-      }).slice(0, 30).map((target) => ({
-        // B25-B AU4: tokenHash was the one unvalidated target
-        // field -- a 100k value was retained in retry jobs and
-        // handed to removeTarget on expiry. Real hashes are
-        // 43-char base64url (removeTarget's own shape); drop
-        // anything else, and hand on a copy, not the adapter's
-        // object.
-        deviceId: target.deviceId, provider: target.provider,
-        tokenHash: typeof target.tokenHash === "string" &&
-          /^[A-Za-z0-9_-]{43}$/.test(target.tokenHash)
-          ? target.tokenHash : undefined,
-      }));
+        cleanTargets.push({ deviceId, provider: targetProvider,
+          // B25-B AU4: tokenHash shape-bound, copy only.
+          tokenHash: typeof tokenHash === "string" &&
+            /^[A-Za-z0-9_-]{43}$/.test(tokenHash)
+            ? tokenHash : undefined });
+        if (cleanTargets.length >= 30) break;
+      }
+      targets = cleanTargets;
     } catch (error) {
       // AUTONOMOUS-NEXT2-A: the dedup key was burned before the
       // target lookup, so a transient DB failure permanently
@@ -186,7 +211,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
     let sent = 0, expired = 0, queued = 0;
     for (const target of targets) {
       try {
-        const result = await provider.send({ deviceId: target.deviceId,
+        const result = await providerSend({ deviceId: target.deviceId,
           provider: target.provider, kind, dedupKey });
         // B12-B AH4: any non-expired result counted as sent,
         // so a provider returning {ok:false} (or null/{})
@@ -201,9 +226,8 @@ export function notificationDispatcher({ database, pushTokens, provider,
           // 90-day cleanup. Prune it hash-guarded (see
           // push-tokens.removeTarget); a prune failure never
           // loses the other targets' results.
-          if (typeof pushTokens.removeTarget === "function" &&
-              typeof target.tokenHash === "string")
-            await pushTokens.removeTarget(target.deviceId,
+          if (removeFn && typeof target.tokenHash === "string")
+            await removeFn(target.deviceId,
               target.provider, target.tokenHash).catch(() => {});
         }
         else if (result?.ok === true) sent++;
@@ -317,7 +341,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
       }
       attempted++;
       try {
-        const result = await provider.send({ deviceId: job.deviceId,
+        const result = await providerSend({ deviceId: job.deviceId,
           provider: job.provider, kind: job.kind,
           dedupKey: job.dedupKey });
         // AH4: same result contract as dispatch -- a
@@ -325,10 +349,9 @@ export function notificationDispatcher({ database, pushTokens, provider,
         // instead of counting as delivered.
         if (result?.ok !== true && result?.expired !== true)
           throw new Error("invalid provider result");
-        if (result?.expired === true &&
-            typeof pushTokens.removeTarget === "function" &&
+        if (result?.expired === true && removeFn &&
             typeof job.tokenHash === "string")
-          await pushTokens.removeTarget(job.deviceId,
+          await removeFn(job.deviceId,
             job.provider, job.tokenHash).catch(() => {});
       } catch {
         if (retries.length < 1000)
@@ -367,7 +390,11 @@ export function syntheticPushProvider(options = {}) {
   const log = [];
   return {
     synthetic: true,
-    log,
+    // B35-C BE4: the live log array was handed out by
+    // reference, so a caller could push past maxLog (defeating
+    // the bound) and mutate retained entries. Copies only
+    // (AT4/AU4 rule); reads still see every send.
+    get log() { return log.map((entry) => ({ ...entry })); },
     async send(message = {}) {
       // B31-B BA3: a null/non-object message crashed on
       // Object.keys with a TypeError, and deviceId was any

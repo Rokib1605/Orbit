@@ -71,7 +71,40 @@ const view = (row) => ({
 // only when a caller opts in explicitly (server.mjs does not).
 export const MAX_REDEEM_REPLAY_MS = 60_000;
 export function attachments(database, resolve, clock = Date.now,
-  { redeemReplayMs = 0 } = {}) {
+  { redeemReplayMs = 0,
+    // B42-C media wiring (b37_media_grants, default OFF): exact-true
+    // only, entrypoint passes flags.enabled("b37_media_grants") &&
+    // flags.enabled("a07") plus an integrator-injected object store
+    // (server.mjs has no provider yet and passes null). When on:
+    // authorizeMedia() is the media-grants authorizer bound to the
+    // durable manifest, complete()'s pending->ready transition is
+    // byte-verified against the store, and remove() deletes the
+    // stored ciphertext. When on WITHOUT a valid store, complete
+    // fails closed `unavailable` (never silently metadata-only)
+    // while reserve/list/remove stay unblocked. Off/truthy is
+    // today's metadata-only lifecycle, byte for byte.
+    mediaEnabled = false, mediaObjectStore = null } = {}) {
+  const mediaOn = mediaEnabled === true;
+  // Snapshot store methods once (bound): swapping methods on the
+  // injected object after wiring must not retarget verification
+  // or deletion. A store without get+remove is no store: byte
+  // verification without byte deletion would strand ciphertext.
+  // B43-A: a throwing store getter crashed construction;
+  // an unreadable store is no store (complete fails closed).
+  let storeGet = null, storeRemove = null;
+  try {
+    storeGet = mediaOn && mediaObjectStore &&
+      typeof mediaObjectStore === "object"
+      ? mediaObjectStore.get : null;
+    storeRemove = mediaOn && mediaObjectStore &&
+      typeof mediaObjectStore === "object"
+      ? mediaObjectStore.remove : null;
+  } catch { storeGet = storeRemove = null; }
+  const mediaStore = typeof storeGet === "function" &&
+    typeof storeRemove === "function"
+    ? Object.freeze({ get: storeGet.bind(mediaObjectStore),
+        remove: storeRemove.bind(mediaObjectStore) })
+    : null;
   if (!Number.isInteger(redeemReplayMs) || redeemReplayMs < 0 ||
       redeemReplayMs > MAX_REDEEM_REPLAY_MS)
     throw new Error("redeemReplayMs must be an integer 0.." +
@@ -110,8 +143,26 @@ export function attachments(database, resolve, clock = Date.now,
     return row.revision;
   }
 
+  // B43-A adversarial: ops validated data.* then re-read the
+  // same fields inside/after awaits, so a getter flipping id
+  // between complete's inspect and commit transactions marked
+  // a manifest ready whose bytes were never verified (and
+  // remove deleted the flipped-to manifest). Snapshot the
+  // named fields exactly once; a throwing getter/Proxy is
+  // the pinned invalid_request.
+  const snapData = (data, keys, exact = false) => {
+    try {
+      check(data && typeof data === "object" && !Array.isArray(data));
+      if (exact)
+        check(Object.keys(data).every((k) => keys.includes(k)));
+      return Object.fromEntries(keys.map((k) => [k, data[k]]));
+    } catch (e) { if (e?.code) throw e; check(false); }
+  };
+
   async function reserve(access, data) {
-    check(data && uuid(data.room) &&
+    data = snapData(data,
+      ["room", "blobRef", "sizeBytes", "kind", "sha256"]);
+    check(uuid(data.room) &&
       typeof data.blobRef === "string" &&
       /^[A-Za-z0-9_-]{8,128}$/.test(data.blobRef) &&
       Number.isSafeInteger(data.sizeBytes) &&
@@ -203,13 +254,82 @@ export function attachments(database, resolve, clock = Date.now,
     });
   }
 
+  // B42-C: re-hash whatever the store returns; never trust a
+  // provider's word that the bytes match. A throw, a non-bytes
+  // result, a length mismatch or a digest mismatch is the same
+  // fail-closed `unavailable`, and the bytes are neither retained
+  // nor logged. The copy goes through the intrinsic TypedArray
+  // accessors (object-store.mjs BC1): a Uint8Array subclass with a
+  // lying length getter must not pass a short buffer as full-size.
+  async function verifyStoredBytes(snapshot) {
+    let bytes;
+    try {
+      bytes = await mediaStore.get({ accountId: snapshot.accountId,
+        blobRef: snapshot.blobRef, sha256: snapshot.sha256 });
+    } catch { check(false, "unavailable"); }
+    check(bytes instanceof Uint8Array, "unavailable");
+    const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
+    const intrinsic = (name) =>
+      Object.getOwnPropertyDescriptor(typedArray, name).get.call(bytes);
+    let copy;
+    try {
+      const byteLength = intrinsic("byteLength");
+      check(byteLength === snapshot.sizeBytes, "unavailable");
+      copy = Buffer.from(new Uint8Array(intrinsic("buffer"),
+        intrinsic("byteOffset"), byteLength));
+    } catch (e) {
+      if (e?.code) throw e;
+      check(false, "unavailable");
+    }
+    check(copy.length === snapshot.sizeBytes &&
+      createHash("sha256").update(copy).digest("base64url") ===
+        snapshot.sha256, "unavailable");
+  }
+
   async function complete(access, data) {
-    // Completion checks only that the caller repeats the digest
-    // pre-committed at reserve. The server has seen NO bytes:
-    // "ready" means manifest finalized, not uploaded (B0 F04).
-    // Byte-verified completion is P04 work; when the byte endpoint
-    // is promoted this op must not mark ready without it.
-    check(data && uuid(data.id) && digestOk(data.sha256));
+    // Flag off (default): completion checks only that the caller
+    // repeats the digest pre-committed at reserve. The server has
+    // seen NO bytes: "ready" means manifest finalized, not
+    // uploaded (B0 F04). B42-C flag on: the pending->ready
+    // transition additionally requires the object store to return
+    // ciphertext matching the manifest length+digest (verified
+    // between two transactions below, so no DB lock is held
+    // during provider I/O; the commit transaction re-runs every
+    // check, so a remove/roster move in between still fails
+    // closed). Flag on without a valid store fails pending
+    // completion closed with zero writes. An already-ready row's
+    // replay stays desired-state in every mode: it marks nothing
+    // new ready and leaks nothing beyond the owner-scoped view.
+    data = snapData(data, ["id", "sha256"]);
+    check(uuid(data.id) && digestOk(data.sha256));
+    if (mediaOn && !mediaStore) {
+      return database.transaction(async (db) => {
+        const principal = await resolve(db, access);
+        const row = await one(db,
+          "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
+          [data.id, principal.accountId]);
+        check(row, "unavailable");
+        check(row.sha256 === data.sha256, "id_conflict");
+        check(row.status === "ready", "unavailable");
+        return view(row);
+      });
+    }
+    if (mediaOn) {
+      const inspected = await completeTransaction(access, data, true);
+      if (inspected.view) return inspected.view;
+      await verifyStoredBytes(inspected.snapshot);
+      return (await completeTransaction(access, data, false)).view;
+    }
+    return (await completeTransaction(access, data, false)).view;
+  }
+
+  // inspectOnly: validate exactly as the commit path does, then
+  // return the manifest snapshot for byte verification instead of
+  // updating. Manifest fields are immutable after reserve, and
+  // the commit call re-validates status/expiry/roster/membership
+  // under the row lock, so the snapshot cannot go stale in a way
+  // that marks a changed manifest ready.
+  async function completeTransaction(access, data, inspectOnly) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // Lock the row so a concurrent duplicate complete() cannot
@@ -230,13 +350,17 @@ export function attachments(database, resolve, clock = Date.now,
       // owner-scoped and the digest must match exactly, so
       // replaying the stored ready view leaks nothing new;
       // a still-pending manifest keeps every check below.
-      if (pending.status === "ready") return view(pending);
+      if (pending.status === "ready") return { view: view(pending) };
       const revision = await member(db, principal, pending.room_id);
       const completeNow = nowMs();
       check(pending.expires_at > new Date(completeNow) &&
         pending.expires_at <= manifestMax(completeNow) &&
         pending.roster_revision === revision, "unavailable");
       check(pending.status === "pending", "unavailable");
+      if (inspectOnly) return { snapshot: {
+        accountId: principal.accountId, blobRef: pending.blob_ref,
+        sha256: pending.sha256,
+        sizeBytes: Number(pending.size_bytes) } };
       const row = await one(db,
         `UPDATE orbit_attachments SET status='ready',sha256=$5
          WHERE id=$1 AND account_id=$2 AND status='pending'
@@ -245,14 +369,88 @@ export function attachments(database, resolve, clock = Date.now,
         [data.id, principal.accountId, new Date(nowMs()), revision, data.sha256,
          manifestMax(nowMs())]);
       check(row, "unavailable");
-      return view(row);
+      return { view: view(row) };
+    });
+  }
+
+  // B42-C media-grants authorizer (internal; no RPC op). Returns
+  // exactly true only when the durable manifest authorizes this
+  // session kind for this principal right now; every denial is
+  // false (media-grants converts it to `unavailable`). Bound to
+  // the stored row, not the caller's manifest claim: owner, room,
+  // blobRef, sha256, sizeBytes and kind must all match, the
+  // manifest must be unexpired at the current roster revision
+  // with the principal an active member of the open room, and
+  // the principal device must belong to the account and not be
+  // revoked. Uploads are owner-only against a pending (or ready,
+  // for idempotent byte repair) manifest; downloads require
+  // ready. Flag off / no store authorizes nothing.
+  async function authorizeMedia(args) {
+    if (!mediaOn || !mediaStore) return false;
+    // B43-A: every denial is false, incl. throwing Proxy args
+    // (destructuring/getters threw raw instead of denying).
+    let kind, roomId, blobRef, ownerAccountId, sha256,
+      sizeBytes, mediaKind, accountId, deviceId;
+    try {
+      ({ kind, roomId, blobRef, ownerAccountId,
+        sha256, sizeBytes, mediaKind } = args ?? {});
+      const principal = args?.principal;
+      accountId = principal?.accountId;
+      deviceId = principal?.deviceId;
+    } catch { return false; }
+    if (!["upload", "download"].includes(kind) ||
+        !uuid(accountId) || !uuid(deviceId) || !uuid(roomId) ||
+        !uuid(ownerAccountId) ||
+        typeof blobRef !== "string" ||
+        !/^[A-Za-z0-9_-]{8,128}$/.test(blobRef) ||
+        !digestOk(sha256) || !Number.isSafeInteger(sizeBytes) ||
+        sizeBytes <= 0 || sizeBytes > 25 * 1024 * 1024 ||
+        !["image", "voice", "file", "video", "audio", "document"]
+          .includes(mediaKind))
+      return false;
+    if (kind === "upload" && accountId !== ownerAccountId)
+      return false;
+    // Snapshot before any await (caller mutation must not
+    // retarget the authorization mid-check).
+    const snap = { kind, accountId, deviceId, roomId, blobRef,
+      ownerAccountId, sha256, sizeBytes, mediaKind };
+    return database.transaction(async (db) => {
+      const device = await one(db,
+        `SELECT 1 FROM orbit_devices
+         WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL`,
+        [snap.deviceId, snap.accountId]);
+      if (!device) return false;
+      const att = await one(db,
+        `SELECT * FROM orbit_attachments
+         WHERE account_id=$1 AND blob_ref=$2 FOR SHARE`,
+        [snap.ownerAccountId, snap.blobRef]);
+      const now = nowMs();
+      if (!att || att.room_id !== snap.roomId ||
+          att.sha256 !== snap.sha256 ||
+          Number(att.size_bytes) !== snap.sizeBytes ||
+          att.kind !== snap.mediaKind ||
+          !(att.expires_at > new Date(now)) ||
+          !(att.expires_at <= manifestMax(now)) ||
+          (snap.kind === "upload"
+            ? !["pending", "ready"].includes(att.status)
+            : att.status !== "ready"))
+        return false;
+      let revision;
+      try {
+        revision = await member(db,
+          { accountId: snap.accountId }, snap.roomId);
+      } catch (e) {
+        if (e?.code === "unavailable") return false;
+        throw e;
+      }
+      return revision === att.roster_revision;
     });
   }
 
   async function list(access, data) {
-    check(data && uuid(data.room) &&
-      (data.afterId === undefined || uuid(data.afterId)) &&
-      Object.keys(data).every(k => ["room","afterId"].includes(k)));
+    data = snapData(data, ["room", "afterId"], true);
+    check(uuid(data.room) &&
+      (data.afterId === undefined || uuid(data.afterId)));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const revision = await member(db, principal, data.room);
@@ -289,8 +487,9 @@ export function attachments(database, resolve, clock = Date.now,
   }
 
   async function remove(access, data) {
-    check(data && uuid(data.id));
-    return database.transaction(async (db) => {
+    data = snapData(data, ["id"]);
+    check(uuid(data.id));
+    const removed = await database.transaction(async (db) => {
       const principal = await resolve(db, access);
       let row = await one(db,
         `UPDATE orbit_attachments SET status='deleted'
@@ -316,12 +515,32 @@ export function attachments(database, resolve, clock = Date.now,
       await db.query(
         `DELETE FROM orbit_attachment_grants
          WHERE attachment_id=$1 AND redeemed_at IS NULL`, [data.id]);
-      return view(row);
+      return { view: view(row), accountId: principal.accountId,
+        blobRef: row.blob_ref };
     });
+    // B42-C: flag on + store, delete the ciphertext after the
+    // manifest delete commits (blobRefs are never reusable --
+    // the deleted row blocks reserve -- so this cannot delete a
+    // successor manifest's bytes). A store failure surfaces
+    // `unavailable` with the manifest already deleted; the
+    // desired-state retry above re-attempts the byte deletion.
+    // Flag on without a store, or flag off, never blocks deletion.
+    // Residual: an upload session authorized before this delete
+    // can still put bytes afterwards (orphan ciphertext);
+    // authorizeMedia refuses downloads for deleted manifests, and
+    // reaping orphans is provider-lifecycle work (owner gate).
+    if (mediaStore) {
+      try {
+        await mediaStore.remove({ accountId: removed.accountId,
+          blobRef: removed.blobRef });
+      } catch { check(false, "unavailable"); }
+    }
+    return removed.view;
   }
 
   async function grant(access, data) {
-    check(data && uuid(data.id));
+    data = snapData(data, ["id"]);
+    check(uuid(data.id));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // B1-B adversarial: this select took no row lock, so a
@@ -378,7 +597,8 @@ export function attachments(database, resolve, clock = Date.now,
   }
 
   async function redeemGrant(access, data) {
-    check(data && typeof data.grant === "string" &&
+    data = snapData(data, ["grant"]);
+    check(typeof data.grant === "string" &&
       /^[A-Za-z0-9_-]{43}$/.test(data.grant));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
@@ -456,5 +676,6 @@ export function attachments(database, resolve, clock = Date.now,
     });
   }
 
-  return { reserve, complete, list, remove, grant, redeemGrant };
+  return { reserve, complete, list, remove, grant, redeemGrant,
+    authorizeMedia };
 }

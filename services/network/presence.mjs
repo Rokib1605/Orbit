@@ -199,7 +199,14 @@ export function presenceService(database, resolve, clock = Date.now, {
   }
 
   async function setPresence(access, data) {
-    presenceCheck(data && typeof data.visible === "boolean" &&
+    // B36-C BF1: snapshot visible/room once (BD2 rule). The
+    // fields were re-read after the resolve/authorize awaits,
+    // so mutating data in between stored a hidden presence
+    // entry (AZ5 shape) or typing in a room that was never
+    // authorized (roomState likewise read another room).
+    const visible = data && typeof data === "object"
+      ? data.visible : undefined;
+    presenceCheck(typeof visible === "boolean" &&
       Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
@@ -207,7 +214,7 @@ export function presenceService(database, resolve, clock = Date.now, {
       // expiry (the pure factory deletes); roomState paid a
       // device query for it per read and sweep later counted
       // removing a signal that was never visible. Delete it.
-      if (!data.visible) {
+      if (!visible) {
         const devices = online.get(principal.accountId);
         devices?.delete(principal.deviceId);
         if (devices && !devices.size) online.delete(principal.accountId);
@@ -215,19 +222,20 @@ export function presenceService(database, resolve, clock = Date.now, {
       }
       if (!online.has(principal.accountId)) online.set(principal.accountId, new Map());
       online.get(principal.accountId).set(principal.deviceId, {
-        visible: data.visible, expiresAt: saneClock() + presenceTtlMs,
+        visible, expiresAt: saneClock() + presenceTtlMs,
       });
-      return { visible: data.visible };
+      return { visible };
     });
   }
 
   async function setTyping(access, data) {
-    presenceCheck(data && presenceUuid(data.room) && Object.keys(data).length === 1);
+    const room = data && typeof data === "object" ? data.room : undefined;
+    presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      await authorizeRoom(db, principal, data.room);
-      if (!typing.has(data.room)) typing.set(data.room, new Map());
-      const roomMap = typing.get(data.room);
+      await authorizeRoom(db, principal, room);
+      if (!typing.has(room)) typing.set(room, new Map());
+      const roomMap = typing.get(room);
       if (!roomMap.has(principal.accountId)) roomMap.set(principal.accountId, new Map());
       roomMap.get(principal.accountId).set(
         principal.deviceId, saneClock() + typingTtlMs);
@@ -236,7 +244,8 @@ export function presenceService(database, resolve, clock = Date.now, {
   }
 
   async function clearTyping(access, data) {
-    presenceCheck(data && presenceUuid(data.room) && Object.keys(data).length === 1);
+    const room = data && typeof data === "object" ? data.room : undefined;
+    presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // B21-B AQ5: clearTyping required current membership,
@@ -248,20 +257,21 @@ export function presenceService(database, resolve, clock = Date.now, {
       // membership oracle. Deleting only the caller's own
       // device entry needs no room access and leaks nothing:
       // the response is identical for every room id.
-      const roomMap = typing.get(data.room);
+      const roomMap = typing.get(room);
       const devices = roomMap?.get(principal.accountId);
       devices?.delete(principal.deviceId);
       if (devices && !devices.size) roomMap.delete(principal.accountId);
-      if (roomMap && !roomMap.size) typing.delete(data.room);
+      if (roomMap && !roomMap.size) typing.delete(room);
       return {};
     });
   }
 
   async function roomState(access, data) {
-    presenceCheck(data && presenceUuid(data.room) && Object.keys(data).length === 1);
+    const room = data && typeof data === "object" ? data.room : undefined;
+    presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
-      await authorizeRoom(db, principal, data.room);
+      await authorizeRoom(db, principal, room);
       // B20-B AP5: roomState was the one service read without
       // the finite-clock guard -- under NaN every stamp read
       // expired and the read DELETED live typing/online entries
@@ -269,7 +279,7 @@ export function presenceService(database, resolve, clock = Date.now, {
       const now = saneClock();
       const { rows: members } = await db.query(
         "SELECT account_id FROM orbit_members WHERE room_id=$1 AND active",
-        [data.room]);
+        [room]);
       const memberIds = new Set(members.map((m) => m.account_id));
       // B18-B AN3: AB2 capped blocks ISSUED per account, but
       // the received side is unbounded (600 strangers blocking
@@ -289,7 +299,7 @@ export function presenceService(database, resolve, clock = Date.now, {
            AND revoked_at IS NULL`, [deviceId, accountId]));
 
       const typingNow = [];
-      const roomMap = typing.get(data.room) ?? new Map();
+      const roomMap = typing.get(room) ?? new Map();
       for (const [accountId, devices] of roomMap) {
         if (!memberIds.has(accountId)) { roomMap.delete(accountId); continue; }
         let live = false;

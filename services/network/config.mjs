@@ -561,8 +561,17 @@ export function loadConfig(env = process.env) {
   // synthetic-only like privacy (union of INT-next4 + REV-20B).
   for (const f of ["privacy", "mls_retention", "eviction_notice", "oidc_ceremony",
       "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
-      "p3_double_lock", "p3_parallel_chat", "p3_ghost",
-      "p3_vault", "p3_memory", "p3_fair_meet"]) {
+      "f09_durable_availability", "f20_mood", "f14_reactions",
+      "f44_date_keeper", "f30_since_left", "f32_claim_cover",
+      "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+      "p3_vault", "p3_memory", "p3_fair_meet",
+      // B39-C: b37_* adapter slices (b37-integrator.mjs seam) are
+      // synthetic-only like p04_*; flags.mjs already forced them
+      // off in production/staging-no-ack, but config startup
+      // refusal omitted them, so an explicit ":on" there was
+      // silently ignored instead of refusing operator intent.
+      "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
+      "b37_webrtc_hardening", "b37_push_dispatch"]) {
     if (parsedFlags.get(f) !== true) continue;
     if (mode === "production")
       errors.push(f + " must stay off in production until its policy gates pass");
@@ -582,8 +591,12 @@ export function loadConfig(env = process.env) {
   // Lab, and staging with ADDA_SYNTHETIC_DATA=1, may opt in.
   const syntheticOnlyOn = ["privacy", "mls_retention", "eviction_notice", "oidc_ceremony",
     "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
-    "p3_double_lock", "p3_parallel_chat", "p3_ghost",
-    "p3_vault", "p3_memory", "p3_fair_meet"]
+      "f09_durable_availability", "f20_mood", "f14_reactions",
+    "f44_date_keeper", "f30_since_left", "f32_claim_cover",
+    "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+    "p3_vault", "p3_memory", "p3_fair_meet",
+    "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
+    "b37_webrtc_hardening", "b37_push_dispatch"]
     .filter(f => parsedFlags.get(f) === true);
   if (syntheticOnlyOn.length && mode !== "lab" &&
       !(mode === "staging" && env.ADDA_SYNTHETIC_DATA === "1"))

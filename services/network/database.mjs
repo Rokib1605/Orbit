@@ -3,7 +3,14 @@ import pg from "pg";
 
 // Internal database boundary, never take configuration from a request.
 export function postgres(connectionString, options = {}) {
-  const { schema = "public", poolMax = 8 } = options ?? {};
+  // B36-C BF6: shapeless options silently defaulted and a
+  // non-string schema was coerced twice (regex test, then
+  // search_path concatenation), so a flipping toString
+  // injected extra pg options past the schema check.
+  if (!options || typeof options !== "object" ||
+      Array.isArray(options))
+    throw new Error("Invalid options: expected an object");
+  const { schema = "public", poolMax = 8 } = options;
   // B18-B AN4: an empty/undefined/non-string connectionString
   // made pg fall back to ambient PG* env / OS defaults, so a
   // lab server with no DATABASE_URL (config allows empty in
@@ -68,15 +75,26 @@ export function postgres(connectionString, options = {}) {
     throw new Error("Invalid connection string: expected a postgres:// URL");
   if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 32)
     throw new Error("Invalid poolMax");
-  if (!/^[a-z][a-z0-9_]{0,62}$/.test(schema)) throw new Error("Invalid schema");
+  if (typeof schema !== "string" ||
+      !/^[a-z][a-z0-9_]{0,62}$/.test(schema))
+    throw new Error("Invalid schema");
   const pool = new pg.Pool({
     connectionString,
     options: "-c search_path=" + schema,
+    // REV13: snapshot reads run outside transaction()'s SET LOCAL,
+    // so the 10 s statement timeout must also be a pool default.
+    // Union URL allowlist above already refuses caller-supplied
+    // options/statement_timeout params (REV13 guard, subsumed).
+    statement_timeout: 10000,
     max: poolMax,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
   });
   return {
+    // REV13: source-controlled, parameterized single-statement
+    // snapshot reads only. Not an authorization or general-purpose
+    // SQL API; mutations/lock sequences still require transaction().
+    snapshot: (sql, params = []) => pool.query(sql, params),
     async transaction(work) {
       const client = await pool.connect();
       let discard = false;
@@ -97,7 +115,7 @@ export function postgres(connectionString, options = {}) {
   };
 }
 
-const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql", "030-rev07.sql", "031-reminder-retry.sql", "032-scheduled-next-attempt.sql"];
+const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql", "030-rev07.sql", "031-reminder-retry.sql", "032-scheduled-next-attempt.sql", "033-availability.sql", "034-mood.sql", "035-reactions.sql", "036-parallel-chat.sql", "037-push-vault.sql", "038-fair-meet.sql", "039-date-keeper.sql", "040-since-left.sql", "041-claim-cover.sql", "042-universe.sql", "043-home-circle.sql", "044-sky-clock.sql", "045-focus-orbit.sql"];
 export const schemaVersion = files.length;
 
 export async function migrate(database) {

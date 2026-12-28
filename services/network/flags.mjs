@@ -94,10 +94,162 @@ const FEATURES = {
   // synthetic-data ack; production/unknown forced OFF. Enabling
   // it proves no push delivery and no OS alarm (0/56 promoted).
   f26_reminders: [],
-  // Phase 3 foundations (MB10): registered, default OFF, no ops yet.
+  // B38-B IQ-06/F09 durable availability: no RPC ops (the b05
+  // availability ops are unchanged); server.mjs passes
+  // enabled("f09_durable_availability") && enabled("b05") into
+  // sessions(), which then persists entry/tombstone/version in
+  // orbit_availability (migration 033) instead of process
+  // memory. Default OFF in every mode (incl. lab, NOT a
+  // prototype feature); explicit opt-in works in lab, or in
+  // staging only with the synthetic-data ack; production/
+  // unknown forced OFF. Status stays server-readable plaintext
+  // metadata; enabling promotes nothing (0/56).
+  f09_durable_availability: [],
+  // B39-B IQ-09/F20 mood appearance prefs (mood.mjs, migration
+  // 034): user-chosen closed-enum mood, self/chat scope, own
+  // rows only, never inferred, appearance only. Default OFF in
+  // every mode (incl. lab, NOT a prototype feature); explicit
+  // opt-in works in lab, or in staging only with the
+  // synthetic-data ack; production/unknown forced OFF until
+  // P01 + metadata-leakage review + owner promotion. Flag off
+  // = mood ops unavailable, client-local appearance only.
+  f20_mood: ["mood_set", "mood_list"],
+  // B40-B IQ-09/F14 live reactions (delivery.mjs reactionSet,
+  // migration 035): versioned closed-enum reactions as ordered
+  // events, one active reaction per account per target, legacy
+  // heart op unchanged. Default OFF in every mode (incl. lab,
+  // NOT a prototype feature); explicit opt-in works in lab, or
+  // in staging only with the synthetic-data ack; production/
+  // unknown forced OFF until P01 + P02 (reaction choice inside
+  // the MLS envelope) + owner promotion. Reaction choice is
+  // server-readable plaintext metadata until then. Flag off =
+  // reaction_set unavailable, heart/sync/history unchanged.
+  f14_reactions: ["reaction_set"],
+  // Phase 3 foundations (MB10): registered, default OFF.
   // Prerequisites (identity + CP02 encryption) must pass first.
-  p3_double_lock: [], p3_parallel_chat: [], p3_ghost: [],
-  p3_vault: [], p3_memory: [], p3_fair_meet: [],
+  // B41-B IQ-09/F07 parallel chat (branches.mjs, migration
+  // 036): branch threads anchored to a parent message, own
+  // ordered log per branch. Default OFF in every mode incl.
+  // lab, staging synthetic-ack opt-in only, production/unknown
+  // forced OFF until P01 + P02 (per-branch MLS groups) +
+  // owner promotion. Branch metadata and lab envelopes are
+  // server-readable plaintext until then. Flag off = branch
+  // ops unavailable, main log unchanged.
+  p3_double_lock: [],
+  p3_parallel_chat: ["branch_create", "branch_list",
+    "branch_close", "branch_send", "branch_sync",
+    "branch_history"],
+  p3_ghost: [],
+  p3_vault: [], p3_memory: [],
+  // B42-B F31 Fair Meet (fairmeet.mjs, migration 038):
+  // candidate place labels + self-reported travel minutes,
+  // worst-journey-first honest ranking, no GPS/coordinates,
+  // no winner/score. Same synthetic-only arm as the other
+  // p3_* flags: default OFF in every mode incl. lab, staging
+  // synthetic-ack opt-in only, production/unknown forced OFF
+  // until P01 + P06 (F21/F26 promotion) + owner promotion.
+  // Labels/minutes are server-readable plaintext until then.
+  // Flag off = fairmeet ops unavailable, meetups unchanged.
+  p3_fair_meet: ["fairmeet_create", "fairmeet_list",
+    "fairmeet_report", "fairmeet_get", "fairmeet_cancel"],
+  // B43-B F44 Date Keeper (datekeeper.mjs, migration 039):
+  // owner-owned dates, per-date opt-in visibility, year hidden
+  // from viewers, viewer reminder opt-in separate from
+  // visibility. Synthetic-only like f20_mood/f14_reactions:
+  // default OFF in every mode incl. lab, staging synthetic-ack
+  // opt-in only, production/unknown forced OFF until P01 + P06
+  // + owner promotion. Dates are server-readable plaintext
+  // metadata until then. Flag off = date ops unavailable.
+  f44_date_keeper: ["date_set", "date_list", "date_delete",
+    "date_remind_set", "date_timezone_set"],
+  // B44-B F30 Since You Left (since-left.mjs, migration 040):
+  // confirmed-changes-only, metadata-only digest (meetup/poll/
+  // member transitions; no titles, questions or snippets).
+  // Synthetic-only like f44_date_keeper: default OFF in every
+  // mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P03 + P06 + owner
+  // promotion. Change log is server-readable plaintext
+  // metadata until then. Flag off = digest ops unavailable
+  // and source ops write no change log.
+  f30_since_left: ["digest_get", "digest_ack"],
+  // B45-B F32 Claim & Cover (claim-cover.mjs, migration 041):
+  // responsibility handover inside a group (meetup host duties
+  // or a named plan task), counterparty acceptance required,
+  // never account/device/session takeover. Synthetic-only like
+  // f30_since_left: default OFF in every mode incl. lab,
+  // staging synthetic-ack opt-in only, production/unknown
+  // forced OFF until P03 + P06 + owner promotion. Task labels
+  // are server-readable plaintext metadata until then. Flag
+  // off = cover ops unavailable and no meetup cancel right.
+  f32_claim_cover: ["cover_offer", "cover_claim", "cover_accept",
+    "cover_decline", "cover_end", "cover_list"],
+  // B46-B F10 Friendship Universe (universe.mjs, migration
+  // 042): per-source consent (node/availability/meetup),
+  // default none, server-filtered view, viewer-local appearance
+  // overrides. Synthetic-only like f32_claim_cover: default OFF
+  // in every mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P03 + P06 +
+  // owner promotion. Consent metadata is server-readable
+  // plaintext until then. Flag off = universe ops unavailable.
+  f10_universe: ["universe_consent_set", "universe_consent_list",
+    "universe_view", "universe_appearance_set",
+    "universe_appearance_list"],
+  // B46-B F36 Home Circle (home-circle.mjs, migration 043):
+  // voluntary invite+accept circle, explicit-tap check-ins,
+  // no location/streaks/scores, missed check-in never implies
+  // emergency. Synthetic-only like f10_universe: default OFF
+  // in every mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P06 + #12
+  // safety-wording + owner promotion. Labels/status plaintext
+  // metadata until then. Flag off = circle ops unavailable.
+  f36_home_circle: ["circle_create", "circle_invite",
+    "circle_respond", "circle_leave", "circle_pause",
+    "circle_checkin", "circle_list", "circle_view",
+    "circle_remind_set", "circle_delete"],
+  // B47-B F51 Sky Clock (sky-clock.mjs, migration 044):
+  // coarse division-level zone label + manual override offset
+  // preference sync; sunset computed on the client, no GPS/
+  // coordinates in any shape, manual override always wins.
+  // Synthetic-only like f36_home_circle: default OFF in every
+  // mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P06 + owner
+  // promotion. Zone/offset plaintext metadata until then.
+  // Flag off = sky ops unavailable.
+  f51_sky_clock: ["sky_pref_set", "sky_pref_get"],
+  // B47-B F47 Focus Orbit (focus-orbit.mjs, migration 045):
+  // own-account server-timed focus session, daily limits
+  // server-counted per Asia/Dhaka day, no label, no
+  // friend-visible state; quietCheck composition wired only
+  // under the exact-true sessions option. Synthetic-only like
+  // f51_sky_clock: default OFF in every mode incl. lab,
+  // staging synthetic-ack opt-in only, production/unknown
+  // forced OFF until P01 + P06 + owner promotion. Session
+  // metadata plaintext until then. Flag off = focus ops
+  // unavailable and dispatch ignores focus.
+  f47_focus_orbit: ["focus_start", "focus_end", "focus_state"],
+  // B37-C adapter slices (mls-adapter/media-grants/push-vault/
+  // webrtc-signaling): B40-C wires b37_webrtc_hardening into call_signal validation (exact-true, private host/raddr refused); B41-C wires b37_push_vault into push_register (durable sealed vault, migration 037, exact-true + injected key; flag on without a key fails register closed, no dispatch wired); B42-C wires b37_media_grants to the durable attachment manifest (manifest-bound media authorizer + byte-verified attachment_complete + byte deletion on remove, exact-true + injected object store, no migration; flag on without a store fails complete closed, no byte RPC op); B43-C wires TURN credential minting behind call-party authorization as call_ice_servers under b37_webrtc_hardening (exact-true + injected coturn urls/secret, lab/staging only, accepted-call parties only, per-call mint cap; flag on without config mints nothing, no migration); B44-C wires b37_push_dispatch provider dispatch into the worker tick (validated reminders + notification retries + content-free wake-up facade, exact-true + injected provider, lab/staging only; flag on without a provider sends nothing and never synthetic-settles, no migration); integrator constructs each
+  // module ONLY when enabled("b37_*") === true and passes that exact
+  // boolean as the module's `enabled`. Default OFF in every mode
+  // (incl. lab, NOT prototype features); explicit opt-in works in
+  // lab, or in staging only with the synthetic-data ack; production/
+  // unknown forced OFF until a reviewed MLS library, object-store
+  // provider, FCM credentials + KMS key custody, and TURN deployment
+  // gates pass. Enabling a flag alone wires nothing (0/56 promoted).
+  b37_mls_adapter: [], b37_media_grants: [], b37_push_vault: [],
+  b37_webrtc_hardening: ["call_ice_servers"],
+  // B44-C push dispatch wiring: no RPC ops; server.mjs passes
+  // enabled("b37_push_dispatch") && enabled("a07") into
+  // sessions() as pushDispatch {enabled, mode, provider} with
+  // provider null (no FCM/APNs credentials exist in the
+  // entrypoint: owner gate), so enabling alone sends nothing
+  // and never settles a reminder via the synthetic provider.
+  // With an integrator-injected provider (lab/staging only)
+  // the worker tick dispatches validated reminders and
+  // notification retries through it and sessions exposes a
+  // content-free message/call wake-up facade. Same
+  // synthetic-only arm as the other b37_* flags.
+  b37_push_dispatch: [],
 };
 // X1: ops that create/read message content or room history. Until
 // real IdP + MLS/CP02 gates pass these run only in lab, or in
@@ -136,7 +288,10 @@ export function parseFlags(env = "") {
   // REV-12 adversarial: String() coercion let a programmatic
   // non-string (["privacy:on"], {toString}) enable features.
   // Env values are strings; anything else is malformed.
-  if (typeof env !== "string")
+  // B36-C BF5: bound before split (BE5 trusted-proxy rule).
+  // Legitimate values name at most the known features; an
+  // unbounded string was split/trimmed in full at startup.
+  if (typeof env !== "string" || env.length > 4096)
     throw new Error("ADDA_FLAGS: invalid token (expected known feature:on|off)");
   const parsed = new Map();
   for (const raw of String(env).split(",")) {
@@ -175,8 +330,13 @@ export function featureFlags(env = process.env.ADDA_FLAGS ?? "",
   const disabled = new Set(["a05", "privacy", "mls_retention",
     "eviction_notice", "oidc_ceremony",
     "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
-    "p3_double_lock", "p3_parallel_chat",
-    "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet"]);
+    "f09_durable_availability", "f20_mood", "f14_reactions",
+    "f44_date_keeper", "f30_since_left", "f32_claim_cover",
+    "f10_universe", "f36_home_circle", "f51_sky_clock",
+    "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat",
+    "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet",
+    "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
+    "b37_webrtc_hardening", "b37_push_dispatch"]);
   if (mode !== "lab") for (const f of PROTOTYPE_FEATURES) disabled.add(f);
   for (const [name, on] of parsed) {
     if (!on) { disabled.add(name); continue; }
@@ -206,11 +366,16 @@ export function featureFlags(env = process.env.ADDA_FLAGS ?? "",
     disabled.add("oidc_ceremony");
     // AUTONOMOUS-NEXT2-B: P04 prototypes same synthetic-only arm.
     for (const f of ["p04_outbox", "p04_vault", "p04_attachment_bytes",
-        "f26_reminders"])
+        "f26_reminders", "f09_durable_availability", "f20_mood",
+        "f14_reactions", "f44_date_keeper", "f30_since_left",
+        "f32_claim_cover", "f10_universe", "f36_home_circle", "f51_sky_clock",
+        "f47_focus_orbit"])
       disabled.add(f);
     // REV-20 adversarial: p3_* foundations same synthetic-only arm.
     for (const f of ["p3_double_lock", "p3_parallel_chat",
-        "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet"])
+        "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet",
+        "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
+        "b37_webrtc_hardening", "b37_push_dispatch"])
       disabled.add(f);
   }
   // X1 core gate: lab on (synthetic), staging only with synthetic

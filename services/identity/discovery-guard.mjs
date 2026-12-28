@@ -72,6 +72,22 @@ function positiveInt(value, name, max) {
 }
 
 export function discoveryGuard(options = {}) {
+  // B47-C: snapshot options once; unreadable/non-object config
+  // is the pinned config error, never a raw getter/TypeError.
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new TypeError("discovery_guard_config_invalid:options");
+  let snap;
+  try {
+    snap = {
+      discover: options.discover, timeoutMs: options.timeoutMs,
+      failureThreshold: options.failureThreshold,
+      cooldownMs: options.cooldownMs,
+      maxCooldownMs: options.maxCooldownMs, now: options.now,
+      schedule: options.schedule, cancel: options.cancel,
+    };
+  } catch {
+    throw new TypeError("discovery_guard_config_invalid:options");
+  }
   const {
     discover,
     timeoutMs = 3_000,
@@ -81,7 +97,7 @@ export function discoveryGuard(options = {}) {
     now = Date.now,
     schedule = (fn, ms) => setTimeout(fn, ms),
     cancel = (handle) => clearTimeout(handle),
-  } = options;
+  } = snap;
   if (typeof discover !== "function" || typeof now !== "function" ||
       typeof schedule !== "function" || typeof cancel !== "function")
     throw new TypeError("discovery_guard_config_invalid:discover");

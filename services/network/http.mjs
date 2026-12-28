@@ -1,11 +1,11 @@
 // Synthetic authenticated HTTP adapter. Never expose this listener publicly;
 // managed identity, verified devices, HTTPS and CP02 are separate gates.
 import { createServer } from "node:http";
-import { createHash } from "node:crypto";
 import { rpc } from "./rpc.mjs";
 import { NetworkFailure } from "./delivery.mjs";
 import { attributeSource, parseTrustedProxies } from "./source-attribution.mjs";
 import { safeLogLine } from "./log-redaction.mjs";
+import { createRefreshLimiter } from "./refresh-limiter.mjs";
 
 const MAX_BODY = 64 * 1024;
 // AUTONOMOUS-B adversarial: throttle buckets keyed by rotating
@@ -107,7 +107,11 @@ async function readJson(req) {
 function bearer(req) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? "")?.[1];
 }
-export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, flags = undefined, ceremony = null, trustedProxies = undefined, logger = null} = {}) {
+export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, maxInflight = 256, flags = undefined, ceremony = null, trustedProxies = undefined, logger = null} = {}) {
+  // Codex HTTP lifecycle: configurable admission cap (default is
+  // union's hardcoded 256); invalid values fail at construction.
+  if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 256)
+    throw new TypeError("Invalid HTTP admission limit");
   // P01 trusted-proxy wiring: default (undefined/empty) trusts
   // nobody, so ceremony source is the socket peer exactly as
   // before wiring and every forwarded header is ignored. A
@@ -173,28 +177,45 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   // INT-next5 adversarial: throttle buckets are per op class
   // (begin / exchange / auth / claim, see the dispatch below) so
   // unauthenticated junk in one class cannot 429 the others.
-  const ceremonyOps = new Map([
-    ["/v1/enrollment/begin", {method: "begin", bucket: "begin",
-      fields: {spki: spkiShape},
-      fn: (access, d, source) => ceremony.begin(d.spki, undefined, source)}],
-    ["/v1/enrollment/finish", {method: "finish", bucket: "exchange",
-      fields: {handle: tok, callback: callbackShape, signature: sigShape},
-      fn: (access, d) => ceremony.finish(d.handle, d.callback, d.signature)}],
-    ["/v1/enrollment/request-approval",
+  // B37-B canonical /v1/auth/* names (start = PKCE ceremony
+  // begin, callback = App Link callback + device-proof
+  // signature, approval/* = device approval, recovery =
+  // OIDC re-proof routing to session or approval). The
+  // /v1/enrollment/* names remain as aliases for existing
+  // clients; both spellings share fields, buckets and gates.
+  const ceremonyOpDefs = [
+    [["/v1/auth/start", "/v1/enrollment/begin"],
+      {method: "begin", bucket: "begin",
+       fields: {spki: spkiShape},
+       fn: (access, d, source) => ceremony.begin(d.spki, undefined, source)}],
+    [["/v1/auth/callback", "/v1/enrollment/finish"],
+      {method: "finish", bucket: "exchange",
+       fields: {handle: tok, callback: callbackShape, signature: sigShape},
+       fn: (access, d) => ceremony.finish(d.handle, d.callback, d.signature)}],
+    [["/v1/auth/approval/request", "/v1/enrollment/request-approval"],
       {method: "requestDeviceApproval", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
        fn: (access, d) => ceremony.requestDeviceApproval(d.handle, d.callback, d.signature)}],
-    ["/v1/enrollment/review", {method: "reviewDevice", bucket: "auth",
-      protected: true, fields: {id: tok, spki: spkiShape},
-      fn: (access, d) => ceremony.reviewDevice(access, d.id, d.spki)}],
-    ["/v1/enrollment/decide", {method: "decideDevice", bucket: "auth",
-      protected: true,
-      fields: {id: tok, handle: tok, approve: (v) => typeof v === "boolean", signature: sigShape},
-      fn: (access, d) => ceremony.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
-    ["/v1/enrollment/claim", {method: "claimDevice", bucket: "claim",
-      fields: {id: tok, signature: sigShape},
-      fn: (access, d) => ceremony.claimDevice(d.id, d.signature)}],
-  ]);
+    [["/v1/auth/approval/review", "/v1/enrollment/review"],
+      {method: "reviewDevice", bucket: "auth",
+       protected: true, fields: {id: tok, spki: spkiShape},
+       fn: (access, d) => ceremony.reviewDevice(access, d.id, d.spki)}],
+    [["/v1/auth/approval/decide", "/v1/enrollment/decide"],
+      {method: "decideDevice", bucket: "auth",
+       protected: true,
+       fields: {id: tok, handle: tok, approve: (v) => typeof v === "boolean", signature: sigShape},
+       fn: (access, d) => ceremony.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
+    [["/v1/auth/approval/claim", "/v1/enrollment/claim"],
+      {method: "claimDevice", bucket: "claim",
+       fields: {id: tok, signature: sigShape},
+       fn: (access, d) => ceremony.claimDevice(d.id, d.signature)}],
+    [["/v1/auth/recovery"],
+      {method: "recover", bucket: "exchange",
+       fields: {handle: tok, callback: callbackShape, signature: sigShape},
+       fn: (access, d) => ceremony.recover(d.handle, d.callback, d.signature)}],
+  ];
+  const ceremonyOps = new Map(ceremonyOpDefs.flatMap(
+    ([paths, op]) => paths.map((path) => [path, op])));
   // Refresh-endpoint throttle (REV-02, hardened REV-03 review A1):
   // keyed primarily by a hash of the presented refresh token
   // (30/min per token), because behind the TLS reverse proxy every
@@ -207,10 +228,18 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   // limiting belongs at the trusted edge (real client IP); XFF is
   // never trusted here. Token material is never stored, only SHA-256.
   const bucketAllowed = createBucketLimiter().allowed;
-  const refreshAllowed = (addr, token) =>
-    bucketAllowed("tok:" + createHash("sha256").update(token).digest("base64url"), 30) &&
-    bucketAllowed("global", 6000);
-  let inflight = 0;
+  // Codex refresh-limiter preserved (same 30/token + 6000 global
+  // ceilings): global ceiling checked before hashing/allocating a
+  // token bucket, monotonic clock, dedicated 12000-key cap that
+  // never evicts an unexpired bucket. Ceremony classes keep the
+  // union bucket limiter above.
+  const refreshLimiter = createRefreshLimiter();
+  const refreshAllowed = (addr, token) => refreshLimiter.allow(token);
+  let inflight = 0, closingGate = false;
+  let drainResolve = null;
+  const drained = () => inflight === 0
+    ? Promise.resolve()
+    : new Promise(resolve => { drainResolve = resolve; });
   // B29-B AY6: track accepted sockets and how many handlers
   // each is running, so close() can drop sockets with no
   // handler (idle / partial-header slow drip) instead of
@@ -254,14 +283,25 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   const server = createServer(async (req, res) => {
     // A9: bound concurrent work so slow-drip/flood cannot queue
     // unboundedly behind the DB pool; excess gets a fast 503.
-    if (inflight >= 256) return fail(res, 503, "rate_limited");
+    if (closingGate || inflight >= maxInflight) return fail(res, 503, "rate_limited");
     inflight++;
     sockets.set(req.socket, (sockets.get(req.socket) ?? 0) + 1);
-    res.on("close", () => {
+    // Codex lifecycle: hold the admission slot (and socket handler
+    // count) until the handler settles, not until res.close -- an
+    // aborted client must not free capacity while RPC/DB work is
+    // still running, and close() must drain that work before the
+    // owner tears down the database pool.
+    let released = false;
+    const release = () => {
+      if (released) return; released = true;
       inflight--;
       if (sockets.has(req.socket))
         sockets.set(req.socket, sockets.get(req.socket) - 1);
-    });
+      if (inflight === 0 && drainResolve) {
+        const resolve = drainResolve; drainResolve = null; resolve();
+      }
+    };
+    res.on("close", () => { if (res.writableEnded) release(); });
     try {
       const address = server.address();
       const expectedHost = `${host === "::1" ? "[::1]" : host}:${address.port}`;
@@ -350,11 +390,21 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       if (res.destroyed || res.headersSent) return res.destroy();
       if (error instanceof NetworkFailure && error.code === "sign_in")
         return fail(res, 401, "sign_in");
+      // B37-B fail-closed auth: provider absent/misconfigured/
+      // unreachable (auth-ceremony.mjs) or a discovery failure
+      // mid-ceremony is 503 auth_unavailable -- never a 500,
+      // never a session, and no provider detail in the body.
+      if (["auth_unavailable", "discovery_unavailable",
+           "missing_config", "pkce_s256_not_advertised"]
+          .includes(error?.code)) {
+        logError("auth_unavailable", { error });
+        return fail(res, 503, "auth_unavailable");
+      }
       // Redacted structured line only (name/safe error_code/
       // scrubbed message; no tokens, callback URLs or bodies).
       logError("http_internal_error", { error });
       return fail(res, 500, "internal_error");
-    }
+    } finally { release(); }
   });
   server.on("connection", (socket) => {
     if (!sockets.has(socket)) sockets.set(socket, 0);
@@ -388,10 +438,17 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     // second signal reuses the same closing promise.
     close: () => {
       if (!closing) {
-        closing = new Promise((resolve, reject) => {
+        closingGate = true;
+        const socketDrain = new Promise((resolve, reject) => {
           server.close((error) => error ? reject(error) : resolve());
           for (const [socket, active] of sockets)
             if (active <= 0) socket.destroy();
+        });
+        // Drain sockets AND disconnected async handlers (codex);
+        // entrypoint supplies the hard shutdown deadline.
+        closing = Promise.allSettled([socketDrain, drained()]).then(results => {
+          const failure = results.find(r => r.status === "rejected");
+          if (failure) throw failure.reason;
         });
       }
       return closing;

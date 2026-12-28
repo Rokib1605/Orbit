@@ -22,14 +22,31 @@ const check = (condition, code = "invalid_request") => {
 const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
 const selectEvent = `id, room_id AS room, seq, sender,
     device_id AS "deviceId", client_id AS "clientId", revision AS rev,
-    envelope, reply, kind, target, created_at AS at`;
+    envelope, reply, kind, target, reaction,
+    reaction_active AS "reactionActive", created_at AS at`;
+// B40-B IQ-09/F14 live reactions: closed enum frozen here per
+// contract (names, not emoji codepoints, so BN/EN labels and
+// TalkBack text are stable). Adding a reaction is a contract
+// change: enum + migration CHECK + BN/EN labels together.
+export const REACTIONS = Object.freeze(
+  ["heart", "laugh", "wow", "sad", "thanks"]);
+// Non-reaction events keep their exact pre-F14 wire shape:
+// reaction/reactionActive appear only on kind "reaction".
+const present = (event) => {
+  if (event && event.kind !== "reaction") {
+    const { reaction, reactionActive, ...rest } = event;
+    return rest;
+  }
+  return event;
+};
 const fields = (data, required, optional = []) => {
   check(data && typeof data === "object" && !Array.isArray(data) &&
     required.every(k => Object.hasOwn(data, k)) &&
     Object.keys(data).every(k => required.includes(k) || optional.includes(k)));
 };
 
-export function delivery(database, resolve = async (_db, principal) => principal) {
+export function delivery(database, resolve = async (_db, principal) => principal,
+  { digestEnabled = false } = {}) {
   // B18-B AN3: received blocks are unbounded (AB2 caps only
   // issued), and sync/history loaded the account's whole
   // block set per page to hide heart/unheart from blocked
@@ -37,7 +54,8 @@ export function delivery(database, resolve = async (_db, principal) => principal
   // the load to them (<= page limit).
   async function blockedAmong(db, accountId, events) {
     const senders = [...new Set(events
-      .filter((e) => e.kind === "heart" || e.kind === "unheart")
+      .filter((e) => e.kind === "heart" || e.kind === "unheart" ||
+        e.kind === "reaction")
       .map((e) => e.sender))];
     if (!senders.length) return new Set();
     const { rows } = await db.query(
@@ -91,7 +109,26 @@ export function delivery(database, resolve = async (_db, principal) => principal
     return append(credentials,packet,active ? "heart" : "unheart");
   }
 
-  async function append(credentials, data, kind) {
+  // B40-B F14 reaction_set (flag f14_reactions, default OFF;
+  // rpc gates it, this service never widens it). Exact fields
+  // {room, rev, clientId, target, reaction, active}; reaction
+  // is the closed REACTIONS enum, never free text/emoji. One
+  // active reaction per account per target: setting another
+  // replaces it in the seq fold, active:false removes the
+  // current one, active:false for a non-current reaction is a
+  // no-op returning the latest state event (pinned in tests,
+  // never removes a different reaction). Legacy heart/unheart
+  // fold as reaction "heart" in the same state machine, so the
+  // two ops converge instead of double-counting. Reaction
+  // choice is server-readable plaintext metadata until P02.
+  async function reactionSet(credentials, data) {
+    fields(data, ["room","rev","clientId","target","reaction","active"]);
+    const {reaction,active,...packet}=data;
+    check(REACTIONS.includes(reaction) && typeof active==="boolean");
+    return append(credentials,packet,"reaction",{reaction,active});
+  }
+
+  async function append(credentials, data, kind, reactionState = null) {
     if (kind === "message") {
       fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
     } else if (kind === "edit") {
@@ -102,7 +139,9 @@ export function delivery(database, resolve = async (_db, principal) => principal
     const { room, rev, clientId, reply = null, target = null } = data;
     // Markers are synthetic metadata. Never accept user content on these operations.
     const marker = {delete:"dGVsZXRlZA",heart:"aGVhcnQ",unheart:"dW5oZWFydA"};
-    const packet = marker[kind] ?? data.envelope;
+    const packet = kind === "reaction"
+      ? (reactionState.active ? "cmVhY3Rpb24" : "dW5yZWFjdGlvbg")
+      : marker[kind] ?? data.envelope;
     check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
       (reply === null || uuid(reply)) &&
       (kind === "message" ? target === null : uuid(target)));
@@ -122,8 +161,16 @@ export function delivery(database, resolve = async (_db, principal) => principal
         check(event.room === room &&
           event.deviceId === principal.deviceId && event.envelope === packet &&
           event.reply === reply && event.kind === kind &&
-          event.target === target && event.seq > member.joined_after, "id_conflict");
-        return { event, duplicate: true };
+          event.target === target && event.seq > member.joined_after &&
+          // F14: the marker encodes only active, so an exact
+          // replay must also match the reaction choice; reusing
+          // a clientId for a different reaction (or across the
+          // heart/reaction_set ops) is id_conflict, never a
+          // silent state change.
+          (event.reaction ?? null) === (reactionState?.reaction ?? null) &&
+          (event.reactionActive ?? null) ===
+            (reactionState?.active ?? null), "id_conflict");
+        return { event: present(event), duplicate: true };
       };
       const existing = await prior();
       if (existing) {
@@ -197,26 +244,52 @@ export function delivery(database, resolve = async (_db, principal) => principal
             [room, target, principal.accountId]);
           if (latest && latest.envelope === packet &&
               latest.seq > member.joined_after)
-            return { event: latest, duplicate: true };
+            return { event: present(latest), duplicate: true };
         }
-        if (kind === "heart" || kind === "unheart") {
+        if (kind === "heart" || kind === "unheart" ||
+            kind === "reaction") {
+          // B40-B F14: heart/unheart and reaction events are
+          // one state machine per (sender, target): heart folds
+          // as {heart,true}, unheart as {heart,false}. A
+          // request that would not change the folded state
+          // returns the latest state event as duplicate instead
+          // of appending (AB3 growth guard, widened): repeat of
+          // the current reaction, removal while already
+          // inactive, and removal naming a non-current reaction
+          // (no-op, never clears a different reaction). A
+          // first removal with no prior state still appends
+          // once (heart parity: there is no event to return).
+          const desired = kind === "reaction" ? reactionState
+            : { reaction: "heart", active: kind === "heart" };
           const latest = await one(db, `SELECT ${selectEvent}
             FROM orbit_events WHERE room_id=$1 AND target=$2
-              AND sender=$3 AND kind IN ('heart','unheart')
+              AND sender=$3
+              AND kind IN ('heart','unheart','reaction')
             ORDER BY seq DESC LIMIT 1`,
             [room, target, principal.accountId]);
-          if (latest && latest.kind === kind &&
-              latest.seq > member.joined_after)
-            return { event: latest, duplicate: true };
+          if (latest && latest.seq > member.joined_after) {
+            const current = latest.kind === "reaction"
+              ? { reaction: latest.reaction,
+                  active: latest.reactionActive }
+              : { reaction: "heart",
+                  active: latest.kind === "heart" };
+            const noop = desired.active === false
+              ? (!current.active ||
+                 desired.reaction !== current.reaction)
+              : (current.active &&
+                 desired.reaction === current.reaction);
+            if (noop) return { event: present(latest), duplicate: true };
+          }
         }
       }
       check(r.last_seq < 2147483647, "room_full");
       const seq = r.last_seq + 1;
       const event = await one(db, `INSERT INTO orbit_events(
-        room_id,seq,id,sender,device_id,client_id,revision,envelope,reply,kind,target)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        room_id,seq,id,sender,device_id,client_id,revision,envelope,reply,kind,target,reaction,reaction_active)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         ON CONFLICT(sender,client_id) DO NOTHING RETURNING ${selectEvent}`,
-        [room,seq,randomUUID(),principal.accountId,principal.deviceId,clientId,rev,packet,reply,kind,target]);
+        [room,seq,randomUUID(),principal.accountId,principal.deviceId,clientId,rev,packet,reply,kind,target,
+         reactionState?.reaction ?? null, reactionState?.active ?? null]);
       // Cross-room requests with the same ID can race. ON CONFLICT waits
       // for the winning transaction. Never increment the losing room cursor.
       if (!event) {
@@ -225,7 +298,7 @@ export function delivery(database, resolve = async (_db, principal) => principal
         return replay(winner);
       }
       await db.query("UPDATE orbit_rooms SET last_seq=$2 WHERE id=$1", [room, seq]);
-      return { event, duplicate: false };
+      return { event: present(event), duplicate: false };
     });
   }
 
@@ -257,11 +330,12 @@ export function delivery(database, resolve = async (_db, principal) => principal
         // B-F9: compacted payload (deleted + retention) is a stub.
         if (event.envelope === null)
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if ((event.kind === "heart" || event.kind === "unheart") &&
+        if ((event.kind === "heart" || event.kind === "unheart" ||
+             event.kind === "reaction") &&
             blockedSet.has(event.sender))
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (reply_seq !== null && reply_seq <= floor) event.reply = null;
-        return event;
+        return present(event);
       });
       const next = events.at(-1)?.seq ?? start;
       // Include current read progress even when no new event was sent.
@@ -448,6 +522,17 @@ export function delivery(database, resolve = async (_db, principal) => principal
           closed_at=CASE WHEN $2 AND closed_at IS NULL THEN now()
                          ELSE closed_at END
         WHERE id=$1 RETURNING revision AS rev,closed`, [room,closed]);
+      // B44-B F30: member left/removed, same transaction;
+      // already-inactive replay above writes none. Imported
+      // lazily: since-left.mjs imports NetworkFailure from
+      // here, so a top-level cycle would bind it uninitialised
+      // depending on entry order.
+      if (digestEnabled === true) {
+        const { recordDigestChange } = await import("./since-left.mjs");
+        await recordDigestChange(db, { room,
+          actor: principal.accountId, subject: member,
+          kind: "member_left", revision: row.rev });
+      }
       return row;
     });
   }
@@ -476,16 +561,18 @@ export function delivery(database, resolve = async (_db, principal) => principal
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (event.envelope === null)
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if ((event.kind === "heart" || event.kind === "unheart") &&
+        if ((event.kind === "heart" || event.kind === "unheart" ||
+             event.kind === "reaction") &&
             blockedSet.has(event.sender))
           return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
         if (reply_seq !== null && reply_seq <= floor) event.reply = null;
-        return event;
+        return present(event);
       });
       return { rev: r.revision, floor, events: page,
         nextBefore: more ? page.at(-1).seq : null, more };
     });
   }
 
-  return { send, edit, delete: deleteMessage, heart, sync, history, read, remove };
+  return { send, edit, delete: deleteMessage, heart, reactionSet,
+    sync, history, read, remove };
 }

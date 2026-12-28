@@ -215,7 +215,7 @@ test("REV-07A cleanup: sections, skip note, failure isolation", async (t) => {
     "audit", "scheduledSettled", "attachments", "eventsCompacted",
     "pollVotes", "meetupsMinimized", "meetupRsvps", "refreshUsed",
     "reminderJobs", "rekeyDone", "attachmentRows",
-    "closedRoomPrefs"])  // B14-A: AI6 additive section
+    "closedRoomPrefs", "fairMeetsExpired"])  // B43-A: fairmeet expiry
     assert.equal(typeof counts[key], "number", key);
   const again = await databaseCleanup(db).runOnce();
   assert.equal(again.invites + again.pollsMinimized, 0);
@@ -229,6 +229,6 @@ test("REV-07A cleanup: sections, skip note, failure isolation", async (t) => {
     }),
   };
   const skipped = await databaseCleanup(lockedOut).runOnce();
-  assert.equal(skipped.skipped.length, 18);  // B14-A: +AI6 closedRoomPrefs
+  assert.equal(skipped.skipped.length, 23);  // +focus (B47-B) +circles (B46-B)
   assert.equal(skipped.sessions + skipped.invites, 0);
 });

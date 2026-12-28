@@ -47,8 +47,20 @@ async function publicKey(spki) {
   } catch { check(false); }
 }
 
-export function deviceApprovals(database,clock=Date.now,
-  {evictionNotice=false}={}) {
+export function deviceApprovals(database,clock=Date.now,options={}) {
+  // B47-C: snapshot options once; unreadable/non-object options
+  // fail closed (sign_in) instead of crashing construction raw.
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    check(false);
+  let evictionNotice;
+  try { evictionNotice = options.evictionNotice === true; }
+  catch { check(false); }
+  // A throwing/non-function clock is a broken clock: NaN fails
+  // every window check closed instead of leaking raw.
+  const readClock = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   const pending=new Map();
   let starting=0;
   // INT-next5 adversarial: in-flight request reservations per
@@ -73,7 +85,7 @@ export function deviceApprovals(database,clock=Date.now,
     Number.isSafeInteger(deadline) && now<deadline &&
     deadline-now<=WINDOW_MS;
   const sweep=()=>{
-    const now=clock();
+    const now=readClock();
     // B21-B AQ4: a non-finite clock read every pending
     // approval as expired and the sweep DELETED them all, so
     // a transient broken clock permanently destroyed live
@@ -84,7 +96,7 @@ export function deviceApprovals(database,clock=Date.now,
     for (const [id,item] of pending)
       if (!item.busy && !inWindow(now,item.deadline)) pending.delete(id);
   };
-  const live=item=>check(item && inWindow(clock(),item.deadline));
+  const live=item=>check(item && inWindow(readClock(),item.deadline));
   const lookup=id=>{
     sweep();
     const item=token(id) && pending.get(id);
@@ -98,14 +110,18 @@ export function deviceApprovals(database,clock=Date.now,
     try { return await action(item); }
     finally { item.busy=false; }
   }
-  async function request({issuer,subject}={},key,thumbprint,deadline) {
+  async function request(identity={},key,thumbprint,deadline) {
+    // B47-C: snapshot identity once; unreadable = sign_in.
+    let issuer, subject;
+    try { issuer=identity?.issuer; subject=identity?.subject; }
+    catch { check(false); }
     sweep();
     check(typeof issuer==="string" && issuer.length>=1 &&
       issuer.length<=512 && typeof subject==="string" &&
       subject.length>=1 && subject.length<=512 &&
       typeof thumbprint==="string" && thumbprint.length>=1 &&
       thumbprint.length<=128);
-    check(inWindow(clock(),deadline) && pending.size+starting<256);
+    check(inWindow(readClock(),deadline) && pending.size+starting<256);
     // A2: per-account pending cap so one account cannot fill all
     // approval slots. Account id is known only after the lookup
     // below, so this is rechecked there against live pending.
@@ -143,7 +159,7 @@ export function deviceApprovals(database,clock=Date.now,
         await audit(db,"device_approval_requested",account.id,null);
         return account.id;
       });
-      check(inWindow(clock(),deadline));
+      check(inWindow(readClock(),deadline));
       const id=random();
       const claimChallenge="ADDA-device-claim-v1."+id+"."+random()+"."+thumbprint;
       pending.set(id,{account,issuer,subject,key,thumbprint,deadline,claimChallenge,status:"pending"});
@@ -161,7 +177,7 @@ export function deviceApprovals(database,clock=Date.now,
 
   async function actingDevice(db,access,item,thumbprint) {
     live(item);
-    const principal=await within(db,clock).scope(access);
+    const principal=await within(db,readClock).scope(access);
     check(principal.accountId===item.account);
     check(await one(db,"SELECT 1 FROM orbit_device_keys WHERE device_id=$1 AND thumbprint=$2",
       [principal.deviceId,thumbprint]));
@@ -240,7 +256,7 @@ export function deviceApprovals(database,clock=Date.now,
           WHERE s.id=$1 AND s.device_id=$2 AND s.account_id=$3
             AND s.ended_at IS NULL AND k.thumbprint=$4 FOR SHARE OF s,d`,
           [approver.sessionId,approver.deviceId,item.account,approver.thumbprint]);
-        const now=clock();
+        const now=readClock();
         check(source && !source.revoked_at && +source.access_until>now && +source.expires_at>now);
         check(await one(db,"SELECT 1 FROM orbit_accounts WHERE id=$1 AND issuer=$2 AND subject=$3",
           [item.account,item.issuer,item.subject]));
@@ -256,9 +272,9 @@ export function deviceApprovals(database,clock=Date.now,
         await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[deviceId,item.thumbprint]);
         live(item);
         await audit(db,"device_added",item.account,deviceId);
-        const result=await within(db,clock,evictionNotice).issue({issuer:item.issuer,subject:item.subject,deviceId});
+        const result=await within(db,readClock,evictionNotice).issue({issuer:item.issuer,subject:item.subject,deviceId});
         live(item);
-        check(+source.access_until>clock() && +source.expires_at>clock());
+        check(+source.access_until>readClock() && +source.expires_at>readClock());
         return result;
       });
     });

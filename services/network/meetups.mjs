@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 import { MAX_AHEAD_366D_MS, parseIsoInstantMs } from "./time.mjs";
 import { syncMeetupReminders } from "./reminders.mjs";
+import { recordDigestChange } from "./since-left.mjs";
 
 const uuid = (v) => typeof v === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
@@ -26,7 +27,8 @@ const text = (v, max) => v === undefined || v === null ||
 // f26_reminders && b05 flag result; default off). When on, create /
 // RSVP / cancel sync reminder jobs inside the same transaction.
 export function meetups(database, resolve, clock = Date.now,
-  { remindersEnabled = false } = {}) {
+  { remindersEnabled = false, digestEnabled = false,
+  coverEnabled = false } = {}) {
   // B10-B AF2: startsAt is capped at create to now+366 d, but a
   // meetup created while the clock was stepped forward stayed
   // listed / RSVP-able (and burned an upcoming-cap slot, and
@@ -169,6 +171,12 @@ export function meetups(database, resolve, clock = Date.now,
          data.location?.trim().normalize("NFC") ?? null,
          room.revision, data.clientId ?? null]);
       await syncReminders(db, row.id);
+      // B44-B F30: confirmed change, same transaction, only
+      // on a genuinely new meetup (replay above writes none).
+      if (digestEnabled === true)
+        await recordDigestChange(db, { room: row.room_id,
+          actor: principal.accountId, subject: row.id,
+          kind: "meetup_created", revision: row.revision });
       return view(row);
     });
   }
@@ -279,11 +287,38 @@ export function meetups(database, resolve, clock = Date.now,
           meetup.created_by === principal.accountId, "unavailable");
         return viewOf(db, meetup, principal.accountId);
       }
+      // B45-B F32: an active, unexpired cover for THIS meetup
+      // grants its coverer the cancel right for this meetup
+      // only (exact-true wiring; flag off = no such right).
+      // No room-owner/member/history rights come with cover.
+      let coverRight = false;
+      if (coverEnabled === true &&
+          meetup.created_by !== principal.accountId &&
+          room.owner !== principal.accountId)
+        // B46-A BA46-2: a block either way between coverer
+        // and cover owner after accept left the scoped cancel
+        // right live; block ends the right (unblock restores).
+        coverRight = !!(await one(db,
+          `SELECT 1 FROM orbit_covers c
+           WHERE c.meetup_id=$1 AND c.coverer=$2 AND c.state='active'
+             AND c.revision=$3 AND c.expires_at > $4
+             AND NOT EXISTS (SELECT 1 FROM orbit_blocks bl
+               WHERE (bl.actor=c.owner AND bl.target=$2)
+                  OR (bl.actor=$2 AND bl.target=c.owner))`,
+          [data.id, principal.accountId, room.revision,
+           new Date(clock())]));
       check(meetup.created_by === principal.accountId ||
-        room.owner === principal.accountId, "unavailable");
+        room.owner === principal.accountId || coverRight,
+        "unavailable");
+      const wasCancelled = meetup.cancelled_at !== null;
       const row = await one(db,
         `UPDATE orbit_meetups SET cancelled_at=COALESCE(cancelled_at,$2)
          WHERE id=$1 RETURNING *`, [data.id, new Date(clock())]);
+      // B44-B F30: only the live->cancelled transition logs.
+      if (digestEnabled === true && !wasCancelled)
+        await recordDigestChange(db, { room: row.room_id,
+          actor: principal.accountId, subject: row.id,
+          kind: "meetup_cancelled", revision: row.revision });
       // Cancel invalidates pending+claimed jobs (reschedule is
       // cancel + create new, whose RSVP enqueues fresh jobs).
       await syncReminders(db, data.id);

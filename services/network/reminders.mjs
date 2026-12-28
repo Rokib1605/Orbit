@@ -417,7 +417,7 @@ export function validateReminderJob({ database, availability = null,
       return rows.length === 1;
     });
     if (!ok) return false;
-    const quiet = availability?.quietInfo?.(job.accountId, now);
+    const quiet = await availability?.quietInfo?.(job.accountId, now);
     if (quiet?.quiet)
       return quiet.until !== null && quiet.until > now &&
         quiet.until < until ? { deferUntil: quiet.until } : false;
@@ -434,12 +434,38 @@ export function validateReminderJob({ database, availability = null,
 // refused in code rather than faked. Provider throws propagate so
 // the worker counts a bounded job-level retry; no registered
 // target is {suppressed:"no_targets"}, never a fake "sent".
-export function createReminderDispatcher({ pushTokens, provider } = {}) {
-  if (!pushTokens || typeof pushTokens.targets !== "function" ||
-      !provider || provider.synthetic !== true ||
-      typeof provider.send !== "function")
+export function createReminderDispatcher({ pushTokens, provider,
+  allowProviderDispatch = false } = {}) {
+  // B44-C: a non-synthetic (adapter-shaped) provider is accepted
+  // ONLY when the caller explicitly allows provider dispatch --
+  // sessions() does so solely for an exact-true b37_push_dispatch
+  // wiring in lab/staging with a snapshotted provider. The
+  // f26-only path keeps refusing real providers in code.
+  // B45-A BA45-5: snapshot provider.send/synthetic and the
+  // pushTokens methods once, bound. Per-dispatch re-reads
+  // let swapping send after wiring retarget reminders; a
+  // throwing getter takes the same pinned refusal.
+  let providerSend = null, targetsFn = null, removeFn = null;
+  let synthetic = false;
+  try {
+    providerSend = provider && typeof provider === "object"
+      ? provider.send : null;
+    synthetic = provider && typeof provider === "object"
+      ? provider.synthetic === true : false;
+    targetsFn = pushTokens && typeof pushTokens === "object"
+      ? pushTokens.targets : null;
+    removeFn = pushTokens && typeof pushTokens === "object"
+      ? pushTokens.removeTarget : null;
+  } catch { providerSend = targetsFn = removeFn = null; }
+  if (typeof targetsFn !== "function" ||
+      typeof providerSend !== "function" ||
+      (!synthetic && allowProviderDispatch !== true))
     throw new Error(
       "reminder dispatch requires the synthetic provider (real FCM/APNs absent)");
+  providerSend = providerSend.bind(provider);
+  targetsFn = targetsFn.bind(pushTokens);
+  removeFn = typeof removeFn === "function"
+    ? removeFn.bind(pushTokens) : null;
   // B2-B W5: per-job memory of devices already sent/expired in
   // this process. A partial failure (device 1 sent, device 2
   // throws) previously retried the whole fan-out, re-notifying
@@ -459,33 +485,57 @@ export function createReminderDispatcher({ pushTokens, provider } = {}) {
     // (devices <=10 x providers 3); malformed never fatal.
     // jobId/accountId bound like other dedup keys: both are
     // retained in doneByJob / provider payloads.
-    if (!job || typeof job.jobId !== "string" ||
-        job.jobId.length < 1 || job.jobId.length > 128 ||
-        typeof job.accountId !== "string" ||
-        job.accountId.length < 1 || job.accountId.length > 128)
+    // B46-A BA46-5: job fields were re-read for validation,
+    // target lookup, done-set and dedupKey, so a getter could
+    // validate one account and dispatch the reminder wake-up
+    // to another. Snapshot exactly once; unreadable job is
+    // the same suppressed shape as a malformed one.
+    let jobId, jobAccountId;
+    try {
+      if (!job || typeof job !== "object")
+        return { sent: 0, suppressed: "no_targets" };
+      jobId = job.jobId;
+      jobAccountId = job.accountId;
+    } catch { return { sent: 0, suppressed: "no_targets" }; }
+    if (typeof jobId !== "string" ||
+        jobId.length < 1 || jobId.length > 128 ||
+        typeof jobAccountId !== "string" ||
+        jobAccountId.length < 1 || jobAccountId.length > 128)
       return { sent: 0, suppressed: "no_targets" };
-    const raw = await pushTokens.targets(job.accountId);
+    const raw = await targetsFn(jobAccountId);
     if (!Array.isArray(raw) || raw.length === 0)
       return { sent: 0, suppressed: "no_targets" };
     const seenTargets = new Set();
-    const unique = raw.filter((target) => {
-      if (!target || typeof target.deviceId !== "string" ||
-          target.deviceId.length < 1 || target.deviceId.length > 128 ||
-          !["fcm", "apns", "webpush"].includes(target.provider))
-        return false;
-      const key = JSON.stringify([target.deviceId, target.provider]);
-      if (seenTargets.has(key)) return false;
+    const unique = [];
+    for (const target of raw) {
+      // B45-A BA45-5: snapshot each target field once (the
+      // notificationDispatcher mirror); a getter must not
+      // validate one device and dispatch to another.
+      let deviceId, targetProvider, tokenHash;
+      try {
+        if (!target || typeof target !== "object") continue;
+        deviceId = target.deviceId;
+        targetProvider = target.provider;
+        tokenHash = target.tokenHash;
+      } catch { continue; }
+      if (typeof deviceId !== "string" ||
+          deviceId.length < 1 || deviceId.length > 128 ||
+          !["fcm", "apns", "webpush"].includes(targetProvider))
+        continue;
+      const key = JSON.stringify([deviceId, targetProvider]);
+      if (seenTargets.has(key)) continue;
       seenTargets.add(key);
-      return true;
-    }).slice(0, 30);
+      unique.push({ deviceId, provider: targetProvider, tokenHash });
+      if (unique.length >= 30) break;
+    }
     if (unique.length === 0)
       return { sent: 0, suppressed: "no_targets" };
-    let state = doneByJob.get(job.jobId);
+    let state = doneByJob.get(jobId);
     if (!state) {
       if (doneByJob.size >= 1000)
         doneByJob.delete(doneByJob.keys().next().value);
       state = { done: new Set(), sent: 0 };
-      doneByJob.set(job.jobId, state);
+      doneByJob.set(jobId, state);
     }
     let sent = 0, expired = 0;
     for (const target of unique) {
@@ -499,9 +549,9 @@ export function createReminderDispatcher({ pushTokens, provider } = {}) {
       // set must use the same key.
       const doneKey = JSON.stringify([target.deviceId, target.provider]);
       if (state.done.has(doneKey)) continue;
-      const result = await provider.send({ deviceId: target.deviceId,
+      const result = await providerSend({ deviceId: target.deviceId,
         provider: target.provider, kind: "reminder",
-        dedupKey: job.jobId });
+        dedupKey: jobId });
       // A result that is neither ok nor expired is a failed
       // send, not a delivery: throw before marking done so
       // the worker's bounded retry re-attempts this target.
@@ -513,9 +563,8 @@ export function createReminderDispatcher({ pushTokens, provider } = {}) {
         // B20-B AP4: same expired-token prune as
         // notificationDispatcher, hash-guarded; failure is
         // non-fatal (next dispatch re-tries the prune).
-        if (typeof pushTokens.removeTarget === "function" &&
-            typeof target.tokenHash === "string")
-          await pushTokens.removeTarget(target.deviceId,
+        if (removeFn && typeof target.tokenHash === "string")
+          await removeFn(target.deviceId,
             target.provider, target.tokenHash).catch(() => {});
       }
       else { sent++; state.sent++; }
@@ -532,10 +581,10 @@ export function createReminderDispatcher({ pushTokens, provider } = {}) {
     // the worker settles skipped, never a fake remindersSent.
     if (totalSent === 0 && expired > 0)
       return { sent: 0, expired, targets: unique.length,
-        suppressed: "all_expired", synthetic: true };
+        suppressed: "all_expired", synthetic };
     if (sent === 0 && expired === 0 && state.done.size > 0)
       return { sent: 0, expired: 0, targets: unique.length,
-        duplicate: true, alreadySent: totalSent, synthetic: true };
-    return { sent, expired, targets: unique.length, synthetic: true };
+        duplicate: true, alreadySent: totalSent, synthetic };
+    return { sent, expired, targets: unique.length, synthetic };
   };
 }

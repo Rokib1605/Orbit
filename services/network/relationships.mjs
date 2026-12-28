@@ -2,6 +2,7 @@
 // lookup or acting-user field is exposed. No crypto ceremony yet.
 import { createHash, randomBytes } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
+import { recordDigestChange } from "./since-left.mjs";
 
 const uuid=v=>typeof v==="string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
@@ -28,7 +29,8 @@ export const MAX_ACTIVE_MEMBERSHIPS=500;
 export const MAX_BLOCKS=500;
 const all=async(db,sql,args=[]) => (await db.query(sql,args)).rows;
 
-export function relationships(database, resolve, clock=Date.now) {
+export function relationships(database, resolve, clock=Date.now,
+  { digestEnabled = false } = {}) {
   // REV-03 finer-grained graph locks (docs/ADDA_LOCK_ORDERING.md):
   // the old single global lock serialized every invite/block/room
   // op for all users. Now each mutation locks only the accounts it
@@ -331,7 +333,13 @@ export function relationships(database, resolve, clock=Date.now) {
         await db.query("INSERT INTO orbit_members(room_id,account_id,joined_after) VALUES($1,$2,$3)",
           [data.room,data.member,r.last_seq]);
       }
-      await db.query("UPDATE orbit_rooms SET revision=revision+1 WHERE id=$1",[data.room]);
+      const bumped=await one(db,"UPDATE orbit_rooms SET revision=revision+1 WHERE id=$1 RETURNING revision",[data.room]);
+      // B44-B F30: member joined (new or reactivated), same
+      // transaction; already-active replay above writes none.
+      if (digestEnabled === true)
+        await recordDigestChange(db, { room: data.room,
+          actor: uid, subject: data.member,
+          kind: "member_joined", revision: bumped.revision });
       return roomInfo(db,data.room);
     });
   }

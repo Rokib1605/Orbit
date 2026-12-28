@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 import { syncMeetupReminders } from "./reminders.mjs";
+import { recordDigestChange } from "./since-left.mjs";
 const uuid = v => typeof v === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const check = (v, code = "invalid_request") => {if (!v) throw new NetworkFailure(code);};
 const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
@@ -18,7 +19,7 @@ const text = (v, max) => typeof v === "string" && v.trim().length > 0 &&
   !/[\u0000-\u001f\u007f\p{Cf}]/u.test(v);
 // B1-A: remindersEnabled exact-true only (see meetups.mjs).
 export function polls(database, resolve, clock = Date.now,
-  { remindersEnabled = false } = {}) {
+  { remindersEnabled = false, digestEnabled = false } = {}) {
   // B6-B AB6: polls was a broken-clock fail-open -- with a NaN
   // clock, closed() compared closes_at <= NaN (false), so an
   // expired poll read as open and accepted votes (verified),
@@ -218,7 +219,15 @@ export function polls(database, resolve, clock = Date.now,
         return results(db,poll,principal);
       }
       check(poll.creator===principal.accountId || r.owner===principal.accountId,"unavailable");
-      if (!poll.closed_at) poll=await one(db,"UPDATE orbit_polls SET closed_at=$2 WHERE id=$1 RETURNING *",[poll.id,new Date(clock())]);
+      if (!poll.closed_at) {
+        poll=await one(db,"UPDATE orbit_polls SET closed_at=$2 WHERE id=$1 RETURNING *",[poll.id,new Date(clock())]);
+        // B44-B F30: explicit close logs in-transaction;
+        // deadline closes materialise lazily in digest_get.
+        if (digestEnabled === true)
+          await recordDigestChange(db, { room: poll.room_id,
+            actor: principal.accountId, subject: poll.id,
+            kind: "poll_closed", revision: poll.revision });
+      }
       return results(db,poll,principal);
     });
   }
@@ -333,6 +342,13 @@ export function polls(database, resolve, clock = Date.now,
       }
       check(meetup.option_index===data.option &&
         +meetup.starts_at===data.startsAt,"id_conflict");
+      // B44-B F30: plan confirmed, only on the new conversion
+      // (row), never on an idempotent replay.
+      if (digestEnabled === true && row)
+        await recordDigestChange(db, { room: meetup.room_id,
+          actor: principal.accountId, subject: meetup.id,
+          secondary: poll.id, kind: "plan_confirmed",
+          revision: meetup.revision });
       if (remindersEnabled === true)
         await syncMeetupReminders(db, meetup.id, clock());
       return {id:meetup.id,room:meetup.room_id,poll:poll.id,

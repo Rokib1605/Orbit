@@ -114,7 +114,13 @@ test("AV4 privacy preview validates count shapes from the db adapter", async () 
     "mlsRosterMemberships", "mlsWelcomesPending", "mlsWelcomes",
     "mlsCommitsSent", "mlsClaimsMade", "mlsSoleRosterOpenGroups",
     "securityAuditEvents", "refreshTokens", "scheduledSettled",
-    "directPairs", "mlsRekeyPending"];
+    "directPairs", "mlsRekeyPending", "availability",
+    "moodPrefs", "branchesCreated", "branchEventsSent",
+    "pushVault", "fairMeetsCreated", "fairMeetReports",
+    "datesOwned", "dateReminders", "dateTimezone",
+    "digestChanges", "digestState", "covers",
+    "universeConsents", "universeAppearance", "homeCircles",
+    "circleCheckins", "skyPref", "focusSessions"]; // +B47-B
   const good = Object.fromEntries(fields.map((f) => [f, 0]));
   const preview = (row) => exportPreview(
     { query: async () => ({ rows: [row] }) }, UUID, T);

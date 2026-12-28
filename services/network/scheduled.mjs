@@ -49,7 +49,11 @@ export function dispatchDecision(job, roomState, now = Date.now()) {
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(job.sendAt))
     return { action: "fail", reason: "invalid_time" };
   if (now < job.sendAt) return { action: "skip" };
-  if (!roomState || roomState.room !== job.room || roomState.closed !== false || roomState.member !== true) {
+  // B35-C BE1: BB5 pinned the revision shape, but room equality
+  // was raw -- job.room === roomState.room === undefined (or
+  // ""/123/huge on both sides) decided send for a job bound to
+  // no real room. The room id takes the scheduleJob shape.
+  if (!roomState || !pureId(job.room) || roomState.room !== job.room || roomState.closed !== false || roomState.member !== true) {
     return { action: "fail", reason: "unavailable" };
   }
   // B32-B BB5: rev equality was the only check, so a shapeless

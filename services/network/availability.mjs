@@ -28,6 +28,7 @@
 // slow-clock device's legit set right after a clear may need one
 // retry with a fresh clientAt.
 import { NetworkFailure } from "./delivery.mjs";
+import { durableAvailabilityService } from "./availability-durable.mjs";
 
 const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
@@ -80,7 +81,13 @@ export function quietWindowEndsAt(nowMs, startMin, endMin) {
 }
 
 export function availabilityService(database, resolve, clock = Date.now,
-  { store = null } = {}) {
+  { store = null, durable = false } = {}) {
+  // B38-B IQ-06/F09: exact-true durable opt-in (flag-gated by
+  // the entrypoint, default OFF) delegates to the DB-backed
+  // service with identical semantics; anything else keeps the
+  // process-local prototype below unchanged.
+  if (durable === true)
+    return durableAvailabilityService(database, resolve, clock);
   if (store !== null)
     check(["get", "set", "delete", "entries"].every(
       (k) => typeof store[k] === "function"));
@@ -92,8 +99,14 @@ export function availabilityService(database, resolve, clock = Date.now,
     versions.set(accountId, version);
     return version;
   };
+  // B38-C adversarial (durable parity): a tombstone stamp
+  // must never regress below the existing one, or a queued
+  // replay stamped between the two resurrects a cleared /
+  // logged-out status.
   const tombstone = (accountId, at) =>
-    tombstones.set(accountId, { at, version: bump(accountId) });
+    tombstones.set(accountId, {
+      at: Math.max(at, tombstones.get(accountId)?.at ?? 0),
+      version: bump(accountId) });
   const checkClientAt = (value, now) => {
     if (value === undefined) return null;
     check(Number.isSafeInteger(value) && value > 0 &&
@@ -143,6 +156,14 @@ export function availabilityService(database, resolve, clock = Date.now,
   };
 
   async function set(access, data) {
+    // B39-A adversarial: fields were validated up front then
+    // re-read inside the transaction after the resolve await,
+    // so caller mutation during that await bypassed validation
+    // (unbounded ttl, invalid status/quiet window). Snapshot
+    // once, validate and store only the snapshot.
+    data = data && { status: data.status,
+      ttlMinutes: data.ttlMinutes, quietStart: data.quietStart,
+      quietEnd: data.quietEnd, clientAt: data.clientAt };
     check(data && STATUSES.includes(data.status));
     check(Number.isInteger(data.ttlMinutes) &&
       data.ttlMinutes >= 5 && data.ttlMinutes <= 24 * 60);
@@ -233,7 +254,8 @@ export function availabilityService(database, resolve, clock = Date.now,
       // stamp at the clear's own clientAt when given (not
       // receipt time), so clientAt ordering -- not delivery
       // order -- decides which queued sets the clear blocks.
-      tombstone(principal.accountId, clientAt ?? now);
+      tombstone(principal.accountId,
+        Math.max(clientAt ?? now, live?.clientAt ?? 0));
       return {};
     });
   }
@@ -349,9 +371,12 @@ export function availabilityService(database, resolve, clock = Date.now,
       // expiry / prior tombstone), which still blocks replays
       // created before it and remains sweepable.
       const now = clock();
-      tombstone(accountId, Number.isFinite(now) ? now : Math.max(
+      tombstone(accountId, Math.max(
+        Number.isFinite(now) ? now : 0,
+        entry?.clientAt ?? 0,
         tombstones.get(accountId)?.at ?? 0,
-        Number.isFinite(entry?.expiresAt) ? entry.expiresAt : 0));
+        !Number.isFinite(now) &&
+          Number.isFinite(entry?.expiresAt) ? entry.expiresAt : 0));
       return had;
     } };
 }

@@ -13,8 +13,18 @@ const check = (c, code = "invalid_request") => {
 // Provider interface: { urls: string[], secret: string } supplied by
 // deployment config, never committed. Returns ICE server entries with
 // credentials expiring in ttlSeconds (default 10 minutes, max 1 hour).
-export function turnCredentials({ urls, secret, accountId, ttlSeconds = 600,
-  now = Date.now() } = {}) {
+export function turnCredentials(args = {}) {
+  // B47-C: snapshot args + urls once; the urls validated are
+  // the urls minted/returned, unreadable input fails pinned.
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    check(false);
+  let urls, secret, accountId, ttlSeconds, now;
+  try {
+    urls = Array.isArray(args.urls) ? [...args.urls] : args.urls;
+    secret = args.secret; accountId = args.accountId;
+    ttlSeconds = args.ttlSeconds === undefined ? 600 : args.ttlSeconds;
+    now = args.now === undefined ? Date.now() : args.now;
+  } catch { check(false); }
   // C-F8: bounded url list, >=32-char secret (offline dictionary
   // attack from one credential pair), TTL <=10min, and an opaque
   // username that does not leak the account id into TURN logs.
@@ -80,8 +90,16 @@ export function turnCredentials({ urls, secret, accountId, ttlSeconds = 600,
     expiresAt: new Date(expiry * 1000) };
 }
 
-export function verifyTurnCredential({ secret, username, credential,
-  now = Date.now() } = {}) {
+export function verifyTurnCredential(args = {}) {
+  // B47-C: snapshot once; unreadable input verifies false.
+  let secret, username, credential, now;
+  try {
+    if (!args || typeof args !== "object" || Array.isArray(args))
+      return false;
+    secret = args.secret; username = args.username;
+    credential = args.credential;
+    now = args.now === undefined ? Date.now() : args.now;
+  } catch { return false; }
   // AUTONOMOUS-NEXT2-A adversarial: now=NaN made both expiry
   // comparisons false, so an EXPIRED credential verified true
   // under a broken clock. Fail closed on a non-finite clock.

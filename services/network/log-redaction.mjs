@@ -75,10 +75,15 @@ function isSensitiveKey(key) {
   // BB1: suffix compounds (userPassword, clientCredential,
   // refreshSessionId) likewise; error_code is not a *code
   // suffix match here and stays observable via SAFE_SHAPE_KEYS.
+  // B35-C BE2: *code/*key compounds (recoveryCode, inviteCode,
+  // signingKey, masterKey) leaked short values verbatim; BB1's
+  // specific list could not cover the family. error_code /
+  // err_code stay observable via SAFE_SHAPE_KEYS.
   return SENSITIVE_KEYS.has(k) || k.endsWith("token") ||
     k.endsWith("secret") || k.endsWith("password") ||
     k.endsWith("passwd") || k.endsWith("credential") ||
-    k.endsWith("sessionid");
+    k.endsWith("sessionid") || k.endsWith("key") ||
+    (k.endsWith("code") && k !== "errorcode" && k !== "errcode");
 }
 
 // B24-B AT1: AR6 taught the object-key set the content/PII
@@ -86,14 +91,14 @@ function isSensitiveKey(key) {
 // so "title: ...", "phone: ..." and "?title=..." leaked short
 // values verbatim. Mirror the key set in both patterns.
 const QUERY_SECRET =
-  /([?&#](?:code|state|nonce|token|access_token|refresh_token|id_token|accessToken|refreshToken|idToken|sessionToken|authorization|deviceKey|privateKey|publicKey|subjectId|subject|handle|challenge|client_secret|clientSecret|sub|grant|otp|api_key|apiKey|title|location|email|phone|name|options|alias|label|question|message|body|text|answer|sdp|candidate|envelope|welcome|credential|credentials|blobRef|thumbprint|pin|payload|package|commit|callback_url|callbackUrl|redirect_uri|redirectUri|auth_url|authUrl|sessionId|authHeader|cookieValue|passcode|verificationCode)=)[^&\s\"'#]+/gi;
+  /([?&#](?:code|state|nonce|token|access_token|refresh_token|id_token|accessToken|refreshToken|idToken|sessionToken|authorization|deviceKey|privateKey|publicKey|subjectId|subject|handle|challenge|client_secret|clientSecret|sub|grant|otp|api_key|apiKey|title|location|email|phone|name|options|alias|label|question|message|body|text|answer|sdp|candidate|envelope|welcome|credential|credentials|blobRef|thumbprint|pin|payload|package|commit|callback_url|callbackUrl|redirect_uri|redirectUri|auth_url|authUrl|sessionId|authHeader|cookieValue|passcode|verificationCode|[A-Za-z][A-Za-z0-9_]*?(?:Code|Key|_code|_key))=)[^&\s\"'#]+/gi;
 // B19-B AO2: the key may be quoted (JSON-shaped free text, e.g.
 // an upstream error body embedded in a message). The closing
 // quote after the key previously broke the key[:=] match, so
 // short secrets in JSON text leaked verbatim (only >=32-char
 // opaque shapes were caught by the backstop below).
 const KV_SECRET =
-  /(["']?)(handle|challenge|code|state|nonce|subjectId|subject|sub|client_secret|clientSecret|access_token|refresh_token|id_token|accessToken|refreshToken|idToken|sessionToken|deviceKey|privateKey|publicKey|token|refresh|verifier|password|passwd|secret|grant|envelope|welcome|credential|credentials|api_key|apiKey|otp|blobRef|question|options|message|body|text|answer|sdp|candidate|label|name|title|location|email|phone|alias|thumbprint|pin|payload|package|commit|callback_url|callbackUrl|redirect_uri|redirectUri|auth_url|authUrl|allowlist|cookie|bearer|sessionId|authHeader|cookieValue|passcode|verificationCode|session)\1(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}&"']+)/gi;
+  /(["']?)(handle|challenge|code|state|nonce|subjectId|subject|sub|client_secret|clientSecret|access_token|refresh_token|id_token|accessToken|refreshToken|idToken|sessionToken|deviceKey|privateKey|publicKey|token|refresh|verifier|password|passwd|secret|grant|envelope|welcome|credential|credentials|api_key|apiKey|otp|blobRef|question|options|message|body|text|answer|sdp|candidate|label|name|title|location|email|phone|alias|thumbprint|pin|payload|package|commit|callback_url|callbackUrl|redirect_uri|redirectUri|auth_url|authUrl|allowlist|cookie|bearer|sessionId|authHeader|cookieValue|passcode|verificationCode|session|[A-Za-z][A-Za-z0-9_]*?(?:Code|Key|_code|_key))\1(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}&"']+)/gi;
 // B27-B AW2: AT1 mirrored the content/PII keys into free text,
 // but plain/camelCase credential keys (token, authorization,
 // accessToken, deviceKey, ...) were missing, so short values

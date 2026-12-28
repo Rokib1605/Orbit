@@ -56,7 +56,25 @@ async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clo
   });
 }
 
-export async function enrollment(database, {env=process.env, clock=Date.now, fixture=false}={}) {
+export async function enrollment(database, options={}) {
+  // B47-C: snapshot wiring options once; unreadable/non-object
+  // options refuse pinned instead of crashing raw or silently
+  // defaulting (a string options bag previously meant real
+  // ceremony + process.env). The ceremony facade maps this to
+  // its 503; direct callers get the same fail-closed shape.
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new Error("enrollment options must be an object");
+  let env, clock, fixture;
+  try {
+    env = options.env === undefined ? process.env : options.env;
+    clock = options.clock === undefined ? Date.now : options.clock;
+    fixture = options.fixture === undefined ? false : options.fixture;
+  } catch { throw new Error("enrollment options must be an object"); }
+  if (typeof clock !== "function")
+    throw new Error("clock must be a function");
+  // A throwing clock is a broken clock: NaN fails every window
+  // check closed (sign_in) instead of leaking a raw error.
+  const readClock = () => { try { return clock(); } catch { return NaN; } };
   // REV-11 adversarial: only exact true is fixture (see
   // provider.mjs); truthy non-booleans get the real ceremony,
   // deployed registration default and provider config checks.
@@ -67,11 +85,14 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
   // keys enrollment + provider consult, by name, once.
   if (!env || typeof env !== "object" || Array.isArray(env))
     throw new Error("env must be an object");
-  env = Object.fromEntries(
-    ["ADDA_MODE", "ADDA_REGISTRATION", "ADDA_REGISTRATION_ALLOWLIST",
-      "ADDA_FLAGS", "ADDA_SYNTHETIC_DATA", "OIDC_REDIRECT_URI",
-      "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
-      "ADDA_OIDC_ALLOW_HTTP_LOOPBACK"].map((k) => [k, env[k]]));
+  try {
+    env = Object.fromEntries(
+      ["ADDA_MODE", "ADDA_REGISTRATION", "ADDA_REGISTRATION_ALLOWLIST",
+        "ADDA_FLAGS", "ADDA_SYNTHETIC_DATA", "OIDC_REDIRECT_URI",
+        "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
+        "ADDA_APP_LINK_HOST",
+        "ADDA_OIDC_ALLOW_HTTP_LOOPBACK"].map((k) => [k, env[k]]));
+  } catch { throw new Error("env must be an object"); }
   // A14 + REV-10 adversarial: synthetic fixture identities must
   // never mint sessions outside explicit lab mode. An unrecognised
   // ADDA_MODE (typo/case, e.g. "Production") previously bypassed
@@ -100,6 +121,14 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
   if (trusted.protocol!=="https:" || trusted.username || trusted.password ||
       trusted.href!==trusted.origin+trusted.pathname)
     throw new Error("Expected a fixed HTTPS redirect");
+  // B37-B App Links pin (defense in depth beyond config.mjs /
+  // auth-ceremony.mjs): when the owner configured an App Links
+  // host, the redirect host must equal it exactly, so a caller
+  // bypassing loadConfig cannot widen the callback target.
+  if (env.ADDA_APP_LINK_HOST !== undefined &&
+      (typeof env.ADDA_APP_LINK_HOST !== "string" ||
+       trusted.hostname !== env.ADDA_APP_LINK_HOST))
+    throw new Error("OIDC_REDIRECT_URI host must equal ADDA_APP_LINK_HOST");
   // REV-09B eviction notice: derived from the same strict flag
   // parser/gates as everywhere else (default off; lab opt-in;
   // staging synthetic-ack only; production/unknown forced off).
@@ -110,7 +139,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     mode,
     env.ADDA_SYNTHETIC_DATA === "1").enabled("eviction_notice");
   const identity=await provider(fixture,env);
-  const approval=deviceApprovals(database,clock,{evictionNotice});
+  const approval=deviceApprovals(database,readClock,{evictionNotice});
   const pending=new Map();
   let starting=0;
   // REV-20 adversarial: the per-source/per-key caps below
@@ -144,7 +173,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     // an IP/edge identifier: printable ASCII, no spaces.
     requireProof(typeof source==="string" && source.length>=1 &&
       source.length<=128 && /^[!-~]+$/.test(source));
-    const now=clock();
+    const now=readClock();
     // REV-20 adversarial: a broken/future clock made
     // ceremonies that never expire (NaN deadline: purge
     // comparison always false, verified begin accepted) or
@@ -176,7 +205,17 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
         (startingByThumb.get(thumbprint)??0)<3);
       bump(startingByThumb,thumbprint,1);
       thumbReserved=true;
-      const {url,proof}=await identity.begin(trusted.href,sample);
+      // B47-C: snapshot the provider result once; the stored
+      // proof is our copy, so later mutation/re-reads cannot
+      // retarget state/nonce/verifier mid-ceremony.
+      const begun=await identity.begin(trusted.href,sample);
+      const url=begun?.url, rawProof=begun?.proof;
+      const proof={state:rawProof?.state,nonce:rawProof?.nonce,
+        verifier:rawProof?.verifier};
+      requireProof(typeof url==="string" && url.length>=1 &&
+        url.length<=8192 &&
+        [proof.state,proof.nonce,proof.verifier].every(v=>
+          typeof v==="string" && v.length>=1 && v.length<=512));
       const handle=random();
       const challenge="ORBIT-device-v1."+random()+"."+thumbprint+"."+proof.state;
       pending.set(handle,{proof,key,thumbprint,challenge,source,deadline:now+300_000});
@@ -197,7 +236,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     // REV-20: a deadline further out than the ceremony window
     // is a future-dated/broken clock (see begin); the
     // ceremony does not get the extra time.
-    const verifyNow=clock();
+    const verifyNow=readClock();
     requireProof(item && Number.isSafeInteger(verifyNow) &&
       verifyNow<item.deadline && item.deadline-verifyNow<=300_000);
     let verified;
@@ -213,9 +252,16 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
       const sig=Buffer.from(signature,"base64url");
       requireProof(sig.toString("base64url")===signature &&
         verify("sha256",Buffer.from(item.challenge),item.key,sig));
-      verified=await identity.finish(url,item.proof);
-      const finishNow=clock();
-      requireProof(verified.issuer && verified.subject &&
+      const rawVerified=await identity.finish(url,item.proof);
+      // B47-C: snapshot identity once -- the issuer/subject
+      // checked here are the ones bindDevice/approval receive,
+      // never a second getter read.
+      verified={issuer:rawVerified?.issuer,subject:rawVerified?.subject};
+      const finishNow=readClock();
+      requireProof(typeof verified.issuer==="string" &&
+        verified.issuer.length>=1 && verified.issuer.length<=512 &&
+        typeof verified.subject==="string" &&
+        verified.subject.length>=1 && verified.subject.length<=512 &&
         Number.isSafeInteger(finishNow) && finishNow<item.deadline &&
         item.deadline-finishNow<=300_000);
     } catch {
@@ -227,7 +273,7 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
 
   async function finish(handle,callback,signature) {
     const {verified,item}=await verifyCeremony(handle,callback,signature);
-    return bindDevice(database,verified,item.thumbprint,item.deadline,clock,registration,allowlist,evictionNotice);
+    return bindDevice(database,verified,item.thumbprint,item.deadline,readClock,registration,allowlist,evictionNotice);
   }
 
   // A new device on an existing account must prove the same recent OIDC
@@ -237,7 +283,50 @@ export async function enrollment(database, {env=process.env, clock=Date.now, fix
     return approval.request(verified,item.key,item.thumbprint,item.deadline);
   }
 
-  return {begin,finish,requestDeviceApproval,
+  // B37-B recovery: OIDC re-proof + new-device proof for an
+  // EXISTING account. Known active device -> session (same
+  // bindDevice path as finish). Unknown device -> device
+  // approval by an existing active device (approval_required;
+  // no session until review/decide/claim). No account, a
+  // revoked/foreign key, or no active device to approve ->
+  // generic sign_in: recovery never registers an account and
+  // never bypasses approval. Lost-all-devices recovery needs
+  // the separately reviewed recovery-code ceremony
+  // (docs/ADDA_AUTH_ARCHITECTURE.md) and is not implemented
+  // here. The pre-check only routes; bindDevice and
+  // approval.request re-validate authoritatively in their
+  // transactions, so a race cannot widen the outcome.
+  async function recover(handle,callback,signature) {
+    const {verified,item}=await verifyCeremony(handle,callback,signature);
+    const route=await database.transaction(async db=>{
+      const account=await single(db,
+        "SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
+        [verified.issuer,verified.subject]);
+      if (!account) return "refused";
+      const binding=await single(db,
+        `SELECT d.account_id,d.revoked_at FROM orbit_device_keys k
+         JOIN orbit_devices d ON d.id=k.device_id WHERE k.thumbprint=$1`,
+        [item.thumbprint]);
+      if (binding)
+        return binding.account_id===account.id && !binding.revoked_at
+          ? "session" : "refused";
+      const active=await single(db,
+        `SELECT 1 AS ok FROM orbit_devices
+         WHERE account_id=$1 AND revoked_at IS NULL LIMIT 1`,[account.id]);
+      return active ? "approval" : "refused";
+    });
+    requireProof(route!=="refused");
+    if (route==="session") {
+      const pair=await bindDevice(database,verified,item.thumbprint,
+        item.deadline,readClock,registration,allowlist,evictionNotice);
+      return {status:"session",...pair};
+    }
+    const approvalRequest=await approval.request(
+      verified,item.key,item.thumbprint,item.deadline);
+    return {status:"approval_required",...approvalRequest};
+  }
+
+  return {begin,finish,requestDeviceApproval,recover,
     reviewDevice:approval.review, decideDevice:approval.decide,
     claimDevice:approval.claim};
 

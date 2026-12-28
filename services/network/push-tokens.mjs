@@ -1,14 +1,52 @@
 // Push token registry prototype (isolated). Tokens stored hashed;
 // dispatch/provider integration waits for staging + provider review.
 // Notifications must be wake-up only, never message content.
+//
+// B41-C durable sealed vault wiring (b37_push_vault, default OFF):
+// with vaultEnabled exact-true AND an injected 32-byte vaultKey,
+// register() also seals the provider token (push-vault.mjs
+// AES-256-GCM, AAD account+device+provider) into orbit_push_vault
+// (migration 037) in the SAME transaction as the hash row, and
+// resolveForDispatch() (internal, dispatch-adapter only; no RPC
+// op, no list/export) opens it after re-checking the live hash
+// row + non-revoked device and verifying the opened token's hash
+// -- a stale seal left by a flag-off re-register refuses instead
+// of dispatching the old token. The composite FK cascades every
+// hash-row deletion (unregister/logout/revoke/prune/cleanup) to
+// the sealed row. Flag off / truthy-non-true is today's hash-only
+// registry byte-identical, zero vault rows. Flag on without a
+// valid key fails register closed `unavailable` before any write
+// (never silently hash-only); unregister is never blocked by a
+// missing key. The key is integrator-injected only (KMS custody
+// + FCM/APNs credentials are owner gates; server.mjs has no key
+// source and threads none, so enabling the flag there alone
+// still wires no dispatch and claims no delivery, 0/56).
 import { createHash } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
+import { sealPushToken, openPushToken, copyPushVaultKey }
+  from "./push-vault.mjs";
 
 const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
 };
 
-export function pushTokens(database, resolve) {
+export function pushTokens(database, resolve, options = {}) {
+  // B46-C: unreadable wiring fails closed as enabled-without-key
+  // (sessions B45-A parity), never a construction crash and
+  // never silently hash-only.
+  let vaultEnabled = false, vaultKey = null, unreadable = false;
+  try {
+    ({ vaultEnabled = false, vaultKey = null } = options ?? {});
+  } catch { unreadable = true; }
+  const vaultOn = unreadable || vaultEnabled === true;
+  // Copy the key once (caller mutation/zeroing must not change
+  // vault behaviour); anything but exactly 32 copied bytes is no
+  // key at all. A key passed without exact-true enablement is
+  // not retained.
+  // B46-C: intrinsic copy (copyPushVaultKey) -- Buffer.from on a
+  // lying-length Uint8Array subclass copied padding/garbage as
+  // key material and passed the copied-length check.
+  const key = vaultOn ? copyPushVaultKey(vaultKey) : null;
   async function register(access, data) {
     // B34-B BD2: snapshot provider/token once. data.provider was
     // re-read after await resolve() and data.token re-read for
@@ -22,6 +60,10 @@ export function pushTokens(database, resolve) {
       typeof token === "string" &&
       /^[!-~]{16,512}$/.test(token));
     const tokenHash = createHash("sha256").update(token).digest("base64url");
+    // B41-C: vault requested but no valid key injected -- fail
+    // closed before any write rather than store hash-only while
+    // the operator believes tokens are sealed for dispatch.
+    if (vaultOn) check(key !== null, "unavailable");
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       // B4-B Z4: serialize registrations of the SAME token.
@@ -51,6 +93,25 @@ export function pushTokens(database, resolve) {
            SET token_hash=$4, account_id=$2, updated_at=clock_timestamp()`,
         [principal.deviceId, principal.accountId, provider, tokenHash],
       );
+      if (vaultOn) {
+        // B41-C: seal + upsert in the same transaction. The move
+        // DELETE above already cascaded any other device's sealed
+        // row for this token; the FK ties this row to the hash
+        // row just written, so hash and seal can never commit
+        // apart. Response shape is unchanged.
+        const sealed = sealPushToken(key, principal.accountId,
+          principal.deviceId, provider, token);
+        await db.query(
+          `INSERT INTO orbit_push_vault(device_id,provider,account_id,
+             token_hash,sealed_version,sealed_iv,sealed_tag,sealed_body)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+           ON CONFLICT(device_id,provider) DO UPDATE
+             SET account_id=$3, token_hash=$4, sealed_version=$5,
+               sealed_iv=$6, sealed_tag=$7, sealed_body=$8,
+               updated_at=clock_timestamp()`,
+          [principal.deviceId, provider, principal.accountId, tokenHash,
+           sealed.v, sealed.iv, sealed.tag, sealed.body]);
+      }
       return { provider, registered: true };
     });
   }
@@ -126,5 +187,44 @@ export function pushTokens(database, resolve) {
     });
   }
 
-  return { register, unregister, targets, removeTarget };
+  // B41-C internal dispatch-only read (push-vault.mjs contract):
+  // returns the plaintext token to the provider adapter and
+  // nothing else. Refuses unless the vault is on with a valid
+  // key, the sealed row still matches the live hash row and a
+  // non-revoked device, the seal authenticates under the AAD
+  // binding, and the opened token hashes to the stored hash
+  // (stale-seal guard). No RPC op exposes this.
+  async function resolveForDispatch(args = {}) {
+    const deviceId = args?.deviceId, provider = args?.provider;
+    check(typeof deviceId === "string" && deviceId.length >= 1 &&
+      deviceId.length <= 128 &&
+      ["fcm", "apns", "webpush"].includes(provider));
+    check(vaultOn && key !== null, "unavailable");
+    return database.transaction(async (db) => {
+      const { rows } = await db.query(
+        `SELECT v.account_id AS "accountId", v.token_hash AS "tokenHash",
+           v.sealed_version AS v, v.sealed_iv AS iv,
+           v.sealed_tag AS tag, v.sealed_body AS body
+         FROM orbit_push_vault v
+         JOIN orbit_push_tokens p
+           ON p.device_id=v.device_id AND p.provider=v.provider
+          AND p.token_hash=v.token_hash AND p.account_id=v.account_id
+         JOIN orbit_devices d
+           ON d.id=v.device_id AND d.account_id=v.account_id
+          AND d.revoked_at IS NULL
+         WHERE v.device_id=$1 AND v.provider=$2`,
+        [deviceId, provider]);
+      const row = Array.isArray(rows) ? rows[0] : null;
+      check(row && row.v === 1, "unavailable");
+      const token = openPushToken(key, row.accountId, deviceId,
+        provider, row);
+      check(/^[!-~]{16,512}$/.test(token) &&
+        createHash("sha256").update(token).digest("base64url") ===
+          row.tokenHash, "unavailable");
+      return token;
+    });
+  }
+
+  return { register, unregister, targets, removeTarget,
+    resolveForDispatch };
 }

@@ -184,7 +184,7 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
   // 27 -> 31, without updating this pin. Exact shape + counts
   // for this seed (1 account, 1 active device, 1 issued block,
   // everything else 0) so any future drift fails here.
-  assert.equal(Object.keys(exp.categories).length, 31);
+  assert.equal(Object.keys(exp.categories).length, 50) // +sky/focus (B47-B); // +universe/circle (B46-B) // +pushVault (B42-A) +fairmeet (B42-B) +datekeeper (B43-B) +digest (B44-B)
   assert.deepEqual(exp.categories, {
     devices: 1, activeDevices: 1, deviceKeys: 0, liveSessions: 0,
     friends: 0, blocksIssued: 1, activeMemberships: 0,
@@ -196,7 +196,14 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
     invitesIssued: 0, mlsKeyPackagesLive: 0,
     mlsRosterMemberships: 0, mlsWelcomesPending: 0,
     mlsClaimsMade: 0, refreshTokens: 0, scheduledSettled: 0,
-    directPairs: 0, mlsRekeyPending: 0,
+    directPairs: 0, mlsRekeyPending: 0, availability: 0,
+    moodPrefs: 0, branchesCreated: 0, branchEventsSent: 0,
+    pushVault: 0,
+    fairMeetsCreated: 0, fairMeetReports: 0,
+    datesOwned: 0, dateReminders: 0, dateTimezone: 0,
+    digestChanges: 0, digestState: 0, covers: 0,
+    universeConsents: 0, universeAppearance: 0, homeCircles: 0,
+    circleCheckins: 0, skyPref: 0, focusSessions: 0, // +B47-B
   });
   assert.ok(!("blocksReceived" in exp.categories));
   const del = await privacy.deletionPreview("good");
@@ -206,7 +213,7 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
   // Z6 downstream: wouldDelete 22 -> 28 (roomsOwned,
   // mlsRosterMemberships + the 4 new own-data rows). Exact
   // shape + counts for this seed, same rationale as above.
-  assert.equal(Object.keys(del.wouldDelete).length, 28);
+  assert.equal(Object.keys(del.wouldDelete).length, 41) // +sky/focus (B47-B); // +B46-B // +pushVault (B42-A) +fairMeetReports (B42-B) +datekeeper (B43-B) +digestState (B44-B)
   assert.deepEqual(del.wouldDelete, {
     account: 1, devices: 1, deviceKeys: 0, sessions: 0,
     friends: 0, blocksIssued: 1, memberships: 0, chatPrefs: 0,
@@ -217,10 +224,17 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
     mlsKeyPackages: 0, mlsWelcomes: 0, roomsOwned: 0,
     mlsRosterMemberships: 0, refreshTokens: 0,
     scheduledSettled: 0, directPairs: 0, mlsRekeyPending: 0,
+    availability: 0, moodPrefs: 0, pushVault: 0, fairMeetReports: 0,
+    datesOwned: 0, dateReminders: 0, dateTimezone: 0,
+    digestState: 0, universeConsents: 0, universeAppearance: 0,
+    circleCheckins: 0, skyPref: 0, focusSessions: 0, // +B47-B
   });
   assert.ok(!("blocks" in del.wouldDelete));
   assert.deepEqual(del.retainedOrAnonymized, {
-    eventsSent: 0, pollsCreated: 0, meetupsCreated: 0,
+    eventsSent: 0, branchesCreated: 0, branchEventsSent: 0,
+    fairMeetsCreated: 0,
+    pollsCreated: 0, meetupsCreated: 0, digestChanges: 0, covers: 0,
+    homeCircles: 0,
     mlsCommitsSent: 0, mlsClaimsMade: 0, securityAuditEvents: 0,
   });
   const man = await privacy.exportManifestPreview("good");

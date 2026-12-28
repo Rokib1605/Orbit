@@ -113,6 +113,37 @@ export function inbox(database, resolve, deliveryApi = null,
         [principal.accountId, cursor?.at ?? null, cursor?.room ?? null,
          limit + 1],
       );
+      // B36-C BF2: BA4 bounded syncAll's adapter page, but
+      // summary trusted rows verbatim -- more than limit+1
+      // rows, an unbounded members list, a huge envelope or
+      // a shapeless unread count rode whole to the client,
+      // defeating the limit bound. Real rows are the SQL
+      // shapes above (rooms <=32 members, envelope <=16384);
+      // anything else is a broken adapter, fail visibly.
+      const intOk = (v) => Number.isSafeInteger(v) && v >= 0;
+      const stampOk = (v) => v === null ||
+        (v instanceof Date && Number.isFinite(+v)) ||
+        (typeof v === "string" && v.length <= 64);
+      const rowOk = (row) => row && typeof row === "object" &&
+        !Array.isArray(row) && uuid(row.room) &&
+        ["direct", "group"].includes(row.kind) &&
+        (row.owner === null || uuid(row.owner)) &&
+        intOk(row.rev) && intOk(row.seq) && intOk(row.floor) &&
+        Array.isArray(row.members) && row.members.length <= 32 &&
+        row.members.every(uuid) && intOk(row.unread) &&
+        typeof row.pinned === "boolean" &&
+        typeof row.archived === "boolean" && stampOk(row.mute_until) &&
+        (row.last_id === null ||
+          (uuid(row.last_id) && intOk(row.last_seq_msg) &&
+           uuid(row.last_sender) &&
+           typeof row.last_envelope === "string" &&
+           row.last_envelope.length >= 1 &&
+           row.last_envelope.length <= 16384 &&
+           stampOk(row.last_at) &&
+           (row.last_cursor_at === null ||
+            validAt(row.last_cursor_at))));
+      check(Array.isArray(rows) && rows.length <= limit + 1 &&
+        rows.every(rowOk), "unavailable");
       const page = rows.slice(0, limit);
       return {
         rooms: page.map((row) => ({
@@ -212,6 +243,11 @@ export function inbox(database, resolve, deliveryApi = null,
               !(k in e) || strOk(e[k], 128)) &&
             (!("envelope" in e) || strOk(e.envelope, 16384)) &&
             (!("kind" in e) || strOk(e.kind, 32)) &&
+            // B40-B F14: reaction fields ride syncAll like sync,
+            // bounded the same way (enum names, boolean only).
+            (!("reaction" in e) || strOk(e.reaction, 32)) &&
+            (!("reactionActive" in e) ||
+              typeof e.reactionActive === "boolean") &&
             (!("at" in e) || e.at === null ||
               (typeof e.at === "string" && e.at.length <= 64) ||
               (e.at instanceof Date && Number.isFinite(+e.at)) ||
@@ -241,7 +277,7 @@ export function inbox(database, resolve, deliveryApi = null,
             events: page.events.map((e) => pick(e,
               ["id", "room", "seq", "rev", "sender", "deviceId",
                 "clientId", "envelope", "reply", "kind", "target",
-                "at"])),
+                "reaction", "reactionActive", "at"])),
             ...(page.receipts !== undefined ? {
               receipts: page.receipts.map((r) =>
                 pick(r, ["accountId", "through"])),

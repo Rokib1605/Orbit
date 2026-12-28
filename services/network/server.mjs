@@ -3,7 +3,7 @@
 // redirect URI) and bind loopback only, behind the TLS reverse
 // proxy in docs/staging/Caddyfile.template. This process serves
 // the RPC/refresh HTTP adapter and runs the worker tick; it does
-// perform enrollment only behind the oidc_ceremony flag
+// perform enrollment/recovery only behind the oidc_ceremony flag
 // (INT-next4, default OFF everywhere; staging synthetic-ack
 // only; production/unknown forced off + explicit ":on"
 // startup-refused in config.mjs) and must not be exposed
@@ -13,6 +13,8 @@ import { postgres, migrate } from "./database.mjs";
 import { sessions } from "./sessions.mjs";
 import { featureFlags } from "./flags.mjs";
 import { createNetworkServer } from "./http.mjs";
+import { startWorkerLoop } from "./worker-loop.mjs";
+import { createB37Integrator } from "./b37-integrator.mjs";
 
 const config = loadConfig(process.env);
 if (!config.deployed && process.env.ADDA_ALLOW_LAB_SERVER !== "1") {
@@ -39,6 +41,72 @@ const session = sessions(database, Date.now, {
   // config.mjs. Requires b05 too (meetups/availability ops).
   // Real FCM/APNs absent: enabling proves no push/alarm delivery.
   f26Reminders: flags.enabled("f26_reminders") && flags.enabled("b05"),
+  // B38-B IQ-06/F09: durable availability, default OFF
+  // (f09_durable_availability), staging synthetic-ack only,
+  // production forced off + startup-refused. Requires b05.
+  durableAvailability: flags.enabled("f09_durable_availability") &&
+    flags.enabled("b05"),
+  // B44-B F30 Since You Left, default OFF (f30_since_left),
+  // staging synthetic-ack only, production forced off +
+  // startup-refused. Requires b05 (meetup/poll sources).
+  // Confirmed-change metadata only; no push preview exists.
+  f30SinceLeft: flags.enabled("f30_since_left") &&
+    flags.enabled("b05"),
+  // B45-B F32 Claim & Cover, default OFF (f32_claim_cover),
+  // staging synthetic-ack only, production forced off +
+  // startup-refused. Requires b05 (meetup host duties).
+  // Responsibility handover only, never account takeover.
+  f32ClaimCover: flags.enabled("f32_claim_cover") &&
+    flags.enabled("b05"),
+  // B47-B F47 Focus Orbit quietCheck composition, default OFF
+  // (f47_focus_orbit), staging synthetic-ack only, production
+  // forced off + startup-refused. Requires b05 (dispatch seam).
+  // Synthetic dispatch only; no push/OS claim.
+  f47FocusOrbit: flags.enabled("f47_focus_orbit") &&
+    flags.enabled("b05"),
+  // B40-C: WebRTC signal hardening, default OFF
+  // (b37_webrtc_hardening), staging synthetic-ack only,
+  // production forced off. Requires b03 (call ops). Validates
+  // SDP/ICE before relay.
+  webrtcSignalHardening: flags.enabled("b37_webrtc_hardening") &&
+    flags.enabled("b03"),
+  // B43-C: TURN credential minting behind call-party
+  // authorization (same flag; call_ice_servers). No coturn
+  // deployment/secret exists in this entrypoint yet (owner
+  // gate: TURN host + secret management + private-relay-range
+  // denial), so urls/secret are null: enabling the flag alone
+  // mints nothing and call_ice_servers fails closed
+  // `unavailable` instead of handing out static credentials.
+  turnConfig: { enabled: flags.enabled("b37_webrtc_hardening") &&
+      flags.enabled("b03"), mode: config.mode,
+    urls: null, secret: null },
+  // B41-C: durable sealed push-token vault (b37_push_vault,
+  // default OFF; staging synthetic-ack only; production forced
+  // off). No KMS key source exists in this entrypoint yet
+  // (owner gate), so key is null: enabling the flag alone fails
+  // push_register closed `unavailable` instead of silently
+  // storing hash-only tokens, and wires no FCM/APNs dispatch.
+  pushVault: { enabled: flags.enabled("b37_push_vault") &&
+      flags.enabled("a07"), key: null },
+  // B42-C: encrypted media grants wired to the durable
+  // attachment manifest (b37_media_grants, default OFF; staging
+  // synthetic-ack only; production forced off). No object-store
+  // provider/credentials exist in this entrypoint yet (owner
+  // gate), so objectStore is null: enabling the flag alone fails
+  // attachment_complete closed `unavailable` instead of silently
+  // marking manifests ready without byte verification, exposes
+  // no media facade and mounts no byte route/RPC op.
+  mediaGrants: { enabled: flags.enabled("b37_media_grants") &&
+      flags.enabled("a07"), mode: config.mode, objectStore: null },
+  // B44-C: content-free push dispatch (b37_push_dispatch,
+  // default OFF; staging synthetic-ack only; production forced
+  // off). No FCM/APNs credentials or KMS vault key exist in
+  // this entrypoint yet (owner gate), so provider is null:
+  // enabling the flag alone sends nothing, dispatchWakeup
+  // fails closed `unavailable`, and validated reminders are
+  // never settled via the synthetic provider.
+  pushDispatch: { enabled: flags.enabled("b37_push_dispatch") &&
+      flags.enabled("a07"), mode: config.mode, provider: null },
   // REV-09B: default off (see flags.mjs/config.mjs). This
   // session serves RPC/refresh and never calls issue(); the
   // notice reaches a client only via the enrollment /
@@ -50,21 +118,54 @@ const session = sessions(database, Date.now, {
     dryRun: config.mlsRetentionDryRun,
   },
 });
-// INT-next4 SEC-02 ceremony wiring (synthetic, flag-off): only
-// an explicit oidc_ceremony opt-in constructs enrollment() --
-// which runs OIDC discovery against the configured issuer, so
-// an unreachable/misconfigured IdP fails startup closed instead
-// of serving a broken ceremony. Flag-off (the default) never
-// imports enrollment/provider and the routes do not exist.
-// Fixture identities are never wired here (fixture:false;
-// enrollment/provider refuse fixture outside lab regardless).
-// Registration policy stays config-owned (closed by default
-// deployed); http.mjs re-checks the flag per request.
+// INT-next4 SEC-02 ceremony wiring (synthetic, flag-off) +
+// B37-B P01 real auth wiring: only an explicit oidc_ceremony
+// opt-in mounts the ceremony routes (/v1/auth/* +
+// /v1/enrollment/* aliases, incl. recovery). Flag-off (the
+// default; production/unknown forced off) never imports the
+// ceremony and the routes do not exist. Flag-on mounts the
+// lazy auth-ceremony facade: PKCE + App Links contract is
+// validated synchronously, OIDC discovery runs on first use,
+// and a provider that is absent/misconfigured/unreachable
+// fails closed per-request with 503 auth_unavailable (no
+// session minted, no fake/fixture identity -- fixture:false
+// always here) instead of killing the whole process, so
+// health/readiness and already-issued sessions keep working
+// while the IdP is down. Registration policy stays
+// config-owned (closed by default deployed); http.mjs
+// re-checks the flag per request.
 let ceremony = null;
 if (flags.enabled("oidc_ceremony")) {
-  const { enrollment } = await import("./enrollment.mjs");
-  ceremony = await enrollment(database, { env: process.env, fixture: false });
-  console.log(logLine("info", "oidc_ceremony_enabled_synthetic"));
+  const { createAuthCeremony } = await import("./auth-ceremony.mjs");
+  ceremony = createAuthCeremony(database,
+    { env: process.env, fixture: false });
+  const status = ceremony.status();
+  console.log(logLine("info",
+    status.configured
+      ? "oidc_ceremony_enabled_synthetic"
+      : "oidc_ceremony_provider_absent_fail_closed",
+    { error_code: status.reason ?? undefined }));
+}
+// B39-C integrator seam (restored B41-A: B40 merged271 took
+// B40-C server.mjs wholesale and dropped this construction):
+// the single construction point for the B37-C slices (OpenMLS
+// boundary / media grants / push vault / WebRTC hardening).
+// Wired here with NO providers, credentials or keys, so every
+// gated access fails closed `unavailable` until an
+// owner-provisioned provider is injected at this call site;
+// nothing is mounted (no routes/RPC/worker), flag-off
+// (default; production/unknown forced off + explicit ":on"
+// startup-refused in config.mjs) loads none of the modules and
+// logs nothing. Enabling a b37_* flag alone promotes nothing.
+const b37 = createB37Integrator({ flags, mode: config.mode,
+  syntheticAck: process.env.ADDA_SYNTHETIC_DATA === "1" });
+{
+  const open = Object.entries(b37.status().kinds)
+    .filter(([, k]) => k.gateOpen).map(([kind]) => kind);
+  if (open.length)
+    console.log(logLine("info",
+      "b37_integrator_provider_absent_fail_closed",
+      { count: open.length }));
 }
 const app = createNetworkServer(session, {
   host: "127.0.0.1", port: config.port,
@@ -80,25 +181,55 @@ const app = createNetworkServer(session, {
 });
 if (flags.enabled("f26_reminders"))
   console.log(logLine("info", "f26_reminders_enabled_synthetic"));
+if (flags.enabled("f09_durable_availability"))
+  console.log(logLine("info", "f09_durable_availability_enabled_synthetic"));
+if (flags.enabled("b37_webrtc_hardening") && flags.enabled("b03")) {
+  console.log(logLine("info", "b37_webrtc_hardening_enabled_synthetic"));
+  console.log(logLine("info",
+    "b37_turn_config_absent_fail_closed"));
+}
+if (flags.enabled("b37_push_vault") && flags.enabled("a07"))
+  console.log(logLine("info", "b37_push_vault_key_absent_fail_closed"));
+if (flags.enabled("b37_media_grants") && flags.enabled("a07"))
+  console.log(logLine("info",
+    "b37_media_grants_store_absent_fail_closed"));
+if (flags.enabled("b37_push_dispatch") && flags.enabled("a07"))
+  console.log(logLine("info",
+    "b37_push_dispatch_provider_absent_fail_closed"));
 const address = await app.listen();
 console.log(logLine("info", "listening", { count: address.port }));
 
 const tickMs = workerTickMs(process.env); // REV-05: NaN-safe, clamped
-let ticking = false; // REV-06: never overlap worker ticks in-process
-const timer = setInterval(() => {
-  if (ticking) return;
-  ticking = true;
-  session.workers.runOnce({})
-    .catch(() => console.error(logLine("error", "worker_tick_failed")))
-    .finally(() => { ticking = false; });
-}, tickMs);
-timer.unref?.();
+// Codex lifecycle (preserved over union setInterval): fixed-delay
+// single-flight loop; stop() cancels the next tick and drains the
+// in-flight one, so shutdown never closes the DB under a tick.
+const worker = startWorkerLoop({
+  run: () => session.workers.runOnce({}),
+  intervalMs: tickMs,
+  onError: () => console.error(logLine("error", "worker_tick_failed")),
+});
 
-for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, async () => {
-    clearInterval(timer);
-    await app.close().catch(() => {});
-    await database.close().catch(() => {});
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // No new ticks or requests; drain both before closing the DB
+  // pool. Hard deadline: a wedged client/provider must not block
+  // restart (codex discipline).
+  const deadline = setTimeout(() => {
+    console.error(logLine("error", "shutdown_timeout"));
+    process.exit(1);
+  }, 30_000);
+  try {
+    const results = await Promise.allSettled([worker.stop(), app.close()]);
+    await database.close();
+    if (results.some(r => r.status === "rejected")) throw Error("shutdown failed");
+    clearTimeout(deadline);
     process.exit(0);
-  });
+  } catch {
+    clearTimeout(deadline);
+    process.exit(1);
+  }
 }
+for (const signal of ["SIGTERM", "SIGINT"])
+  process.on(signal, shutdown);
