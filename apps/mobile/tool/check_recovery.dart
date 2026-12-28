@@ -1,6 +1,8 @@
 // Standalone Dart contract check. No Flutter engine or device required.
-import '../lib/core/production_p09.dart';
-import '../lib/core/production_p13.dart';
+import 'dart:io';
+
+import 'package:orbit/core/production_p09.dart';
+import 'package:orbit/core/production_p13.dart';
 
 void check(bool ok, String label) {
   if (!ok) throw StateError(label);
@@ -81,5 +83,5 @@ void main() {
       .advance(TransferState.verifying, newOffsetBytes: 20)!
       .advance(TransferState.done, digestOk: true)!;
   check(done.digestVerified && done.wellFormed, 'valid retry rejected');
-  print('recovery contracts passed');
+  stdout.writeln('recovery contracts passed');
 }
