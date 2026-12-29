@@ -41,6 +41,12 @@ cp tool/android_native/MainActivity.kt "$kotlin_dir/"
 if ! grep -q 'RECORD_AUDIO' "$manifest"; then
   sed -i 's#</manifest>#    <uses-permission android:name="android.permission.RECORD_AUDIO"/>\n</manifest>#' "$manifest"
 fi
+if ! grep -q 'android.permission.CAMERA' "$manifest"; then
+  sed -i 's#</manifest>#    <uses-permission android:name="android.permission.CAMERA"/>\n</manifest>#' "$manifest"
+fi
+if ! grep -q 'POST_NOTIFICATIONS' "$manifest"; then
+  sed -i 's#</manifest>#    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n</manifest>#' "$manifest"
+fi
 if ! grep -q 'USE_BIOMETRIC' "$manifest"; then
   sed -i 's#</manifest>#    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n</manifest>#' "$manifest"
 fi
@@ -85,4 +91,9 @@ grep -q 'adda/secure_vault' "$kotlin_dir/AddaNativeChannels.kt" || fail 'native 
 grep -q 'USE_BIOMETRIC' "$manifest" || fail 'USE_BIOMETRIC permission missing'
 grep -q 'RECORD_AUDIO' "$manifest" || fail 'RECORD_AUDIO permission missing'
 grep -q 'adda/voice' "$kotlin_dir/AddaNativeChannels.kt" || fail 'voice channel not injected'
+grep -q 'android.permission.CAMERA' "$manifest" || fail 'CAMERA permission missing'
+grep -q 'POST_NOTIFICATIONS' "$manifest" || fail 'POST_NOTIFICATIONS permission missing'
+for ch in adda/attachment_picker adda/temp_files adda/notifications adda/push_token adda/camera_permission adda/mic_permission adda/audio_focus adda/pip adda/call_audio; do
+  grep -q "$ch" "$kotlin_dir/AddaNativeChannels.kt" || fail "$ch channel not injected"
+done
 flutter pub get --enforce-lockfile

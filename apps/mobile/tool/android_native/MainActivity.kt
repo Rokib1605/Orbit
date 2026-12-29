@@ -10,6 +10,24 @@ class MainActivity : FlutterActivity() {
         AddaNativeChannels.register(this, flutterEngine, intent)
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int,
+                                  data: Intent?) {
+        if (!AddaNativeChannels.onActivityResult(
+                this, requestCode, resultCode, data)) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>,
+        grantResults: IntArray) {
+        if (!AddaNativeChannels.onRequestPermissionsResult(
+                this, requestCode, permissions, grantResults)) {
+            super.onRequestPermissionsResult(
+                requestCode, permissions, grantResults)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
