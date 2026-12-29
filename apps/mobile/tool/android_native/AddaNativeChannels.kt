@@ -9,6 +9,9 @@ import android.app.Activity
 import android.content.Intent
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.content.pm.PackageManager
+import android.media.MediaRecorder
+import java.io.File
 import android.os.Build
 import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
@@ -47,6 +50,8 @@ object AddaNativeChannels {
             .setMethodCallHandler { call, result -> deviceProof(call, result) }
         MethodChannel(messenger, "adda/biometric")
             .setMethodCallHandler { call, result -> biometric(activity, call, result) }
+        MethodChannel(messenger, "adda/voice")
+            .setMethodCallHandler { call, result -> voice(activity, call, result) }
         appLinkChannel = MethodChannel(messenger, "adda/app_links")
         appLinkChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -239,6 +244,66 @@ object AddaNativeChannels {
                         // onAuthenticationFailed: prompt stays up;
                         // a single bad read is not a final answer.
                     })
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    // P20 voice notes: MediaRecorder to app-private cache only.
+    // Runtime RECORD_AUDIO consent is Dart/UI driven; native
+    // re-checks permission and fails closed. Bytes never leave
+    // device here (no upload/encryption claim).
+    private var recorder: MediaRecorder? = null
+    private var voiceFile: File? = null
+    private var voiceStartMs: Long = 0
+
+    private fun voice(activity: Activity, call: MethodCall,
+                      result: MethodChannel.Result) {
+        when (call.method) {
+            "start" -> {
+                if (activity.checkSelfPermission(
+                        android.Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED) {
+                    result.error("permission_denied", null, null); return
+                }
+                if (recorder != null) { result.success(false); return }
+                try {
+                    val maxMs = (call.argument<Int>("maxDurationMs") ?: 120000)
+                        .coerceIn(1000, 120000)
+                    val f = File(activity.cacheDir, "adda-voice-note.m4a")
+                    val r = if (Build.VERSION.SDK_INT >= 31)
+                        MediaRecorder(activity) else @Suppress("DEPRECATION") MediaRecorder()
+                    r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    r.setAudioEncodingBitRate(64000)
+                    r.setAudioSamplingRate(44100)
+                    r.setMaxDuration(maxMs)
+                    r.setOutputFile(f.absolutePath)
+                    r.prepare(); r.start()
+                    recorder = r; voiceFile = f
+                    voiceStartMs = System.currentTimeMillis()
+                    result.success(true)
+                } catch (e: Exception) {
+                    recorder = null
+                    result.error("unavailable", null, null)
+                }
+            }
+            "stop" -> {
+                val r = recorder
+                if (r == null) { result.success(0); return }
+                var ms = (System.currentTimeMillis() - voiceStartMs).toInt()
+                try { r.stop() } catch (e: Exception) { ms = 0 }
+                try { r.release() } catch (e: Exception) {}
+                recorder = null
+                result.success(ms.coerceIn(0, 120000))
+            }
+            "discard" -> {
+                try { recorder?.stop() } catch (e: Exception) {}
+                try { recorder?.release() } catch (e: Exception) {}
+                recorder = null
+                voiceFile?.delete(); voiceFile = null
+                result.success(null)
             }
             else -> result.notImplemented()
         }
