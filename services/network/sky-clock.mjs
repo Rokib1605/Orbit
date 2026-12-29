@@ -24,8 +24,16 @@
 // grammar): a stale replay is id_conflict, >5 min future is
 // invalid_request, same clientAt + same value is an idempotent
 // replay returning the stored version, same clientAt +
-// different value is id_conflict. Zone/offset/clientAt are
-// server-readable plaintext metadata until P01 + P06.
+// different value is id_conflict. B48-A BA48-1: a stored
+// clientAt inside the +5 min future skew must not poison
+// the guard -- verbatim comparison id_conflicted every
+// correct-clock set for up to 5 minutes. While the stored
+// stamp is still future, the stale threshold is discounted
+// by the skew window (stored - 5 min, i.e. no later than
+// its receipt time), so a later correct-clock set wins;
+// exact same-clientAt replay/conflict rules are unchanged.
+// Zone/offset/clientAt are server-readable plaintext metadata
+// until P01 + P06.
 import { NetworkFailure } from "./delivery.mjs";
 import { parseIsoInstantMs } from "./time.mjs";
 
@@ -50,9 +58,39 @@ const pub = (row) => row
       clientAt: null };
 
 export function skyClockService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
+    // B48-A BA48-4 parity: an absurd finite clock must fail
+    // closed unavailable, not reach Date/pg as Invalid Date.
+    check(Number.isFinite(now) && Math.abs(now) <= 8.64e15,
+      "unavailable");
     return now;
   };
 
@@ -76,9 +114,7 @@ export function skyClockService(database, resolve, clock = Date.now) {
         input.overrideMinutes <= 120));
     const clientMs = parseIsoInstantMs(input.clientAt);
     check(clientMs !== null);
-    const now = nowMs();
-    check(clientMs <= now + FUTURE_MS);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       // Serialize this account's pref mutations (namespace
       // 246187119, new; lock order resolve -> 119, no other
@@ -87,6 +123,10 @@ export function skyClockService(database, resolve, clock = Date.now) {
       await db.query(
         "SELECT pg_advisory_xact_lock(246187119, hashtext($1))",
         [principal.accountId]);
+      // B48-A BA48-1/2 parity: judge futurity at processing
+      // time (after resolve + lock), not receipt.
+      const now = nowMs();
+      check(clientMs <= now + FUTURE_MS);
       const existing = await one(db,
         `SELECT zone, override_minutes, version, client_at
          FROM orbit_sky_prefs WHERE account_id=$1 FOR UPDATE`,
@@ -97,7 +137,11 @@ export function skyClockService(database, resolve, clock = Date.now) {
             input.zone === existing.zone &&
             input.overrideMinutes === existing.override_minutes)
           return pub(existing); // idempotent replay, no bump
-        check(clientMs > storedMs, "id_conflict");
+        // BA48-1: discount a still-future stored stamp by
+        // the skew window so it cannot brick later sets.
+        const threshold = storedMs > now
+          ? storedMs - FUTURE_MS : storedMs;
+        check(clientMs > threshold, "id_conflict");
       }
       const row = existing
         ? await one(db,
@@ -121,7 +165,7 @@ export function skyClockService(database, resolve, clock = Date.now) {
 
   // Own pref only; no row = the generic default, version 0.
   async function get(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       return pub(await one(db,
         `SELECT zone, override_minutes, version, client_at

@@ -81,17 +81,82 @@ export function quietWindowEndsAt(nowMs, startMin, endMin) {
 }
 
 export function availabilityService(database, resolve, clock = Date.now,
-  { store = null, durable = false } = {}) {
+  options = {}) {
+  // B54-C: options were destructured in the signature, so a
+  // throwing durable/store getter crashed construction raw;
+  // database.transaction/resolve/clock and the store methods
+  // were re-read per op, so swapping any of them after wiring
+  // retargeted quiet-suppression reads/writes (verified), and
+  // a throwing/non-function clock crashed set/quietInfo raw
+  // instead of the pinned broken-clock denial. Snapshot +
+  // pin exactly once (intrinsic bind); unreadable options are
+  // refused, never a silent durable->local downgrade.
+  let store = null, durable = false;
+  try {
+    check(options && typeof options === "object" &&
+      !Array.isArray(options));
+    store = options.store ?? null;
+    durable = options.durable ?? false;
+  } catch (e) {
+    if (e?.code === "invalid_request") throw e;
+    check(false);
+  }
+  const clockFn = typeof clock === "function" ? clock : null;
+  clock = () => {
+    if (!clockFn) return NaN;
+    try { const v = clockFn(); return typeof v === "number" ? v : NaN; }
+    catch { return NaN; }
+  };
   // B38-B IQ-06/F09: exact-true durable opt-in (flag-gated by
   // the entrypoint, default OFF) delegates to the DB-backed
   // service with identical semantics; anything else keeps the
   // process-local prototype below unchanged.
   if (durable === true)
     return durableAvailabilityService(database, resolve, clock);
-  if (store !== null)
-    check(["get", "set", "delete", "entries"].every(
-      (k) => typeof store[k] === "function"));
-  const entries = store ?? new Map(); // account -> entry (shape above)
+  let transact = null;
+  try {
+    // B63-C: array/function database pinned its transaction.
+    const fn = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof fn === "function")
+      transact = Function.prototype.bind.call(fn, database);
+  } catch { transact = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const principalId = async (db, access) => {
+    check(transact && resolveFn, "unavailable");
+    const principal = await resolveFn(db, access);
+    let accountId;
+    // B63-C: array/function principal bound identity.
+    try { accountId = principal &&
+      typeof principal === "object" &&
+      !Array.isArray(principal)
+      ? principal.accountId : null; }
+    catch { accountId = null; }
+    check(typeof accountId === "string" && accountId.length >= 1 &&
+      accountId.length <= 128, "sign_in");
+    return accountId;
+  };
+  let entries;
+  if (store === null) entries = new Map();
+  else {
+    try {
+      // B63-C: array/function store pinned its methods.
+      check(typeof store === "object" && !Array.isArray(store));
+      const methods = {};
+      for (const k of ["get", "set", "delete", "entries"]) {
+        const fn = store[k];
+        check(typeof fn === "function");
+        methods[k] = Function.prototype.bind.call(fn, store);
+      }
+      entries = { get: methods.get, set: methods.set,
+        delete: methods.delete,
+        has: (k) => methods.get(k) !== undefined,
+        [Symbol.iterator]: () => methods.entries() };
+    } catch (e) {
+      if (e?.code === "invalid_request") throw e;
+      check(false);
+    }
+  }
   const tombstones = new Map(); // account -> {at, version}
   const versions = new Map(); // account -> monotonic mutation count
   const bump = (accountId) => {
@@ -161,9 +226,11 @@ export function availabilityService(database, resolve, clock = Date.now,
     // so caller mutation during that await bypassed validation
     // (unbounded ttl, invalid status/quiet window). Snapshot
     // once, validate and store only the snapshot.
-    data = data && { status: data.status,
-      ttlMinutes: data.ttlMinutes, quietStart: data.quietStart,
-      quietEnd: data.quietEnd, clientAt: data.clientAt };
+    try {
+      data = data && { status: data.status,
+        ttlMinutes: data.ttlMinutes, quietStart: data.quietStart,
+        quietEnd: data.quietEnd, clientAt: data.clientAt };
+    } catch { check(false); }
     check(data && STATUSES.includes(data.status));
     check(Number.isInteger(data.ttlMinutes) &&
       data.ttlMinutes >= 5 && data.ttlMinutes <= 24 * 60);
@@ -181,8 +248,10 @@ export function availabilityService(database, resolve, clock = Date.now,
     const now = clock();
     check(Number.isFinite(now), "unavailable"); // B2-B W6
     const clientAt = checkClientAt(data.clientAt, now);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const accountId = await principalId(db, access);
+      const principal = { accountId };
       // B2-B W1: materialize an expired entry into its expiry
       // tombstone BEFORE the tombstone check. Previously the
       // tombstone was read first, so a queued set created before
@@ -226,13 +295,21 @@ export function availabilityService(database, resolve, clock = Date.now,
   }
 
   async function clear(access, data = {}) {
-    check(data && typeof data === "object" && !Array.isArray(data) &&
-      Object.keys(data).every((k) => k === "clientAt"));
+    let clientAtRaw;
+    try {
+      check(data && typeof data === "object" && !Array.isArray(data) &&
+        Object.keys(data).every((k) => k === "clientAt"));
+      clientAtRaw = data.clientAt;
+    } catch (e) {
+      if (e?.code === "invalid_request") throw e;
+      check(false);
+    }
     const now = clock();
     check(Number.isFinite(now), "unavailable"); // B2-B W6
-    const clientAt = checkClientAt(data.clientAt, now);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    const clientAt = checkClientAt(clientAtRaw, now);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const principal = { accountId: await principalId(db, access) };
       const live = liveEntry(principal.accountId, now);
       // A stale queued clear must not delete a newer set.
       if (clientAt !== null && live?.clientAt != null)
@@ -262,8 +339,9 @@ export function availabilityService(database, resolve, clock = Date.now,
 
   // Friends-only view; expired entries vanish; quiet hours mask status.
   async function friends(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const principal = { accountId: await principalId(db, access) };
       const { rows } = await db.query(
         `SELECT CASE WHEN a=$1 THEN b ELSE a END AS id FROM orbit_friends
          WHERE a=$1 OR b=$1`,
@@ -308,7 +386,8 @@ export function availabilityService(database, resolve, clock = Date.now,
   // account quiet right now, and until when? Quiet = status "quiet"
   // (until expiry) or inside the Dhaka quiet window (until window
   // end, capped by expiry). busy/away do not suppress dispatch.
-  function quietInfo(accountId, now = clock()) {
+  function quietInfo(accountId, now) {
+    if (now === undefined) now = clock();
     // B2-B W6: a non-finite clock must not read as "not quiet"
     // (fail-open dispatch) or keep an entry live forever.
     if (!Number.isFinite(now)) return { quiet: true, until: null };
@@ -323,7 +402,8 @@ export function availabilityService(database, resolve, clock = Date.now,
     return { quiet: until !== null, until };
   }
 
-  function sweep(now = clock()) {
+  function sweep(now) {
+    if (now === undefined) now = clock();
     if (!Number.isFinite(now)) return 0; // B2-B W6
     let removed = 0;
     for (const [accountId, entry] of entries)

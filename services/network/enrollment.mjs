@@ -13,6 +13,9 @@ const single = async (db, sql, args) => (await db.query(sql, args)).rows[0];
 
 async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clock,
   registration = "open", allowlist = new Set(), evictionNotice = false) {
+  // B53-C: shapeless pinned wiring (see enrollment()) refuses
+  // sign_in, never a raw TypeError/getter crash.
+  requireProof(typeof database?.transaction === "function");
   return database.transaction(async db => {
     // REV-03 scoped locks (docs/ADDA_LOCK_ORDERING.md), replacing
     // the global device lock: identity lock (246187104) then
@@ -57,6 +60,25 @@ async function bindDevice(database, {issuer, subject}, thumbprint, deadline, clo
 }
 
 export async function enrollment(database, options={}) {
+  // B53-C: database.transaction was re-read per op and the
+  // original object handed to deviceApprovals, so swapping
+  // it after wiring retargeted finish/recover/approval
+  // session-minting transactions, and a throwing
+  // transaction getter crashed finish raw (both verified;
+  // sessions B52-C parity). Pin it exactly once (intrinsic
+  // bind) into the frozen facade every op below sees;
+  // unreadable/shapeless wiring is a null transaction and
+  // the db-using ops refuse sign_in (begin needs no db).
+  let pinnedTx = null;
+  try {
+    // B61-C: array/function database carrying transaction
+    // pinned it (B60-C residual); shapeless pins null.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  database = Object.freeze({ transaction: pinnedTx });
   // B47-C: snapshot wiring options once; unreadable/non-object
   // options refuse pinned instead of crashing raw or silently
   // defaulting (a string options bag previously meant real
@@ -66,9 +88,13 @@ export async function enrollment(database, options={}) {
     throw new Error("enrollment options must be an object");
   let env, clock, fixture;
   try {
-    env = options.env === undefined ? process.env : options.env;
-    clock = options.clock === undefined ? Date.now : options.clock;
-    fixture = options.fixture === undefined ? false : options.fixture;
+    // B53-C: read each option exactly once (getter flip
+    // between the undefined check and the value read).
+    const envOpt = options.env, clockOpt = options.clock,
+      fixtureOpt = options.fixture;
+    env = envOpt === undefined ? process.env : envOpt;
+    clock = clockOpt === undefined ? Date.now : clockOpt;
+    fixture = fixtureOpt === undefined ? false : fixtureOpt;
   } catch { throw new Error("enrollment options must be an object"); }
   if (typeof clock !== "function")
     throw new Error("clock must be a function");
@@ -211,11 +237,17 @@ export async function enrollment(database, options={}) {
       const begun=await identity.begin(trusted.href,sample);
       const url=begun?.url, rawProof=begun?.proof;
       const proof={state:rawProof?.state,nonce:rawProof?.nonce,
-        verifier:rawProof?.verifier};
+        verifier:rawProof?.verifier,
+        redirect_uri:rawProof?.redirect_uri};
       requireProof(typeof url==="string" && url.length>=1 &&
         url.length<=8192 &&
         [proof.state,proof.nonce,proof.verifier].every(v=>
-          typeof v==="string" && v.length>=1 && v.length<=512));
+          typeof v==="string" && v.length>=1 && v.length<=512) &&
+        // B51-A BA51-1: a provider proof bound to any other
+        // redirect than the trusted one is refused here;
+        // finish() then re-checks the callback against it.
+        (proof.redirect_uri===undefined ||
+          proof.redirect_uri===trusted.href));
       const handle=random();
       const challenge="ORBIT-device-v1."+random()+"."+thumbprint+"."+proof.state;
       pending.set(handle,{proof,key,thumbprint,challenge,source,deadline:now+300_000});
@@ -298,6 +330,7 @@ export async function enrollment(database, options={}) {
   // transactions, so a race cannot widen the outcome.
   async function recover(handle,callback,signature) {
     const {verified,item}=await verifyCeremony(handle,callback,signature);
+    requireProof(typeof database.transaction === "function");
     const route=await database.transaction(async db=>{
       const account=await single(db,
         "SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",

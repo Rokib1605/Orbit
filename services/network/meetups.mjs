@@ -27,8 +27,55 @@ const text = (v, max) => v === undefined || v === null ||
 // f26_reminders && b05 flag result; default off). When on, create /
 // RSVP / cancel sync reminder jobs inside the same transaction.
 export function meetups(database, resolve, clock = Date.now,
-  { remindersEnabled = false, digestEnabled = false,
-  coverEnabled = false } = {}) {
+  options = {}) {
+  // B57-C: options were destructured in the signature,
+  // so a throwing getter / null crashed construction
+  // raw. Snapshot each field exactly once; unreadable
+  // or shapeless options keep every feature off.
+  let remindersEnabled = false;
+  let digestEnabled = false;
+  let coverEnabled = false;
+  try {
+    if (options && typeof options === "object" &&
+        !Array.isArray(options)) {
+      remindersEnabled = options.remindersEnabled === true;
+      digestEnabled = options.digestEnabled === true;
+      coverEnabled = options.coverEnabled === true;
+    }
+  } catch {
+    remindersEnabled = false;
+    digestEnabled = false;
+    coverEnabled = false;
+  }
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: a throwing / non-function clock crashed ops
+  // raw; normalize to NaN so the existing finite-clock
+  // guards fail closed.
+  const clockFn = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   // B10-B AF2: startsAt is capped at create to now+366 d, but a
   // meetup created while the clock was stepped forward stayed
   // listed / RSVP-able (and burned an upcoming-cap slot, and
@@ -39,13 +86,13 @@ export function meetups(database, resolve, clock = Date.now,
   // creator/owner as the cleanup path.
   const MAX_AHEAD_MS = MAX_AHEAD_366D_MS + 60_000;
   const boundDate = () => {
-    const now = clock();
+    const now = clockFn();
     check(Number.isFinite(now), "unavailable");
     return new Date(now + MAX_AHEAD_MS);
   };
   const syncReminders = async (db, meetupId) => {
     if (remindersEnabled === true)
-      await syncMeetupReminders(db, meetupId, clock());
+      await syncMeetupReminders(db, meetupId, clockFn());
   };
   async function member(db, principal, room) {
     check(uuid(room));
@@ -102,8 +149,8 @@ export function meetups(database, resolve, clock = Date.now,
     const startsAtMs = parseIsoInstantMs(data.startsAt);
     check(startsAtMs !== null);
     const startsAt = new Date(startsAtMs);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const room = await member(db, principal, data.room);
       check(room.kind === "group", "unavailable");
       // AUTONOMOUS-NEXT2-A adversarial: the clientId existence
@@ -150,8 +197,8 @@ export function meetups(database, resolve, clock = Date.now,
           return viewOf(db, existing, principal.accountId);
         }
       }
-      check(startsAtMs > clock() &&
-        startsAtMs <= clock() + MAX_AHEAD_366D_MS);
+      check(startsAtMs > clockFn() &&
+        startsAtMs <= clockFn() + MAX_AHEAD_366D_MS);
       // B2-B W3: current-revision only (see polls.mjs) --
       // retired upcoming meetups are unlistable/un-RSVP-able and
       // counting them blocked creation until they started
@@ -161,7 +208,7 @@ export function meetups(database, resolve, clock = Date.now,
          WHERE room_id=$1 AND revision=$3
            AND cancelled_at IS NULL AND starts_at>$2
            AND starts_at<=$4`,
-        [data.room, new Date(clock()), room.revision, boundDate()]);
+        [data.room, new Date(clockFn()), room.revision, boundDate()]);
       check(n < 50, "rate_limited");
       const row = await one(db,
         `INSERT INTO orbit_meetups(id,room_id,starts_at,created_by,title,location,revision,client_id)
@@ -183,8 +230,8 @@ export function meetups(database, resolve, clock = Date.now,
 
   async function list(access, data) {
     check(data && uuid(data.room));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const room = await member(db, principal, data.room);
       // B-F4: revision-scoped like polls. A meetup created under an
       // older roster (plaintext title/location) retires when the
@@ -202,7 +249,7 @@ export function meetups(database, resolve, clock = Date.now,
            AND m.cancelled_at IS NULL AND m.starts_at > $3
            AND m.starts_at <= $5
          ORDER BY m.starts_at LIMIT 100`,
-        [data.room, principal.accountId, new Date(clock()), room.revision,
+        [data.room, principal.accountId, new Date(clockFn()), room.revision,
          boundDate()]);
       return rows.map(view);
     });
@@ -210,15 +257,15 @@ export function meetups(database, resolve, clock = Date.now,
 
   async function rsvp(access, data) {
     check(data && uuid(data.id) && typeof data.going === "boolean");
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       // B17-B AM3: rsvp/cancel never checked the clock was
       // finite (list/create already fail closed via
       // boundDate/window) -- with a NaN clock every comparison
       // below was false, so a late/cancelled RSVP inserted and
       // cancel stamped an Invalid Date. Fail closed like polls
       // AB6, before any mutation.
-      check(Number.isFinite(clock()), "unavailable");
+      check(Number.isFinite(clockFn()), "unavailable");
       const meetup = await one(db,
         "SELECT room_id,cancelled_at,starts_at,revision FROM orbit_meetups WHERE id=$1 FOR UPDATE",
         [data.id]);
@@ -233,7 +280,7 @@ export function meetups(database, resolve, clock = Date.now,
       // changed); changing it, or a first RSVP late, still
       // fails unavailable. Future-dated meetups (AF2 broken
       // clock) never replay.
-      const rsvpNow = clock();
+      const rsvpNow = clockFn();
       if (meetup.cancelled_at || +meetup.starts_at <= rsvpNow ||
           +meetup.starts_at - rsvpNow > MAX_AHEAD_MS) {
         if (+meetup.starts_at - rsvpNow <= MAX_AHEAD_MS) {
@@ -258,9 +305,9 @@ export function meetups(database, resolve, clock = Date.now,
 
   async function cancel(access, data) {
     check(data && uuid(data.id));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
-      check(Number.isFinite(clock()), "unavailable"); // AM3
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
+      check(Number.isFinite(clockFn()), "unavailable"); // AM3
       const meetup = await one(db,
         "SELECT * FROM orbit_meetups WHERE id=$1 FOR UPDATE",
         [data.id]);
@@ -306,14 +353,14 @@ export function meetups(database, resolve, clock = Date.now,
                WHERE (bl.actor=c.owner AND bl.target=$2)
                   OR (bl.actor=$2 AND bl.target=c.owner))`,
           [data.id, principal.accountId, room.revision,
-           new Date(clock())]));
+           new Date(clockFn())]));
       check(meetup.created_by === principal.accountId ||
         room.owner === principal.accountId || coverRight,
         "unavailable");
       const wasCancelled = meetup.cancelled_at !== null;
       const row = await one(db,
         `UPDATE orbit_meetups SET cancelled_at=COALESCE(cancelled_at,$2)
-         WHERE id=$1 RETURNING *`, [data.id, new Date(clock())]);
+         WHERE id=$1 RETURNING *`, [data.id, new Date(clockFn())]);
       // B44-B F30: only the live->cancelled transition logs.
       if (digestEnabled === true && !wasCancelled)
         await recordDigestChange(db, { room: row.room_id,

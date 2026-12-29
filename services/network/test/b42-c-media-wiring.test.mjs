@@ -93,7 +93,7 @@ test("flag default off everywhere; opt-in lab/staging-ack only; schema 38", () =
     .enabled("b37_media_grants"), false);
   assert.equal(featureFlags("b37_media_grants:on", "production", true)
     .enabled("b37_media_grants"), false);
-  assert.equal(schemaVersion, 45); // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B) // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
 });
 
 test("flag off / truthy-non-true: no media facade, legacy complete", async (t) => {

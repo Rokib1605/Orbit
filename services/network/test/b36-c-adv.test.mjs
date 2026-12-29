@@ -22,6 +22,11 @@ test("BF1 presence snapshots room/visible across the resolve await", async () =>
       if (sql.includes("SELECT account_id FROM orbit_members"))
         return { rows: [{ account_id: A }, { account_id: B }] };
       if (sql.includes("orbit_blocks")) return { rows: [] };
+      // B52-A: B51-B F12 typing suppression queries
+      // orbit_blind_rounds; the stub must model an empty
+      // rounds table, not the [{}] catch-all (which read as
+      // a live blind round and suppressed all typing).
+      if (sql.includes("orbit_blind_rounds")) return { rows: [] };
       return { rows: [{}] };
     } };
     return presenceService(

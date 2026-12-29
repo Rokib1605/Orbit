@@ -89,7 +89,7 @@ test("AO3 config refuses ambient libpq service/TLS/auth overrides", () => {
       "postgres://u:p@db.adda-app.com:5432/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.adda-app.com",
     OIDC_CLIENT_ID: "cid",
-    OIDC_CLIENT_SECRET: "0123456789abcdef",
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123", /* B66-B realistic fixture */
     OIDC_REDIRECT_URI: "https://app.adda-app.com/callback",
     ADDA_APP_LINK_HOST: "app.adda-app.com",
   };

@@ -10,7 +10,18 @@ export function postgres(connectionString, options = {}) {
   if (!options || typeof options !== "object" ||
       Array.isArray(options))
     throw new Error("Invalid options: expected an object");
-  const { schema = "public", poolMax = 8 } = options;
+  // B55-C: destructuring after the shape check still let a
+  // throwing schema/poolMax getter crash construction raw
+  // (verified) instead of the pinned options refusal.
+  // Snapshot each field exactly once.
+  let schema, poolMax;
+  try {
+    const schemaOpt = options.schema, poolOpt = options.poolMax;
+    schema = schemaOpt === undefined ? "public" : schemaOpt;
+    poolMax = poolOpt === undefined ? 8 : poolOpt;
+  } catch {
+    throw new Error("Invalid options: expected an object");
+  }
   // B18-B AN4: an empty/undefined/non-string connectionString
   // made pg fall back to ambient PG* env / OS defaults, so a
   // lab server with no DATABASE_URL (config allows empty in
@@ -115,13 +126,30 @@ export function postgres(connectionString, options = {}) {
   };
 }
 
-const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql", "030-rev07.sql", "031-reminder-retry.sql", "032-scheduled-next-attempt.sql", "033-availability.sql", "034-mood.sql", "035-reactions.sql", "036-parallel-chat.sql", "037-push-vault.sql", "038-fair-meet.sql", "039-date-keeper.sql", "040-since-left.sql", "041-claim-cover.sql", "042-universe.sql", "043-home-circle.sql", "044-sky-clock.sql", "045-focus-orbit.sql"];
+const files = ["001-delivery.sql", "002-sessions.sql", "003-relationships.sql", "004-event-kinds.sql", "005-polls.sql", "006-poll-revision.sql", "007-device-label.sql", "008-device-keys.sql", "009-heart.sql", "010-scheduled.sql", "011-chat-controls.sql", "012-attachments.sql", "013-reminders.sql", "014-push-tokens.sql", "015-attachment-roster.sql", "016-multiroom-indexes.sql", "017-private-read-progress.sql", "018-mls-coordination.sql", "019-meetups.sql", "020-mls-welcomes.sql", "021-device-activity.sql", "022-mls-delivery.sql", "023-retention-indexes.sql", "024-attachment-grants.sql", "025-meetups.sql", "026-mls-claim-audit.sql", "027-mls-claim-audit.sql", "028-push-token-unique.sql", "029-rev04-hardening.sql", "030-rev07.sql", "031-reminder-retry.sql", "032-scheduled-next-attempt.sql", "033-availability.sql", "034-mood.sql", "035-reactions.sql", "036-parallel-chat.sql", "037-push-vault.sql", "038-fair-meet.sql", "039-date-keeper.sql", "040-since-left.sql", "041-claim-cover.sql", "042-universe.sql", "043-home-circle.sql", "044-sky-clock.sql", "045-focus-orbit.sql", "046-pulse.sql", "047-history-jump-index.sql", "048-daily-echo.sql", "049-wrapped-consent.sql", "050-live-thoughts.sql", "051-blind-typing.sql", "052-interactive.sql", "053-invisible-call.sql", "054-teleport.sql", "055-digital-touch.sql", "056-parallel-watch.sql", "057-ghost.sql", "058-mutual-wishes.sql", "059-memory-engine.sql", "060-memory-search.sql", "061-live-translation.sql", "062-message-teleport.sql", "063-adda-switch.sql", "064-who-said-it.sql", "065-inside-joke.sql", "066-pass-the-mic.sql", "067-same-minute.sql", "068-sound-tables.sql", "069-bluff-meter.sql", "070-time-shield.sql", "071-multiverse.sql", "072-fusion.sql", "073-group-shot.sql", "074-nearby-mesh.sql", "075-mystery.sql", "076-surprise-room.sql", "077-favour-loop.sql", "078-split-settle.sql", "079-promise-pact.sql", "080-fair-draw.sql", "081-borrow-board.sql", "082-moment-pool.sql", "083-x-gates.sql", "084-xg-gates.sql", "085-double-lock.sql", "086-message-layers-vault.sql"];
 export const schemaVersion = files.length;
 
 export async function migrate(database) {
+  // B55-C: database.transaction was read only after the
+  // migration files loaded, so swapping it while migrate()
+  // was in flight retargeted the whole migration to another
+  // database (verified EVIL), and shapeless/unreadable wiring
+  // crashed raw. Pin it (intrinsic bind) before any await;
+  // shapeless wiring is the pinned refusal.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  if (pinnedTx === null)
+    throw new Error("migration database unavailable");
   const migrations = await Promise.all(files.map(file =>
     readFile(new URL("./migrations/" + file, import.meta.url), "utf8")));
-  await database.transaction(async (db) => {
+  await pinnedTx(async (db) => {
     // Serialize migration invocations.
     await db.query("SELECT pg_advisory_xact_lock(246187101)");
     await db.query(`CREATE TABLE IF NOT EXISTS orbit_migrations (

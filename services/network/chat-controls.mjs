@@ -40,6 +40,35 @@ const view = (row) => ({
 });
 
 export function chatControls(database, resolve, clock = Date.now) {
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: a throwing / non-function clock crashed ops
+  // raw; normalize to NaN so the existing finite-clock
+  // guards fail closed.
+  const clockFn = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   async function member(db, principal, room) {
     check(uuid(room));
     const row = await one(
@@ -61,7 +90,7 @@ export function chatControls(database, resolve, clock = Date.now) {
       }
     }
     let muteMs = null;
-    const setNow = clock();
+    const setNow = clockFn();
     if (data.muteUntil !== undefined) {
       // B14-B AJ2: grammar/calendar/offset only here. The
       // future window used to run before the transaction, so
@@ -81,8 +110,8 @@ export function chatControls(database, resolve, clock = Date.now) {
     check(Object.keys(fields).length > 0);
     check(data.expectedVersion === undefined ||
       (Number.isInteger(data.expectedVersion) && data.expectedVersion >= 0));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       await member(db, principal, data.room);
       const existing = await one(
         db,
@@ -156,8 +185,8 @@ export function chatControls(database, resolve, clock = Date.now) {
   }
 
   async function list(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const { rows } = await db.query(
         `SELECT p.* FROM orbit_chat_prefs p
          JOIN orbit_rooms r ON r.id=p.room_id AND NOT r.closed
@@ -173,8 +202,8 @@ export function chatControls(database, resolve, clock = Date.now) {
   async function save(access, data) {
     check(data && uuid(data.room) && uuid(data.eventId) &&
       typeof data.saved === "boolean");
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       // B5-B AA2: unsave must not require current membership.
       // The 1000 cap counts every saved row, but a bookmark in a
       // room the account was removed from (or that closed) was
@@ -238,8 +267,8 @@ export function chatControls(database, resolve, clock = Date.now) {
   // the API (no cursor). Return up to the save cap; the response
   // stays bounded by that same cap.
   async function savedList(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const { rows } = await db.query(
         `SELECT s.room_id AS room, s.event_id AS "eventId", s.saved_at AS "savedAt"
          FROM orbit_saved_messages s

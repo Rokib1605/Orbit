@@ -69,6 +69,29 @@ const selectBranchEvent = `id, branch_id AS branch,
   'message' AS kind, created_at AS at`;
 
 export function branchService(database, resolve) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   // delivery.mjs authorize() parity: live device, membership
   // pre-check before the room lock (a non-member who knows the
   // room UUID cannot queue on FOR UPDATE), membership
@@ -125,7 +148,7 @@ export function branchService(database, resolve) {
     const { room, rev, clientId, anchor } =
       fields(data, ["room", "rev", "clientId", "anchor"]);
     check(number(rev, 1) && uuid(clientId) && uuid(anchor));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { r, member } = await authorize(db, principal, room, true);
       // Idempotent replay before revision/suspension checks
@@ -189,7 +212,7 @@ export function branchService(database, resolve) {
   // only branches whose anchor the caller can see.
   async function list(access, data) {
     const { room } = fields(data, ["room"]);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { member } = await authorize(db, principal, room);
       const { rows } = await db.query(`SELECT ${selectBranch}
@@ -208,7 +231,7 @@ export function branchService(database, resolve) {
   // already-closed is the desired state and replays unchanged.
   async function close(access, data) {
     const { room, branch } = fields(data, ["room", "branch"]);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { r, member } = await authorize(db, principal, room, true);
       const { shape } = await branchFor(db, room, branch, member);
@@ -238,7 +261,7 @@ export function branchService(database, resolve) {
     const reply = snap.reply ?? null;
     check(number(rev, 1) && uuid(clientId) && envelopeOk(envelope) &&
       (reply === null || uuid(reply)));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { r, member } = await authorize(db, principal, room, true);
       const { shape } = await branchFor(db, room, branch, member);
@@ -294,7 +317,7 @@ export function branchService(database, resolve) {
     const { room, branch } = snap;
     const after = snap.after ?? 0, limit = snap.limit ?? 50;
     check(number(after) && number(limit, 1, 100));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { r, member } = await authorize(db, principal, room);
       const { shape } = await branchFor(db, room, branch, member);
@@ -317,7 +340,7 @@ export function branchService(database, resolve) {
     const before = snap.before ?? null, limit = snap.limit ?? 50;
     check((before === null || number(before, 1)) &&
       number(limit, 1, 100));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { r, member } = await authorize(db, principal, room);
       const { shape } = await branchFor(db, room, branch, member);

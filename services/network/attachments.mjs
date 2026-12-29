@@ -71,20 +71,71 @@ const view = (row) => ({
 // only when a caller opts in explicitly (server.mjs does not).
 export const MAX_REDEEM_REPLAY_MS = 60_000;
 export function attachments(database, resolve, clock = Date.now,
-  { redeemReplayMs = 0,
-    // B42-C media wiring (b37_media_grants, default OFF): exact-true
-    // only, entrypoint passes flags.enabled("b37_media_grants") &&
-    // flags.enabled("a07") plus an integrator-injected object store
-    // (server.mjs has no provider yet and passes null). When on:
-    // authorizeMedia() is the media-grants authorizer bound to the
-    // durable manifest, complete()'s pending->ready transition is
-    // byte-verified against the store, and remove() deletes the
-    // stored ciphertext. When on WITHOUT a valid store, complete
-    // fails closed `unavailable` (never silently metadata-only)
-    // while reserve/list/remove stay unblocked. Off/truthy is
-    // today's metadata-only lifecycle, byte for byte.
-    mediaEnabled = false, mediaObjectStore = null } = {}) {
+  options = {}) {
+  // B53-C: options were destructured in the signature, so a
+  // throwing media/replay getter crashed construction raw
+  // (verified), a non-object options bag silently meant
+  // media-off metadata-only, and database.transaction was
+  // re-read per op so swapping it after wiring retargeted
+  // reserve/complete/list/remove/grant/redeem/authorize
+  // (verified; sessions passes a frozen facade, the direct
+  // facade must pin too -- media-grants parity). Snapshot
+  // each option exactly once and pin transaction (intrinsic
+  // bind) + resolve; unreadable wiring fails closed:
+  // media enabled-but-no-store (complete unavailable, never
+  // metadata-only), strict 0 replay, ops unavailable.
+  let redeemReplayMs = 0, mediaEnabled = false,
+    mediaObjectStore = null, optionsUnreadable = false;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    const replay = options.redeemReplayMs;
+    redeemReplayMs = replay === undefined ? 0 : replay;
+    const enabled = options.mediaEnabled;
+    mediaEnabled = enabled === undefined ? false : enabled;
+    const store = options.mediaObjectStore;
+    mediaObjectStore = store === undefined ? null : store;
+  } catch { optionsUnreadable = true; }
+  if (optionsUnreadable) {
+    // Any unreadable options field = media fail-closed
+    // (enabled-but-no-store) + strict replay, never raw.
+    redeemReplayMs = 0; mediaEnabled = true; mediaObjectStore = null;
+  }
   const mediaOn = mediaEnabled === true;
+  let pinnedTx = null;
+  try {
+    // B61-C: array/function database carrying transaction
+    // pinned it (B60-C residual); shapeless pins null.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null && resolveFn !== null, "unavailable");
+    return pinnedTx(fn);
+  };
+  // B58-C: the resolved principal was re-read per use, so a
+  // flipping accountId/deviceId getter checked membership /
+  // deleted a manifest as one account and keyed the byte-
+  // store deletion (or grant mint/burn) to another (verified
+  // remove() deleting B's bytes for A's manifest); shapeless
+  // principals crashed raw. Snapshot once, uuid-checked
+  // (teleport/mls parity), pinned sign_in.
+  const resolvePrincipal = async (db, access) => {
+    const raw = await resolveFn(db, access);
+    let accountId, deviceId;
+    // B61-C: array/function principal bound membership/deletion.
+    try {
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        accountId = raw.accountId; deviceId = raw.deviceId;
+      }
+    }
+    catch { accountId = deviceId = null; }
+    check(uuid(accountId) && uuid(deviceId), "sign_in");
+    return { accountId, deviceId };
+  };
   // Snapshot store methods once (bound): swapping methods on the
   // injected object after wiring must not retarget verification
   // or deletion. A store without get+remove is no store: byte
@@ -93,18 +144,34 @@ export function attachments(database, resolve, clock = Date.now,
   // an unreadable store is no store (complete fails closed).
   let storeGet = null, storeRemove = null;
   try {
+    // B61-C: array media store carrying get/remove wired
+    // byte verification/deletion (function was already out).
     storeGet = mediaOn && mediaObjectStore &&
-      typeof mediaObjectStore === "object"
+      typeof mediaObjectStore === "object" &&
+      !Array.isArray(mediaObjectStore)
       ? mediaObjectStore.get : null;
     storeRemove = mediaOn && mediaObjectStore &&
-      typeof mediaObjectStore === "object"
+      typeof mediaObjectStore === "object" &&
+      !Array.isArray(mediaObjectStore)
       ? mediaObjectStore.remove : null;
   } catch { storeGet = storeRemove = null; }
-  const mediaStore = typeof storeGet === "function" &&
-    typeof storeRemove === "function"
-    ? Object.freeze({ get: storeGet.bind(mediaObjectStore),
-        remove: storeRemove.bind(mediaObjectStore) })
-    : null;
+  // B51-C: bind was outside the guard -- a throwing/evil bind
+  // crashed construction or substituted unverified get/remove.
+  // Intrinsic bind, validated results; unreadable is no store
+  // (complete fails closed when mediaOn, as above).
+  let mediaStore = null;
+  try {
+    if (typeof storeGet === "function" &&
+        typeof storeRemove === "function") {
+      const bound = Object.freeze({
+        get: Function.prototype.bind.call(storeGet, mediaObjectStore),
+        remove: Function.prototype.bind.call(
+          storeRemove, mediaObjectStore) });
+      if (typeof bound.get === "function" &&
+          typeof bound.remove === "function")
+        mediaStore = bound;
+    }
+  } catch { mediaStore = null; }
   if (!Number.isInteger(redeemReplayMs) || redeemReplayMs < 0 ||
       redeemReplayMs > MAX_REDEEM_REPLAY_MS)
     throw new Error("redeemReplayMs must be an integer 0.." +
@@ -115,7 +182,10 @@ export function attachments(database, resolve, clock = Date.now,
   if (typeof clock !== "function")
     throw new Error("attachments clock must be a function");
   const nowMs = () => {
-    const now = clock();
+    // B53-C: a throwing clock threw raw out of every op
+    // (media-grants parity: pinned unavailable).
+    let now;
+    try { now = clock(); } catch { check(false, "unavailable"); }
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -172,8 +242,8 @@ export function attachments(database, resolve, clock = Date.now,
       // reserve, so complete() verifies against a pre-committed
       // digest instead of accepting any self-asserted value.
       digestOk(data.sha256));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       // Serialize reservations even across distinct rooms on this account.
       await db.query("SELECT id FROM orbit_accounts WHERE id=$1 FOR NO KEY UPDATE",
         [principal.accountId]);
@@ -269,8 +339,11 @@ export function attachments(database, resolve, clock = Date.now,
     } catch { check(false, "unavailable"); }
     check(bytes instanceof Uint8Array, "unavailable");
     const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
-    const intrinsic = (name) =>
-      Object.getOwnPropertyDescriptor(typedArray, name).get.call(bytes);
+      // B53-C: intrinsic call -- the accessor's own .call
+      // must not substitute the length/buffer read.
+      const intrinsic = (name) =>
+        Function.prototype.call.call(
+          Object.getOwnPropertyDescriptor(typedArray, name).get, bytes);
     let copy;
     try {
       const byteLength = intrinsic("byteLength");
@@ -303,8 +376,8 @@ export function attachments(database, resolve, clock = Date.now,
     data = snapData(data, ["id", "sha256"]);
     check(uuid(data.id) && digestOk(data.sha256));
     if (mediaOn && !mediaStore) {
-      return database.transaction(async (db) => {
-        const principal = await resolve(db, access);
+      return transact(async (db) => {
+        const principal = await resolvePrincipal(db, access);
         const row = await one(db,
           "SELECT * FROM orbit_attachments WHERE id=$1 AND account_id=$2 FOR UPDATE",
           [data.id, principal.accountId]);
@@ -330,8 +403,8 @@ export function attachments(database, resolve, clock = Date.now,
   // under the row lock, so the snapshot cannot go stale in a way
   // that marks a changed manifest ready.
   async function completeTransaction(access, data, inspectOnly) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       // Lock the row so a concurrent duplicate complete() cannot
       // race the pending->ready transition; completion is
       // idempotent for the same pre-committed digest (client retry
@@ -392,11 +465,17 @@ export function attachments(database, resolve, clock = Date.now,
     let kind, roomId, blobRef, ownerAccountId, sha256,
       sizeBytes, mediaKind, accountId, deviceId;
     try {
+      // B61-C: array/function args/principal authorized media.
+      if (!args || typeof args !== "object" || Array.isArray(args))
+        return false;
       ({ kind, roomId, blobRef, ownerAccountId,
-        sha256, sizeBytes, mediaKind } = args ?? {});
-      const principal = args?.principal;
-      accountId = principal?.accountId;
-      deviceId = principal?.deviceId;
+        sha256, sizeBytes, mediaKind } = args);
+      const principal = args.principal;
+      if (principal && typeof principal === "object" &&
+          !Array.isArray(principal)) {
+        accountId = principal.accountId;
+        deviceId = principal.deviceId;
+      }
     } catch { return false; }
     if (!["upload", "download"].includes(kind) ||
         !uuid(accountId) || !uuid(deviceId) || !uuid(roomId) ||
@@ -414,7 +493,9 @@ export function attachments(database, resolve, clock = Date.now,
     // retarget the authorization mid-check).
     const snap = { kind, accountId, deviceId, roomId, blobRef,
       ownerAccountId, sha256, sizeBytes, mediaKind };
-    return database.transaction(async (db) => {
+    if (pinnedTx === null) return false;
+    try {
+    return await transact(async (db) => {
       const device = await one(db,
         `SELECT 1 FROM orbit_devices
          WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL`,
@@ -445,14 +526,18 @@ export function attachments(database, resolve, clock = Date.now,
       }
       return revision === att.roster_revision;
     });
+    } catch (e) {
+      if (e?.code === "unavailable") return false;
+      throw e;
+    }
   }
 
   async function list(access, data) {
     data = snapData(data, ["room", "afterId"], true);
     check(uuid(data.room) &&
       (data.afterId === undefined || uuid(data.afterId)));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       const revision = await member(db, principal, data.room);
       // B1-B adversarial: the cursor subquery was unscoped -- an
       // afterId from ANOTHER room (caller not a member) silently
@@ -489,8 +574,8 @@ export function attachments(database, resolve, clock = Date.now,
   async function remove(access, data) {
     data = snapData(data, ["id"]);
     check(uuid(data.id));
-    const removed = await database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    const removed = await transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       let row = await one(db,
         `UPDATE orbit_attachments SET status='deleted'
          WHERE id=$1 AND account_id=$2 AND status<>'deleted' RETURNING *`,
@@ -541,8 +626,8 @@ export function attachments(database, resolve, clock = Date.now,
   async function grant(access, data) {
     data = snapData(data, ["id"]);
     check(uuid(data.id));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       // B1-B adversarial: this select took no row lock, so a
       // concurrent remove() could commit between the ready check
       // and the grant INSERT -- minting a live grant for a deleted
@@ -600,8 +685,8 @@ export function attachments(database, resolve, clock = Date.now,
     data = snapData(data, ["grant"]);
     check(typeof data.grant === "string" &&
       /^[A-Za-z0-9_-]{43}$/.test(data.grant));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       const grantHash =
         createHash("sha256").update(data.grant).digest("base64url");
       // REV-07 F17 burn-order fix: validate EVERY check before

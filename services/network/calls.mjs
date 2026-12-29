@@ -15,12 +15,38 @@ const TRANSITIONS = {
 // (CALL_STALE_MS), enforced in transition()/expireIfStale().
 export const CALL_MAX_LIFETIME_MS = 300_000 + 4 * 3600_000;
 
+const checkCallArgs = (v) => {
+  if (!v || typeof v !== "object" || Array.isArray(v))
+    throw new Error("invalid_call");
+};
+// B50-C: snapshot a call record exactly once (spread reads each
+// field once, extras like callerDevice preserved); shapeless or
+// throwing records are the pinned invalid_call, and the stamps
+// validated are the stamps retained.
+const snapshotCall = (call) => {
+  checkCallArgs(call);
+  try { return { ...call }; }
+  catch { throw new Error("invalid_call"); }
+};
+
 // REV-17 adversarial: ringMs was any positive safe integer, so
 // a caller could ring (and hold both parties busy / retain the
 // call state) effectively forever, bypassing the ring timeout
 // the stale-state expiry above relies on. Cap at 5 minutes;
 // the service path uses the 45 s default.
-export function createCall({ id, caller, callee, video = false, now = Date.now(), ringMs = 45000 }) {
+export function createCall(args) {
+  // B50-C: snapshot fields exactly once; shapeless/throwing
+  // input is the pinned invalid_call, never a raw TypeError.
+  let id, caller, callee, video, now, ringMs;
+  try {
+    checkCallArgs(args);
+    id = args.id; caller = args.caller; callee = args.callee;
+    // B54-C: read each field exactly once (the undefined-check
+    // + value form read a flipping getter twice).
+    video = args.video; if (video === undefined) video = false;
+    now = args.now; if (now === undefined) now = Date.now();
+    ringMs = args.ringMs; if (ringMs === undefined) ringMs = 45000;
+  } catch { throw new Error("invalid_call"); }
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(ringMs) ||
       ringMs<=0 || ringMs>300_000 ||
       !Number.isSafeInteger(now+ringMs) || typeof video!=="boolean" ||
@@ -53,8 +79,14 @@ const stampsOk = (call) =>
 const saneStamp = (...values) =>
   values.find((v) => Number.isSafeInteger(v)) ?? 0;
 
-export function transition(call, next, { now = Date.now(), reason = null } = {}) {
-  if (call.state === "ended") return call; // idempotent hang-up
+export function transition(call, next, options = {}) {
+  const snap = snapshotCall(call);
+  let now, reason;
+  try {
+    now = options?.now; if (now === undefined) now = Date.now();
+    reason = options?.reason; if (reason === undefined) reason = null;
+  } catch { now = NaN; reason = null; }
+  if (snap.state === "ended") return call; // idempotent hang-up
   // REV-19 adversarial: a future-dated createdAt (clock stepped
   // forward at invite, then corrected) made every deadline
   // comparison negative, so the call never expired, and this
@@ -63,13 +95,13 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
   // a call must always be possible; only forward transitions
   // require a sane clock.
   if (next !== "ended" &&
-      (!Number.isSafeInteger(now) || !stampsOk(call) ||
-        now < call.createdAt))
+      (!Number.isSafeInteger(now) || !stampsOk(snap) ||
+        now < snap.createdAt))
     throw new Error("invalid_time");
   // A broken clock must not block ending either; stamp the end
   // at the last sane state time so retention still reclaims it.
   if (!Number.isSafeInteger(now))
-    now = saneStamp(call.stateSince, call.createdAt);
+    now = saneStamp(snap.stateSince, snap.createdAt);
   // B23-B AS3: reason was an unbounded retained string, and a
   // bogus/prototype state name ("__proto__") resolved through
   // Object.prototype and crashed with a TypeError, blocking
@@ -78,16 +110,16 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
   if (reason !== null && (typeof reason !== "string" ||
       reason.length < 1 || reason.length > 64))
     throw new Error("invalid_call");
-  if (!Object.hasOwn(TRANSITIONS, call.state) ||
-      !TRANSITIONS[call.state].includes(next)) {
+  if (!Object.hasOwn(TRANSITIONS, snap.state) ||
+      !TRANSITIONS[snap.state].includes(next)) {
     // BE6: a Symbol state/next crashed the message template
     // itself; refuse cleanly like any bogus state (AS3).
     throw new Error("invalid_transition:" +
-      (typeof call.state === "string" ? call.state : "invalid") +
+      (typeof snap.state === "string" ? snap.state : "invalid") +
       "->" + (typeof next === "string" ? next : "invalid"));
   }
-  if (next !== "ended" && now >= call.ringDeadline &&
-      (call.state === "inviting" || call.state === "ringing")) return expireIfRinging(call,now);
+  if (next !== "ended" && now >= snap.ringDeadline &&
+      (snap.state === "inviting" || snap.state === "ringing")) return expireIfRinging(snap,now);
   // REV-18 adversarial: the stale limits below are per-state,
   // so toggling connected <-> reconnecting reset stateSince
   // forever (verified still connected after ~6.6 h of 119 s
@@ -95,45 +127,46 @@ export function transition(call, next, { now = Date.now(), reason = null } = {})
   // both parties busy and retaining the signal queue past the
   // 4 h connected ceiling. An absolute lifetime from creation
   // (max ring + connected ceiling) cannot be reset.
-  if (next !== "ended" && now - call.createdAt >= CALL_MAX_LIFETIME_MS)
-    return { ...call, state: "ended", stateSince: now,
+  if (next !== "ended" && now - snap.createdAt >= CALL_MAX_LIFETIME_MS)
+    return { ...snap, state: "ended", stateSince: now,
       endedAt: now, endReason: "timeout" };
   return {
-    ...call,
+    ...snap,
     state: next,
     stateSince: now,
-    endedAt: next === "ended" ? now : (call.endedAt ?? null),
-    endReason: next === "ended" ? reason ?? "hangup" : call.endReason,
+    endedAt: next === "ended" ? now : (snap.endedAt ?? null),
+    endReason: next === "ended" ? reason ?? "hangup" : snap.endReason,
   };
 }
 
 export function expireIfRinging(call, now = Date.now()) {
+  const snap = snapshotCall(call);
   // B26-B AV3: an unknown state matched no expiry arm and was
   // returned unchanged until the absolute lifetime, so sweep
   // never reclaimed it. Unknown state is a broken record: end
   // it now, like the broken-clock arms below.
-  if (!Object.hasOwn(TRANSITIONS, call.state) ||
-      (call.state !== "ended" && !stampsOk(call))) {
-    const at = saneStamp(call.stateSince, call.createdAt,
-      call.ringDeadline, now);
-    return { ...call, state: "ended", stateSince: at,
+  if (!Object.hasOwn(TRANSITIONS, snap.state) ||
+      (snap.state !== "ended" && !stampsOk(snap))) {
+    const at = saneStamp(snap.stateSince, snap.createdAt,
+      snap.ringDeadline, now);
+    return { ...snap, state: "ended", stateSince: at,
       endedAt: at, endReason: "timeout" };
   }
   // REV-18 adversarial: a non-integer now (NaN from a broken
   // clock) made every deadline comparison false, so ringing
   // and stale calls never expired. Fail closed like
-  // transition()'s invalid_time, by ending the call.
-  if (!Number.isSafeInteger(now) && call.state !== "ended")
-    return { ...call, state: "ended", stateSince: call.stateSince,
-      endedAt: call.ringDeadline, endReason: "timeout" };
+  // transition()'s invalid_time, by ending the snap.
+  if (!Number.isSafeInteger(now) && snap.state !== "ended")
+    return { ...snap, state: "ended", stateSince: snap.stateSince,
+      endedAt: snap.ringDeadline, endReason: "timeout" };
   // REV-19 adversarial: future-dated createdAt (see transition)
   // — now - createdAt is negative, so ring/stale/lifetime
-  // deadlines never fired. Fail closed and end the call.
-  if (call.state !== "ended" && now < call.createdAt)
-    return { ...call, state: "ended", stateSince: now,
+  // deadlines never fired. Fail closed and end the snap.
+  if (snap.state !== "ended" && now < snap.createdAt)
+    return { ...snap, state: "ended", stateSince: now,
       endedAt: now, endReason: "timeout" };
-  if ((call.state === "inviting" || call.state === "ringing") && now >= call.ringDeadline) {
-    return { ...call, state: "ended", stateSince: now, endedAt: now, endReason: "timeout" };
+  if ((snap.state === "inviting" || snap.state === "ringing") && now >= snap.ringDeadline) {
+    return { ...snap, state: "ended", stateSince: now, endedAt: now, endReason: "timeout" };
   }
   return call;
 }
@@ -153,15 +186,17 @@ export const CALL_STALE_MS = Object.freeze({
   reconnecting: 120_000, connected: 4 * 3600_000,
 });
 export function expireIfStale(call, now = Date.now()) {
-  const ringing = expireIfRinging(call, now);
-  if (ringing !== call || call.state === "ended") return ringing;
-  if (now - call.createdAt >= CALL_MAX_LIFETIME_MS)
-    return { ...call, state: "ended", stateSince: now,
+  const snap = snapshotCall(call);
+  const ringing = expireIfRinging(snap, now);
+  if (ringing !== snap) return ringing;
+  if (snap.state === "ended") return call;
+  if (now - snap.createdAt >= CALL_MAX_LIFETIME_MS)
+    return { ...snap, state: "ended", stateSince: now,
       endedAt: now, endReason: "timeout" };
-  const limit = CALL_STALE_MS[call.state];
-  const since = call.stateSince ?? call.createdAt;
+  const limit = CALL_STALE_MS[snap.state];
+  const since = snap.stateSince ?? snap.createdAt;
   if (limit && now - since >= limit)
-    return { ...call, state: "ended", stateSince: now,
+    return { ...snap, state: "ended", stateSince: now,
       endedAt: now, endReason: "timeout" };
   return call;
 }
@@ -215,8 +250,73 @@ const callOne = async (db, sql, params = []) => (await db.query(sql, params)).ro
 // rpc layer adds its own per-identity limit. No coturn
 // deployment, NAT traversal or media is claimed.
 export function callService(database, resolve, clock = Date.now,
-  { signalHardening = false, turn = null } = {}) {
+  options = {}) {
+  // B50-C: snapshot options once; unreadable wiring keeps
+  // hardening/TURN OFF (fail closed), never a construction
+  // crash. database.transaction/resolve/clock are pinned at
+  // construction; shapeless wiring fails ops closed
+  // unavailable instead of crashing raw (push-tokens parity).
+  let signalHardening = false, turn = null;
+  try {
+    // B61-C: array/function options carrying turn/hardening
+    // wired TURN minting; shapeless options keep both OFF.
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    signalHardening = options.signalHardening;
+    const turnOpt = options.turn;
+    turn = turnOpt === undefined ? null : turnOpt;
+  } catch { signalHardening = false; turn = null; }
   const hardening = signalHardening === true;
+  let transactionFn = null;
+  try {
+    // B61-C: array database pinned its transaction
+    // (function database was already shapeless here).
+    transactionFn = database && typeof database === "object" &&
+        !Array.isArray(database)
+      ? database.transaction : null;
+  } catch { transactionFn = null; }
+  if (typeof transactionFn === "function")
+    // B52-C: intrinsic bind (B51-C provider parity) -- the
+    // transaction fn's own bind must not substitute another fn
+    // or crash construction by throwing.
+    transactionFn = Function.prototype.bind.call(transactionFn, database);  else transactionFn = null;
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const clockFn = typeof clock === "function" ? clock : null;
+  const tick = () => {
+    let at;
+    try { at = clockFn(); } catch { callCheck(false, "unavailable"); }
+    callCheck(Number.isSafeInteger(at), "unavailable");
+    return at;
+  };
+  // Disconnect must still end calls under a broken clock:
+  // transition() stamps the end at the last sane state time.
+  const tickOrNaN = () => {
+    try { const at = clockFn(); return Number.isSafeInteger(at) ? at : NaN; }
+    catch { return NaN; }
+  };
+  const transact = (fn) => {
+    callCheck(transactionFn !== null, "unavailable");
+    return transactionFn(fn);
+  };
+  // Principal snapshotted once + shape-checked; a flipping
+  // accountId/deviceId cannot bind party/device checks to one
+  // identity and create/act as another.
+  const resolvePrincipal = async (db, access) => {
+    callCheck(resolveFn !== null, "unavailable");
+    const raw = await resolveFn(db, access);
+    let principal;
+    try {
+      // B61-C: array/function principal bound the caller.
+      principal = raw && typeof raw === "object" &&
+          !Array.isArray(raw)
+        ? { accountId: raw.accountId, deviceId: raw.deviceId }
+        : { accountId: null, deviceId: null };
+    } catch { callCheck(false, "unavailable"); }
+    callCheck([principal.accountId, principal.deviceId].every((v) =>
+      typeof v === "string" && v.length >= 1 && v.length <= 128),
+      "unavailable");
+    return principal;
+  };
   // B44-A adversarial: each config field was read more than
   // once (Array.isArray(urls) then [...urls]; typeof secret
   // then secret), so a getter flipping urls/secret between
@@ -226,10 +326,13 @@ export function callService(database, resolve, clock = Date.now,
   // fails closed (no minting), never a construction crash.
   let turnConfig = null;
   try {
-    const enabled = turn?.enabled, mode = turn?.mode;
-    const urls = turn?.urls, secret = turn?.secret;
-    const ttlSeconds = turn?.ttlSeconds;
-    const relayRequired = turn?.relayRequired;
+    // B61-C: array/function turn config minted credentials.
+    const plainTurn = turn && typeof turn === "object" &&
+      !Array.isArray(turn) ? turn : null;
+    const enabled = plainTurn?.enabled, mode = plainTurn?.mode;
+    const urls = plainTurn?.urls, secret = plainTurn?.secret;
+    const ttlSeconds = plainTurn?.ttlSeconds;
+    const relayRequired = plainTurn?.relayRequired;
     if (enabled === true && (mode === "lab" || mode === "staging"))
       turnConfig = Object.freeze({
         urls: Array.isArray(urls) ? Object.freeze([...urls]) : null,
@@ -248,7 +351,7 @@ export function callService(database, resolve, clock = Date.now,
   });
   // Advance deadlines on all paths, including when neither user polls.
   function sweep() {
-    const now = clock();
+    const now = tick();
     let removed = 0;
     for (const [id, current] of calls) {
       const call = expireIfStale(current, now);
@@ -289,7 +392,7 @@ export function callService(database, resolve, clock = Date.now,
     // Another request can cancel, accept or disconnect during the SQL read.
     const latest = calls.get(id);
     if (!latest) return;
-    const now = clock();
+    const now = tick();
     const call = allowed ? expireIfStale(latest, now) :
       transition(latest, "ended", { now, reason: "disconnected" });
     calls.set(id, call);
@@ -297,8 +400,8 @@ export function callService(database, resolve, clock = Date.now,
   }
 
   async function incoming(access) {
-    return database.transaction(async db => {
-      const principal = await resolve(db, access);
+    return transact(async db => {
+      const principal = await resolvePrincipal(db, access);
       sweep();
       const pending = [...calls.values()].find(c =>
         c.callee === principal.accountId && c.state === "ringing");
@@ -313,19 +416,22 @@ export function callService(database, resolve, clock = Date.now,
     // stranger the checks never saw. Snapshot once.
     let callee, video;
     try {
-      callee = data?.callee; video = data?.video;
+      // B61-C: array/function data carrying callee rang it.
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        callee = data.callee; video = data.video;
+      }
     } catch { callCheck(false); }
     callCheck(callUuidOk(callee) &&
       (video === undefined || typeof video === "boolean"));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       callCheck(callee !== principal.accountId);
       callCheck(await permitted(db, principal.accountId, callee), "unavailable");
       sweep();
       // C-F6: per-account invite rate (10/min) so invite/cancel
       // loops cannot fill the global table or harass callees;
       // ended-retained calls no longer count toward the global cap.
-      const nowMs = clock();
+      const nowMs = tick();
       // REV-20 adversarial: invite timestamps recorded while
       // the clock was stepped forward stay "recent" forever
       // after correction (nowMs - t negative < 60000), so 10
@@ -354,9 +460,9 @@ export function callService(database, resolve, clock = Date.now,
       inviteLog.set(principal.accountId, recent);
       let call = createCall({
         id: callUuid(), caller: principal.accountId, callee,
-        video: video ?? false, now: clock(),
+        video: video ?? false, now: tick(),
       });
-      call = transition(call, "ringing", { now: clock() });
+      call = transition(call, "ringing", { now: tick() });
       calls.set(call.id, { ...call, callerDevice: principal.deviceId });
       return view(call);
     });
@@ -373,13 +479,17 @@ export function callService(database, resolve, clock = Date.now,
     // Snapshot every field work may read, exactly once.
     let snap;
     try {
-      snap = { id: data?.id, cameraConsent: data?.cameraConsent,
-        kind: data?.kind, payload: data?.payload,
-        after: data?.after };
+      // B61-C: array/function data carrying id acted on it.
+      const plainData = data && typeof data === "object" &&
+        !Array.isArray(data) ? data : null;
+      snap = { id: plainData?.id,
+        cameraConsent: plainData?.cameraConsent,
+        kind: plainData?.kind, payload: plainData?.payload,
+        after: plainData?.after };
     } catch { callCheck(false); }
     callCheck(callUuidOk(snap.id));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       // B3-B: the device-binding check and the work below must
       // run against the SAME call object that is still current
       // after the currentCall() await. Previously both callee
@@ -436,7 +546,7 @@ export function callService(database, resolve, clock = Date.now,
     if (["accepted", "connecting", "connected", "reconnecting"]
         .includes(call.state)) return view(call);
     callCheck(call.state === "ringing", "unavailable");
-    let next = transition(call, "accepted", { now: clock() });
+    let next = transition(call, "accepted", { now: tick() });
     next = { ...next, calleeDevice: principal.deviceId };
     calls.set(call.id, next);
     return view(next);
@@ -448,7 +558,7 @@ export function callService(database, resolve, clock = Date.now,
       callCheck(call.state === "ringing" && principal.accountId ===
         (reason === "declined" ? call.callee : call.caller), "unavailable");
     }
-    const next = transition(call, "ended", { now: clock(), reason });
+    const next = transition(call, "ended", { now: tick(), reason });
     calls.set(call.id, next);
     // C-F5: signal queue (SDP/ICE incl. IP candidates) is deleted
     // at end, not re-readable through the retention window.
@@ -466,7 +576,7 @@ export function callService(database, resolve, clock = Date.now,
       if ((call.caller === accountId && call.callerDevice === deviceId) ||
           (call.callee === accountId && call.calleeDevice === deviceId)) {
         calls.set(call.id, transition(call, "ended",
-          { now: clock(), reason: "disconnected" }));
+          { now: tickOrNaN(), reason: "disconnected" }));
         signals.delete(call.id); turnMints.delete(call.id);
       }
     }
@@ -517,14 +627,14 @@ export function callService(database, resolve, clock = Date.now,
       callCheck(queue.filter(s => s.kind === data.kind).length < 4,
         "rate_limited");
     const entry = { seq: queue.length + 1, from: principal.accountId,
-      kind: data.kind, payload: data.payload, at: clock() };
+      kind: data.kind, payload: data.payload, at: tick() };
     queue.push(entry);
     signals.set(call.id, queue);
     let next = call;
     if (data.kind === "offer" && call.state === "accepted")
-      next = transition(call, "connecting", { now: clock() });
+      next = transition(call, "connecting", { now: tick() });
     if (data.kind === "answer" && call.state === "connecting")
-      next = transition(call, "connected", { now: clock() });
+      next = transition(call, "connected", { now: tick() });
     if (next !== call) calls.set(call.id, next);
     return { seq: entry.seq, state: next.state };
   });
@@ -556,7 +666,7 @@ export function callService(database, resolve, clock = Date.now,
     callCheck(["connected","reconnecting"].includes(call.state), "unavailable");
     const next = transition(call,
       call.state === "connected" ? "reconnecting" : "connected",
-      { now: clock() });
+      { now: tick() });
     calls.set(call.id, next);
     return view(next);
   });
@@ -579,7 +689,7 @@ export function callService(database, resolve, clock = Date.now,
       // lifetime <=4 h + ring, so honest reconnect refresh
       // fits with headroom; relay-credential farming does not.
       callCheck(minted < 30, "rate_limited");
-      const now = clock();
+      const now = tick();
       let out;
       try {
         out = turnConfigContract({ enabled: true,
@@ -601,8 +711,58 @@ export function callService(database, resolve, clock = Date.now,
         relayRequired: out.relayRequired };
     });
 
+  // B52-B F02/F08 internal helpers (never RPC-exposed):
+  // inCall drives invisible-call presence hiding;
+  // teleportBinding/moveDevice drive the F08 handover.
+  // moveDevice swaps the party's bound device, clears the
+  // signal queue + TURN mints (renegotiation on the new
+  // device; SDP/ICE for the old device never carries over)
+  // and drops connected -> reconnecting. Returns false
+  // (no change) unless the call is live and bound exactly
+  // to fromDevice for this account.
+  const inCall = (accountId) => {
+    sweep();
+    // B53-A BA53-1: busy() also counts a ringing callee, so
+    // any caller could hide (and oracle) an invisible-opted
+    // victim's presence for the whole ring window before
+    // they joined anything. The caller chose to call; the
+    // callee is in a call only once accept bound a device
+    // (teleportBinding parity). busy() itself is unchanged
+    // for invite admission.
+    return [...calls.values()].some(c =>
+      c.state !== "ended" && (c.caller === accountId ||
+        (c.callee === accountId && c.calleeDevice)));
+  };
+  const teleportBinding = (accountId, callId) => {
+    sweep();
+    const call = calls.get(callId);
+    if (!call || call.state === "ended") return null;
+    if (call.caller === accountId)
+      return { device: call.callerDevice, state: call.state };
+    if (call.callee === accountId && call.calleeDevice)
+      return { device: call.calleeDevice, state: call.state };
+    return null;
+  };
+  const moveDevice = (accountId, callId, fromDevice,
+    toDevice) => {
+    sweep();
+    const call = calls.get(callId);
+    if (!call || call.state === "ended") return false;
+    const role = call.caller === accountId ? "callerDevice"
+      : call.callee === accountId ? "calleeDevice" : null;
+    if (!role || call[role] !== fromDevice ||
+        fromDevice === toDevice) return false;
+    let next = { ...call, [role]: toDevice };
+    if (next.state === "connected")
+      next = transition(next, "reconnecting", { now: tick() });
+    calls.set(callId, next);
+    signals.delete(callId); turnMints.delete(callId);
+    return true;
+  };
+
   return {
     invite, incoming, accept, state, disconnect, sweep,
+    inCall, teleportBinding, moveDevice,
     decline: end("declined"), cancel: end("cancelled"), hangup: end("hangup"),
     signal, signalPoll, reconnect, iceServers,
   };

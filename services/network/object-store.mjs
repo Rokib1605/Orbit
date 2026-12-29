@@ -49,12 +49,22 @@ export function syntheticObjectStore(options = {}) {
   // same synthetic-store refusal, never a raw getter crash.
   let mode, syntheticAck, maxTotalBytes, maxBlobs;
   try {
-    const o = options ?? {};
+    // B49-C: array/shapeless options carrying mode:"lab"
+    // minted the synthetic store; only a plain options object
+    // may construct it (same refusal as production).
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options))
+      throw new Error(
+        "synthetic object store refused outside lab/synthetic-ack staging");
+    const o = options;
     mode = o.mode;
-    syntheticAck = o.syntheticAck === undefined ? false : o.syntheticAck;
-    maxTotalBytes = o.maxTotalBytes === undefined
-      ? 256 * 1024 * 1024 : o.maxTotalBytes;
-    maxBlobs = o.maxBlobs === undefined ? 10000 : o.maxBlobs;
+    // B53-C: exactly one read per option (getter flip).
+    const ackOpt = o.syntheticAck, totalOpt = o.maxTotalBytes,
+      blobsOpt = o.maxBlobs;
+    syntheticAck = ackOpt === undefined ? false : ackOpt;
+    maxTotalBytes = totalOpt === undefined
+      ? 256 * 1024 * 1024 : totalOpt;
+    maxBlobs = blobsOpt === undefined ? 10000 : blobsOpt;
   } catch {
     throw new Error(
       "synthetic object store refused outside lab/synthetic-ack staging");
@@ -70,7 +80,11 @@ export function syntheticObjectStore(options = {}) {
   // with the same error instead of a destructuring TypeError.
   if (!(mode === "lab" || (mode === "staging" && syntheticAck === true)))
     throw new Error("synthetic object store refused outside lab/synthetic-ack staging");
-  check(Number.isSafeInteger(maxTotalBytes) && maxTotalBytes > 0);
+  // B49-C: the byte cap was unbounded (maxBlobs was already
+  // capped); a configuration typo could disable the memory
+  // bound of this in-memory synthetic store entirely.
+  check(Number.isSafeInteger(maxTotalBytes) && maxTotalBytes > 0 &&
+    maxTotalBytes <= 1024 * 1024 * 1024);
   // B8-B AD4: the byte cap alone did not bound memory -- each
   // 1-byte blob costs a Map entry + key + Buffer far larger
   // than its accounted byte, so 5000 tiny blobs stored under
@@ -106,8 +120,11 @@ export function syntheticObjectStore(options = {}) {
       // subclass getter cannot override those) and charge,
       // digest and store only the copied Buffer.
       const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
+      // B53-C: intrinsic call -- the accessor's own .call
+      // must not substitute the length/buffer read.
       const intrinsic = (name) =>
-        Object.getOwnPropertyDescriptor(typedArray, name).get.call(bytes);
+        Function.prototype.call.call(
+          Object.getOwnPropertyDescriptor(typedArray, name).get, bytes);
       let byteLength;
       try { byteLength = intrinsic("byteLength"); }
       catch { check(false); }

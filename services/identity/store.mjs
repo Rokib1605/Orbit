@@ -3,7 +3,13 @@ import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 export const secret = () => randomBytes(32).toString("base64url");
-export const digest = (x) => createHash("sha256").update(x).digest("base64url");
+// B48-C: digest() of a missing/non-string value (fixture token
+// body without code_verifier) threw a raw createHash TypeError.
+export const digest = (x) => {
+  if (typeof x !== "string" && !(x instanceof Uint8Array))
+    throw new Rejected(400, "invalid_request");
+  return createHash("sha256").update(x).digest("base64url");
+};
 const minute = 60_000,
   ttl = 10 * minute;
 export class Rejected extends Error {
@@ -15,10 +21,28 @@ export class Rejected extends Error {
 export function check(ok, status = 403, code = "unavailable") {
   if (!ok) throw new Rejected(status, code);
 }
-export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}) {
+export function store(path = ":memory:", clock = Date.now, options = {}) {
+  // B48-C: constructor parity with the B47-C seams -- a null/
+  // string options or a throwing alpha1 getter crashed raw or
+  // silently defaulted, a non-string path reached DatabaseSync
+  // raw, and a non-function/throwing/NaN clock crashed later
+  // ops raw (or stamped sessions NaN). Snapshot + pin here.
+  check(typeof path === "string" && path.length >= 1 &&
+    path.length <= 4096 && typeof clock === "function" &&
+    options && typeof options === "object" &&
+    !Array.isArray(options), 400, "invalid_request");
+  let alpha1;
+  try { alpha1 = options.alpha1; }
+  catch { check(false, 400, "invalid_request"); }
   // REV-15 adversarial: only exact true installs the alpha
   // phone/delivery lab; a truthy "false" previously did.
   alpha1 = alpha1 === true;
+  const now = () => {
+    let value;
+    try { value = clock(); } catch { value = NaN; }
+    check(Number.isFinite(value), 503, "unavailable");
+    return value;
+  };
   const db = new DatabaseSync(path);
   db.exec(`
  PRAGMA foreign_keys=ON;
@@ -48,12 +72,15 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       throw e;
     }
   }
-  function prune() {
-    run("DELETE FROM sessions WHERE expires<=?", now());
-    run("DELETE FROM invites WHERE expires<=?", now());
+  function prune(at) {
+    // B54-C: one clock reading per op -- a flipping clock
+    // pruned sessions/invites/devices against different times.
+    const t = at === undefined ? now() : at;
+    run("DELETE FROM sessions WHERE expires<=?", t);
+    run("DELETE FROM invites WHERE expires<=?", t);
     run(
       "UPDATE devices SET status='expired',code=NULL WHERE status='pending' AND deadline<=?",
-      now(),
+      t,
     );
   }
   function account(issuer, subject, alias) {
@@ -88,23 +115,32 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     return row;
   }
   function devices(uid) {
+    // B48-C: a non-string/unbounded uid reached the SQLite
+    // binder as an opaque TypeError instead of a clean 400.
+    check(typeof uid === "string" && uid.length >= 1 &&
+      uid.length <= 128, 400, "invalid_request");
     prune();
     return all(
       "SELECT * FROM devices WHERE uid=? AND status IN ('trusted','pending')",
       uid,
     );
   }
-  function session(device) {
+  function session(device, at) {
     const sid = randomUUID(),
       access = secret(),
       refresh = secret();
+    // B54-C: until/expires from ONE reading; a flipping clock
+    // minted a session already past `until` (verified sign_in
+    // on the just-issued access token). B55-A BB55-5: the
+    // caller may pass its own single per-op reading.
+    const t = at === undefined ? now() : at;
     run(
       "INSERT INTO sessions VALUES(?,?,?,?,?)",
       sid,
       device,
       digest(access),
-      now() + ttl,
-      now() + 24 * 60 * minute,
+      t + ttl,
+      t + 24 * 60 * minute,
     );
     run("INSERT INTO refresh(hash,sid) VALUES(?,?)", digest(refresh), sid);
     return { access, refresh };
@@ -114,19 +150,38 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     // public key, 100k label and negative counter were stored
     // verbatim (verified). WebAuthn credential ids/keys are
     // small; the server already slices labels to 36.
-    check(typeof uid === "string" && uid.length >= 1 &&
-      credential && typeof credential === "object" &&
-      typeof credential.id === "string" &&
-      credential.id.length >= 1 && credential.id.length <= 1024 &&
-      credential.publicKey instanceof Uint8Array &&
-      credential.publicKey.length >= 1 &&
-      credential.publicKey.length <= 4096 &&
-      Number.isSafeInteger(credential.counter) &&
-      credential.counter >= 0 && credential.counter <= 4294967295 &&
+    // B48-C: credential fields were re-read inside the
+    // transaction after validation (duplicate check + insert),
+    // so a flipping getter stored a different id/counter than
+    // the one validated -- and an oversized key past the cap.
+    // Snapshot once (key bytes copied), validate the snapshot.
+    let cred = null;
+    try {
+      // B61-A BA61-6: an array credential carrying the
+      // fields registered a device (B59-C residual).
+      if (credential && typeof credential === "object" &&
+          !Array.isArray(credential))
+        cred = { id: credential.id, publicKey: credential.publicKey,
+          counter: credential.counter };
+    } catch { cred = null; }
+    check(typeof uid === "string" && uid.length >= 1 && cred &&
+      typeof cred.id === "string" &&
+      cred.id.length >= 1 && cred.id.length <= 1024 &&
+      cred.publicKey instanceof Uint8Array &&
+      cred.publicKey.length >= 1 &&
+      cred.publicKey.length <= 4096 &&
+      Number.isSafeInteger(cred.counter) &&
+      cred.counter >= 0 && cred.counter <= 4294967295 &&
       typeof label === "string" && label.length >= 1 &&
       label.length <= 64, 400);
+    cred = { ...cred, publicKey: Uint8Array.from(cred.publicKey) };
     return tx(() => {
-      prune();
+      // B55-A BB55-5: one clock reading per op (B54-C
+      // parity) -- prune/seen/deadline/session each read
+      // it, so a flipping clock stamped a pending device
+      // hours ahead and extended its approval-code window.
+      const t = now();
+      prune(t);
       const count = get(
         "SELECT COUNT(*) n FROM devices WHERE uid=? AND status='trusted'",
         uid,
@@ -141,7 +196,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         "device_limit",
       );
       check(
-        !get("SELECT id FROM devices WHERE credential=?", credential.id),
+        !get("SELECT id FROM devices WHERE credential=?", cred.id),
         409,
         "duplicate",
       );
@@ -151,16 +206,16 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         "INSERT INTO devices VALUES(?,?,?,?,?,?,?,?,?,?)",
         id,
         uid,
-        credential.id,
-        credential.publicKey,
-        credential.counter,
+        cred.id,
+        cred.publicKey,
+        cred.counter,
         label,
         count ? "pending" : "trusted",
-        now(),
+        t,
         code ? digest(id + code) : null,
-        now() + 5 * minute,
+        t + 5 * minute,
       );
-      return { tokens: session(id), code };
+      return { tokens: session(id, t), code };
     });
   }
   function authenticate(uid, credential, previous, counter) {
@@ -182,35 +237,43 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         previous,
       );
       check(d);
+      // B55-A BB55-5: one reading for seen + session; a
+      // flipping clock minted a session already past
+      // `until` at the seen time (fresh token sign_in).
+      const t = now();
       run(
         "UPDATE devices SET counter=?,seen=? WHERE id=?",
         counter,
-        now(),
+        t,
         d.id,
       );
-      return session(d.id);
+      return session(d.id, t);
     });
   }
   function actor(access, pending = false) {
+    // B48-C: pending was truthiness-checked, so "false"/1 let
+    // a pending device act as trusted at this seam.
+    pending = pending === true;
     // B34-B BD4: a non-string/unbounded access token reached
     // createHash().update() as an opaque TypeError (or a whole
     // 100k hash) instead of 401 sign_in. Real tokens are the
     // 43-char secret() shape; 128 is generous.
     check(typeof access === "string" && access.length <= 128,
       401, "sign_in");
-    prune();
+    const t = now();
+    prune(t);
     const a = get(
       "SELECT s.id sid,d.id device,d.uid,d.status,d.deadline,u.alias FROM sessions s JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid WHERE s.access=? AND s.until>? AND d.status IN ('trusted','pending')",
       digest(access || ""),
-      now(),
+      t,
     );
     check(a, 401, "sign_in");
     check(pending || a.status === "trusted", 403, "awaiting_approval");
     run(
       "UPDATE devices SET seen=? WHERE id=? AND seen<?",
-      now(),
+      t,
       a.device,
-      now() - minute,
+      t - minute,
     );
     return a;
   }
@@ -218,7 +281,8 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     check(typeof token === "string" && token.length <= 128,
       401, "sign_in"); // BD4, as actor
     const result = tx(() => {
-      prune();
+      const t = now();
+      prune(t);
       const hash = digest(token || "");
       const r = get(
         "SELECT r.sid,r.used,d.status FROM refresh r JOIN sessions s ON s.id=r.sid JOIN devices d ON d.id=s.device WHERE hash=?",
@@ -236,7 +300,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       run(
         "UPDATE sessions SET access=?,until=? WHERE id=?",
         digest(access),
-        now() + ttl,
+        t + ttl,
         r.sid,
       );
       return { access, refresh };
@@ -256,9 +320,23 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
   });
   // Called inside the authenticated browser or companion transaction.
   // Never accept a caller-supplied acting user.
-  function relationship(uid, { op, id, code }) {
+  function relationship(uid, data) {
+    // B48-C: destructure-throwing data / non-string uid leaked
+    // raw; snapshot the fields once (phone.mjs passes caller
+    // data straight through).
+    let op, id, code;
+    try {
+      // B61-C: array/function data carrying op/id/code acted
+      // like a plain object (mutate() already refused both).
+      if (data && typeof data === "object" && !Array.isArray(data))
+        ({ op, id, code } = data);
+    }
+    catch { check(false, 400, "invalid_request"); }
+    check(typeof uid === "string" && uid.length >= 1 &&
+      uid.length <= 128, 400, "invalid_request");
     if (op === "invite") {
-      run("DELETE FROM invites WHERE expires<=?", now());
+      const t = now();
+      run("DELETE FROM invites WHERE expires<=?", t);
       check(get("SELECT COUNT(*) n FROM invites WHERE uid=?", uid).n < 12,
         429, "invite_limit");
       const token = secret();
@@ -266,11 +344,12 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         "INSERT INTO invites VALUES(?,?,?)",
         digest(token),
         uid,
-        now() + ttl,
+        t + ttl,
       );
       return { token };
     } else if (op === "accept") {
-      check(typeof code === "string", 400);
+      check(typeof code === "string" && code.length >= 1 &&
+        code.length <= 128, 400);
       const inv = get(
         "SELECT * FROM invites WHERE hash=? AND expires>?",
         digest(code),
@@ -308,7 +387,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       // that the target account exists (bounds blocks rows to
       // real accounts, like the network check), then unfriend
       // if needed.
-      check(typeof id === "string" && id !== uid &&
+      check(typeof id === "string" && id.length <= 128 && id !== uid &&
         get("SELECT id FROM users WHERE id=?", id));
       const pair = [uid, id].sort();
       run("DELETE FROM friends WHERE a=? AND b=?", ...pair);
@@ -327,7 +406,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       // id type check; a non-string id reached the SQLite
       // binder and threw an opaque TypeError (500) instead of
       // a clean rejection (verified).
-      check(typeof id === "string", 400);
+      check(typeof id === "string" && id.length <= 128, 400);
       for (const [owner, recipient] of [
         [uid, id],
         [id, uid],
@@ -366,13 +445,18 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
   function mutate(access, data) {
     // BD4: null/string data destructured-threw TypeError.
     // Auth still runs first (BC4 pattern); shape is 400 after.
-    const { op, id, code } =
-      data && typeof data === "object" && !Array.isArray(data)
-        ? data : {};
+    // B48-C: a throwing op/id/code getter destructured raw
+    // before auth ran. Snapshot defensively; auth still first,
+    // shape is the pinned 400 after it.
+    let op, id, code, readable = true;
+    try {
+      if (data && typeof data === "object" && !Array.isArray(data))
+        ({ op, id, code } = data);
+    } catch { readable = false; op = id = code = undefined; }
     return tx(() => {
       const a = actor(access, op === "logout");
-      check(data && typeof data === "object" && !Array.isArray(data),
-        400, "invalid_request");
+      check(readable && data && typeof data === "object" &&
+        !Array.isArray(data), 400, "invalid_request");
       const uid = a.uid;
       const device = () =>
         get("SELECT * FROM devices WHERE uid=? AND id=?", uid, id);
@@ -385,7 +469,7 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
         check(
           d?.status === "pending" &&
             d.deadline > now() &&
-            typeof code === "string" &&
+            typeof code === "string" && code.length <= 64 &&
             d.code === digest(d.id + code),
           409,
           "check_code",

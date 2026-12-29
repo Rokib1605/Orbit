@@ -163,7 +163,7 @@ test("REV-03 Zitadel config validation fails closed", () => {
     ADDA_MODE: "staging",
     DATABASE_URL: "postgres://adda:pw@db.adda-sec02-synthetic.com/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
-    OIDC_CLIENT_SECRET: "x".repeat(32),
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
     OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
   };
   assert.equal(loadConfig({ ...base, ADDA_IDP: "zitadel",

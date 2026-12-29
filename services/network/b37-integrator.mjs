@@ -69,7 +69,10 @@ const MLS_LIBRARY_METHODS = ["createGroup", "addMembers",
   "decrypt"];
 const snapshotMlsLibrary = (library) => {
   try {
-    if (!library || typeof library !== "object") return null;
+    // B62-C: array library carrying methods reported present
+    // and constructed (mls-adapter B59-C parity missed here).
+    if (!library || typeof library !== "object" ||
+        Array.isArray(library)) return null;
     const name = library.name, version = library.version;
     if (typeof name !== "string" || name.length < 1 ||
         name.length > 64 || typeof version !== "string" ||
@@ -79,19 +82,27 @@ const snapshotMlsLibrary = (library) => {
     for (const m of MLS_LIBRARY_METHODS) {
       const fn = library[m];
       if (typeof fn !== "function") return null;
-      snap[m] = fn.bind(library);
+      // B51-C: intrinsic bind -- a provider function's own
+      // bind could return a different function than the one
+      // validated here, defeating the snapshot.
+      snap[m] = Function.prototype.bind.call(fn, library);
     }
     return Object.freeze(snap);
   } catch { return null; }
 };
 const snapshotMediaStore = (store) => {
   try {
-    if (!store || typeof store !== "object") return null;
+    // B62-C: array object-store carrying put/get reported
+    // present and wired media (media-grants B59-C parity).
+    if (!store || typeof store !== "object" ||
+        Array.isArray(store)) return null;
     const put = store.put, get = store.get, remove = store.remove;
     if (typeof put !== "function" || typeof get !== "function")
       return null;
-    const snap = { put: put.bind(store), get: get.bind(store) };
-    if (typeof remove === "function") snap.remove = remove.bind(store);
+    const snap = { put: Function.prototype.bind.call(put, store),
+      get: Function.prototype.bind.call(get, store) };
+    if (typeof remove === "function")
+      snap.remove = Function.prototype.bind.call(remove, store);
     return Object.freeze(snap);
   } catch { return null; }
 };
@@ -104,8 +115,11 @@ const snapshotVaultKey = (key) => {
   try {
     if (!(key instanceof Uint8Array)) return null;
     const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
-    const intrinsic = (name) =>
-      Object.getOwnPropertyDescriptor(typedArray, name).get.call(key);
+      // B53-C: intrinsic call -- the accessor's own .call
+      // must not substitute the length/buffer read.
+      const intrinsic = (name) =>
+        Function.prototype.call.call(
+          Object.getOwnPropertyDescriptor(typedArray, name).get, key);
     if (intrinsic("byteLength") !== 32) return null;
     const copy = Buffer.from(new Uint8Array(intrinsic("buffer"),
       intrinsic("byteOffset"), 32));
@@ -142,7 +156,7 @@ export function createB37Integrator(options = {}) {
     // (this.*) broke at first gated access. Bind to the
     // providers container it was read from.
     mediaAuthorize: typeof authorize === "function"
-      ? authorize.bind(injected) : null,
+      ? Function.prototype.bind.call(authorize, injected) : null,
     pushVaultKey: snapshotVaultKey(read("pushVaultKey")),
   });
   // Present means a VALID snapshotted provider, not mere
@@ -162,9 +176,15 @@ export function createB37Integrator(options = {}) {
     try {
       // B46-C: read flags.enabled exactly once per probe; the
       // typeof check and the call must see the same function.
-      const enabled = flags?.enabled;
+      // B62-C: array/function flags container carrying enabled
+      // opened the gate; only a plain flags object may.
+      const enabled = flags && typeof flags === "object" &&
+          !Array.isArray(flags) ? flags.enabled : null;
+      // B51-C: intrinsic call -- enabled's own call could
+      // return true for a flag that is off.
       return typeof enabled === "function" &&
-        enabled.call(flags, B37_SEAM_FLAGS[kind]) === true;
+        Function.prototype.call.call(
+          enabled, flags, B37_SEAM_FLAGS[kind]) === true;
     } catch { return false; }
   };
   const requireGate = (kind) => { if (!gateOpen(kind)) unavailable(); };

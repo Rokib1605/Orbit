@@ -60,6 +60,20 @@ const jobId = (plan,a,offset) => "meetup:" + createHash("sha256")
   .update(JSON.stringify([plan.id, plan.revision, a.accountId, offset]))
   .digest("base64url");
 export function planReminders(plan,attendees,now=Date.now()) {
+  // B53-C: plan/attendee fields were re-read across
+  // validation, counting and job minting, so a flipping
+  // getter validated one plan/account and minted jobs for
+  // another. Snapshot exactly once; unreadable = no jobs.
+  try {
+    plan = plan && typeof plan === "object" ? {
+      id: plan.id, revision: plan.revision,
+      startsAt: plan.startsAt, confirmed: plan.confirmed,
+      cancelled: plan.cancelled } : plan;
+    if (Array.isArray(attendees))
+      attendees = attendees.map((a) => a &&
+        typeof a === "object" ? { accountId: a.accountId,
+          going: a.going, muted: a.muted, active: a.active } : a);
+  } catch { return []; }
   // B10-B AF4: startsAt was unbounded here, so a plan 100 years
   // out minted reminder jobs a century ahead (verified); the
   // meetup service caps startsAt at now+366 d, and a plan
@@ -87,6 +101,22 @@ export function planReminders(plan,attendees,now=Date.now()) {
   return jobs.sort((a,b)=>a.at-b.at || a.jobId.localeCompare(b.jobId));
 }
 export function reminderStillValid(job,plan,attendee,now=Date.now()) {
+  // B53-C: snapshot job/plan/attendee once (planReminders
+  // parity); a flipping getter must not validate one
+  // job/account and dispatch another. Unreadable = false.
+  try {
+    job = job && typeof job === "object" ? {
+      jobId: job.jobId, planId: job.planId,
+      revision: job.revision, accountId: job.accountId,
+      offsetMinutes: job.offsetMinutes, at: job.at } : job;
+    plan = plan && typeof plan === "object" ? {
+      id: plan.id, revision: plan.revision,
+      startsAt: plan.startsAt, confirmed: plan.confirmed,
+      cancelled: plan.cancelled } : plan;
+    attendee = attendee && typeof attendee === "object" ? {
+      accountId: attendee.accountId, going: attendee.going,
+      muted: attendee.muted, active: attendee.active } : attendee;
+  } catch { return false; }
   if (!validPlan(plan) || !eligible(attendee) || !job || !Number.isFinite(now) ||
       !offsets.includes(job.offsetMinutes)) return false;
   const at=plan.startsAt-job.offsetMinutes*60_000;
@@ -111,20 +141,70 @@ export function dhakaLabel(utcMs) {
 // scope: claimDue returns jobs for the notification layer to send,
 // then markSent/markSkipped settle them.
 export function reminderWorker(database, clock = Date.now) {
+  // B53-C: database.transaction was re-read per op (swap
+  // after wiring retargeted enqueue/claim/settle, verified)
+  // and a throwing/non-function clock crashed claimDue raw
+  // instead of the pinned invalid-clock refusal. Pin
+  // transaction exactly once (intrinsic bind); unreadable
+  // wiring fails ops visibly (worker stage isolation
+  // surfaces it), never silently. Clock readings that
+  // throw/non-number are the NaN broken clock.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const transact = (fn) => {
+    if (pinnedTx === null)
+      throw new Error("reminder database unavailable");
+    return pinnedTx(fn);
+  };
+  const readClock = () => {
+    try {
+      const value = typeof clock === "function" ? clock() : NaN;
+      return typeof value === "number" ? value : NaN;
+    } catch { return NaN; }
+  };
+  // B53-C: job fence fields were re-read between the
+  // claimedAt check and the settle/defer/failure query, so
+  // a flipping getter settled a job the fence never saw.
+  const snapJob = (job) => {
+    try {
+      // B63-C: array/function job fence settled a job.
+      return job && typeof job === "object" &&
+        !Array.isArray(job) ? {
+        jobId: job.jobId, claimedAt: job.claimedAt, at: job.at,
+        offsetMinutes: job.offsetMinutes,
+        attempts: job.attempts } : null;
+    } catch { return null; }
+  };
   async function enqueue(plan, attendees) {
-    let jobs = planReminders(plan, attendees, clock());
-    return database.transaction(async (db) => {
+    let jobs = planReminders(plan, attendees, readClock());
+    return transact(async (db) => {
       // B-F8: when the plan names a real meetup, validate against
       // the database instead of trusting the caller: meetup must
       // exist, be uncancelled, start at the planned time, and each
       // attendee must be an active member who RSVP'd going.
       // Non-uuid synthetic plans keep planner-only behaviour.
-      if (/^[a-f0-9-]{36}$/.test(plan?.id ?? "")) {
+      // B53-C: snapshot plan identity once for the
+      // in-transaction revalidation (planner already
+      // snapshotted its own copy for minting).
+      let planId, planRevision, planStartsAt;
+      try {
+        planId = plan?.id; planRevision = plan?.revision;
+        planStartsAt = plan?.startsAt;
+      } catch { planId = null; }
+      if (typeof planId === "string" &&
+          /^[a-f0-9-]{36}$/.test(planId)) {
         const { rows: [meetup] } = await db.query(
           `SELECT m.room_id,m.starts_at,m.cancelled_at,m.revision,
              r.revision AS room_revision, r.closed
            FROM orbit_meetups m JOIN orbit_rooms r ON r.id=m.room_id
-           WHERE m.id=$1`, [plan.id]);
+           WHERE m.id=$1`, [planId]);
         // B29-B AY5: revision was never checked here, so a
         // plan minted under an old roster revision (or for a
         // retired/closed room) inserted jobs
@@ -132,9 +212,9 @@ export function reminderWorker(database, clock = Date.now) {
         // planned/inserted reported success. Match
         // syncMeetupReminders: retired plans enqueue nothing.
         if (!meetup || meetup.cancelled_at || meetup.closed ||
-            meetup.revision !== plan.revision ||
+            meetup.revision !== planRevision ||
             meetup.revision !== meetup.room_revision ||
-            +meetup.starts_at !== plan.startsAt) jobs = [];
+            +meetup.starts_at !== planStartsAt) jobs = [];
         else {
           const valid = [];
           for (const job of jobs) {
@@ -143,7 +223,7 @@ export function reminderWorker(database, clock = Date.now) {
                JOIN orbit_meetup_rsvps r
                  ON r.meetup_id=$1 AND r.account_id=m.account_id AND r.going
                WHERE m.room_id=$2 AND m.account_id=$3 AND m.active`,
-              [plan.id, meetup.room_id, job.accountId]);
+              [planId, meetup.room_id, job.accountId]);
             if (rows.length) valid.push(job);
           }
           jobs = valid;
@@ -167,7 +247,7 @@ export function reminderWorker(database, clock = Date.now) {
 
   // A lease can be reclaimed after a crash. claimed_at is the fencing value
   // for each job. The notification provider must deduplicate by jobId too.
-  async function claimDue(now = clock()) {
+  async function claimDue(now = readClock()) {
     // B2-B W6: non-finite clock previously reached the DB as
     // Invalid Date; fail visibly (worker stage isolation
     // surfaces it) instead of claiming/skipping on garbage.
@@ -187,7 +267,7 @@ export function reminderWorker(database, clock = Date.now) {
     // still protects settle/defer once reclaimed (the stamp
     // is overwritten below).
     const futureLease = new Date(now + 60_000);
-    return database.transaction(async db => {
+    return transact(async db => {
       // B1-A: a quiet-deferred / retry-backoff job (next_attempt_at
       // in the future) is neither stale-skipped nor claimed early.
       await db.query(
@@ -221,8 +301,9 @@ export function reminderWorker(database, clock = Date.now) {
   }
 
   async function settle(job, status) {
+    job = snapJob(job);
     if (!Number.isSafeInteger(job?.claimedAt)) return false;
-    return database.transaction(async db => {
+    return transact(async db => {
       const { rows } = await db.query(
         `UPDATE orbit_reminder_jobs SET status=$2, next_attempt_at=NULL
          WHERE job_id=$1 AND status='claimed' AND claimed_at=$3 RETURNING job_id`,
@@ -245,13 +326,14 @@ export function reminderWorker(database, clock = Date.now) {
     // dispatch window (validateReminderJob already bounds
     // deferUntil there); enforce the same bound here and in
     // the claimDue stale-skip below for pre-existing rows.
+    job = snapJob(job);
     const windowMs = job?.offsetMinutes === 30 ? 20 * 60000
       : job?.offsetMinutes === 10 ? 10 * 60000 : null;
     if (!Number.isSafeInteger(job?.claimedAt) ||
         !Number.isSafeInteger(untilMs) || windowMs === null ||
         !Number.isFinite(job.at) || untilMs > job.at + windowMs)
       return false;
-    return database.transaction(async db => {
+    return transact(async db => {
       const { rows } = await db.query(
         `UPDATE orbit_reminder_jobs SET status='pending',
            claimed_at=NULL, next_attempt_at=$3
@@ -267,7 +349,8 @@ export function reminderWorker(database, clock = Date.now) {
   // when the backoff would land at/after the dispatch window end,
   // the job settles skipped instead of retrying forever. Returns
   // "retry" | "exhausted" | false (fence lost).
-  async function recordFailure(job, now = clock(), maxAttempts = 5) {
+  async function recordFailure(job, now = readClock(), maxAttempts = 5) {
+    job = snapJob(job);
     if (!Number.isSafeInteger(job?.claimedAt) ||
         !Number.isFinite(now) || !Number.isFinite(job.at) ||
         !offsets.includes(job.offsetMinutes) ||
@@ -277,7 +360,7 @@ export function reminderWorker(database, clock = Date.now) {
     const windowEnd = job.at + (job.offsetMinutes === 30 ? 20 : 10) * 60000;
     const nextAt = now + Math.min(300_000, 30_000 * 2 ** (attempts - 1));
     const exhausted = attempts >= maxAttempts || nextAt >= windowEnd;
-    return database.transaction(async db => {
+    return transact(async db => {
       const { rows } = await db.query(
         `UPDATE orbit_reminder_jobs SET attempts=$3,
            status=$4, claimed_at=NULL, next_attempt_at=$5
@@ -382,24 +465,87 @@ export async function syncMeetupReminders(db, meetupId, now = Date.now()) {
 // window). Quiet that runs past the window end suppresses (skip):
 // F09 quiet wins over the reminder; deferForQuietHours' planner
 // policy of sending anyway is deliberately not used at dispatch.
-export function validateReminderJob({ database, availability = null,
-  clock = Date.now } = {}) {
+export function validateReminderJob(options = {}) {
+  // B53-C: options were destructured in the signature (a
+  // throwing database/availability/clock getter crashed
+  // construction raw, verified), database.transaction and
+  // availability.quietInfo were re-read per job (swapping
+  // quietInfo after wiring flipped dispatch suppression,
+  // verified), a throwing clock crashed validation raw,
+  // and job fields were re-read across the member query
+  // and the quiet check (verified: member validated for
+  // one account, quiet checked for another). Snapshot
+  // wiring + job exactly once, pin transaction/quietInfo
+  // (intrinsic bind); unreadable wiring validates false
+  // (skip, never dispatch unvalidated), never raw.
+  let database, availability = null, clock = Date.now,
+    wiringUnreadable = false;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    database = options.database;
+    const avail = options.availability;
+    availability = avail === undefined ? null : avail;
+    const clk = options.clock;
+    clock = clk === undefined ? Date.now : clk;
+  } catch { wiringUnreadable = true; }
+  let pinnedTx = null, quietInfoFn = null, quietWired = false;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  try {
+    if (availability !== null && availability !== undefined) {
+      quietWired = true;
+      // B63-C: array/function availability pinned quietInfo.
+      const fn = availability &&
+        typeof availability === "object" &&
+        !Array.isArray(availability)
+        ? availability.quietInfo : null;
+      if (typeof fn === "function")
+        quietInfoFn = Function.prototype.bind.call(fn, availability);
+    }
+  } catch { quietInfoFn = null; }
+  const readClock = () => {
+    try {
+      const value = typeof clock === "function" ? clock() : NaN;
+      return typeof value === "number" ? value : NaN;
+    } catch { return NaN; }
+  };
   return async (job) => {
-    const now = clock();
-    if (!job || !offsets.includes(job.offsetMinutes) ||
-        !Number.isFinite(now)) return false;
-    const until = job.at + (job.offsetMinutes === 30 ? 20 : 10) * 60000;
-    if (now < job.at || now >= until) return false;
-    const ok = await database.transaction(async (db) => {
+    if (wiringUnreadable || pinnedTx === null) return false;
+    // A wired-but-unreadable quiet check must not dispatch.
+    if (quietWired && quietInfoFn === null) return false;
+    let snap;
+    try {
+      // B63-C: array/function job fields validated as a job.
+      snap = job && typeof job === "object" &&
+        !Array.isArray(job) ? {
+        planId: job.planId, revision: job.revision,
+        accountId: job.accountId,
+        offsetMinutes: job.offsetMinutes, at: job.at } : null;
+    } catch { return false; }
+    const now = readClock();
+    if (!snap || !offsets.includes(snap.offsetMinutes) ||
+        !Number.isFinite(now) || !Number.isFinite(snap.at))
+      return false;
+    const until = snap.at +
+      (snap.offsetMinutes === 30 ? 20 : 10) * 60000;
+    if (now < snap.at || now >= until) return false;
+    const ok = await pinnedTx(async (db) => {
       const { rows: [meetup] } = await db.query(
         `SELECT m.room_id,m.starts_at,m.cancelled_at,m.revision,
            r.revision AS room_revision, r.closed
          FROM orbit_meetups m JOIN orbit_rooms r ON r.id=m.room_id
-         WHERE m.id=$1`, [job.planId]);
+         WHERE m.id=$1`, [snap.planId]);
       if (!meetup || meetup.cancelled_at || meetup.closed ||
-          meetup.revision !== job.revision ||
+          meetup.revision !== snap.revision ||
           meetup.revision !== meetup.room_revision ||
-          +meetup.starts_at !== job.at + job.offsetMinutes * 60000)
+          +meetup.starts_at !== snap.at + snap.offsetMinutes * 60000)
         return false;
       const { rows } = await db.query(
         `SELECT 1 FROM orbit_members m
@@ -412,15 +558,23 @@ export function validateReminderJob({ database, availability = null,
              OR p.mute_until > $5)`,
         // B9-B AE4: future-dated mute (see notifications.mjs)
         // must not suppress reminders for years either.
-        [job.planId, meetup.room_id, job.accountId, new Date(now),
+        [snap.planId, meetup.room_id, snap.accountId, new Date(now),
          new Date(now + 366 * 86400_000 + 60_000)]);
       return rows.length === 1;
     });
     if (!ok) return false;
-    const quiet = await availability?.quietInfo?.(job.accountId, now);
-    if (quiet?.quiet)
-      return quiet.until !== null && quiet.until > now &&
-        quiet.until < until ? { deferUntil: quiet.until } : false;
+    if (!quietWired) return true;
+    // Runtime quiet-check failure propagates (worker
+    // bounded retry, no dispatch), as before; only the
+    // result fields are snapshotted exactly once.
+    const raw = await quietInfoFn(snap.accountId, now);
+    // B63-C: array/function quiet result decided dispatch.
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      return false;
+    const quiet = raw.quiet, quietUntil = raw.until;
+    if (quiet)
+      return quietUntil !== null && quietUntil > now &&
+        quietUntil < until ? { deferUntil: quietUntil } : false;
     return true;
   };
 }
@@ -434,8 +588,19 @@ export function validateReminderJob({ database, availability = null,
 // refused in code rather than faked. Provider throws propagate so
 // the worker counts a bounded job-level retry; no registered
 // target is {suppressed:"no_targets"}, never a fake "sent".
-export function createReminderDispatcher({ pushTokens, provider,
-  allowProviderDispatch = false } = {}) {
+export function createReminderDispatcher(options = {}) {
+  // B53-C: options were destructured in the signature, so a
+  // throwing provider/pushTokens getter crashed raw instead
+  // of the pinned synthetic-provider refusal below.
+  let pushTokens, provider, allowProviderDispatch = false;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    pushTokens = options.pushTokens;
+    provider = options.provider;
+    const allow = options.allowProviderDispatch;
+    allowProviderDispatch = allow === undefined ? false : allow;
+  } catch { pushTokens = provider = null; }
   // B44-C: a non-synthetic (adapter-shaped) provider is accepted
   // ONLY when the caller explicitly allows provider dispatch --
   // sessions() does so solely for an exact-true b37_push_dispatch
@@ -448,13 +613,16 @@ export function createReminderDispatcher({ pushTokens, provider,
   let providerSend = null, targetsFn = null, removeFn = null;
   let synthetic = false;
   try {
-    providerSend = provider && typeof provider === "object"
-      ? provider.send : null;
-    synthetic = provider && typeof provider === "object"
+    // B62-C: array provider/pushTokens carrying send/targets
+    // wired dispatch (notifications B60-C parity missed here);
+    // plain-object wiring only, pinned refusal below.
+    const plain = (v) => v && typeof v === "object" &&
+      !Array.isArray(v);
+    providerSend = plain(provider) ? provider.send : null;
+    synthetic = plain(provider)
       ? provider.synthetic === true : false;
-    targetsFn = pushTokens && typeof pushTokens === "object"
-      ? pushTokens.targets : null;
-    removeFn = pushTokens && typeof pushTokens === "object"
+    targetsFn = plain(pushTokens) ? pushTokens.targets : null;
+    removeFn = plain(pushTokens)
       ? pushTokens.removeTarget : null;
   } catch { providerSend = targetsFn = removeFn = null; }
   if (typeof targetsFn !== "function" ||
@@ -462,10 +630,12 @@ export function createReminderDispatcher({ pushTokens, provider,
       (!synthetic && allowProviderDispatch !== true))
     throw new Error(
       "reminder dispatch requires the synthetic provider (real FCM/APNs absent)");
-  providerSend = providerSend.bind(provider);
-  targetsFn = targetsFn.bind(pushTokens);
-  removeFn = typeof removeFn === "function"
-    ? removeFn.bind(pushTokens) : null;
+  // B52-C: intrinsic bind -- a provider/targets fn's own bind
+  // must not substitute another fn or crash construction
+  // (B51-C provider parity).
+  providerSend = Function.prototype.bind.call(providerSend, provider);
+  targetsFn = Function.prototype.bind.call(targetsFn, pushTokens);  removeFn = typeof removeFn === "function"
+    ? Function.prototype.bind.call(removeFn, pushTokens) : null;
   // B2-B W5: per-job memory of devices already sent/expired in
   // this process. A partial failure (device 1 sent, device 2
   // throws) previously retried the whole fan-out, re-notifying
@@ -492,7 +662,8 @@ export function createReminderDispatcher({ pushTokens, provider,
     // the same suppressed shape as a malformed one.
     let jobId, jobAccountId;
     try {
-      if (!job || typeof job !== "object")
+      // B62-C: array job dispatched; shapeless is suppressed.
+      if (!job || typeof job !== "object" || Array.isArray(job))
         return { sent: 0, suppressed: "no_targets" };
       jobId = job.jobId;
       jobAccountId = job.accountId;
@@ -513,7 +684,9 @@ export function createReminderDispatcher({ pushTokens, provider,
       // validate one device and dispatch to another.
       let deviceId, targetProvider, tokenHash;
       try {
-        if (!target || typeof target !== "object") continue;
+        // B62-C: array target entry was dispatched to.
+        if (!target || typeof target !== "object" ||
+            Array.isArray(target)) continue;
         deviceId = target.deviceId;
         targetProvider = target.provider;
         tokenHash = target.tokenHash;
@@ -555,10 +728,13 @@ export function createReminderDispatcher({ pushTokens, provider,
       // A result that is neither ok nor expired is a failed
       // send, not a delivery: throw before marking done so
       // the worker's bounded retry re-attempts this target.
-      if (result?.expired !== true && result?.ok !== true)
+      // B62-C: array/function result counted as sent/expired.
+      const plainResult = result && typeof result === "object" &&
+        !Array.isArray(result) ? result : null;
+      if (plainResult?.expired !== true && plainResult?.ok !== true)
         throw new Error("invalid provider result");
       state.done.add(doneKey);
-      if (result.expired) {
+      if (plainResult.expired) {
         expired++;
         // B20-B AP4: same expired-token prune as
         // notificationDispatcher, hash-guarded; failure is

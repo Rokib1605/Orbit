@@ -2,7 +2,7 @@
 // production process must refuse to start on missing/weak config
 // instead of silently falling back to lab defaults. Secrets are
 // validated for presence/shape only and never logged or returned.
-import { domainToASCII } from "node:url";
+import { domainToASCII, domainToUnicode } from "node:url";
 import { schemaVersion } from "./database.mjs";
 import { parseFlags, PROTOTYPE_FEATURES } from "./flags.mjs";
 import { parseTrustedProxies } from "./source-attribution.mjs";
@@ -94,18 +94,242 @@ function isPlaceholderHostname(hostname) {
   // this to production, deployed+ADDA_IDP, and the deployed
   // App Links host, so disposable staging without a named IdP
   // keeps its synthetic .invalid/example.com fixtures.
+  // B66-A: reserved/special-use TLDs (.local mDNS,
+  // .internal, .onion, .home/.lan/.corp/.intranet
+  // private naming, .alt, .arpa infrastructure) are
+  // not real provider/App-Link hosts either: a phone
+  // cannot resolve them as a public IdP or verified
+  // App Link, so they only failed later (B65-B
+  // canonical-host class). Callers scope this to
+  // issuer/redirect/App-Link only; a private database
+  // host (db.internal) is untouched.
+  // B67-A: example under a ccTLD second-level domain
+  // (example.co.uk, example.com.au) is reserved like
+  // example.com; non-DNS naming TLDs (.bit/.eth) and
+  // .private are not public provider/App-Link hosts.
+  const labels = host.split(".");
+  const exampleCcSld = labels.length >= 3 &&
+    labels.at(-3) === "example" &&
+    ["co", "org", "com", "net", "ac"].includes(labels.at(-2)) &&
+    /^[a-z]{2}$/.test(labels.at(-1));
+  if (exampleCcSld) return true;
+  // B67-B: template labels anywhere in the host
+  // ("auth.yourdomain.com", "id.placeholder.com",
+  // "id.example.co.uk", "example.<real-domain>") and a
+  // bare public suffix ("co.uk", "github.io",
+  // "appspot.com" — no registrable domain to own, so no
+  // IdP/App-Link registration can exist there as
+  // written) passed as real provider hosts.
+  if (labels.some((l) => ["example", "yourdomain",
+      "your-domain", "yoursite", "your-site",
+      "placeholder"].includes(l)))
+    return true;
+  if (["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
+      "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
+      "co.in", "com.br", "com.cn", "com.tw", "co.jp",
+      "co.kr", "github.io", "gitlab.io", "appspot.com",
+      "herokuapp.com", "netlify.app", "vercel.app",
+      "firebaseapp.com", "web.app", "pages.dev",
+      "workers.dev", "s3.amazonaws.com",
+      "azurewebsites.net", "cloudfront.net"].includes(host))
+    return true;
   return host === "invalid" || host.endsWith(".invalid") ||
     host === "example" || host.endsWith(".example") ||
     host === "test" || host.endsWith(".test") ||
+    ["local", "internal", "onion", "home", "lan",
+      "corp", "intranet", "alt", "arpa", "localdomain",
+      "bit", "eth", "private"].some(
+      (tld) => host === tld || host.endsWith("." + tld)) ||
     ["example.com", "example.net", "example.org"].some(
       (d) => host === d || host.endsWith("." + d));
+}
+// B67-B: DATABASE_URL host placeholder scope is
+// narrower than the provider-host rule above: a
+// private database host (db.internal, db.local) is
+// legitimate, but an RFC2606/template host
+// (db.example.com, db.invalid, db.example.co.uk) can
+// never be the production database. Callers scope to
+// production / named-IdP staging, so disposable
+// staging synthetic fixtures keep working.
+function isPlaceholderDbHostname(hostname) {
+  const host = normalizedHost(hostname);
+  const labels = host.split(".");
+  return ["invalid", "example", "test"]
+      .includes(labels.at(-1)) ||
+    labels.some((l) => ["example", "yourdomain",
+      "your-domain", "yoursite", "your-site",
+      "placeholder"].includes(l));
 }
 // SEC-02 G1b: template credential placeholders
 // (replace-with-*/replace-via-*). Case/whitespace-insensitive;
 // the value itself is never echoed into an error.
+// B65-B: the same placeholder class beyond replace-* —
+// a repeated character ("x"×32), a short-period repeat
+// ("passwordpassword"), or a known placeholder word
+// (changeme/test/fixture/…) passed as a production /
+// named-IdP client id or secret. Callers scope this to
+// deployed + (named IdP or production), so disposable
+// staging synthetic credentials keep working.
+const PLACEHOLDER_WORDS = new Set([
+  "changeme", "change-me", "placeholder", "example",
+  "secret", "password", "letmein", "default", "test",
+  "fixture", "dummy", "sample", "todo", "xxx",
+  "your-client-id", "your-client-secret",
+]);
 function isPlaceholderCredential(value) {
-  return typeof value === "string" &&
-    value.trim().toLowerCase().startsWith("replace-");
+  if (typeof value !== "string") return false;
+  const v = value.trim().toLowerCase();
+  if (v.startsWith("replace-") || v.startsWith("change-") ||
+      v.startsWith("changeme") ||
+      PLACEHOLDER_WORDS.has(v))
+    return true;
+  // B66-A: a placeholder word with only a digit/
+  // separator suffix ("placeholder123456",
+  // "password12345678", client id "test-123456") is
+  // the same template shape; a value merely containing
+  // a word ("secretary-bird-42-…") is not.
+  for (const word of PLACEHOLDER_WORDS)
+    if (v.startsWith(word) &&
+        /^[0-9._-]*$/.test(v.slice(word.length)))
+      return true;
+  if (v.length >= 2 && new Set(v).size === 1) return true;
+  // B66-A: the period cap of 8 left longer repeats
+  // ("password123password123") open; any period up to
+  // half the length is a repeat, not a credential.
+  for (let p = 1; v.length >= 12 && v.length >= 2 * p; p++) {
+    let periodic = true;
+    for (let i = p; i < v.length; i++)
+      if (v[i] !== v[i % p]) { periodic = false; break; }
+    if (periodic) return true;
+  }
+  // B66-B: placeholder phrases beyond the prefix forms
+  // ("please-change-me-…", "replace_with_…",
+  // "your_secret_here", "insert-…", "todo-fill-…") and
+  // weak-word-plus-digits secrets ("password123…",
+  // "admin123…", "letmein-letmein-…") passed. Judged
+  // on separator-normalized tokens; a generated secret
+  // merely containing the word "secret" among others
+  // is not refused.
+  const norm = v.replace(/_+/g, "-");
+  if (/(^|-)(change-me|changeme|replace-me|replace-with|replace-this|insert|todo|fill-in|fill-this|placeholder)(-|$)/.test(norm) ||
+      /(^|-)your-([a-z]+-)*(here|id|secret)(-|$)/.test(norm))
+    return true;
+  // B67-B: RFC example UUID, nil-ish UUID and
+  // repeated-digit UUID copied from docs, plus
+  // my-*/demo-* template ids, passed as credentials.
+  if (v === "123e4567-e89b-12d3-a456-426614174000" ||
+      /^0{8}-0{4}-[0-9a-f]{4}-[0-9a-f]{4}-0{11}[0-9a-f]$/.test(v) ||
+      /^([0-9a-f])\1{7}-\1{4}-4\1{3}-[89ab]\1{3}-\1{12}$/.test(v) ||
+      /^(my|demo)-[a-z0-9][a-z0-9-]*$/.test(norm))
+    return true;
+  if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(v))
+    return true;
+  // B67-A: separator-squashed weak word + digits
+  // ("let-me-in-123456", "pass-word-123456").
+  if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*]*$/
+      .test(v.replace(/[-_. ]/g, "")))
+    return true;
+  const tokens = norm.split("-").filter(
+    (t) => t && !/^\d+$/.test(t));
+  if (tokens.length >= 2 &&
+      tokens.every((t) => t === tokens[0]) &&
+      PLACEHOLDER_WORDS.has(tokens[0]))
+    return true;
+  // B66-B: sequence/keyboard-walk credentials
+  // ("123456789012…", "abcdefghijklmnop…",
+  // "qwertyuiopasdf…") are the typed-placeholder
+  // class. A long run of +1 steps (digit wrap 9->0
+  // included) or a keyboard row covering most of the
+  // value refuses; ordinary generated values do not
+  // sequence.
+  const alnum = v.replace(/[^a-z0-9]/g, "");
+  if (alnum.length >= 8) {
+    let steps = 0;
+    // B67-B: descending sequences ("zyxwvuts…") are
+    // the same typed-placeholder class as ascending.
+    let downSteps = 0;
+    for (let i = 1; i < alnum.length; i++) {
+      const d = alnum.charCodeAt(i) -
+        alnum.charCodeAt(i - 1);
+      if (d === 1 ||
+          (alnum[i - 1] === "9" && alnum[i] === "0"))
+        steps++;
+      if (d === -1 ||
+          (alnum[i - 1] === "0" && alnum[i] === "9"))
+        downSteps++;
+    }
+    if (steps >= (alnum.length - 1) * 0.75) return true;
+    if (downSteps >= (alnum.length - 1) * 0.75)
+      return true;
+    // B67-A+B: keyboard-column walks join row walks.
+    for (const row of ["qwertyuiop", "asdfghjkl",
+        "zxcvbnm", "1234567890",
+        "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
+        "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
+        "qazwsxedcrfvtgbyhnujm"]) {
+      for (const dir of [row, [...row].reverse().join("")]) {
+        let best = 0;
+        for (let i = 0; i < dir.length; i++)
+          for (let j = i + 4; j <= dir.length; j++)
+            if (alnum.includes(dir.slice(i, j)))
+              best = Math.max(best, j - i);
+        if (best >= 8 && best >= alnum.length * 0.5)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+// B65-B: a real provider host is canonical as written.
+// URL parsing silently lowercases the host, drops a
+// default :443 port and a trailing dot, and punycodes
+// unicode, while iss is re-asserted byte-exact in
+// provider.finish and the IdP exact-matches the
+// registered redirect_uri — so "https://ID.host",
+// "https://id.host:443", "https://id.host./" and a
+// unicode host only failed later, at discovery/finish
+// (the G5/G6 canonical-path class, host side). A
+// single-label name, an IP literal, an underscore
+// label or a numeric TLD is not a real issuer/App-Link
+// host either (G4 class). A non-default port stays
+// allowed. Callers scope this to production and
+// named-IdP staging, mirroring the placeholder-host
+// rules; disposable staging fixtures are untouched.
+function isCanonicalRealHost(raw, parsed,
+    { allowDefaultPort = false } = {}) {
+  if (!parsed) return false;
+  const authority =
+    /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i
+      .exec(String(raw ?? ""))?.[1] ?? "";
+  const expected = parsed.port
+    ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  // SEC-02 G5 pinned explicit :443 on the redirect as
+  // accepted (URL-normalized, registrable verbatim);
+  // the issuer stays strict because iss is byte-exact.
+  if (authority !== expected &&
+      !(allowDefaultPort &&
+        authority === `${parsed.hostname}:443`))
+    return false;
+  const labels = parsed.hostname.split(".");
+  if (labels.length < 2) return false;
+  // B66-A: DNS label (<= 63) and host (<= 253) length
+  // limits, and a real TLD is alpha-only, at least two
+  // chars, or an xn-- label: "c0m"/"c-m"/"c" final
+  // labels and over-length labels/hosts passed as
+  // canonical real hosts and only failed later.
+  if (parsed.hostname.length > 253) return false;
+  if (!labels.every((label) => label.length <= 63 &&
+      /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)))
+    return false;
+  const tld = labels.at(-1);
+  if (!(/^[a-z]{2,}$/.test(tld) ||
+      /^xn--[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(tld)))
+    return false;
+  // B67-A: an xn-- label that is not valid punycode
+  // ("xn--a") never resolves as written; a genuine one
+  // round-trips through domainToUnicode.
+  return labels.every((label) => !label.startsWith("xn--") ||
+    domainToUnicode(label) !== label);
 }
 
 // SEC-02 G4: an IP-literal App Links / redirect host can never
@@ -162,6 +386,11 @@ export function loadConfig(env = process.env) {
   }
   const source = env;
   env = {};
+  // B51-C: a throwing env getter (Proxy/programmatic env) crashed
+  // startup raw -- the thrown error may embed the very secret the
+  // getter guarded. Unreadable env is the pinned invalid_config,
+  // never the raw throw and never a lab-mode fallback.
+  try {
   for (const k of [...ENV_KEYS, "PGPORT", "PGUSER", "PGPASSWORD",
       "PGSSLMODE", "PGBINARY", "PGCLIENT_ENCODING",
       "PGREPLICATION", "PGPASSFILE", "PGAPPNAME",
@@ -175,6 +404,12 @@ export function loadConfig(env = process.env) {
       "PGREALM",
       "USER", "USERNAME"])
     env[k] = source[k];
+  } catch {
+    const err = new Error("Invalid configuration: env must be readable");
+    err.code = "invalid_config";
+    err.errors = ["env must be readable"];
+    throw err;
+  }
   // REV-12 adversarial: only undefined is unset. A programmatic
   // null/non-string (ADDA_IDP: null skipped the IdP tightening
   // and production App-Link requirement; numeric client id /
@@ -384,6 +619,32 @@ export function loadConfig(env = process.env) {
           ambient.join("/") + " would override (set them in " +
           "DATABASE_URL or unset the PG* variables)");
     }
+    // B67-B: the placeholder-host/credential rules
+    // covered issuer/redirect/App Links but never the
+    // database itself, so an unedited template
+    // DATABASE_URL (db.example.com, postgres:postgres,
+    // replace-with-…) validated in production. Scope
+    // mirrors the credential rule (production or
+    // named-IdP staging); disposable staging synthetic
+    // fixtures and private hosts (db.internal) are
+    // untouched. Values are never echoed.
+    if (db?.hostname && deployed &&
+        (mode === "production" ||
+          ["zitadel", "logto"].includes(env.ADDA_IDP ?? ""))) {
+      if (isPlaceholderDbHostname(db.hostname))
+        errors.push("DATABASE_URL host must be a real database host in production or with ADDA_IDP set (no placeholder/reserved host)");
+      let dbUser = "", dbPass = "";
+      try {
+        dbUser = decodeURIComponent(db.username ?? "");
+        dbPass = decodeURIComponent(db.password ?? "");
+      } catch { /* malformed encoding refused above */ }
+      const pass = dbPass.trim().toLowerCase();
+      if (dbPass && ((dbUser && dbPass === dbUser) ||
+          /^(replace|change|changeme)/.test(pass) ||
+          /(^|[-_])(change-me|replace-with|placeholder|your-password)([-_]|$)/.test(pass) ||
+          /^(password|passwd|letmein|admin|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(pass)))
+        errors.push("DATABASE_URL password must not be a placeholder in production or with ADDA_IDP set");
+    }
   } else if (deployed) {
     errors.push("DATABASE_URL must specify a PostgreSQL host and database");
   }
@@ -409,11 +670,19 @@ export function loadConfig(env = process.env) {
     if (!oidc.clientId.trim()) errors.push("OIDC_CLIENT_ID is required outside lab mode");
     if (mode === "production" && issuer &&
         (isPlaceholderHostname(issuer.hostname) ||
-          isLocalHostname(issuer.hostname)))
+          isLocalHostname(issuer.hostname) ||
+          !isCanonicalRealHost(oidc.issuer, issuer)))
       errors.push("OIDC_ISSUER must be a real issuer in production (no placeholder/reserved host or loopback)");
     if (!oidc.hasSecret) errors.push("OIDC_CLIENT_SECRET is required outside lab mode");
     else if ((env.OIDC_CLIENT_SECRET ?? "").trim().length < 16)
       errors.push("OIDC_CLIENT_SECRET must be at least 16 characters outside lab mode");
+    // B65-B: leading/trailing whitespace is an operator
+    // paste error (G7 client-id class); the raw value is
+    // what the provider sends, so it would fail at the
+    // IdP. Internal whitespace is left alone.
+    if (env.OIDC_CLIENT_SECRET &&
+        env.OIDC_CLIENT_SECRET !== env.OIDC_CLIENT_SECRET.trim())
+      errors.push("OIDC_CLIENT_SECRET must not have leading/trailing whitespace outside lab mode");
     const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
     if (redirect?.protocol !== "https:" || redirect.username ||
         redirect.password || redirect.search || redirect.hash)
@@ -427,7 +696,9 @@ export function loadConfig(env = process.env) {
     // deployed+ADDA_IDP in the arm below.
     if (mode === "production" && redirect &&
         (isPlaceholderHostname(redirect.hostname) ||
-          isLocalHostname(redirect.hostname)))
+          isLocalHostname(redirect.hostname) ||
+          !isCanonicalRealHost(env.OIDC_REDIRECT_URI ?? "",
+            redirect, { allowDefaultPort: true })))
       errors.push("OIDC_REDIRECT_URI must be a real host in production (no placeholder/reserved host or loopback)");
     // SEC-02 G7: whitespace anywhere in the client id is an
     // operator paste error; the raw value is what the provider
@@ -461,7 +732,24 @@ export function loadConfig(env = process.env) {
   const appLinkHost = env.ADDA_APP_LINK_HOST ?? "";
   if (idp && !["zitadel", "logto"].includes(idp))
     errors.push("ADDA_IDP must be zitadel|logto when set");
-  if (appLinkHost && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(appLinkHost))
+  // B66-B: naming a real IdP while ADDA_MODE is lab (or
+  // forgotten, which defaults to lab) silently ran
+  // lab/prototype defaults with the real provider
+  // named. A named IdP is a deployed intent; refuse
+  // the mismatch instead of downgrading.
+  if (idp && mode === "lab")
+    errors.push("ADDA_IDP requires staging|production mode (named IdP refused in lab mode)");
+  // B65-B: the final label must be a real TLD shape
+  // (alpha-start or xn--), not numeric/digit-start.
+  // B66-A: alpha-only TLD (c0m/c-m passed), label
+  // <= 63 and host <= 253, parity with the issuer/
+  // redirect canonical-host rule.
+  if (appLinkHost &&
+      (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.([a-z]{2,}|xn--[a-z0-9][a-z0-9-]*[a-z0-9])$/.test(appLinkHost) ||
+        appLinkHost.length > 253 ||
+        appLinkHost.split(".").some((l) => l.length > 63 ||
+          (l.startsWith("xn--") &&
+            domainToUnicode(l) === l))))
     errors.push("ADDA_APP_LINK_HOST must be a bare hostname (no scheme, port or path)");
   // REV-13: a loopback/placeholder App-Link host (foo.localhost,
   // 127.0.0.1, app.example.invalid all pass the bare-hostname
@@ -479,9 +767,31 @@ export function loadConfig(env = process.env) {
   // named IdP may keep synthetic credentials.
   if (deployed && (idp || mode === "production")) {
     if (isPlaceholderCredential(oidc.clientId))
-      errors.push("OIDC_CLIENT_ID must not be a replace-* placeholder when ADDA_IDP is set or in production");
+      errors.push("OIDC_CLIENT_ID must not be a placeholder when ADDA_IDP is set or in production");
     if (isPlaceholderCredential(env.OIDC_CLIENT_SECRET ?? ""))
-      errors.push("OIDC_CLIENT_SECRET must not be a replace-* placeholder when ADDA_IDP is set or in production");
+      errors.push("OIDC_CLIENT_SECRET must not be a placeholder when ADDA_IDP is set or in production");
+    // B66-B: a secret equal to the public client id is
+    // not a secret, however long it is. B67-B: a secret
+    // built from the client id (either containment
+    // direction, client id long enough to be specific)
+    // is the same derived placeholder.
+    if (oidc.clientId && env.OIDC_CLIENT_SECRET &&
+        (env.OIDC_CLIENT_SECRET === oidc.clientId ||
+          (oidc.clientId.length >= 8 &&
+            (env.OIDC_CLIENT_SECRET.includes(oidc.clientId) ||
+              oidc.clientId.includes(env.OIDC_CLIENT_SECRET)))))
+      errors.push("OIDC_CLIENT_SECRET must differ from OIDC_CLIENT_ID when ADDA_IDP is set or in production");
+    // B67-A: a secret derived from the public client id
+    // (same squashed form, or client id + digits) is
+    // not a secret either.
+    const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const clientSquash = squash(oidc.clientId);
+    const secretSquash = squash(env.OIDC_CLIENT_SECRET ?? "");
+    if (clientSquash.length >= 6 && secretSquash &&
+        (secretSquash === clientSquash ||
+          (secretSquash.startsWith(clientSquash) &&
+            /^\d+$/.test(secretSquash.slice(clientSquash.length)))))
+      errors.push("OIDC_CLIENT_SECRET must differ from OIDC_CLIENT_ID when ADDA_IDP is set or in production");
   }
   // SEC-02 G2: production without ADDA_IDP used to silently drop
   // the App Links requirement (idp=null, no host accepted), so
@@ -509,12 +819,15 @@ export function loadConfig(env = process.env) {
   if (deployed && idp) {
     const issuer = URL.parse(oidc.issuer);
     if (issuer && (isPlaceholderHostname(issuer.hostname) ||
-        isLocalHostname(issuer.hostname)))
+        isLocalHostname(issuer.hostname) ||
+        !isCanonicalRealHost(oidc.issuer, issuer)))
       errors.push("OIDC_ISSUER must be the real IdP issuer when ADDA_IDP is set (no placeholder/reserved host or loopback)");
     const redirect = URL.parse(env.OIDC_REDIRECT_URI ?? "");
     if (mode !== "production" && redirect &&
         (isPlaceholderHostname(redirect.hostname) ||
-          isLocalHostname(redirect.hostname)))
+          isLocalHostname(redirect.hostname) ||
+          !isCanonicalRealHost(env.OIDC_REDIRECT_URI ?? "",
+            redirect, { allowDefaultPort: true })))
       errors.push("OIDC_REDIRECT_URI must be a real host when ADDA_IDP is set (no placeholder/reserved host or loopback)");
     if (mode === "production" && !appLinkHost)
       errors.push("ADDA_APP_LINK_HOST is required in production when ADDA_IDP is set");
@@ -563,8 +876,10 @@ export function loadConfig(env = process.env) {
       "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
       "f09_durable_availability", "f20_mood", "f14_reactions",
       "f44_date_keeper", "f30_since_left", "f32_claim_cover",
-      "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+      "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "f55_pulse", "f46_daily_echo", "f01_live_thoughts", "f12_blind_typing", "f19_interactive", "f02_invisible_call", "f08_teleport", "f16_digital_touch", "f17_parallel_watching", "f18_mutual_wishes", "f05_memory_engine", "f23_memory_search", "f25_live_translation", "f22_message_teleport", "f28_adda_switch", "f35_who_said_it", "f33_inside_joke", "f34_pass_the_mic", "f27_same_minute", "f29_sound_tables", "f56_bluff_meter", "f40_time_shield", "f37_multiverse", "f41_fusion", "f48_group_shot", "f42_nearby_mesh", "f38_mystery_mode", "f43_surprise_room", "f39_favour_loop", "f45_split_settle", "f50_promise_pact", "f53_fair_draw", "f54_borrow_board", "f49_moment_pool", "x01_gate", "x02_gate", "x03_gate", "x04_gate", "x05_gate", "g01_gate", "g02_gate", "g03_gate", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
       "p3_vault", "p3_memory", "p3_fair_meet",
+    "f13_message_layers",
+      "f13_message_layers",
       // B39-C: b37_* adapter slices (b37-integrator.mjs seam) are
       // synthetic-only like p04_*; flags.mjs already forced them
       // off in production/staging-no-ack, but config startup
@@ -593,7 +908,7 @@ export function loadConfig(env = process.env) {
     "p04_outbox", "p04_vault", "p04_attachment_bytes", "f26_reminders",
       "f09_durable_availability", "f20_mood", "f14_reactions",
     "f44_date_keeper", "f30_since_left", "f32_claim_cover",
-    "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
+    "f10_universe", "f36_home_circle", "f51_sky_clock", "f47_focus_orbit", "f55_pulse", "f46_daily_echo", "f01_live_thoughts", "f12_blind_typing", "f19_interactive", "f02_invisible_call", "f08_teleport", "f16_digital_touch", "f17_parallel_watching", "f18_mutual_wishes", "f05_memory_engine", "f23_memory_search", "f25_live_translation", "f22_message_teleport", "f28_adda_switch", "f35_who_said_it", "f33_inside_joke", "f34_pass_the_mic", "f27_same_minute", "f29_sound_tables", "f56_bluff_meter", "f40_time_shield", "f37_multiverse", "f41_fusion", "f48_group_shot", "f42_nearby_mesh", "f38_mystery_mode", "f43_surprise_room", "f39_favour_loop", "f45_split_settle", "f50_promise_pact", "f53_fair_draw", "f54_borrow_board", "f49_moment_pool", "x01_gate", "x02_gate", "x03_gate", "x04_gate", "x05_gate", "g01_gate", "g02_gate", "g03_gate", "p3_double_lock", "p3_parallel_chat", "p3_ghost",
     "p3_vault", "p3_memory", "p3_fair_meet",
     "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
     "b37_webrtc_hardening", "b37_push_dispatch"]
@@ -680,7 +995,10 @@ export function loadConfig(env = process.env) {
 export function workerTickMs(env = process.env) {
   // REV-13: non-object env crashed instead of defaulting.
   if (!env || typeof env !== "object") return 5000;
-  const raw = env.ADDA_WORKER_TICK_MS;
+  // B51-C: a throwing getter crashed the entrypoint raw after
+  // listen(); unreadable is the same default as unset.
+  let raw;
+  try { raw = env.ADDA_WORKER_TICK_MS; } catch { return 5000; }
   // REV-12: decimal-digit strings only. Number() coercion made
   // null/true/[] clamp to the 1 s floor and ["2000"]/"0x1000"
   // parse as ticks; anything else is the default.
@@ -718,21 +1036,38 @@ export function logLine(level, event, fields = {}) {
 // process-only (/healthz). Returns booleans, never connection details.
 export async function readiness(database) {
   try {
-    return await database.transaction(async (db) => {
-      const { rows } = await db.query(
+    // B51-C: pin transaction/query once (intrinsic bind: a
+    // provider function's own bind/call may return another
+    // function than the one validated), and snapshot the count
+    // row exactly once -- BB3 validated row.n, then destructured
+    // it again, so a flipping getter returned an arbitrary blob
+    // as `migrations` in the readiness body (B32-B BB3: only a
+    // sane count row is reported; anything else fails closed).
+    // B63-C: array database/client/row reported ready.
+    const transaction = database &&
+        typeof database === "object" && !Array.isArray(database)
+      ? database.transaction : null;
+    if (typeof transaction !== "function")
+      return { ready: false, migrations: 0 };
+    return await Function.prototype.bind.call(transaction, database)(
+      async (db) => {
+      const query = db && typeof db === "object" &&
+        !Array.isArray(db) ? db.query : null;
+      if (typeof query !== "function")
+        return { ready: false, migrations: 0 };
+      const result = await Function.prototype.bind.call(query, db)(
         "SELECT count(*)::int AS n, min(version) AS first, max(version) AS v FROM orbit_migrations");
-      // B32-B BB3: n rode verbatim into the result (and the
-      // readiness HTTP body), so a broken adapter could embed
-      // an arbitrary blob where a count belongs. Only a sane
-      // count row is reported; anything else fails closed.
+      const rows = result?.rows;
       const row = Array.isArray(rows) && rows.length === 1
         ? rows[0] : null;
-      const countOk = (x) => Number.isSafeInteger(x) && x >= 0;
-      if (!row || !countOk(row.n) ||
-          !(row.first === null || countOk(row.first)) ||
-          !(row.v === null || countOk(row.v)))
+      if (!row || typeof row !== "object" || Array.isArray(row))
         return { ready: false, migrations: 0 };
-      const { n, first, v } = row;
+      const n = row.n, first = row.first, v = row.v;
+      const countOk = (x) => Number.isSafeInteger(x) && x >= 0;
+      if (!countOk(n) ||
+          !(first === null || countOk(first)) ||
+          !(v === null || countOk(v)))
+        return { ready: false, migrations: 0 };
       return { ready: first === 1 && n === schemaVersion && v === schemaVersion,
         migrations: n };
     });
@@ -746,8 +1081,16 @@ export function disposableStagingUrl(env) {
   // REV-13: capture the ack once (getter cannot flip it between
   // loadConfig's snapshot and this check); loadConfig refuses
   // non-object env as invalid_config.
-  const ack = env && typeof env === "object"
-    ? env.ADDA_ALLOW_LOCAL_DB : undefined;
+  // B51-C: a throwing ack getter crashed raw, and a flip
+  // (throw, then "1" for loadConfig's snapshot) could still
+  // return the URL. Unreadable ack is no ack: pinned refusal.
+  let ack;
+  try {
+    ack = env && typeof env === "object"
+      ? env.ADDA_ALLOW_LOCAL_DB : undefined;
+  } catch {
+    throw new Error("Expected local disposable adda_staging database on port 54329");
+  }
   const config = loadConfig(env);
   const db = URL.parse(config.databaseUrl);
   // REV-14: a unix-socket host is local (above) but is not the

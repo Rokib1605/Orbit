@@ -6,22 +6,107 @@
 import {MAX_SCHEDULED_ATTEMPTS} from "./scheduled.mjs";
 export {MAX_SCHEDULED_ATTEMPTS};
 
-export function workers({ database, scheduled, reminders, sweeps = [], cleanup = null, clock = Date.now,
+export function workers(options = {}) {
   // B1-A: default reminder dispatch wired by sessions() ONLY when
   // the f26_reminders flag is on (synthetic provider). Null (the
   // default) keeps the old behaviour: runOnce({}) claims no
   // reminders. Explicit runOnce({validateReminder, notify}) still
   // overrides, for tests/adapters. notificationRetries, when set,
   // is ticked as its own isolated stage.
-  reminderDispatch = null, notificationRetries = null }) {
+  // B53-C: options were destructured in the signature (a
+  // throwing getter crashed construction raw, verified),
+  // sweeps was retained by reference (pushing a sweep after
+  // wiring ran it next tick, past the cap check, verified),
+  // and scheduled/reminders/cleanup/reminderDispatch/
+  // database methods were re-read per tick (swapping
+  // dispatchDue after wiring retargeted dispatch, verified).
+  // Snapshot every option + method exactly once (intrinsic
+  // bind); unreadable options fail construction pinned,
+  // shapeless methods fail their stage visibly.
+  let database, scheduled, reminders, sweepsOpt, cleanup,
+    clock, reminderDispatch, notificationRetries;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options))
+      throw new Error("workers options must be an object");
+    database = options.database;
+    scheduled = options.scheduled;
+    reminders = options.reminders;
+    const sweepsValue = options.sweeps;
+    sweepsOpt = sweepsValue === undefined ? [] : sweepsValue;
+    const cleanupValue = options.cleanup;
+    cleanup = cleanupValue === undefined ? null : cleanupValue;
+    const clockValue = options.clock;
+    clock = clockValue === undefined ? Date.now : clockValue;
+    const dispatchValue = options.reminderDispatch;
+    reminderDispatch = dispatchValue === undefined
+      ? null : dispatchValue;
+    const retriesValue = options.notificationRetries;
+    notificationRetries = retriesValue === undefined
+      ? null : retriesValue;
+  } catch (e) {
+    if (e?.message === "workers options must be an object") throw e;
+    throw new Error("workers options must be an object");
+  }
   // B10-B AF6: sweeps was trusted verbatim -- a non-array
   // crashed runOnce on .entries() and an unbounded list ran
   // unbounded stages per tick. Config shape, fail at wiring.
-  if (!Array.isArray(sweeps) || sweeps.length > 100 ||
+  let sweeps;
+  try {
+    sweeps = Array.isArray(sweepsOpt) && sweepsOpt.length <= 100
+      ? [...sweepsOpt] : null;
+  } catch { sweeps = null; }
+  if (sweeps === null ||
       sweeps.some((s) => typeof s !== "function"))
     throw new Error("workers sweeps must be an array of <=100 functions");
+  const pinMethod = (obj, name) => {
+    try {
+      // B63-C: array/function stage wiring pinned methods.
+      if (!obj || typeof obj !== "object" ||
+          Array.isArray(obj)) return null;
+      const fn = obj[name];
+      return typeof fn === "function"
+        ? Function.prototype.bind.call(fn, obj) : null;
+    } catch { return null; }
+  };
+  const transact = pinMethod(database, "transaction");
+  const dispatchDue = pinMethod(scheduled, "dispatchDue");
+  const claimDue = pinMethod(reminders, "claimDue");
+  const deferJob = pinMethod(reminders, "defer");
+  const markSkipped = pinMethod(reminders, "markSkipped");
+  const markSent = pinMethod(reminders, "markSent");
+  const recordFailure = pinMethod(reminders, "recordFailure");
+  const cleanupRunOnce = cleanup
+    ? pinMethod(cleanup, "runOnce") : null;
+  const cleanupWired = Boolean(cleanup);
+  let dispatchValidate = null, dispatchNotify = null,
+    dispatchMaxAttempts = 5;
+  try {
+    // B63-C: array/function reminderDispatch wired notify.
+    if (reminderDispatch &&
+        typeof reminderDispatch === "object" &&
+        !Array.isArray(reminderDispatch)) {
+      const v = reminderDispatch.validateReminder;
+      dispatchValidate = typeof v === "function" ? v : null;
+      const n = reminderDispatch.notify;
+      dispatchNotify = typeof n === "function" ? n : null;
+      const m = reminderDispatch.maxAttempts;
+      dispatchMaxAttempts = m === undefined ? 5 : m;
+    }
+  } catch {
+    dispatchValidate = dispatchNotify = null;
+    dispatchMaxAttempts = 5;
+  }
+  const readClock = () => {
+    try {
+      const value = typeof clock === "function" ? clock() : NaN;
+      return typeof value === "number" ? value : NaN;
+    } catch { return NaN; }
+  };
   async function sweepExhausted() {
-    return database.transaction(async (db) => {
+    if (transact === null)
+      throw new Error("workers database unavailable");
+    return transact(async (db) => {
       const { rows } = await db.query(
         // B3-B: settle like every other terminal path --
         // envelope dropped, settled_at stamped, deferral
@@ -49,12 +134,23 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
     // B10-B AF6: runOnce(null) crashed on destructuring before
     // any stage ran (verified); a non-object options is no
     // options, like the default.
-    const { credentialsFor, validateReminder: validateArg,
-      notify: notifyArg } =
-      options && typeof options === "object" ? options : {};
+    // B53-C: snapshot per-tick adapter options exactly
+    // once; a throwing getter is the pinned refusal, never
+    // raw, and the wired reminderDispatch snapshot above is
+    // the fallback (not a per-tick re-read).
+    let credentialsFor, validateArg, notifyArg;
+    try {
+      const opts = options && typeof options === "object"
+        ? options : {};
+      credentialsFor = opts.credentialsFor;
+      validateArg = opts.validateReminder;
+      notifyArg = opts.notify;
+    } catch {
+      throw new Error("workers runOnce options invalid");
+    }
     let validateReminder = validateArg, notify = notifyArg;
-    validateReminder ??= reminderDispatch?.validateReminder;
-    notify ??= reminderDispatch?.notify;
+    validateReminder ??= dispatchValidate;
+    notify ??= dispatchNotify;
     if (notify && typeof validateReminder!=="function")
       throw new Error("Reminder dispatch requires current plan and attendee validation");
     // AUTONOMOUS-NEXT2-A adversarial: stages were sequential
@@ -89,8 +185,10 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
     // Scheduled dispatch always runs; credentialsFor is an optional
     // adapter, not a prerequisite (REV-02 server wiring).
     const scheduledResults = await stage("scheduled", async () => {
-      const results = await scheduled.dispatchDue(
-        credentialsFor ?? null, clock());
+      if (dispatchDue === null)
+        throw new Error("scheduled.dispatchDue unavailable");
+      const results = await dispatchDue(
+        credentialsFor ?? null, readClock());
       // B21-B AQ6: AF6 capped the claimed-reminder list but
       // this stage trusted dispatchDue's return verbatim, so
       // a 5,000-entry (or non-array) adapter result was
@@ -117,7 +215,9 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
       // so a broken adapter fails visibly without starving
       // the other stages.
       const claimed = await stage("reminders", async () => {
-        const jobs = await reminders.claimDue(clock());
+        if (claimDue === null)
+          throw new Error("reminders.claimDue unavailable");
+        const jobs = await claimDue(readClock());
         if (!Array.isArray(jobs))
           throw new Error("reminders.claimDue must return an array");
         return jobs.slice(0, 100);
@@ -125,34 +225,56 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
       for (const job of claimed) {
         try {
           const valid = await validateReminder(job);
+          // B53-C: snapshot deferUntil + one clock read; the
+          // field was re-read three times against three
+          // clock reads, so a flip deferred past the window
+          // the check saw.
+          let deferUntil = null;
+          try {
+            deferUntil = valid && typeof valid === "object"
+              ? valid.deferUntil : null;
+          } catch { deferUntil = null; }
+          const deferNow = readClock();
           // B1-A: {deferUntil} = F09 quiet ends inside the window;
           // release to pending until then (not a retry attempt).
           if (valid && typeof valid === "object" &&
-              Number.isSafeInteger(valid.deferUntil) &&
-              valid.deferUntil > clock() &&
+              Number.isSafeInteger(deferUntil) &&
+              deferUntil > deferNow &&
               // B10-B AF6: a deferUntil beyond the widest (20m)
               // dispatch window can never be honoured --
               // reminders.defer refuses it, and the job then sat
               // claimed until lease reclaim, looping every tick.
               // Fall through to the fenced skip below instead.
-              valid.deferUntil <= clock() + 20 * 60000) {
-            if (await reminders.defer(job, valid.deferUntil)) {
+              deferUntil <= deferNow + 20 * 60000) {
+            if (deferJob !== null &&
+                await deferJob(job, deferUntil)) {
               remindersDeferred++;
               continue;
             }
             // Defer refused (fence lost / window): settle via
             // the fenced markSkipped, never leave it claimed.
-            if (await reminders.markSkipped(job)) remindersSkipped++;
+            if (markSkipped !== null && await markSkipped(job)) remindersSkipped++;
             continue;
           }
           // B2-B: a deferUntil in the past would claim/defer
           // loop every tick until stale-skip; fall through to
           // the valid!==true skip below instead.
           if (valid!==true) {
-            if (await reminders.markSkipped(job)) remindersSkipped++;
+            if (markSkipped !== null && await markSkipped(job)) remindersSkipped++;
             continue;
           }
-          const result = await notify(job);
+          const rawResult = await notify(job);
+          // B53-C: snapshot result fields once (suppressed/
+          // sent/duplicate/alreadySent were re-read, so a
+          // flip settled sent a suppressed wake-up).
+          let result = rawResult;
+          try {
+            if (rawResult && typeof rawResult === "object")
+              result = { suppressed: rawResult.suppressed,
+                sent: rawResult.sent,
+                duplicate: rawResult.duplicate,
+                alreadySent: rawResult.alreadySent };
+          } catch { result = { suppressed: true }; }
           // Suppressed/no-target is not a send; settle skipped so
           // health counts never claim a notification that did not go.
           // B2-B W5: an explicit {sent:0} (e.g. all targets
@@ -166,8 +288,8 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
                result.sent === 0 &&
                !(result.duplicate === true &&
                  result.alreadySent > 0))) {
-            if (await reminders.markSkipped(job)) remindersSkipped++;
-          } else if (await reminders.markSent(job)) remindersSent++;
+            if (markSkipped !== null && await markSkipped(job)) remindersSkipped++;
+          } else if (markSent !== null && await markSent(job)) remindersSent++;
         } catch {
           // B1-A bounded retries: count the attempt and back off,
           // settling skipped at the cap/window end. Fence loss
@@ -183,9 +305,17 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
           // recordFailure.
           let outcome = false;
           try {
-            outcome = typeof reminders.recordFailure === "function"
-              ? await reminders.recordFailure(job, clock(),
-                  reminderDispatch?.maxAttempts ?? 5).catch(() => false)
+            // B54-A BA54-8: B53-C's readClock turned the
+            // throwing clock into NaN and recordFailure was
+            // still called with it (AX2 regression: a stub
+            // returning "retry" counted a retry stamped at
+            // NaN). A broken clock leaves the job claimed
+            // for lease reclaim, exactly as AX2 pinned.
+            const failNow = readClock();
+            outcome = recordFailure !== null &&
+                Number.isFinite(failNow)
+              ? await recordFailure(job, failNow,
+                  dispatchMaxAttempts).catch(() => false)
               : false;
           } catch { outcome = false; }
           if (outcome === "retry") remindersRetried++;
@@ -202,14 +332,21 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
           // in every tick result. runRetries' own contract is
           // {attempted, dropped, pending} counts; copy only
           // those, fail the stage visibly on anything else.
-          if (!value || typeof value !== "object" ||
-              Array.isArray(value) ||
+          // B53-C: snapshot counts exactly once (validate-
+          // then-destructure re-read each field).
+          let counts = null;
+          try {
+            if (value && typeof value === "object" &&
+                !Array.isArray(value))
+              counts = { attempted: value.attempted,
+                dropped: value.dropped, pending: value.pending };
+          } catch { counts = null; }
+          if (counts === null ||
               !["attempted", "dropped", "pending"].every((k) =>
-                Number.isSafeInteger(value[k]) && value[k] >= 0))
+                Number.isSafeInteger(counts[k]) && counts[k] >= 0))
             throw new Error(
               "notificationRetries must return attempt counts");
-          const { attempted, dropped, pending } = value;
-          return { attempted, dropped, pending };
+          return counts;
         }, null) : null;
     // B8-A composition fix: AC1 cleanup refusal on a JS clock
     // ahead of the database clock is a protective deferral
@@ -220,10 +357,12 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
     // >5 min). Report it visibly in cleaned.skipped and let
     // the tick succeed; direct cleanup.runOnce() still throws,
     // and every other cleanup error still fails the tick.
-    const cleaned = cleanup
+    const cleaned = cleanupWired
       ? await stage("cleanup", async () => {
+          if (cleanupRunOnce === null)
+            throw new Error("cleanup must return a counts object");
           let value;
-          try { value = await cleanup.runOnce(); }
+          try { value = await cleanupRunOnce(); }
           catch (error) {
             if (error?.message ===
                 "invalid clock: ahead of database clock")
@@ -239,6 +378,25 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
           // skipped names, the clock-ahead reason and the
           // mlsRetention scalar/count shape; anything malformed
           // fails the stage visibly like AU2.
+          // B53-C: snapshot the result (incl. skipped list
+          // and mlsRetention counts) exactly once; fields
+          // were re-read across validation and copying.
+          try {
+            if (value && typeof value === "object" &&
+                !Array.isArray(value)) {
+              const snap = { ...value };
+              if (Array.isArray(snap.skipped))
+                snap.skipped = [...snap.skipped];
+              const m = snap.mlsRetention;
+              if (m && typeof m === "object" && !Array.isArray(m))
+                snap.mlsRetention = { ...m,
+                  counts: m.counts && typeof m.counts === "object"
+                    ? { ...m.counts } : m.counts };
+              value = snap;
+            }
+          } catch {
+            throw new Error("cleanup must return a counts object");
+          }
           if (!value || typeof value !== "object" ||
               Array.isArray(value))
             throw new Error("cleanup must return a counts object");
@@ -325,7 +483,9 @@ export function workers({ database, scheduled, reminders, sweeps = [], cleanup =
 
   // MB05 worker health: queue depths only, no content.
   async function health() {
-    return database.transaction(async (db) => {
+    if (transact === null)
+      throw new Error("workers database unavailable");
+    return transact(async (db) => {
       // B35-C BE3: BB3 validated readiness' count row, but
       // health() Number()-coerced the adapter result ("12" ->
       // 12, null -> 0, a toString object -> 1e20) and crashed

@@ -157,8 +157,8 @@ test("fold: migration upgrade 035 -> 038 with live rows, idempotent re-migrate",
   const db = { transaction: (work) => raw.transaction(work) };
   const migDir = new URL("../migrations/", import.meta.url);
   const files = (await readdir(migDir)).sort();
-  assert.equal(files.length, 45); // +044/+045 (B47-B) // +042/+043 (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
-  assert.equal(schemaVersion, 45); // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
+  assert.equal(files.length, 86); // +086 (B63-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055..058 (B53-B) // +053/+054 (B52-B) // +051/+052 (B51-B) // +050 (B50-B) // +048/+049 (B49-B) // +046/+047 (B48-B) // +044/+045 (B47-B) // +042/+043 (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B) // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // +039 date keeper (B43-B) + 040 since-left (B44-B)
   // Apply 001..035 exactly as a pre-B41 database would look.
   await db.transaction(async (q) => {
     await q.query(`CREATE TABLE orbit_migrations (
@@ -196,7 +196,7 @@ test("fold: migration upgrade 035 -> 038 with live rows, idempotent re-migrate",
     branches: (await q.query(
       "SELECT count(*)::int AS n FROM orbit_branches")).rows[0].n,
   }));
-  assert.deepEqual(check.versions, { n: 45, m: 45 }); // +044/+045 (B47-B) +042/+043 (B46-B)
+  assert.deepEqual(check.versions, { n: 86, m: 86 }); // +086 (B63-B) // +085 double-lock (B62-B) // +084 xg-gates (B61-B, pin missed in merge; B62-A) // +069/070 (B57-B) // +063..066 (B55-B) // +055..058 (B53-B) // +053/+054 (B52-B) // +051/+052 (B51-B) // +050 (B50-B) // +048/+049 (B49-B) // +046/+047 (B48-B) +044/+045 (B47-B) +042/+043 (B46-B)
   assert.equal(check.tokens, 1, "pre-upgrade hash row survives");
   assert.equal(check.vault, 0);
   assert.equal(check.branches, 0);

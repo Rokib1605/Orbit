@@ -20,8 +20,48 @@ const check = (c, code = "invalid_request") => {
 };
 const KINDS = ["message", "call", "reminder", "meetup"];
 
-export function notificationDispatcher({ database, pushTokens, provider,
-  clock = Date.now, maxAttempts = 5, quietCheck = null } = {}) {
+export function notificationDispatcher(options = {}) {
+  // B50-C: snapshot wiring fields exactly once; a throwing
+  // options getter is the pinned invalid_request, not raw.
+  check(options && typeof options === "object" &&
+    !Array.isArray(options));
+  let database, pushTokens, provider, clock, maxAttempts, quietCheck;
+  try {
+    database = options.database; pushTokens = options.pushTokens;
+    provider = options.provider;
+    // B53-C: exactly one read per option (getter flip).
+    const clockOpt = options.clock, maxOpt = options.maxAttempts,
+      quietOpt = options.quietCheck;
+    clock = clockOpt === undefined ? Date.now : clockOpt;
+    maxAttempts = maxOpt === undefined ? 5 : maxOpt;
+    quietCheck = quietOpt === undefined ? null : quietOpt;
+  } catch { check(false); }
+  check(typeof clock === "function");
+  // B50-C: pin database.transaction bound at construction
+  // (push-tokens parity); shapeless database fails the mute
+  // check closed unavailable instead of crashing raw, and a
+  // post-wiring swap cannot retarget the mute query.
+  check(!Array.isArray(database) && !Array.isArray(provider) && !Array.isArray(pushTokens));
+  let transactionFn = null;
+  if (database !== null && database !== undefined) {
+    try {
+      // B60-C: an array database carrying transaction wired
+      // the mute query (provider parity below); shapeless.
+      transactionFn = typeof database === "object" &&
+          !Array.isArray(database)
+        ? database.transaction : null;
+    } catch { transactionFn = null; }
+    if (typeof transactionFn === "function")
+      // B52-C: intrinsic bind -- own bind must not substitute
+      // another fn or crash construction (B51-C parity).
+      transactionFn = Function.prototype.bind.call(transactionFn, database);    else transactionFn = false; // wired but shapeless
+  }
+  const tick = () => {
+    let at;
+    try { at = clock(); } catch { check(false, "unavailable"); }
+    check(Number.isFinite(at), "unavailable");
+    return at;
+  };
   // B45-A BA45-5: snapshot provider.send and the pushTokens
   // methods once, bound (media/TURN/pushDispatch parity).
   // Re-reading them per dispatch let swapping methods after
@@ -29,19 +69,29 @@ export function notificationDispatcher({ database, pushTokens, provider,
   // is the pinned invalid_request, not a raw crash.
   let providerSend = null, targetsFn = null, removeFn = null;
   try {
-    providerSend = provider && typeof provider === "object"
+    // B60-C: array provider/pushTokens carrying the methods
+    // wired the dispatcher (B59-C residual); arrays are
+    // shapeless wiring, construction refuses pinned.
+    providerSend = provider && typeof provider === "object" &&
+        !Array.isArray(provider)
       ? provider.send : null;
-    targetsFn = pushTokens && typeof pushTokens === "object"
+    targetsFn = pushTokens && typeof pushTokens === "object" &&
+        !Array.isArray(pushTokens)
       ? pushTokens.targets : null;
-    removeFn = pushTokens && typeof pushTokens === "object"
+    removeFn = pushTokens && typeof pushTokens === "object" &&
+        !Array.isArray(pushTokens)
       ? pushTokens.removeTarget : null;
   } catch { providerSend = targetsFn = removeFn = null; }
   check(typeof providerSend === "function" &&
     typeof targetsFn === "function");
-  providerSend = providerSend.bind(provider);
-  targetsFn = targetsFn.bind(pushTokens);
+  // B52-A BA52-4: intrinsic bind -- the provider function's
+  // own .bind could substitute an unvalidated function for
+  // the validated one (B51-C residual; same fix in
+  // reminders/sessions/calls/mls/push-tokens).
+  providerSend = Function.prototype.bind.call(providerSend, provider);
+  targetsFn = Function.prototype.bind.call(targetsFn, pushTokens);
   removeFn = typeof removeFn === "function"
-    ? removeFn.bind(pushTokens) : null;
+    ? Function.prototype.bind.call(removeFn, pushTokens) : null;
   // B1-A F09: optional quietCheck(accountId) -> bool (availability
   // quietInfo). Quiet suppresses dispatch like chat mute and does
   // not burn the dedup key; retries recheck and drop when quiet.
@@ -55,11 +105,38 @@ export function notificationDispatcher({ database, pushTokens, provider,
   const retries = []; // {accountId, deviceId, provider, kind, dedupKey, roomId, attempt, nextAt}
 
   async function muted(accountId, roomId) {
-    if (!roomId || !database) return false;
-    return database.transaction(async (db) => {
-      const { rows } = await db.query(
+    if (!roomId || transactionFn === null) return false;
+    check(transactionFn !== false, "unavailable");
+    // B61-A BA61-4: a transaction that never ran the
+    // mute query and returned truthy suppressed dispatch
+    // as muted. The callback must run and answer boolean.
+    let answered = false;
+    const answer = await transactionFn(async (db) => {
+      const result = await db.query(
         "SELECT mute_until FROM orbit_chat_prefs WHERE account_id=$1 AND room_id=$2",
         [accountId, roomId]);
+      // B50-C: snapshot the row once; shapeless/flipping
+      // driver results fail closed unavailable, never raw.
+      let muteRaw;
+      try {
+        // B61-A: a function-shaped result carrying rows
+        // suppressed dispatch (array parity, B60-C).
+        check(result && typeof result === "object" &&
+          !Array.isArray(result), "unavailable");
+        const rows = result.rows;
+        check(Array.isArray(rows));
+        // B60-C: an array mute row carrying mute_until
+        // suppressed dispatch; a shapeless row fails the
+        // mute check closed unavailable (audit parity).
+        const row = rows[0];
+        check(row === undefined || row === null ||
+          (typeof row === "object" && !Array.isArray(row)),
+          "unavailable");
+        muteRaw = row?.mute_until;
+      } catch (e) {
+        if (e?.code) throw e;
+        check(false, "unavailable");
+      }
       // B9-B AE4: mute_until is capped at now+366 d when set,
       // but a mute set while the clock was stepped forward
       // kept suppressing dispatch for years after correction
@@ -67,11 +144,22 @@ export function notificationDispatcher({ database, pushTokens, provider,
       // whole 366 d cap (+60 s skew) is a broken clock, not a
       // mute; the stored value stays visible/unmutable in
       // chat prefs, it just no longer suppresses.
-      const muteUntil = rows[0]?.mute_until && +rows[0].mute_until;
-      const at = clock();
+      // B61-A: BigInt/Symbol mute_until crashed raw on
+      // +muteRaw. Only Date / finite number / null are a
+      // mute reading; anything else fails closed.
+      check(muteRaw === null || muteRaw === undefined ||
+        muteRaw instanceof Date ||
+        (typeof muteRaw === "number" &&
+          Number.isFinite(muteRaw)), "unavailable");
+      const muteUntil = muteRaw && +muteRaw;
+      const at = tick();
+      answered = true;
       return Boolean(muteUntil && muteUntil > at &&
         muteUntil - at <= 366 * 86400_000 + 60_000);
     });
+    check(answered && typeof answer === "boolean",
+      "unavailable");
+    return answer;
   }
 
   async function dispatchAttempt(accountId, dedupKey, kind, roomId = null) {
@@ -85,8 +173,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
       // to the mute query (verified dispatch accepted {}).
       (roomId === null || (typeof roomId === "string" &&
         roomId.length >= 1 && roomId.length <= 128)));
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
+    const now = tick();
     // B-F7: dedup is per account+kind (key=event id fanned out to
     // all members must notify each), and a muted dispatch must not
     // burn the dedup key for after unmute.
@@ -138,7 +225,9 @@ export function notificationDispatcher({ database, pushTokens, provider,
         unburn();
         return { sent: 0, muted: true };
       }
-      if (quietCheck && await quietCheck(accountId)) {
+      // B50-C: only exact true suppresses (a truthy "false"
+      // string previously suppressed the wake-up).
+      if (quietCheck && await quietCheck(accountId) === true) {
         unburn();
         return { sent: 0, quiet: true };
       }
@@ -162,13 +251,24 @@ export function notificationDispatcher({ database, pushTokens, provider,
       // at 30. Malformed entries are dropped, never fatal.
       const seenTargets = new Set();
       const cleanTargets = [];
-      for (const target of targets) {
+      // B50-C: bounded scan (real fan-out <=30) with per-element
+      // guard; a throwing element getter is a malformed entry
+      // to drop, and an unbounded provider list cannot stall
+      // dispatch iterating malformed entries forever.
+      const scan = Math.min(targets.length, 300);
+      for (let ti = 0; ti < scan; ti++) {
+        let target;
+        try { target = targets[ti]; } catch { continue; }
         // B45-A BA45-5: read each target field exactly once;
         // filter/key/map re-reads let a getter validate one
         // deviceId/provider and dispatch to another.
         let deviceId, targetProvider, tokenHash;
         try {
-          if (!target || typeof target !== "object") continue;
+          // B60-C: an array target entry carrying the fields
+          // was dispatched to; drop it like any malformed
+          // entry (never fatal, never sent).
+          if (!target || typeof target !== "object" ||
+              Array.isArray(target)) continue;
           deviceId = target.deviceId;
           targetProvider = target.provider;
           tokenHash = target.tokenHash;
@@ -211,8 +311,20 @@ export function notificationDispatcher({ database, pushTokens, provider,
     let sent = 0, expired = 0, queued = 0;
     for (const target of targets) {
       try {
-        const result = await providerSend({ deviceId: target.deviceId,
+        const rawResult = await providerSend({ deviceId: target.deviceId,
           provider: target.provider, kind, dedupKey });
+        // B50-C: snapshot ok/expired exactly once; both-true
+        // is ambiguous and must not prune a live token.
+        let result;
+        try {
+          // B60-C: an array result carrying ok/expired
+          // counted as sent/pruned; shapeless is transient.
+          result = rawResult && typeof rawResult === "object" &&
+              !Array.isArray(rawResult)
+            ? { ok: rawResult.ok, expired: rawResult.expired } : {};
+        } catch { result = {}; }
+        if (result.ok === true && result.expired === true)
+          throw new Error("ambiguous provider result");
         // B12-B AH4: any non-expired result counted as sent,
         // so a provider returning {ok:false} (or null/{})
         // silently lost the wake-up with no retry queued
@@ -295,8 +407,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
   // burned from the original dispatch (B-F7), so a retry can
   // never fan out again or double-notify a succeeded device.
   async function runRetries() {
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
+    const now = tick();
     let attempted = 0, dropped = 0;
     for (let i = retries.length - 1; i >= 0; i--) {
       const job = retries[i];
@@ -330,7 +441,7 @@ export function notificationDispatcher({ database, pushTokens, provider,
       // with backoff like the mute check above.
       if (quietCheck) {
         let isQuiet;
-        try { isQuiet = await quietCheck(job.accountId); }
+        try { isQuiet = await quietCheck(job.accountId) === true; }
         catch {
           if (retries.length < 1000)
             retries.push({ ...job, attempt: job.attempt + 1,
@@ -341,9 +452,20 @@ export function notificationDispatcher({ database, pushTokens, provider,
       }
       attempted++;
       try {
-        const result = await providerSend({ deviceId: job.deviceId,
+        const rawResult = await providerSend({ deviceId: job.deviceId,
           provider: job.provider, kind: job.kind,
           dedupKey: job.dedupKey });
+        // B50-C: snapshot once; both-true requeues, never prunes.
+        let result;
+        try {
+          // B60-C: an array result carrying ok/expired
+          // counted as sent/pruned; shapeless is transient.
+          result = rawResult && typeof rawResult === "object" &&
+              !Array.isArray(rawResult)
+            ? { ok: rawResult.ok, expired: rawResult.expired } : {};
+        } catch { result = {}; }
+        if (result.ok === true && result.expired === true)
+          throw new Error("ambiguous provider result");
         // AH4: same result contract as dispatch -- a
         // malformed/{ok:false} result requeues with backoff
         // instead of counting as delivered.
@@ -374,10 +496,21 @@ export function notificationDispatcher({ database, pushTokens, provider,
 // is bounded; expiredDevices simulates provider token expiry.
 export function syntheticPushProvider(options = {}) {
   check(options && typeof options === "object" && !Array.isArray(options));
-  const { expiredDevices = [], maxLog = 1000 } = options;
+  // B50-C: snapshot options + expiredDevices elements once;
+  // the validated device is the expired device.
+  let expiredDevices, maxLog;
+  try {
+    const expiredOpt = options.expiredDevices,
+      maxLogOpt = options.maxLog;
+    expiredDevices = expiredOpt === undefined ? [] : expiredOpt;
+    maxLog = maxLogOpt === undefined ? 1000 : maxLogOpt;
+    if (Array.isArray(expiredDevices))
+      expiredDevices = expiredDevices.slice(0, 10001);
+  } catch { check(false); }
   // REV-16 adversarial: maxLog:NaN/Infinity made the bounded
   // log unbounded (log.length > NaN is always false, verified).
-  check(Number.isSafeInteger(maxLog) && maxLog >= 0);
+  // B50-C: cap the log bound itself (1e12 retained unbounded).
+  check(Number.isSafeInteger(maxLog) && maxLog >= 0 && maxLog <= 10000);
   // B24-B AT3: a bare-string expiredDevices iterated per
   // character into the Set, so device "d" read as expired and
   // the intended device did not; an unbounded/non-string list
@@ -396,25 +529,37 @@ export function syntheticPushProvider(options = {}) {
     // (AT4/AU4 rule); reads still see every send.
     get log() { return log.map((entry) => ({ ...entry })); },
     async send(message = {}) {
+      // B50-C: snapshot fields once; the logged entry is the
+      // validated snapshot, never a flipping-getter re-read.
+      let snap;
+      try {
+        check(message && typeof message === "object" &&
+          !Array.isArray(message));
+        snap = { deviceId: message.deviceId,
+          provider: message.provider, kind: message.kind,
+          dedupKey: message.dedupKey,
+          keys: Object.keys(message).sort() };
+      } catch (e) {
+        if (e?.code) throw e;
+        check(false);
+      }
       // B31-B BA3: a null/non-object message crashed on
       // Object.keys with a TypeError, and deviceId was any
       // non-empty string retained verbatim in the bounded-count
       // log (1000 x 100k chars). Bound it like expiredDevices
       // (AT3) and the dispatcher's target shape (<=128).
-      check(message && typeof message === "object" &&
-        !Array.isArray(message));
-      const keys = Object.keys(message).sort();
-      check(JSON.stringify(keys) ===
+      check(JSON.stringify(snap.keys) ===
         JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
-        typeof message.deviceId === "string" &&
-        message.deviceId.length >= 1 && message.deviceId.length <= 128 &&
-        ["fcm", "apns", "webpush"].includes(message.provider) &&
-        KINDS.includes(message.kind) &&
-        typeof message.dedupKey === "string" &&
-        message.dedupKey.length >= 1 && message.dedupKey.length <= 128);
-      log.push({ ...message });
+        typeof snap.deviceId === "string" &&
+        snap.deviceId.length >= 1 && snap.deviceId.length <= 128 &&
+        ["fcm", "apns", "webpush"].includes(snap.provider) &&
+        KINDS.includes(snap.kind) &&
+        typeof snap.dedupKey === "string" &&
+        snap.dedupKey.length >= 1 && snap.dedupKey.length <= 128);
+      log.push({ deviceId: snap.deviceId, provider: snap.provider,
+        kind: snap.kind, dedupKey: snap.dedupKey });
       if (log.length > maxLog) log.splice(0, log.length - maxLog);
-      return expired.has(message.deviceId) ? { expired: true } : { ok: true };
+      return expired.has(snap.deviceId) ? { expired: true } : { ok: true };
     },
   };
 }

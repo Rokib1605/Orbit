@@ -44,9 +44,52 @@ const fields = (data, required, optional = []) => {
     required.every(k => Object.hasOwn(data, k)) &&
     Object.keys(data).every(k => required.includes(k) || optional.includes(k)));
 };
+// B52-A BA52-2: append-path input reads (fields, destructure,
+// envelope) had no snapshot guard, so a throwing getter
+// escaped raw or with a caller-chosen fake {code} instead of
+// pinned invalid_request (blind BA52-1 / BA51-2 parity).
+// Only genuine NetworkFailure propagates.
+const snapInput = (read) => {
+  try { return read(); }
+  catch (e) {
+    if (e instanceof NetworkFailure) throw e;
+    check(false);
+  }
+};
 
 export function delivery(database, resolve = async (_db, principal) => principal,
-  { digestEnabled = false } = {}) {
+  options = {}) {
+  // B55-C: options were destructured in the signature (a
+  // throwing digestEnabled getter crashed construction raw,
+  // verified) and database.transaction/resolve were re-read
+  // per op, so swapping transaction after wiring retargeted
+  // append/sync/history/read/remove (verified EVIL; sessions
+  // passes a frozen facade, direct construction must pin too
+  // -- attachments/calls parity). Snapshot the option exactly
+  // once (unreadable/shapeless = digest off, never raw) and
+  // pin transaction (intrinsic bind) + resolve; shapeless
+  // wiring refuses pinned instead of crashing raw.
+  let digestEnabled = false;
+  try {
+    if (options && typeof options === "object" &&
+        !Array.isArray(options))
+      digestEnabled = options.digestEnabled === true;
+  } catch { digestEnabled = false; }
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   // B18-B AN3: received blocks are unbounded (AB2 caps only
   // issued), and sync/history loaded the account's whole
   // block set per page to hide heart/unheart from blocked
@@ -55,7 +98,7 @@ export function delivery(database, resolve = async (_db, principal) => principal
   async function blockedAmong(db, accountId, events) {
     const senders = [...new Set(events
       .filter((e) => e.kind === "heart" || e.kind === "unheart" ||
-        e.kind === "reaction")
+        e.kind === "reaction" || e.kind === "interactive_result")
       .map((e) => e.sender))];
     if (!senders.length) return new Set();
     const { rows } = await db.query(
@@ -66,8 +109,39 @@ export function delivery(database, resolve = async (_db, principal) => principal
       [accountId, senders]);
     return new Set(rows.map((r) => r.other));
   }
-  async function authorize(db, principal, room, write = false) {
-    check(uuid(principal?.accountId) && uuid(principal?.deviceId), "sign_in");
+  // B48-B F11: one shared redaction mapper for sync, history
+  // and history_jump -- parity by construction, never a copy.
+  // Join-floor targets, compacted envelopes and blocked-sender
+  // heart/unheart/reaction events become hidden stubs that
+  // preserve seq continuity; pre-join reply ids are nulled.
+  async function presentPage(db, accountId, floor, rows) {
+    const blockedSet = await blockedAmong(db, accountId, rows);
+    return rows.map(({target_seq, reply_seq, ...event}) => {
+      if (target_seq !== null && target_seq <= floor)
+        return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+      if (event.envelope === null)
+        return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+      if ((event.kind === "heart" || event.kind === "unheart" ||
+           event.kind === "reaction" ||
+           event.kind === "interactive_result") &&
+          blockedSet.has(event.sender))
+        return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
+      if (reply_seq !== null && reply_seq <= floor) event.reply = null;
+      return present(event);
+    });
+  }
+  async function authorize(db, rawPrincipal, room, write = false) {
+    // B49-A BA49-3: snapshot the principal once -- a flipping
+    // accountId getter must not pass the device check as one
+    // account and then take another's membership/floor (a
+    // pre-join leak in history_jump). Callers use the
+    // returned snapshot for every later read/write.
+    let principal;
+    try {
+      principal = { accountId: rawPrincipal?.accountId,
+        deviceId: rawPrincipal?.deviceId };
+    } catch { principal = {}; }
+    check(uuid(principal.accountId) && uuid(principal.deviceId), "sign_in");
     check(uuid(room));
     const device = await one(db, `SELECT id FROM orbit_devices
       WHERE id=$1 AND account_id=$2 AND revoked_at IS NULL FOR SHARE`,
@@ -87,7 +161,7 @@ export function delivery(database, resolve = async (_db, principal) => principal
     const member = await one(db, `SELECT joined_after FROM orbit_members
       WHERE room_id=$1 AND account_id=$2 AND active`, [room, principal.accountId]);
     check(member, "unavailable");
-    return { r, member };
+    return { r, member, principal };
   }
 
   async function send(credentials, data) {
@@ -103,8 +177,11 @@ export function delivery(database, resolve = async (_db, principal) => principal
   }
 
   async function heart(credentials, data) {
-    fields(data, ["room","rev","clientId","target","active"]);
-    const {active,...packet}=data;
+    const {active,packet} = snapInput(() => {
+      fields(data, ["room","rev","clientId","target","active"]);
+      const {active,...packet}=data;
+      return {active,packet};
+    });
     check(typeof active==="boolean");
     return append(credentials,packet,active ? "heart" : "unheart");
   }
@@ -122,32 +199,68 @@ export function delivery(database, resolve = async (_db, principal) => principal
   // two ops converge instead of double-counting. Reaction
   // choice is server-readable plaintext metadata until P02.
   async function reactionSet(credentials, data) {
-    fields(data, ["room","rev","clientId","target","reaction","active"]);
-    const {reaction,active,...packet}=data;
+    const {reaction,active,packet} = snapInput(() => {
+      fields(data,
+        ["room","rev","clientId","target","reaction","active"]);
+      const {reaction,active,...packet}=data;
+      return {reaction,active,packet};
+    });
     check(REACTIONS.includes(reaction) && typeof active==="boolean");
     return append(credentials,packet,"reaction",{reaction,active});
   }
 
+  // B51-B F19 interactive messages (flag f19_interactive,
+  // default OFF; rpc gates sending/responding, receiving
+  // via sync/history works flag-off so rollback never
+  // blanks history). The versioned payload {v, kind,
+  // fallback, ...} lives INSIDE the opaque envelope: the
+  // server never parses, validates or executes it (no
+  // server-interpreted payload path for P02 to un-build),
+  // unknown v/kind rendering is the client's fallback card.
+  // Lab envelopes are server-readable base64 plaintext
+  // until P02 moves the payload inside the MLS envelope.
+  // One result per account per interactive target in v1
+  // (no kind allows change, pinned in tests).
+  async function interactiveSend(credentials, data) {
+    return append(credentials, data, "interactive");
+  }
+
+  async function interactiveRespond(credentials, data) {
+    return append(credentials, data, "interactive_result");
+  }
+
   async function append(credentials, data, kind, reactionState = null) {
-    if (kind === "message") {
-      fields(data, ["room", "rev", "clientId", "envelope"], ["reply"]);
-    } else if (kind === "edit") {
-      fields(data, ["room", "rev", "clientId", "envelope", "target"]);
-    } else {
-      fields(data, ["room", "rev", "clientId", "target"]);
-    }
-    const { room, rev, clientId, reply = null, target = null } = data;
-    // Markers are synthetic metadata. Never accept user content on these operations.
-    const marker = {delete:"dGVsZXRlZA",heart:"aGVhcnQ",unheart:"dW5oZWFydA"};
-    const packet = kind === "reaction"
-      ? (reactionState.active ? "cmVhY3Rpb24" : "dW5yZWFjdGlvbg")
-      : marker[kind] ?? data.envelope;
+    const { room, rev, clientId, reply, target, packet } =
+      snapInput(() => {
+        if (kind === "message" || kind === "interactive") {
+          fields(data, ["room", "rev", "clientId", "envelope"],
+            ["reply"]);
+        } else if (kind === "edit" ||
+            kind === "interactive_result") {
+          fields(data,
+            ["room", "rev", "clientId", "envelope", "target"]);
+        } else {
+          fields(data, ["room", "rev", "clientId", "target"]);
+        }
+        const { room, rev, clientId, reply = null,
+          target = null } = data;
+        // Markers are synthetic metadata. Never accept user
+        // content on these operations.
+        const marker = {delete:"dGVsZXRlZA",heart:"aGVhcnQ",
+          unheart:"dW5oZWFydA"};
+        const packet = kind === "reaction"
+          ? (reactionState.active ? "cmVhY3Rpb24" : "dW5yZWFjdGlvbg")
+          : marker[kind] ?? data.envelope;
+        return { room, rev, clientId, reply, target, packet };
+      });
     check(number(rev, 1) && uuid(clientId) && envelope(packet) &&
       (reply === null || uuid(reply)) &&
-      (kind === "message" ? target === null : uuid(target)));
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
-      const { r, member } = await authorize(db, principal, room, true);
+      (kind === "message" || kind === "interactive"
+        ? target === null : uuid(target)));
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      const { r, member, principal } =
+        await authorize(db, rawPrincipal, room, true);
       // B-F1: idempotent replay is resolved BEFORE revision and
       // MLS-suspension checks. A send whose response was lost, then
       // retried after a roster change, must return duplicate:true
@@ -189,22 +302,32 @@ export function delivery(database, resolve = async (_db, principal) => principal
       // envelopes until the rekey commit clears suspension. Deletes
       // and reactions remain allowed. Rooms without MLS state are
       // unaffected (lab/synthetic path; CP02 gate still applies).
-      if (kind === "message" || kind === "edit") {
+      if (kind === "message" || kind === "edit" ||
+          kind === "interactive" ||
+          kind === "interactive_result") {
         const mls = await one(db,
           "SELECT suspended FROM orbit_mls_groups WHERE room_id=$1", [room]);
         check(!mls?.suspended, "unavailable");
       }
       if (reply !== null) {
-        check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3 AND kind='message' AND NOT EXISTS (SELECT 1 FROM orbit_events d WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')",
+        check(await one(db, "SELECT id FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3 AND kind IN ('message','interactive') AND NOT EXISTS (SELECT 1 FROM orbit_events d WHERE d.room_id=$1 AND d.target=$2 AND d.kind='delete')",
           [room, reply, member.joined_after]), "bad_reply");
       }
-      if (kind !== "message") {
-        // Any active member may react to a visible message. Only its
-        // original author may edit or delete it.
+      if (kind !== "message" && kind !== "interactive") {
+        // Any active member may react/respond to a visible
+        // message. Only its original author may edit or
+        // delete it. F19: interactive is message-like for
+        // heart/reaction/delete/reply, edit stays
+        // message-only (payload integrity), and a result
+        // targets an interactive event only.
         const original = await one(db,
           "SELECT sender,kind FROM orbit_events WHERE room_id=$1 AND id=$2 AND seq>$3",
           [room, target, member.joined_after]);
-        check(original && original.kind === "message", "unavailable");
+        check(original && (kind === "interactive_result"
+          ? original.kind === "interactive"
+          : kind === "edit" ? original.kind === "message"
+          : ["message", "interactive"].includes(original.kind)),
+          "unavailable");
         if (kind === "edit" || kind === "delete")
           check(original.sender === principal.accountId, "unavailable");
         {
@@ -245,6 +368,23 @@ export function delivery(database, resolve = async (_db, principal) => principal
           if (latest && latest.envelope === packet &&
               latest.seq > member.joined_after)
             return { event: present(latest), duplicate: true };
+        }
+        if (kind === "interactive_result") {
+          // B51-B F19: one result per account per target.
+          // Repeating the same answer under a fresh
+          // clientId returns the existing result (AB3
+          // growth guard parity); a changed answer is
+          // id_conflict, never a silent overwrite. Only
+          // within the join floor, like hearts.
+          const latest = await one(db, `SELECT ${selectEvent}
+            FROM orbit_events WHERE room_id=$1 AND target=$2
+              AND sender=$3 AND kind='interactive_result'
+            ORDER BY seq DESC LIMIT 1`,
+            [room, target, principal.accountId]);
+          if (latest && latest.seq > member.joined_after) {
+            check(latest.envelope === packet, "id_conflict");
+            return { event: present(latest), duplicate: true };
+          }
         }
         if (kind === "heart" || kind === "unheart" ||
             kind === "reaction") {
@@ -303,12 +443,18 @@ export function delivery(database, resolve = async (_db, principal) => principal
   }
 
   async function sync(credentials, data) {
-    fields(data, ["room"], ["after", "limit"]);
-    const { room, after = 0, limit = 50 } = data;
+    // B55-C: fields/destructure had no snapshot guard here
+    // (append parity B52-A): a throwing getter escaped raw.
+    const { room, after = 0, limit = 50 } = snapInput(() => {
+      fields(data, ["room"], ["after", "limit"]);
+      return { room: data.room, after: data.after,
+        limit: data.limit };
+    });
     check(number(after) && number(limit, 1, 100));
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
-      const { r, member } = await authorize(db, principal, room);
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      const { r, member, principal } =
+        await authorize(db, rawPrincipal, room);
       check(after <= r.last_seq, "cursor_ahead");
       const floor = member.joined_after, start = Math.max(after, floor);
       const { rows } = await db.query(`SELECT ${selectEvent},
@@ -323,20 +469,8 @@ export function delivery(database, resolve = async (_db, principal) => principal
       // to the other party in a shared group (presence/inbox
       // already hide blocked pairs; sync previously leaked read
       // progress and reactions live).
-      const blockedSet = await blockedAmong(db, principal.accountId, rows);
-      const events = rows.map(({target_seq, reply_seq, ...event}) => {
-        if (target_seq !== null && target_seq <= floor)
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        // B-F9: compacted payload (deleted + retention) is a stub.
-        if (event.envelope === null)
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if ((event.kind === "heart" || event.kind === "unheart" ||
-             event.kind === "reaction") &&
-            blockedSet.has(event.sender))
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if (reply_seq !== null && reply_seq <= floor) event.reply = null;
-        return present(event);
-      });
+      const events = await presentPage(
+        db, principal.accountId, floor, rows);
       const next = events.at(-1)?.seq ?? start;
       // Include current read progress even when no new event was sent.
       // Hide pre-join reads and never jump past this page.
@@ -355,12 +489,16 @@ export function delivery(database, resolve = async (_db, principal) => principal
   }
 
   async function read(credentials, data) {
-    fields(data, ["room", "rev", "through"]);
-    const { room, rev, through } = data;
+    const { room, rev, through } = snapInput(() => {
+      fields(data, ["room", "rev", "through"]);
+      return { room: data.room, rev: data.rev,
+        through: data.through };
+    });
     check(number(rev,1) && number(through,1));
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
-      const { r, member } = await authorize(db, principal, room, true);
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      const { r, member, principal } =
+        await authorize(db, rawPrincipal, room, true);
       // B15-B AK6: read was not desired-state -- an exact
       // lost-response retry arriving after a roster change
       // failed roster_changed although the cursor was already
@@ -408,11 +546,19 @@ export function delivery(database, resolve = async (_db, principal) => principal
   }
 
   async function remove(credentials, data) {
-    fields(data, ["room", "rev", "member"]);
-    const { room, rev, member } = data;
+    const { room, rev, member } = snapInput(() => {
+      fields(data, ["room", "rev", "member"]);
+      return { room: data.room, rev: data.rev,
+        member: data.member };
+    });
     check(number(rev,1) && uuid(member));
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      let principal;
+      try {
+        principal = { accountId: rawPrincipal?.accountId,
+          deviceId: rawPrincipal?.deviceId };
+      } catch { principal = {}; }
       // B16-B AL2: remove/leave was not desired-state -- an
       // exact lost-response retry could never succeed: the
       // removal itself bumped the revision (original rev ->
@@ -540,12 +686,16 @@ export function delivery(database, resolve = async (_db, principal) => principal
   // MB14 backward history pagination. Same join-floor redaction as
   // sync, newest first, cursor is a seq (never a timestamp).
   async function history(credentials, data) {
-    fields(data, ["room"], ["before", "limit"]);
-    const { room, before = null, limit = 50 } = data;
+    const { room, before = null, limit = 50 } = snapInput(() => {
+      fields(data, ["room"], ["before", "limit"]);
+      return { room: data.room, before: data.before,
+        limit: data.limit };
+    });
     check((before === null || number(before, 1)) && number(limit, 1, 100));
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
-      const { r, member } = await authorize(db, principal, room);
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      const { r, member, principal } =
+        await authorize(db, rawPrincipal, room);
       const floor = member.joined_after;
       const upper = before === null ? r.last_seq + 1 : before;
       check(upper <= r.last_seq + 1, "cursor_ahead");
@@ -555,24 +705,133 @@ export function delivery(database, resolve = async (_db, principal) => principal
         FROM orbit_events e WHERE room_id=$1 AND seq>$2 AND seq<$3
         ORDER BY seq DESC LIMIT $4`, [room, floor, upper, limit + 1]);
       const more = rows.length > limit;
-      const blockedSet = await blockedAmong(db, principal.accountId, rows);
-      const page = rows.slice(0, limit).map(({target_seq, reply_seq, ...event}) => {
-        if (target_seq !== null && target_seq <= floor)
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if (event.envelope === null)
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if ((event.kind === "heart" || event.kind === "unheart" ||
-             event.kind === "reaction") &&
-            blockedSet.has(event.sender))
-          return {room: event.room, seq: event.seq, rev: event.rev, kind: "hidden"};
-        if (reply_seq !== null && reply_seq <= floor) event.reply = null;
-        return present(event);
-      });
+      const page = await presentPage(
+        db, principal.accountId, floor, rows.slice(0, limit));
       return { rev: r.revision, floor, events: page,
         nextBefore: more ? page.at(-1).seq : null, more };
     });
   }
 
+
+  // B48-B F11 Message Time Travel (flag p3_memory reuse,
+  // synthetic-only, plus the core gate in flags.mjs; rpc gates
+  // it, this service never widens it). {room, at} where at is
+  // exactly one of {seq} (safe integer >=1) or {date}
+  // (Asia/Dhaka calendar date YYYY-MM-DD, calendar round-trip,
+  // no time-of-day in v1) -> {rev, floor, resolvedSeq, events,
+  // next, more}: an ascending sync-shaped page (50, pinned;
+  // no limit field in the contract shape) anchored at the
+  // first visible seq at or after the target. Membership and
+  // join floor are verified by authorize() BEFORE resolution,
+  // in that order, and every resolution query is floor-scoped,
+  // so a pre-join target resolves to the floor boundary
+  // indistinguishable from "nothing before floor" and a
+  // non-member/removed member/closed room is unavailable,
+  // exactly as history. seq > last_seq+1 is cursor_ahead;
+  // a future date (or seq == last_seq+1) is an empty page
+  // with resolvedSeq null, never cursor_ahead (dates are not
+  // cursors). Redaction is presentPage, shared with sync/
+  // history. Creates no rows; migration 047 is index-only.
+  // Envelopes are lab plaintext-labelled until P02, exactly
+  // as history serves them; jump never widens that gate.
+  async function historyJump(credentials, data) {
+    const input = (() => {
+      try {
+        check(data && typeof data === "object" &&
+          !Array.isArray(data));
+        check(Object.keys(data).length === 2 &&
+          Object.hasOwn(data, "room") &&
+          Object.hasOwn(data, "at"));
+        const at = data.at;
+        check(at && typeof at === "object" && !Array.isArray(at));
+        const keys = Object.keys(at);
+        check(keys.length === 1 &&
+          (keys[0] === "seq" || keys[0] === "date"));
+        return { room: data.room,
+          seq: keys[0] === "seq" ? at.seq : null,
+          date: keys[0] === "date" ? at.date : null };
+      } catch (e) {
+        // B51-A BA51-2: only genuine NetworkFailure
+        // propagates; a fake {code} getter is pinned
+        // invalid_request, never caller-chosen.
+        if (e instanceof NetworkFailure) throw e;
+        check(false);
+      }
+    })();
+    const { room } = input;
+    let dateStart = null;
+    if (input.seq !== null) {
+      check(Number.isSafeInteger(input.seq) && input.seq >= 1);
+    } else {
+      check(typeof input.date === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(input.date));
+      const [y, m, d] = input.date.split("-").map(Number);
+      const probe = new Date(0);
+      probe.setUTCFullYear(y, m - 1, d);
+      probe.setUTCHours(0, 0, 0, 0);
+      check(y >= 1 && probe.getUTCFullYear() === y &&
+        probe.getUTCMonth() === m - 1 &&
+        probe.getUTCDate() === d);
+      // Dhaka midnight that date (UTC+6, no DST).
+      dateStart = `${input.date}T00:00:00+06:00`;
+    }
+    return transact(async db => {
+      const rawPrincipal = await resolveFn(db, credentials);
+      const { r, member, principal } =
+        await authorize(db, rawPrincipal, room);
+      const floor = member.joined_after;
+      let resolvedSeq = null;
+      if (input.seq !== null) {
+        check(input.seq <= r.last_seq + 1, "cursor_ahead");
+        const start = Math.max(input.seq, floor + 1);
+        if (start <= r.last_seq) {
+          const row = await one(db,
+            `SELECT min(seq) AS seq FROM orbit_events
+             WHERE room_id=$1 AND seq>=$2`, [room, start]);
+          resolvedSeq = row?.seq ?? null;
+        }
+      } else {
+        // B49-A BA49-4: date resolution anchors at the first
+        // VISIBLE (non-stub) event at/after the date. Hidden
+        // stubs (compacted, blocked-sender reaction, pre-join
+        // target) carry no timestamp in sync/history, so
+        // resolving to one would let date binary-search
+        // pinpoint its Dhaka date -- a metadata oracle the
+        // stub exists to withhold. Seq jumps are unchanged:
+        // the seq is already known from sync continuity.
+        const row = await one(db,
+          `SELECT min(e.seq) AS seq FROM orbit_events e
+           WHERE e.room_id=$1 AND e.seq>$2
+             AND e.created_at >= $3::timestamptz
+             AND e.envelope IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM orbit_events original
+               WHERE original.room_id=e.room_id
+                 AND original.id=e.target AND original.seq<=$2)
+             AND NOT (e.kind IN
+               ('heart','unheart','reaction','interactive_result')
+               AND EXISTS (SELECT 1 FROM orbit_blocks bl
+                 WHERE (bl.actor=$4 AND bl.target=e.sender)
+                    OR (bl.target=$4 AND bl.actor=e.sender)))`,
+          [room, floor, dateStart, principal.accountId]);
+        resolvedSeq = row?.seq ?? null;
+      }
+      if (resolvedSeq === null)
+        return { rev: r.revision, floor, resolvedSeq: null,
+          events: [], next: r.last_seq, more: false };
+      const { rows } = await db.query(`SELECT ${selectEvent},
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.target) AS target_seq,
+        (SELECT original.seq FROM orbit_events original WHERE original.room_id=e.room_id AND original.id=e.reply) AS reply_seq
+        FROM orbit_events e WHERE room_id=$1 AND seq>=$2
+        ORDER BY seq LIMIT $3`, [room, resolvedSeq, 51]);
+      const more = rows.length > 50;
+      const events = await presentPage(
+        db, principal.accountId, floor, rows.slice(0, 50));
+      return { rev: r.revision, floor, resolvedSeq, events,
+        next: events.at(-1)?.seq ?? resolvedSeq - 1, more };
+    });
+  }
+
   return { send, edit, delete: deleteMessage, heart, reactionSet,
-    sync, history, read, remove };
+    interactiveSend, interactiveRespond,
+    sync, history, historyJump, read, remove };
 }

@@ -43,6 +43,28 @@ const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0
 export const MOOD_CHAT_CAP = 1000;
 
 export function moodService(database, resolve) {
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   async function member(db, principal, room) {
     const row = await one(
       db,
@@ -71,8 +93,8 @@ export function moodService(database, resolve) {
     const scope = data.scope, mood = data.mood,
       expectedVersion = data.expectedVersion;
     const room = scope === "chat" ? data.room : null;
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       // Chat-scope set requires active membership of an open
       // room (b07 parity); non-member/closed/unknown room are
       // indistinguishable unavailable.
@@ -135,8 +157,8 @@ export function moodService(database, resolve) {
   // row itself is retained and counted in privacy previews.
   // self defaults to {mood:"default",version:0} with no row.
   async function list(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const self = await one(db,
         `SELECT mood, version FROM orbit_mood_prefs
          WHERE account_id=$1 AND scope='self'`,

@@ -135,12 +135,53 @@ const FEATURES = {
   // owner promotion. Branch metadata and lab envelopes are
   // server-readable plaintext until then. Flag off = branch
   // ops unavailable, main log unchanged.
-  p3_double_lock: [],
+  // B62-B F03 Double Lock coordination (double-lock.mjs,
+  // migration 085): mutual opt-in + unlock approvals only,
+  // NO encryption/content gating until P01+P02+promotion.
+  p3_double_lock: ["double_lock_opt_in", "double_lock_state",
+    "double_lock_unlock", "double_lock_relock",
+    "double_lock_revoke"],
   p3_parallel_chat: ["branch_create", "branch_list",
     "branch_close", "branch_send", "branch_sync",
     "branch_history"],
-  p3_ghost: [],
-  p3_vault: [], p3_memory: [],
+  // B53-B F06 Ghost (ghost.mjs, migration 057) reuses this
+  // registered flag (F07/F11 parity): disappearing room
+  // messages, sender named (NOT anonymous), envelope nulled
+  // at expiry/revoke. Synthetic-only like the other p3_*.
+  p3_ghost: ["ghost_send", "ghost_list", "ghost_revoke"],
+  // B63-B F13 Message Layers coordination
+  // (message-layers.mjs, migration 086): intended audience
+  // + consent only, NO layer content/visibility until
+  // CP02+P01+promotion. Same synthetic-only arm as p3_*.
+  f13_message_layers: ["layer_create", "layer_list",
+    "layer_state", "layer_consent", "layer_revoke",
+    "layer_close"],
+  // B63-B F24 Friendship Vault coordination
+  // (friendship-vault.mjs, migration 086) reuses this
+  // registered flag: recovery quorum policy + consent/
+  // approvals only, NO item/key/recovery until CP02+audit.
+  p3_vault: ["vault_propose", "vault_state", "vault_consent",
+    "vault_recovery_approve", "vault_recovery_cancel",
+    "vault_revoke"],
+  // B48-B F11 Message Time Travel (delivery.historyJump,
+  // migration 047 index-only, no new table): date/seq resolver
+  // over existing history, reusing this registered flag per
+  // contract. Synthetic-only like the other p3_* flags:
+  // default OFF in every mode incl. lab, staging synthetic-ack
+  // opt-in only, production/unknown forced OFF until CP14-15/
+  // P02 + P03 + owner promotion. history_jump ALSO inherits
+  // the core content gate (opEnabled below): p3_memory on with
+  // core off never widens history access. Envelopes are lab
+  // plaintext-labelled until P02, exactly as history serves
+  // them. Flag off = history_jump unavailable, history/sync
+  // unchanged.
+  // B49-B F15 Friendship Wrapped (wrapped.mjs, migration
+  // 049) reuses this flag: per-source consent rows only,
+  // generation on-device, server never aggregates or reads
+  // envelope content. Wrapped consent ops are metadata and do
+  // NOT inherit the core gate (only history_jump does).
+  p3_memory: ["history_jump", "wrapped_consent_set",
+    "wrapped_consent_get", "wrapped_consented_friends"],
   // B42-B F31 Fair Meet (fairmeet.mjs, migration 038):
   // candidate place labels + self-reported travel minutes,
   // worst-journey-first honest ranking, no GPS/coordinates,
@@ -227,6 +268,256 @@ const FEATURES = {
   // metadata plaintext until then. Flag off = focus ops
   // unavailable and dispatch ignores focus.
   f47_focus_orbit: ["focus_start", "focus_end", "focus_state"],
+  // B48-B F55 Pulse (pulse.mjs, migration 046): opt-in
+  // once-per-Asia/Dhaka-day self-declared tap, closed kind
+  // enum, no free text/score/streak/count-of-who-didn't, no
+  // mood/health inference. Synthetic-only like
+  // f47_focus_orbit: default OFF in every mode incl. lab,
+  // staging synthetic-ack opt-in only, production/unknown
+  // forced OFF until P01 + P03 + P06 + owner promotion.
+  // Who/when/kind plaintext metadata until then. Flag off =
+  // pulse ops unavailable.
+  f55_pulse: ["pulse_opt_in_set", "pulse_send", "pulse_today"],
+  // B49-B F46 Daily Echo (echo.mjs, migration 048): one
+  // prompt per Asia/Dhaka day per group room, others' answers
+  // unlock only after own submission, no participation counts.
+  // Synthetic-only like f55_pulse: default OFF in every mode
+  // incl. lab, staging synthetic-ack opt-in only, production/
+  // unknown forced OFF until P01 + P02 (MLS ciphertext
+  // answers, P02 hard gate) + P03/P04 + owner promotion.
+  // Answer text is server-readable plaintext in lab only.
+  // Flag off = echo ops unavailable.
+  f46_daily_echo: ["echo_today", "echo_submit", "echo_answers",
+    "echo_delete"],
+  // B50-B F01 Live Thoughts (live-thoughts.mjs, migration
+  // 050): mutual-opt-in direct-room live drafts, consent rows
+  // only in DB, draft text process-memory only (no-persist),
+  // 10 min consent, 30 s draft expiry, revoke instant.
+  // Synthetic-only like f46_daily_echo: default OFF in every
+  // mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P02 (MLS
+  // ephemeral frames, hard gate) + no-persist audit + owner
+  // promotion. Lab drafts server-readable plaintext in memory.
+  // Flag off = thoughts ops unavailable, typing unchanged.
+  f01_live_thoughts: ["thoughts_opt_in", "thoughts_state",
+    "thoughts_update", "thoughts_revoke"],
+  // B51-B F12 Blind Typing (blind-typing.mjs, migration
+  // 051): mutual-opt-in direct-room blind rounds, commit
+  // escrow, atomic reveal as normal messages or neither,
+  // revoke/timeout discards both, typing suppressed
+  // in-round. Synthetic-only like f01_live_thoughts:
+  // default OFF in every mode incl. lab, staging
+  // synthetic-ack opt-in only, production/unknown forced
+  // OFF until P01 + P02 (MLS commit/reveal, hard gate) +
+  // threat model + owner promotion. Lab escrow envelopes
+  // server-readable base64 plaintext, not blind to server.
+  // Flag off = blind ops unavailable, typing unchanged
+  // (live rounds from a flag-on period stay suppressed).
+  f12_blind_typing: ["blind_open", "blind_state",
+    "blind_commit", "blind_revoke"],
+  // B51-B F19 Interactive Messages (delivery.mjs
+  // interactiveSend/interactiveRespond, migration 052):
+  // versioned payload inside the opaque envelope, server
+  // never parses it, one result per account per target.
+  // Synthetic-only like f12_blind_typing: default OFF in
+  // every mode incl. lab, staging synthetic-ack opt-in
+  // only, production/unknown forced OFF until P01 + P02
+  // (payload inside MLS envelope) + schema freeze/fuzz +
+  // owner promotion. Lab envelopes server-readable base64
+  // plaintext. Flag gates sending/responding only:
+  // sync/history still serve interactive events flag-off
+  // so rollback never blanks history (client fallback).
+  f19_interactive: ["interactive_send",
+    "interactive_respond"],
+  // B52-B F02 Invisible Call (invisible-call.mjs,
+  // migration 053): durable own pref; invisible + in a
+  // live call hides online/typing presence from other
+  // room members (presence.mjs, regardless of flag once
+  // opted in), joinMuted default true. Never hides caller
+  // identity from the callee. Synthetic-only like
+  // f19_interactive: default OFF in every mode incl. lab,
+  // staging synthetic-ack opt-in only, production/unknown
+  // forced OFF until P01 + P05 (call media) + owner
+  // promotion. Pref plaintext metadata until then.
+  f02_invisible_call: ["invisible_call_set",
+    "invisible_call_get"],
+  // B52-B F08 Teleport (teleport.mjs, migration 054):
+  // one-time hashed-token device handover for a live
+  // call, 60 s expiry, claim moves the device binding
+  // and clears the signal queue. Synthetic-only like
+  // f02_invisible_call. Handover metadata plaintext
+  // until P01 + P05. Flag off = teleport ops unavailable,
+  // calls unchanged.
+  f08_teleport: ["teleport_offer", "teleport_pending",
+    "teleport_claim", "teleport_cancel"],
+  // B53-B F16 Digital Touch (digital-touch.mjs, migration
+  // 055): mutual-opt-in friend touch signals, 5-min inbox.
+  // Synthetic-only like f08_teleport: default OFF in every
+  // mode incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P02 + owner
+  // promotion. Metadata plaintext until then.
+  f16_digital_touch: ["touch_opt_in_set", "touch_send",
+    "touch_inbox", "touch_ack"],
+  // B53-B F17 Parallel Watching (parallel-watch.mjs,
+  // migration 056): host-controlled synchronized playback
+  // state over an opaque mediaRef; no media/streaming/DRM
+  // claim. Synthetic-only like f16_digital_touch.
+  f17_parallel_watching: ["watch_start", "watch_join",
+    "watch_control", "watch_state", "watch_leave"],
+  // B53-B F18 Secret Mutual Wishes (mutual-wishes.mjs,
+  // migration 058): catalogue wish revealed only on mutual
+  // same-kind match, 7-day anti-probing lock/cooldown,
+  // mismatch indistinguishable from absence. Server stores
+  // plaintext (not secret from server). Synthetic-only
+  // like f16_digital_touch.
+  f18_mutual_wishes: ["wish_set", "wish_state",
+    "wish_clear"],
+  // B54-B F05 Memory Engine (memory-engine.mjs, migration
+  // 059, pri31) + F23 Memory Search (memory-search.mjs,
+  // 060, pri32) + F25 Live Translation (live-
+  // translation.mjs, 061, pri33) + F22 Message
+  // Teleportation (message-teleport.mjs, 062, pri34):
+  // opt-in curated memories, keyword (NOT AI) search,
+  // owner-glossary (NO MT) lookup, own-device draft
+  // handover. Synthetic-only like f18_mutual_wishes:
+  // default OFF every mode incl. lab, staging synthetic-
+  // ack opt-in only, production/unknown forced OFF until
+  // P01 + P02 + owner AI/MT/pairing decisions. All text/
+  // envelopes server-readable plaintext until then.
+  f05_memory_engine: ["memory_opt_in_set", "memory_add",
+    "memory_list", "memory_delete"],
+  f23_memory_search: ["memory_search",
+    "memory_search_save", "memory_search_list",
+    "memory_search_delete"],
+  f25_live_translation: ["glossary_set", "glossary_list",
+    "glossary_delete", "translate_lookup"],
+  f22_message_teleport: ["draft_offer", "draft_list",
+    "draft_claim", "draft_cancel"],
+  // B55-B F28 Adda Switch (adda-switch.mjs, migration
+  // 063, pri36) + F35 Who Said It? (who-said-it.mjs,
+  // 064, pri37) + F33 Inside Joke Dictionary (inside-
+  // joke.mjs, 065, pri38) + F34 Pass the Mic (pass-the-
+  // mic.mjs, 066, pri39): private-threshold switch,
+  // consent-submitted quotes with session-only results
+  // (server never reads message history), consent-to-add
+  // dictionary with withdrawal-removes-everywhere, turn-
+  // order text mic (no audio/recording). Synthetic-only
+  // like f22_message_teleport: default OFF every mode
+  // incl. lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF until P01 + P02 (+P05
+  // for F34). All text server-readable plaintext.
+  f28_adda_switch: ["switch_propose", "switch_state",
+    "switch_vote", "switch_unvote", "switch_cancel"],
+  f35_who_said_it: ["said_open", "said_join",
+    "said_submit", "said_start", "said_state",
+    "said_guess", "said_reveal", "said_next",
+    "said_leave", "said_end"],
+  f33_inside_joke: ["joke_propose", "joke_consent",
+    "joke_list", "joke_withdraw"],
+  f34_pass_the_mic: ["mic_open", "mic_join", "mic_start",
+    "mic_state", "mic_pass", "mic_leave", "mic_end"],
+  // B56-B F27 Same Minute (same-minute.mjs, 067, pri40)
+  // + F29 Sound Tables (sound-tables.mjs, 068, pri41):
+  // four concurrent consented text-token clips in one
+  // 60 s sync window; isolated text-note tables with
+  // clean join/move/leave. No media/audio/recording.
+  // Synthetic-only like f34_pass_the_mic: default OFF
+  // every mode incl. lab, staging synthetic-ack opt-in
+  // only, production/unknown forced OFF until
+  // P01 + P02 + P05. All text plaintext.
+  f27_same_minute: ["minute_open", "minute_join",
+    "minute_clip", "minute_start", "minute_state",
+    "minute_withdraw", "minute_leave", "minute_end"],
+  f29_sound_tables: ["table_open", "table_list",
+    "table_join", "table_state", "table_note",
+    "table_leave", "table_close"],
+  // B57-B F56 Bluff Meter (bluff-meter.mjs, 069, pri42)
+  // + F40 Time Shield (time-shield.mjs, 070, pri43):
+  // group-vote game only (no lie inference/biometrics/
+  // face scanning; private votes, counts at reveal);
+  // spoiler body held until unlock timestamp (no
+  // preview leak). Synthetic-only like f29_sound_tables:
+  // default OFF every mode incl. lab, staging
+  // synthetic-ack opt-in only, production/unknown
+  // forced OFF until P01 + P02 (+P04 for F40). All text
+  // plaintext.
+  f56_bluff_meter: ["bluff_open", "bluff_join",
+    "bluff_vote", "bluff_state", "bluff_reveal",
+    "bluff_leave", "bluff_end"],
+  f40_time_shield: ["shield_post", "shield_list",
+    "shield_state", "shield_release", "shield_withdraw"],
+  // B58-B F37 Multiverse (071, pri44) + F41 Fusion
+  // (072, pri45, SIMULATED-labelled) + F48 Group Shot
+  // (073, pri46, consent ledger, refs only) + F42
+  // Nearby Mesh (074, pri47, synthetic relay,
+  // unsupported modes disabled) + F38 Mystery (075,
+  // pri48, pseudonymous vs peers). Synthetic-only
+  // like f40_time_shield: default OFF every mode incl.
+  // lab, staging synthetic-ack opt-in only,
+  // production/unknown forced OFF. All text plaintext.
+  f37_multiverse: ["verse_open", "verse_join",
+    "verse_scene", "verse_ack", "verse_state",
+    "verse_leave", "verse_end"],
+  f41_fusion: ["fusion_open", "fusion_join",
+    "fusion_sample", "fusion_state", "fusion_leave",
+    "fusion_end"],
+  f48_group_shot: ["shot_open", "shot_join",
+    "shot_offer", "shot_consent", "shot_state",
+    "shot_withdraw", "shot_leave", "shot_end"],
+  f42_nearby_mesh: ["mesh_optin", "mesh_optout",
+    "mesh_post", "mesh_claim", "mesh_deliver",
+    "mesh_inbox", "mesh_ack", "mesh_state",
+    "mesh_withdraw"],
+  f38_mystery_mode: ["mystery_open", "mystery_join",
+    "mystery_post", "mystery_state", "mystery_leave",
+    "mystery_end"],
+  // B59-B F43 Surprise Room (076, pri49, hidden
+  // membership + consent + reveal) + F39 Favour Loop
+  // (077, pri50, cycle detection, no score/money) +
+  // F45 Split and Settle (078, pri51, integer minor
+  // units, no money movement) + F50 Promise Pact
+  // (079, pri52, budget-conflict, aggregate counts) +
+  // F53 Fair Draw (080, pri53, commit-reveal
+  // transcript, pre-reveal reroll only) + F54 Borrow
+  // Board (081, pri54, lend/return, opt-in reminders,
+  // nothing dispatched) + F49 Moment Pool (082,
+  // pri55, consent + upload window, refs only).
+  // Synthetic-only like f38_mystery_mode: default OFF
+  // every mode incl. lab, staging synthetic-ack opt-in
+  // only, production/unknown forced OFF. Plaintext.
+  f43_surprise_room: ["surprise_open", "surprise_invite",
+    "surprise_respond", "surprise_state",
+    "surprise_reveal", "surprise_leave", "surprise_end"],
+  f39_favour_loop: ["favour_offer", "favour_claim",
+    "favour_done", "favour_cancel", "favour_state"],
+  f45_split_settle: ["split_open", "split_share",
+    "split_dispute", "split_edit", "split_state",
+    "split_settle", "split_cancel"],
+  f50_promise_pact: ["pact_open", "pact_join",
+    "pact_checkin", "pact_state", "pact_leave",
+    "pact_end"],
+  f53_fair_draw: ["draw_open", "draw_join",
+    "draw_reroll", "draw_reveal", "draw_state",
+    "draw_leave", "draw_end"],
+  f54_borrow_board: ["borrow_post", "borrow_claim",
+    "borrow_return", "borrow_confirm",
+    "borrow_withdraw", "borrow_state"],
+  f49_moment_pool: ["pool_open", "pool_join",
+    "pool_consent", "pool_submit", "pool_state",
+    "pool_withdraw", "pool_leave", "pool_end"],
+  // B60-B X01/X02 gate evaluation (083): invariant
+  // checks over constituent features, verdict can never
+  // be promotion-ready. Synthetic-only like f49.
+  x01_gate: ["x01_evaluate", "x01_state"],
+  x02_gate: ["x02_evaluate", "x02_state"],
+  // B61-B X03-X05 + G01-G03 gate evaluation (084):
+  // same synthetic-only, never-promotion-ready pattern.
+  x03_gate: ["x03_evaluate", "x03_state"],
+  x04_gate: ["x04_evaluate", "x04_state"],
+  x05_gate: ["x05_evaluate", "x05_state"],
+  g01_gate: ["g01_evaluate", "g01_state"],
+  g02_gate: ["g02_evaluate", "g02_state"],
+  g03_gate: ["g03_evaluate", "g03_state"],
   // B37-C adapter slices (mls-adapter/media-grants/push-vault/
   // webrtc-signaling): B40-C wires b37_webrtc_hardening into call_signal validation (exact-true, private host/raddr refused); B41-C wires b37_push_vault into push_register (durable sealed vault, migration 037, exact-true + injected key; flag on without a key fails register closed, no dispatch wired); B42-C wires b37_media_grants to the durable attachment manifest (manifest-bound media authorizer + byte-verified attachment_complete + byte deletion on remove, exact-true + injected object store, no migration; flag on without a store fails complete closed, no byte RPC op); B43-C wires TURN credential minting behind call-party authorization as call_ice_servers under b37_webrtc_hardening (exact-true + injected coturn urls/secret, lab/staging only, accepted-call parties only, per-call mint cap; flag on without config mints nothing, no migration); B44-C wires b37_push_dispatch provider dispatch into the worker tick (validated reminders + notification retries + content-free wake-up facade, exact-true + injected provider, lab/staging only; flag on without a provider sends nothing and never synthetic-settles, no migration); integrator constructs each
   // module ONLY when enabled("b37_*") === true and passes that exact
@@ -333,8 +624,28 @@ export function featureFlags(env = process.env.ADDA_FLAGS ?? "",
     "f09_durable_availability", "f20_mood", "f14_reactions",
     "f44_date_keeper", "f30_since_left", "f32_claim_cover",
     "f10_universe", "f36_home_circle", "f51_sky_clock",
-    "f47_focus_orbit", "p3_double_lock", "p3_parallel_chat",
+    "f47_focus_orbit", "f55_pulse", "f46_daily_echo",
+    "f01_live_thoughts", "f12_blind_typing",
+    "f19_interactive", "f02_invisible_call",
+    "f08_teleport", "f16_digital_touch",
+    "f17_parallel_watching", "f18_mutual_wishes",
+    "f05_memory_engine", "f23_memory_search",
+    "f25_live_translation", "f22_message_teleport",
+    "f28_adda_switch", "f35_who_said_it",
+    "f33_inside_joke", "f34_pass_the_mic",
+    "f27_same_minute", "f29_sound_tables",
+    "f56_bluff_meter", "f40_time_shield",
+    "f37_multiverse", "f41_fusion", "f48_group_shot",
+    "f42_nearby_mesh", "f38_mystery_mode",
+    "f43_surprise_room", "f39_favour_loop",
+    "f45_split_settle", "f50_promise_pact",
+    "f53_fair_draw", "f54_borrow_board",
+    "f49_moment_pool", "x01_gate", "x02_gate",
+    "x03_gate", "x04_gate", "x05_gate",
+    "g01_gate", "g02_gate", "g03_gate",
+    "p3_double_lock", "p3_parallel_chat",
     "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet",
+    "f13_message_layers",
     "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
     "b37_webrtc_hardening", "b37_push_dispatch"]);
   if (mode !== "lab") for (const f of PROTOTYPE_FEATURES) disabled.add(f);
@@ -369,11 +680,30 @@ export function featureFlags(env = process.env.ADDA_FLAGS ?? "",
         "f26_reminders", "f09_durable_availability", "f20_mood",
         "f14_reactions", "f44_date_keeper", "f30_since_left",
         "f32_claim_cover", "f10_universe", "f36_home_circle", "f51_sky_clock",
-        "f47_focus_orbit"])
+        "f47_focus_orbit", "f55_pulse", "f46_daily_echo",
+        "f01_live_thoughts", "f12_blind_typing",
+        "f19_interactive", "f02_invisible_call",
+        "f08_teleport", "f16_digital_touch",
+        "f17_parallel_watching", "f18_mutual_wishes",
+        "f05_memory_engine", "f23_memory_search",
+        "f25_live_translation", "f22_message_teleport",
+        "f28_adda_switch", "f35_who_said_it",
+        "f33_inside_joke", "f34_pass_the_mic",
+        "f27_same_minute", "f29_sound_tables",
+        "f56_bluff_meter", "f40_time_shield",
+        "f37_multiverse", "f41_fusion",
+        "f48_group_shot", "f42_nearby_mesh",
+        "f38_mystery_mode", "f43_surprise_room",
+        "f39_favour_loop", "f45_split_settle",
+        "f50_promise_pact", "f53_fair_draw",
+        "f54_borrow_board", "f49_moment_pool",
+        "x01_gate", "x02_gate", "x03_gate", "x04_gate",
+        "x05_gate", "g01_gate", "g02_gate", "g03_gate"])
       disabled.add(f);
     // REV-20 adversarial: p3_* foundations same synthetic-only arm.
     for (const f of ["p3_double_lock", "p3_parallel_chat",
         "p3_ghost", "p3_vault", "p3_memory", "p3_fair_meet",
+        "f13_message_layers",
         "b37_mls_adapter", "b37_media_grants", "b37_push_vault",
         "b37_webrtc_hardening", "b37_push_dispatch"])
       disabled.add(f);
@@ -387,6 +717,11 @@ export function featureFlags(env = process.env.ADDA_FLAGS ?? "",
     enabled: (feature) => feature === "core" ? coreEnabled
       : KNOWN_FEATURES.includes(feature) && !disabled.has(feature),
     opEnabled: (op) => {
+      // B48-B F11: history_jump returns history envelopes, so
+      // it needs BOTH the core gate and p3_memory; either off
+      // is unavailable (never a core-off backdoor).
+      if (op === "history_jump")
+        return coreEnabled && !disabled.has("p3_memory");
       if (CORE_CONTENT_OPS.includes(op)) return coreEnabled;
       if (ACCOUNT_OPS.includes(op)) return true;
       const feature = OP_FEATURE.get(op);

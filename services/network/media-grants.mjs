@@ -74,15 +74,25 @@ export function mediaGrants(options = {}) {
   let enabled, mode, objectStore, authorize, clock,
     maxSessionsPerAccount, storePut, storeGet;
   try {
+    // B58-C: an array carrying the fields destructured like
+    // a plain options object and minted the facade
+    // (object-store B49-C parity); arrays are shapeless.
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) check(false, "unavailable");
     ({ enabled = false, mode, objectStore, authorize,
-      clock = Date.now, maxSessionsPerAccount = 20 } =
-      options ?? {});
+      clock = Date.now, maxSessionsPerAccount = 20 } = options);
+    // B59-C: an array objectStore carrying put/get wired
+    // the facade (options B58-C parity); arrays are shapeless.
+    // B61-A BA61-5: a function objectStore wired it too.
+    if (!objectStore || typeof objectStore !== "object" ||
+        Array.isArray(objectStore)) check(false, "unavailable");
     storePut = objectStore?.put;
     storeGet = objectStore?.get;
+    // B51-C: intrinsic bind (b37-integrator parity).
     if (typeof storePut === "function")
-      storePut = storePut.bind(objectStore);
+      storePut = Function.prototype.bind.call(storePut, objectStore);
     if (typeof storeGet === "function")
-      storeGet = storeGet.bind(objectStore);
+      storeGet = Function.prototype.bind.call(storeGet, objectStore);
   } catch { check(false, "unavailable"); }
   check(enabled === true, "unavailable");
   check(mode === "lab" || mode === "staging", "unavailable");
@@ -94,9 +104,25 @@ export function mediaGrants(options = {}) {
     maxSessionsPerAccount >= 1 && maxSessionsPerAccount <= 100);
   const sessions = new Map(); // tokenHash -> session
   const nowMs = () => {
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
+    // B49-C: a throwing clock threw raw out of mint/consume/
+    // liveSessions, and a far-future finite clock minted an
+    // Invalid Date expiry. Unreadable/stepped clock is the
+    // pinned unavailable (TURN minting cap parity).
+    let now;
+    try { now = clock(); } catch { check(false, "unavailable"); }
+    check(Number.isSafeInteger(now) && now >= 0 &&
+      now <= Date.UTC(2100, 0, 1), "unavailable");
     return now;
+  };
+  // B49-C: a throwing authorizer/store propagated raw (the
+  // error may embed manifest/provider detail). Pinned store
+  // refusals (id_conflict digest, rate_limited cap) still
+  // propagate; anything else is unavailable.
+  const guarded = async (fn) => {
+    try { return await fn(); } catch (e) {
+      if (e instanceof NetworkFailure) throw e;
+      check(false, "unavailable");
+    }
   };
   const sweep = (now) => {
     for (const [k, s] of sessions)
@@ -114,11 +140,33 @@ export function mediaGrants(options = {}) {
     // account). Snapshot first, validate only the snapshot;
     // a throwing getter/Proxy is invalid_request.
     try {
-      principal = principal && { accountId: principal.accountId,
-        deviceId: principal.deviceId };
-      manifest = manifest && { ...manifest,
-        encryption: manifest.encryption &&
-          { ...manifest.encryption } };
+      // B58-C: array principal/manifest carrying the fields
+      // snapshotted like plain objects and minted a session.
+      // B60-C: function-shaped principal/manifest spread-
+      // laundered like arrays did (B58-C); plain objects only.
+      principal = principal && typeof principal === "object" &&
+        !Array.isArray(principal) &&
+        { accountId: principal.accountId,
+          deviceId: principal.deviceId };
+      const manifestSnap = manifest &&
+        typeof manifest === "object" &&
+        !Array.isArray(manifest) && { ...manifest };
+      // B59-C: the nested descriptor was spread-snapshotted
+      // without the array refusal, so an array carrying
+      // the fields laundered into a plain object and
+      // minted a session (encryptionOk array check missed).
+      // B60-C: manifest.encryption was then re-read three
+      // more times, so a flipping getter returned an array
+      // to the spread and a plain descriptor to the checks.
+      // Snapshot the descriptor from the spread value --
+      // exactly one read of the caller's getter.
+      const encryption = manifestSnap &&
+        manifestSnap.encryption;
+      manifest = manifestSnap && { ...manifestSnap,
+        encryption: encryption &&
+          typeof encryption === "object" &&
+          !Array.isArray(encryption)
+          ? { ...encryption } : encryption };
     } catch { check(false); }
     check(principalOk(principal));
     // B38-C adversarial: fields were read again after the
@@ -147,12 +195,12 @@ export function mediaGrants(options = {}) {
     // squatting under the owner's ref). The encryption
     // descriptor is deliberately NOT passed: no durable record
     // verifies it, and passing it would imply otherwise.
-    const allowed = await authorize({ kind,
+    const allowed = await guarded(() => authorize({ kind,
       principal: { ...principal },
       roomId: manifest.roomId, blobRef: manifest.blobRef,
       ownerAccountId: manifest.ownerAccountId,
       sha256: manifest.sha256, sizeBytes: manifest.sizeBytes,
-      mediaKind: manifest.kind });
+      mediaKind: manifest.kind }));
     check(allowed === true, "unavailable");
     const now = nowMs();
     sweep(now);
@@ -193,12 +241,12 @@ export function mediaGrants(options = {}) {
   }
 
   async function reauthorize(kind, principal, s) {
-    const allowed = await authorize({ kind,
+    const allowed = await guarded(() => authorize({ kind,
       principal: { ...principal },
       roomId: s.roomId, blobRef: s.blobRef,
       ownerAccountId: s.ownerAccountId,
       sha256: s.sha256, sizeBytes: s.sizeBytes,
-      mediaKind: s.mediaKind });
+      mediaKind: s.mediaKind }));
     check(allowed === true, "unavailable");
   }
   // B39-A adversarial: redeem passed the caller's live
@@ -206,9 +254,16 @@ export function mediaGrants(options = {}) {
   // caller mutation after presenting the token changed who
   // the re-authorization was evaluated for (the authorizer
   // may read fields after its own await). Snapshot first.
-  const snapshotPrincipal = (principal) => principal &&
-    { accountId: principal.accountId,
-      deviceId: principal.deviceId };
+  const snapshotPrincipal = (principal) => {
+    // B49-C: throwing principal getters on upload/download
+    // crashed raw (mint already pinned them).
+    try {
+      return principal && typeof principal === "object" &&
+        !Array.isArray(principal) &&
+        { accountId: principal.accountId,
+          deviceId: principal.deviceId };
+    } catch { check(false); }
+  };
 
   return {
     synthetic: mode !== "production",
@@ -224,29 +279,35 @@ export function mediaGrants(options = {}) {
       // Object store verifies digest + exact declared size and
       // refuses conflicting overwrite; identical re-put is the
       // manifest owner's idempotent retry.
-      const stored = await storePut({
+      const stored = await guarded(() => storePut({
         accountId: s.ownerAccountId, blobRef: s.blobRef,
-        sha256: s.sha256, sizeBytes: s.sizeBytes, bytes });
+        sha256: s.sha256, sizeBytes: s.sizeBytes, bytes }));
       // B43-A: a shapeless/lying store result (null, a string,
       // sizeBytes 999, duplicate "yes") crashed with TypeError
       // or served the lie to the caller. The bound manifest
       // is the truth; anything else fails closed.
-      check(stored && typeof stored === "object" &&
-        stored.sizeBytes === s.sizeBytes &&
-        typeof stored.duplicate === "boolean", "unavailable");
+      let storedSnap = null;
+      try {
+        if (stored && typeof stored === "object" &&
+            !Array.isArray(stored))
+          storedSnap = { sizeBytes: stored.sizeBytes,
+            duplicate: stored.duplicate };
+      } catch { storedSnap = null; }
+      check(storedSnap && storedSnap.sizeBytes === s.sizeBytes &&
+        typeof storedSnap.duplicate === "boolean", "unavailable");
       return { blobRef: s.blobRef, sha256: s.sha256,
         sizeBytes: s.sizeBytes, kind: s.mediaKind,
         encryption: { ...s.encryption },
-        duplicate: stored.duplicate };
+        duplicate: storedSnap.duplicate };
     },
 
     async download(principal, token) {
       principal = snapshotPrincipal(principal);
       const s = consume("download", principal, token);
       await reauthorize("download", principal, s);
-      const raw = await storeGet({
+      const raw = await guarded(() => storeGet({
         accountId: s.ownerAccountId, blobRef: s.blobRef,
-        sha256: s.sha256 });
+        sha256: s.sha256 }));
       // B43-A: length alone trusted the store -- a string of
       // the right length or wrong bytes of the right length
       // were served as this manifest's ciphertext. Re-verify
@@ -254,8 +315,11 @@ export function mediaGrants(options = {}) {
       // verifyStoredBytes parity) and return a copy.
       check(raw instanceof Uint8Array, "unavailable");
       const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
+      // B53-C: intrinsic call -- the accessor's own .call
+      // must not substitute the length/buffer read.
       const intrinsic = (name) =>
-        Object.getOwnPropertyDescriptor(typedArray, name).get.call(raw);
+        Function.prototype.call.call(
+          Object.getOwnPropertyDescriptor(typedArray, name).get, raw);
       let bytes;
       try {
         const byteLength = intrinsic("byteLength");

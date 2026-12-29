@@ -16,20 +16,51 @@ import { NetworkFailure } from "./delivery.mjs";
 const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
 };
+// B55-C: options were destructured in the signatures below,
+  // so a throwing getter / null options crashed construction
+  // raw instead of the pinned invalid_request quota refusal
+  // (verified), and a throwing clock crashed sweep/enqueue/
+  // drain raw (verified; drain already failed closed [] on a
+  // non-finite clock). Snapshot each option exactly once;
+  // unreadable/shapeless wiring is the pinned refusal, a
+  // broken clock is unavailable / empty drain.
+const snapOptions = (options, fields) => {
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) check(false);
+    const out = {};
+    for (const [name, dflt] of fields) {
+      const value = options[name];
+      out[name] = value === undefined ? dflt : value;
+    }
+    return out;
+  } catch (e) {
+    if (e instanceof NetworkFailure) throw e;
+    check(false);
+  }
+};
+const readClock = (clock) => {
+  let now;
+  try { now = clock(); } catch { return NaN; }
+  return now;
+};
 export const MAX_OBJECT_BYTES = 25 * 1024 * 1024;
 export const CHUNK_BYTES = 256 * 1024;
 
 // Bind a handle to the account resolved by the service, never a request
 // field. Only the service receives the global cleanup capability.
-export function memoryObjectStore({clock = Date.now, maxObjects = 128,
-  maxBytes = 64 * 1024 * 1024, maxObjectsPerOwner = 16,
+export function memoryObjectStore(options = {}) {
   // B1-B: default per-owner byte quota (16 MiB) was below the
   // manifest/object maximum (25 MiB), so a max-size attachment
   // could never begin with defaults. One max object per owner.
-  maxBytesPerOwner = MAX_OBJECT_BYTES,
   // B1-B: completed-object retention, separate from the <=1 h
   // incomplete-upload TTL (see complete()).
-  completedTtlMs = 30 * 24 * 3600_000} = {}) {
+  const { clock, maxObjects, maxBytes, maxObjectsPerOwner,
+    maxBytesPerOwner, completedTtlMs } = snapOptions(options, [
+    ["clock", Date.now], ["maxObjects", 128],
+    ["maxBytes", 64 * 1024 * 1024], ["maxObjectsPerOwner", 16],
+    ["maxBytesPerOwner", MAX_OBJECT_BYTES],
+    ["completedTtlMs", 30 * 24 * 3600_000]]);
   // REV-16 adversarial: the per-owner quotas were unvalidated,
   // so Infinity/"999" silently bypassed the per-owner cap
   // (verified: 20 begins past the default 16; the global caps
@@ -45,7 +76,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
   // yet sweep never freed the reserved bytes (permanent quota
   // leak, reproduced). Fail closed on a non-finite clock read.
   const nowMs = () => {
-    const now = clock();
+    const now = readClock(clock);
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -75,8 +106,8 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
       ? Math.max(completedTtlMs, 3600_000) : 3600_000) + 60_000;
     return object.expiresAt > now && object.expiresAt - now <= bound;
   };
-  function sweep() {
-    const now = nowMs();
+  function sweep(at) {
+    const now = at === undefined ? nowMs() : at;
     let removed = 0;
     for (const [id, object] of objects) {
       if (!live(object, now) && discard(id, object)) removed++;
@@ -85,20 +116,30 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
   }
   function forOwner(owner) {
     check(typeof owner === "string" && owner.length > 0 && owner.length <= 128);
-    function lookup(id) {
+    function lookup(id, at) {
       const object = objects.get(id);
-      check(object && object.owner === owner && live(object, nowMs()), "unavailable");
+      check(object && object.owner === owner &&
+        live(object, at === undefined ? nowMs() : at), "unavailable");
       return object;
     }
     return {
-      begin({ sizeBytes, ttlMs = 3600_000 }) {
+      begin(args) {
+        // B55-C: destructured in the signature, a throwing
+        // sizeBytes getter crashed raw (verified); snapshot
+        // once, unreadable/shapeless is invalid_request.
+        const { sizeBytes, ttlMs } = snapOptions(args, [
+          ["sizeBytes", undefined], ["ttlMs", 3600_000]]);
         check(Number.isSafeInteger(sizeBytes) && sizeBytes > 0 &&
           sizeBytes <= MAX_OBJECT_BYTES, "unavailable");
         // C-F7: incomplete uploads expire within 1h; per-owner
         // object/byte quotas stop one owner reserving the whole
         // shared store by beginning uploads and sending nothing.
         check(Number.isSafeInteger(ttlMs) && ttlMs > 0 && ttlMs <= 3600_000);
-        sweep();
+        // B55-C: one clock reading per begin -- sweep and
+        // expiry previously read separately, so a flipping
+        // clock minted an already-dead object holding quota.
+        const now = nowMs();
+        sweep(now);
         const mine = [...objects.values()].filter(o => o.owner === owner);
         const myBytes = mine.reduce((n, o) => n + o.sizeBytes, 0);
         check(mine.length < maxObjectsPerOwner &&
@@ -107,7 +148,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
         const id = randomUUID();
         const total = Math.ceil(sizeBytes / CHUNK_BYTES);
         objects.set(id, { owner, sizeBytes, total, chunks: new Map(),
-          body: null, downloaded: 0, expiresAt: nowMs() + ttlMs });
+          body: null, downloaded: 0, expiresAt: now + ttlMs });
         reserved += sizeBytes;
         return { id, chunkBytes: CHUNK_BYTES, chunks: total };
       },
@@ -132,7 +173,8 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
           total: o.total, missing, expiresAt: o.expiresAt };
       },
       complete(id, expectedSha256) {
-        const o = lookup(id);
+        const now = nowMs();
+        const o = lookup(id, now);
         if (!o.body) {
           check(o.chunks.size === o.total, "unavailable");
           const body = Buffer.concat(Array.from({ length: o.total }, (_, i) => o.chunks.get(i)));
@@ -146,7 +188,7 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
           // a finished voice note vanished <=1 h after begin --
           // vs the manifest's 30-day life. Completion extends
           // retention (never shortens it).
-          o.expiresAt = Math.max(o.expiresAt, nowMs() + completedTtlMs);
+          o.expiresAt = Math.max(o.expiresAt, now + completedTtlMs);
         } else {
           check(o.digest === expectedSha256, "id_conflict");
         }
@@ -196,8 +238,11 @@ export function memoryObjectStore({clock = Date.now, maxObjects = 128,
 
 // Content-free notification queue: wake-up only, deduplicated by key,
 // revoked devices dropped at dispatch time by the caller's target list.
-export function notificationQueue({ maxPerAccount = 100,
-  maxAccounts = 10000, ttlMs = 24 * 3600_000, clock = Date.now } = {}) {
+export function notificationQueue(options = {}) {
+  const { maxPerAccount, maxAccounts, ttlMs, clock } =
+    snapOptions(options, [["maxPerAccount", 100],
+      ["maxAccounts", 10000], ["ttlMs", 24 * 3600_000],
+      ["clock", Date.now]]);
   // REV-16 adversarial: maxPerAccount:Infinity made the
   // per-account queue unbounded (verified 150 enqueues past
   // the default 100); validate like the quotas above.
@@ -234,7 +279,7 @@ export function notificationQueue({ maxPerAccount = 100,
         accountId.length <= 128 && typeof dedupKey === "string" &&
         dedupKey.length >= 1 && dedupKey.length <= 128 &&
         ["message", "call", "reminder", "meetup"].includes(kind));
-      const now = clock();
+      const now = readClock(clock);
       check(Number.isFinite(now), "unavailable");
       sweepAccount(accountId, now);
       if (!queues.has(accountId)) {
@@ -255,7 +300,7 @@ export function notificationQueue({ maxPerAccount = 100,
       return { queued: true, duplicate: false };
     },
     drain(accountId) {
-      const now = clock();
+      const now = readClock(clock);
       if (!Number.isFinite(now)) return [];
       sweepAccount(accountId, now);
       const q = queues.get(accountId);

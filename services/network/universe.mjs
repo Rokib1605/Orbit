@@ -48,8 +48,35 @@ export const UNIVERSE_NODE_CAP = 500;
 const ROOMS_CAP = 100;
 
 export function universeService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -92,7 +119,7 @@ export function universeService(database, resolve, clock = Date.now) {
       rooms = [...new Set(input.rooms)].sort();
       check(rooms.length === input.rooms.length);
     } else check(input.rooms === null);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       // Serialize this account's consent writes (117 new;
@@ -165,7 +192,7 @@ export function universeService(database, resolve, clock = Date.now) {
 
   // Owner-only: who opted out is never disclosed to anyone else.
   async function consentList(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const consents = [];
       for (const source of UNIVERSE_SOURCES)
@@ -180,7 +207,7 @@ export function universeService(database, resolve, clock = Date.now) {
   // client-filtered superset. Deterministic id order, no
   // ranking. Bounded 500 nodes.
   async function view(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       const now = nowMs();
@@ -331,7 +358,7 @@ export function universeService(database, resolve, clock = Date.now) {
       (input.expectedVersion === undefined ||
         (Number.isInteger(input.expectedVersion) &&
           input.expectedVersion >= 0)));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       await db.query(
@@ -377,7 +404,7 @@ export function universeService(database, resolve, clock = Date.now) {
   }
 
   async function appearanceList(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
         `SELECT kind, target, appearance, version

@@ -1,7 +1,149 @@
 import * as oidc from "openid-client";
+import { domainToUnicode } from "node:url";
 import { check } from "./store.mjs";
 import { discoveryGuard } from "./discovery-guard.mjs";
 import { timedFetch } from "./idp-fetch.mjs";
+
+// B66-C: B65-B canonical-host / placeholder-credential
+// parity (network/config.mjs) for direct provider()
+// construction, which previously checked presence only:
+// deployed single-label/IP/placeholder issuers, short or
+// placeholder secrets and plain-http issuers reached
+// discovery instead of refusing locally as missing_config.
+// Lab fixture/mock shapes are preserved (canonical and
+// credential rules scope to mode !== "lab"; protocol,
+// userinfo/query/fragment and issuer-path canonicality
+// apply to every real issuer, iss being byte-exact).
+const PLACEHOLDER_WORDS = new Set([
+  "changeme", "change-me", "placeholder", "example",
+  "secret", "password", "letmein", "default", "test",
+  "fixture", "dummy", "sample", "todo", "xxx",
+  "your-client-id", "your-client-secret",
+]);
+// B67-A: full config.mjs placeholder class (B66-A/B):
+// word+digit suffix, period to half length, phrases,
+// weak-word+digits (incl. separator-squashed), repeated
+// weak token, sequence/keyboard row+column walks.
+const isPlaceholderCredential = (value) => {
+  if (typeof value !== "string") return false;
+  const v = value.trim().toLowerCase();
+  if (v.startsWith("replace-") || v.startsWith("change-") ||
+      v.startsWith("changeme") || PLACEHOLDER_WORDS.has(v))
+    return true;
+  for (const word of PLACEHOLDER_WORDS)
+    if (v.startsWith(word) &&
+        /^[0-9._-]*$/.test(v.slice(word.length)))
+      return true;
+  if (v.length >= 2 && new Set(v).size === 1) return true;
+  for (let p = 1; v.length >= 12 && v.length >= 2 * p; p++) {
+    let periodic = true;
+    for (let i = p; i < v.length; i++)
+      if (v[i] !== v[i % p]) { periodic = false; break; }
+    if (periodic) return true;
+  }
+  const norm = v.replace(/_+/g, "-");
+  if (/(^|-)(change-me|changeme|replace-me|replace-with|replace-this|insert|todo|fill-in|fill-this|placeholder)(-|$)/.test(norm) ||
+      /(^|-)your-([a-z]+-)*(here|id|secret)(-|$)/.test(norm))
+    return true;
+  if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(v) ||
+      /^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*]*$/
+        .test(v.replace(/[-_. ]/g, "")))
+    return true;
+  const tokens = norm.split("-").filter(
+    (t) => t && !/^\d+$/.test(t));
+  if (tokens.length >= 2 &&
+      tokens.every((t) => t === tokens[0]) &&
+      PLACEHOLDER_WORDS.has(tokens[0]))
+    return true;
+  const alnum = v.replace(/[^a-z0-9]/g, "");
+  if (alnum.length >= 8) {
+    let steps = 0;
+    for (let i = 1; i < alnum.length; i++) {
+      const d = alnum.charCodeAt(i) - alnum.charCodeAt(i - 1);
+      if (d === 1 ||
+          (alnum[i - 1] === "9" && alnum[i] === "0"))
+        steps++;
+    }
+    if (steps >= (alnum.length - 1) * 0.75) return true;
+    for (const row of ["qwertyuiop", "asdfghjkl",
+        "zxcvbnm", "1234567890",
+        "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
+        "qazwsxedcrfvtgbyhnujm"]) {
+      for (const dir of [row, [...row].reverse().join("")]) {
+        let best = 0;
+        for (let i = 0; i < dir.length; i++)
+          for (let j = i + 4; j <= dir.length; j++)
+            if (alnum.includes(dir.slice(i, j)))
+              best = Math.max(best, j - i);
+        if (best >= 8 && best >= alnum.length * 0.5)
+          return true;
+      }
+    }
+  }
+  return false;
+};
+// B67-A: secret equal to / derived from the public
+// client id is not a secret (config.mjs parity).
+const secretDerivedFromClientId = (clientId, secret) => {
+  if (typeof clientId !== "string" ||
+      typeof secret !== "string") return false;
+  const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const c = squash(clientId), s = squash(secret);
+  return c.length >= 6 && s.length > 0 &&
+    (s === c || (s.startsWith(c) &&
+      /^\d+$/.test(s.slice(c.length))));
+};
+// B67-A: canonical real host parity (config.mjs
+// B66-A/B67-A): label <= 63, host <= 253, alpha-only
+// TLD >= 2 or valid punycode, valid xn-- labels.
+const isCanonicalRealHost = (raw, parsed,
+    { allowDefaultPort = false } = {}) => {
+  if (!parsed) return false;
+  const authority =
+    /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(raw)?.[1] ?? "";
+  const expected = parsed.port
+    ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  if (authority !== expected &&
+      !(allowDefaultPort && authority === `${parsed.hostname}:443`))
+    return false;
+  const labels = parsed.hostname.split(".");
+  if (labels.length < 2 || parsed.hostname.length > 253 ||
+      !labels.every((label) => label.length <= 63 &&
+        /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label) &&
+        (!label.startsWith("xn--") ||
+          domainToUnicode(label) !== label)))
+    return false;
+  const tld = labels.at(-1);
+  return /^[a-z]{2,}$/.test(tld) ||
+    /^xn--[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(tld);
+};
+const canonicalIssuerPath = (raw) => {
+  const match = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/i
+    .exec(raw);
+  if (!match) return false;
+  const path = match[1];
+  return path === undefined || path === "" || (
+    /^\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(path) &&
+    !path.split("/").some((x) => x === "." || x === ".."));
+};
+const isPlaceholderOrLocalHost = (hostname) => {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  // B67-A: reserved/non-DNS TLDs + example ccSLD
+  // (config.mjs parity).
+  const labels = host.split(".");
+  const exampleCcSld = labels.length >= 3 &&
+    labels.at(-3) === "example" &&
+    ["co", "org", "com", "net", "ac"].includes(labels.at(-2)) &&
+    /^[a-z]{2}$/.test(labels.at(-1));
+  return exampleCcSld ||
+    host === "localhost" || host.endsWith(".localhost") ||
+    ["invalid", "example", "test", "local", "internal",
+      "onion", "home", "lan", "corp", "intranet", "alt",
+      "arpa", "localdomain", "bit", "eth", "private"].some(
+      (t) => host === t || host.endsWith("." + t)) ||
+    ["example.com", "example.net", "example.org"].some(
+      (d) => host === d || host.endsWith("." + d));
+};
 
 // The fixture module is only loaded when the local lab explicitly requests it.
 // options.discoveryGuard: {timeoutMs, failureThreshold,
@@ -81,6 +223,22 @@ export async function provider(fixture, env = process.env, options = {}) {
     mode === "lab" &&
     issuerUrl.protocol === "http:" &&
     ["127.0.0.1", "localhost", "[::1]"].includes(issuerUrl.hostname);
+  if (!fixture) {
+    check((issuerUrl.protocol === "https:" || loopbackHttp) &&
+      !issuerUrl.username && !issuerUrl.password &&
+      !issuerUrl.search && !issuerUrl.hash &&
+      canonicalIssuerPath(issuer), 500, "missing_config");
+    if (mode !== "lab")
+      check(isCanonicalRealHost(issuer, issuerUrl) &&
+        !isPlaceholderOrLocalHost(issuerUrl.hostname) &&
+        !/\s/.test(id) && !isPlaceholderCredential(id) &&
+        typeof env.OIDC_CLIENT_SECRET === "string" &&
+        env.OIDC_CLIENT_SECRET.trim().length >= 16 &&
+        env.OIDC_CLIENT_SECRET === env.OIDC_CLIENT_SECRET.trim() &&
+        !isPlaceholderCredential(env.OIDC_CLIENT_SECRET) &&
+        !secretDerivedFromClientId(id, env.OIDC_CLIENT_SECRET),
+        500, "missing_config");
+  }
   // SEC-02 G8: openid-client caches JWKS per Configuration
   // (unknown-kid refetch only once the cache is >=60 s old,
   // expiry at >=300 s), so a Zitadel key rotation inside one
@@ -211,13 +369,14 @@ export async function provider(fixture, env = process.env, options = {}) {
       500, "invalid_redirect_uri");
     if (mode !== "lab") {
       const host = url.hostname.toLowerCase().replace(/\.$/, "");
-      check(!host.includes(":") &&
+      // B66-C: canonical host form (uppercase/trailing-dot/
+      // underscore/single-label/numeric-TLD refused; the
+      // explicit :443 form stays accepted, G5 pinned).
+      check(isCanonicalRealHost(redirect_uri, url,
+          { allowDefaultPort: true }) &&
+        !host.includes(":") &&
         !/^\d+(\.\d+){0,3}$/.test(host) &&
-        host !== "localhost" && !host.endsWith(".localhost") &&
-        !["invalid", "example", "test"].some(
-          (tld) => host === tld || host.endsWith("." + tld)) &&
-        !["example.com", "example.net", "example.org"].some(
-          (d) => host === d || host.endsWith("." + d)),
+        !isPlaceholderOrLocalHost(host),
         500, "invalid_redirect_uri");
     }
   };
@@ -241,24 +400,72 @@ export async function provider(fixture, env = process.env, options = {}) {
       const url = oidc.buildAuthorizationUrl(config, params);
       return {
         url: stub ? stub.redirect(params, account) : url.href,
-        proof: { state, nonce, verifier },
+        // B51-A BA51-1: bind the callback to this redirect
+        // (finish validates origin+path before exchange).
+        proof: { state, nonce, verifier, redirect_uri },
       };
     },
     async finish(url, proof) {
       // B47-C: snapshot proof once; unreadable = unavailable.
-      let state, nonce, verifier;
+      let state, nonce, verifier, redirectUri;
       try {
         state = proof?.state; nonce = proof?.nonce;
         verifier = proof?.verifier;
+        redirectUri = proof?.redirect_uri;
       } catch { check(false); }
+      check(redirectUri === undefined ||
+        (typeof redirectUri === "string" &&
+          redirectUri.length >= 1 && redirectUri.length <= 2048));
       check([state, nonce, verifier].every((v) =>
         typeof v === "string" && v.length >= 1 && v.length <= 512));
+      // B49-A BA49-5: snapshot + validate the callback BEFORE
+      // rediscovery/exchange. A duplicate code/state, wrong
+      // state, error param, fragment or unreadable url shape
+      // previously reached openid-client raw (and, for a real
+      // IdP, triggered a discovery GET + breaker accounting
+      // per garbage callback, with the single-use code's
+      // fate left to library ordering). Exactly one code and
+      // one state matching the proof, no error, no fragment;
+      // the snapshot string is the only value used below.
+      let callback;
+      try {
+        callback = typeof url === "string" ? url : String(url);
+      } catch { callback = null; }
+      const parsed = typeof callback === "string" &&
+        callback.length >= 1 && callback.length <= 8192 &&
+        !callback.includes("#") ? URL.parse(callback) : null;
+      // B51-A BA51-1: the callback base must be a redirect
+      // begin() could have issued (https or fixture
+      // loopback, canonical path, no userinfo) and, when
+      // the proof carries it, exactly begin's redirect_uri.
+      // Wrong scheme/host/path/port previously reached the
+      // token exchange and burned the single-use code on
+      // the IdP's redirect_uri mismatch.
+      const callbackBase = parsed
+        ? parsed.origin +
+          (parsed.pathname === "/" ? "" : parsed.pathname)
+        : null;
+      let baseOk = false;
+      try {
+        if (parsed && !parsed.username && !parsed.password) {
+          checkRedirect(callbackBase);
+          baseOk = redirectUri === undefined ||
+            callbackBase === redirectUri;
+        }
+      } catch { baseOk = false; }
+      check(parsed && baseOk &&
+        !parsed.searchParams.has("error") &&
+        parsed.searchParams.getAll("code").length === 1 &&
+        parsed.searchParams.get("code").length >= 1 &&
+        parsed.searchParams.get("code").length <= 2048 &&
+        parsed.searchParams.getAll("state").length === 1 &&
+        parsed.searchParams.get("state") === state);
       // G8: fresh discovery/JWKS before the single-use code
       // exchange (see discover() above). Capture the refreshed
       // configuration so a concurrent refresh cannot swap it
       // mid-exchange.
       const current = await refreshConfig();
-      const result = await oidc.authorizationCodeGrant(current, url, {
+      const result = await oidc.authorizationCodeGrant(current, parsed, {
         expectedState: state,
         expectedNonce: nonce,
         pkceCodeVerifier: verifier,
@@ -266,13 +473,26 @@ export async function provider(fixture, env = process.env, options = {}) {
       });
       // B47-C: snapshot claims once; validated fields are the
       // returned fields, never a second getter read.
-      const rawClaims = result.claims();
       let claims;
       try {
+        // B65-C: claims() throwing escaped raw, aud was read
+        // twice (Array.isArray, then spread), and the spread
+        // invoked a custom iterator that could yield the
+        // client id the elements never contained (or hang).
+        // Snapshot aud exactly once: length once, capped,
+        // index reads only, iterator never invoked.
+        const rawClaims = result.claims();
+        const rawAud = rawClaims?.aud;
+        let audSnap = rawAud;
+        if (Array.isArray(rawAud)) {
+          const len = rawAud.length;
+          check(Number.isSafeInteger(len) && len >= 0 && len <= 64);
+          audSnap = [];
+          for (let i = 0; i < len; i++) audSnap.push(rawAud[i]);
+        }
         claims = {
           iss: rawClaims?.iss, sub: rawClaims?.sub,
-          aud: Array.isArray(rawClaims?.aud)
-            ? [...rawClaims.aud] : rawClaims?.aud,
+          aud: audSnap,
           exp: rawClaims?.exp, iat: rawClaims?.iat,
           email: rawClaims?.email,
           email_verified: rawClaims?.email_verified,

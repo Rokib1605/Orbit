@@ -22,17 +22,48 @@ const send=(res,status,value)=>{
 };
 const fail=(res,status,code)=>send(res,status,{version:1,error:{code}});
 
-const labMode=()=>
-  (process.env.ADDA_MODE === undefined ? "lab" : process.env.ADDA_MODE)==="lab";
+const labMode=()=>{
+  const mode=process.env.ADDA_MODE;
+  return (mode===undefined ? "lab" : mode)==="lab";
+};
+const LAB_REFUSAL="Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes";
 
-export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.1",port=0}={}) {
+export async function createEnrollmentLab(database,options={}) {
+  // B54-C: options were destructured in the signature, so a
+  // throwing fixture/host/port getter crashed raw instead of
+  // the pinned lab refusal. Snapshot exactly once; unreadable
+  // or shapeless wiring is the same refusal as a bad fixture.
+  let fixture,host,port;
+  try {
+    if(!options || typeof options!=="object" || Array.isArray(options))
+      throw new Error(LAB_REFUSAL);
+    // B56-C: read each option exactly once (the
+    // undefined-check + value form read a flipping getter
+    // twice; enrollment.mjs B53-C parity).
+    const fixtureOpt=options.fixture,hostOpt=options.host,
+      portOpt=options.port;
+    fixture=fixtureOpt===undefined ? false : fixtureOpt;
+    host=hostOpt===undefined ? "127.0.0.1" : hostOpt;
+    port=portOpt===undefined ? 0 : portOpt;
+  } catch { throw new Error(LAB_REFUSAL); }
   // REV-10 adversarial: unknown ADDA_MODE fails closed too.
   // REV-15 adversarial: string port = unix-socket path to
   // listen(), bypassing the loopback TCP bind (see http.mjs).
   if (fixture!==true || !["127.0.0.1","::1"].includes(host) ||
       !Number.isInteger(port) || port<0 || port>65535 || !labMode())
-    throw new Error("Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes");
-  const auth=await enrollment(database,{fixture:true});
+    throw new Error(LAB_REFUSAL);
+  const built=await enrollment(database,{fixture:true});
+  // B54-C: pin the ceremony ops once (intrinsic bind); the
+  // request path must not re-read them off the built object.
+  const auth={};
+  try {
+    for (const k of ["begin","finish","requestDeviceApproval",
+        "reviewDevice","decideDevice","claimDevice"]) {
+      const fn=built[k];
+      if (typeof fn!=="function") throw new Error(LAB_REFUSAL);
+      auth[k]=Function.prototype.bind.call(fn,built);
+    }
+  } catch { throw new Error(LAB_REFUSAL); }
   const ops=new Map([
     ["begin",{fields:{spki,sample:v=>profiles.has(v)},fn:(_,d)=>auth.begin(d.spki,d.sample)}],
     ["finish",{fields:{handle:token,callback,signature:sig},fn:(_,d)=>auth.finish(d.handle,d.callback,d.signature)}],
@@ -105,7 +136,7 @@ export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.
       // fixture-identity lab in a deployed mode (verified).
       // Re-check at bind time, the moment the lab goes live.
       if (!labMode())
-        return reject(new Error("Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes"));
+        return reject(new Error(LAB_REFUSAL));
       const failed=error=>reject(error);
       server.once("error",failed);
       server.listen(port,host,()=>{

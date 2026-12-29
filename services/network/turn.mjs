@@ -20,10 +20,16 @@ export function turnCredentials(args = {}) {
     check(false);
   let urls, secret, accountId, ttlSeconds, now;
   try {
-    urls = Array.isArray(args.urls) ? [...args.urls] : args.urls;
+    // B56-C: read urls exactly once -- Array.isArray(args.urls)
+    // + [...args.urls] read a flipping getter twice, so the
+    // minted relay list was never the one shape-checked.
+    const urlsOpt = args.urls;
+    urls = Array.isArray(urlsOpt) ? [...urlsOpt] : urlsOpt;
     secret = args.secret; accountId = args.accountId;
-    ttlSeconds = args.ttlSeconds === undefined ? 600 : args.ttlSeconds;
-    now = args.now === undefined ? Date.now() : args.now;
+    // B53-C: exactly one read per field (getter flip).
+    const ttlOpt = args.ttlSeconds, nowOpt = args.now;
+    ttlSeconds = ttlOpt === undefined ? 600 : ttlOpt;
+    now = nowOpt === undefined ? Date.now() : nowOpt;
   } catch { check(false); }
   // C-F8: bounded url list, >=32-char secret (offline dictionary
   // attack from one credential pair), TTL <=10min, and an opaque
@@ -65,8 +71,12 @@ export function turnCredentials(args = {}) {
       /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label));
   };
   check(Array.isArray(urls) && urls.length > 0 && urls.length <= 4 &&
-    urls.every(urlOk));
-  check(typeof secret === "string" && secret.length >= 32, "unavailable");
+    urls.every(urlOk) && new Set(urls).size === urls.length);
+  // B49-C: 32 spaces passed the length check (effectively
+  // empty coturn secret) and the secret was unbounded.
+  // Require >=32 non-whitespace-trimmed chars, cap the key.
+  check(typeof secret === "string" && secret.length <= 1024 &&
+    secret.trim().length >= 32, "unavailable");
   check(typeof accountId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(accountId));
   check(Number.isInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 600);
   // B23-B AS2: a far-future safe-integer clock minted a
@@ -98,12 +108,14 @@ export function verifyTurnCredential(args = {}) {
       return false;
     secret = args.secret; username = args.username;
     credential = args.credential;
-    now = args.now === undefined ? Date.now() : args.now;
+    const nowOpt = args.now;
+    now = nowOpt === undefined ? Date.now() : nowOpt;
   } catch { return false; }
   // AUTONOMOUS-NEXT2-A adversarial: now=NaN made both expiry
   // comparisons false, so an EXPIRED credential verified true
   // under a broken clock. Fail closed on a non-finite clock.
-  if (typeof secret !== "string" || secret.length < 32 || typeof username !== "string" ||
+  if (typeof secret !== "string" || secret.length > 1024 ||
+      secret.trim().length < 32 || typeof username !== "string" ||
       !/^[0-9]{1,12}:[A-Za-z0-9_-]{1,64}$/.test(username) ||
       typeof credential !== "string" ||
       !Number.isFinite(now)) return false;

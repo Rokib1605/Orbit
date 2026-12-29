@@ -36,8 +36,72 @@ export function pushTokens(database, resolve, options = {}) {
   // never silently hash-only.
   let vaultEnabled = false, vaultKey = null, unreadable = false;
   try {
-    ({ vaultEnabled = false, vaultKey = null } = options ?? {});
+    // B49-C: non-object options ("vault", null, array)
+    // silently meant hash-only -- fail-open if the integrator
+    // believed the vault was requested. Unreadable wiring is
+    // enabled-without-key, as a throwing getter already was.
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    ({ vaultEnabled = false, vaultKey = null } = options);
   } catch { unreadable = true; }
+  // B49-C: shapeless database/resolve crashed the first op
+  // raw and the transaction method was re-read per op (swap
+  // after wiring retargeted the registry). Pin both once;
+  // shapeless wiring fails ops closed unavailable, never a
+  // construction crash (sessions parity) and never hash-only.
+  let transaction = null;
+  try {
+    // B60-C: an array database carrying transaction pinned
+    // it (notifications parity); shapeless fails ops closed.
+    // B61-A BA61-5: a function database pinned it too.
+    const t = database && typeof database === "object" &&
+        !Array.isArray(database) ? database.transaction : null;
+    // B52-C: intrinsic bind -- own bind must not substitute
+    // another transaction fn (B51-C provider parity).
+    if (typeof t === "function")
+      transaction = Function.prototype.bind.call(t, database);  } catch { transaction = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const idOk = (v) => typeof v === "string" && v.length >= 1 &&
+    v.length <= 128;
+  const transact = (fn) => {
+    check(transaction !== null, "unavailable");
+    return transaction(async (db) => {
+      let query;
+      try { query = db?.query; } catch { query = null; }
+      check(typeof query === "function", "unavailable");
+      return fn({ query: Function.prototype.bind.call(query, db) });
+    });
+  };
+  // B49-C: principal fields were re-read across awaits, so a
+  // flipping getter bound the move-delete, hash row and seal
+  // to different devices/accounts; shapeless principals
+  // reached the driver as undefined params (mls.mjs parity).
+  const principalOf = async (db, access) => {
+    check(resolveFn !== null, "unavailable");
+    const p = await resolveFn(db, access);
+    let accountId, deviceId;
+    // B60-C: an array principal carrying the ids bound the
+    // row/seal; shapeless principal is unavailable.
+    try {
+      if (p && typeof p === "object" && !Array.isArray(p)) {
+        accountId = p.accountId; deviceId = p.deviceId;
+      }
+    }
+    catch { accountId = deviceId = null; }
+    check(idOk(accountId) && idOk(deviceId), "unavailable");
+    return { accountId, deviceId };
+  };
+  const snapData = (data, fields) => {
+    // B60-C: array data carrying provider/token/deviceId
+    // registered/resolved like a plain object; shapeless
+    // args are the pinned invalid_request, before any write.
+    check(data && typeof data === "object" &&
+      !Array.isArray(data));
+    const out = {};
+    try { for (const f of fields) out[f] = data?.[f]; }
+    catch { check(false); }
+    return out;
+  };
   const vaultOn = unreadable || vaultEnabled === true;
   // Copy the key once (caller mutation/zeroing must not change
   // vault behaviour); anything but exactly 32 copied bytes is no
@@ -52,7 +116,7 @@ export function pushTokens(database, resolve, options = {}) {
     // re-read after await resolve() and data.token re-read for
     // hashing, so a getter/mutation between reads stored an
     // unvalidated provider and a different token's hash.
-    const provider = data?.provider, token = data?.token;
+    const { provider, token } = snapData(data, ["provider", "token"]);
     // B4-B Z4: provider tokens are printable ASCII with no
     // whitespace; a space/control-bearing value can never be a
     // real token and only pollutes the registry/targets.
@@ -64,8 +128,8 @@ export function pushTokens(database, resolve, options = {}) {
     // closed before any write rather than store hash-only while
     // the operator believes tokens are sealed for dispatch.
     if (vaultOn) check(key !== null, "unavailable");
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await principalOf(db, access);
       // B4-B Z4: serialize registrations of the SAME token.
       // Without this, two concurrent moves of one token (real
       // pg pool; embedded PGlite serializes and masks it) both
@@ -117,10 +181,10 @@ export function pushTokens(database, resolve, options = {}) {
   }
 
   async function unregister(access, data) {
-    const provider = data?.provider; // BD2 snapshot, as register
+    const { provider } = snapData(data, ["provider"]); // BD2 + B49-C
     check(["fcm", "apns", "webpush"].includes(provider));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await principalOf(db, access);
       await db.query(
         "DELETE FROM orbit_push_tokens WHERE device_id=$1 AND provider=$2",
         [principal.deviceId, provider],
@@ -139,8 +203,8 @@ export function pushTokens(database, resolve, options = {}) {
     // the dispatchers' own cap), copy only known fields.
     check(typeof accountId === "string" && accountId.length >= 1 &&
       accountId.length <= 128);
-    return database.transaction(async (db) => {
-      const { rows } = await db.query(
+    return transact(async (db) => {
+      const result = await db.query(
         `SELECT p.device_id AS "deviceId", p.provider,
            p.token_hash AS "tokenHash"
          FROM orbit_push_tokens p
@@ -150,11 +214,29 @@ export function pushTokens(database, resolve, options = {}) {
          ORDER BY p.device_id, p.provider LIMIT 30`,
         [accountId],
       );
+      let rows;
+      // B60-C: an array result carrying rows was served.
+      // B61-A: a function result carrying rows was served.
+      try { rows = result && typeof result === "object" &&
+          !Array.isArray(result)
+        ? result.rows : null; } catch { rows = null; }
       if (!Array.isArray(rows)) return [];
-      return rows.filter((row) => row &&
-        typeof row.deviceId === "string" &&
-        row.deviceId.length >= 1 && row.deviceId.length <= 128 &&
-        ["fcm", "apns", "webpush"].includes(row.provider))
+      // B49-C: rows were filtered then re-read for the map, so
+      // a flipping provider/device escaped the validated
+      // shape. Snapshot each row's fields exactly once.
+      let list;
+      try { list = [...rows]; } catch { return []; }
+      return list.map((row) => {
+          try {
+            // B60-C: array target rows dropped (dispatcher
+            // parity), never served as a wake-up target.
+            return row && typeof row === "object" &&
+              !Array.isArray(row) && { deviceId: row.deviceId,
+              provider: row.provider, tokenHash: row.tokenHash };
+          } catch { return null; }
+        })
+        .filter((row) => row && idOk(row.deviceId) &&
+          ["fcm", "apns", "webpush"].includes(row.provider))
         .slice(0, 30)
         .map((row) => ({
           deviceId: row.deviceId, provider: row.provider,
@@ -178,11 +260,17 @@ export function pushTokens(database, resolve, options = {}) {
       ["fcm", "apns", "webpush"].includes(provider) &&
       typeof tokenHash === "string" &&
       /^[A-Za-z0-9_-]{43}$/.test(tokenHash));
-    return database.transaction(async (db) => {
-      const { rowCount } = await db.query(
+    return transact(async (db) => {
+      const result = await db.query(
         `DELETE FROM orbit_push_tokens
          WHERE device_id=$1 AND provider=$2 AND token_hash=$3`,
         [deviceId, provider, tokenHash]);
+      let rowCount;
+      // B60-C: an array result carrying rowCount reported a
+      // prune that never happened. B61-A: function too.
+      try { rowCount = result && typeof result === "object" &&
+          !Array.isArray(result)
+        ? result.rowCount : null; } catch { rowCount = null; }
       return { removed: rowCount === 1 };
     });
   }
@@ -195,13 +283,14 @@ export function pushTokens(database, resolve, options = {}) {
   // binding, and the opened token hashes to the stored hash
   // (stale-seal guard). No RPC op exposes this.
   async function resolveForDispatch(args = {}) {
-    const deviceId = args?.deviceId, provider = args?.provider;
+    const { deviceId, provider } =
+      snapData(args, ["deviceId", "provider"]);
     check(typeof deviceId === "string" && deviceId.length >= 1 &&
       deviceId.length <= 128 &&
       ["fcm", "apns", "webpush"].includes(provider));
     check(vaultOn && key !== null, "unavailable");
-    return database.transaction(async (db) => {
-      const { rows } = await db.query(
+    return transact(async (db) => {
+      const result = await db.query(
         `SELECT v.account_id AS "accountId", v.token_hash AS "tokenHash",
            v.sealed_version AS v, v.sealed_iv AS iv,
            v.sealed_tag AS tag, v.sealed_body AS body
@@ -214,8 +303,27 @@ export function pushTokens(database, resolve, options = {}) {
           AND d.revoked_at IS NULL
          WHERE v.device_id=$1 AND v.provider=$2`,
         [deviceId, provider]);
-      const row = Array.isArray(rows) ? rows[0] : null;
-      check(row && row.v === 1, "unavailable");
+      // B49-C: snapshot the sealed row once; fields were
+      // re-read for the version check, AAD binding and hash
+      // comparison, so a flipping row could authenticate one
+      // seal and compare against another row's hash.
+      let row = null;
+      try {
+        const rows = result && typeof result === "object" &&
+            !Array.isArray(result)
+          ? result.rows : null;
+        const raw = Array.isArray(rows) ? [...rows][0] : null;
+        // B60-C: an array sealed row carrying the fields was
+        // opened for dispatch; shapeless is unavailable.
+        if (raw && typeof raw === "object" &&
+            !Array.isArray(raw))
+          row = { accountId: raw.accountId,
+            tokenHash: raw.tokenHash, v: raw.v, iv: raw.iv,
+            tag: raw.tag, body: raw.body };
+      } catch { row = null; }
+      check(row && row.v === 1 && idOk(row.accountId) &&
+        typeof row.tokenHash === "string" &&
+        /^[A-Za-z0-9_-]{43}$/.test(row.tokenHash), "unavailable");
       const token = openPushToken(key, row.accountId, deviceId,
         provider, row);
       check(/^[!-~]{16,512}$/.test(token) &&

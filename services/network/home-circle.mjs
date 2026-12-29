@@ -55,8 +55,35 @@ export function dhakaDayStartMs(now) {
 }
 
 export function homeCircleService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -91,7 +118,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
     check(labelOk(input.label) && uuid(input.clientId));
     const label = input.label.trim().normalize("NFC");
     check([...label].length >= 1 && [...label].length <= 80);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       await db.query(
@@ -135,7 +162,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
       return { id: data.id, to: data.to };
     });
     check(uuid(input.id) && uuid(input.to));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       check(input.to !== me);
@@ -177,7 +204,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
       return { id: data.id, accept: data.accept };
     });
     check(uuid(input.id) && typeof input.accept === "boolean");
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const circle = await load(db, input.id);
       const mine = await memberOf(db, input.id, principal.accountId);
@@ -208,7 +235,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
   async function leave(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const circle = await load(db, id);
       check(circle.owner !== principal.accountId, "unavailable");
@@ -235,7 +262,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
       return { id: data.id, paused: data.paused };
     });
     check(uuid(input.id) && typeof input.paused === "boolean");
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       await load(db, input.id);
       const mine = await memberOf(db, input.id, principal.accountId);
@@ -270,7 +297,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
       clientMs = parseIsoInstantMs(input.clientAt);
       check(clientMs !== null);
     }
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       check(clientMs === null || clientMs <= now);
@@ -307,7 +334,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
       return { id: data.id, on: data.on };
     });
     check(uuid(input.id) && typeof input.on === "boolean");
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       await load(db, input.id);
       const mine = await memberOf(db, input.id, principal.accountId);
@@ -327,7 +354,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
   // counts only active members visible to them (plus self),
   // so paused/invited/blocked members stay hidden in count too.
   async function list(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const { rows } = await db.query(
         `SELECT c.*, m.state,
@@ -358,7 +385,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
   async function view(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const me = principal.accountId;
       const now = nowMs();
@@ -415,7 +442,7 @@ export function homeCircleService(database, resolve, clock = Date.now) {
   async function deleteCircle(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const circle = await load(db, id);
       check(circle.owner === principal.accountId, "unavailable");

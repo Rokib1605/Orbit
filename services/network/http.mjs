@@ -17,8 +17,25 @@ const MAX_BODY = 64 * 1024;
 // until entries expire; existing keys keep their allowance.
 // Pruning is itself rate-limited so a flood of new keys cannot
 // force repeated full scans. Exported for unit tests.
-export function createBucketLimiter({maxKeys = 10000, windowMs = 60000,
-  now = Date.now} = {}) {
+export function createBucketLimiter(options = {}) {
+  // B56-C: options were destructured in the signature, so a
+  // throwing getter / null / array crashed raw instead of
+  // the pinned options refusal below (refresh-limiter
+  // parity). Snapshot each option exactly once; unreadable
+  // or shapeless wiring is the same refusal as bad values.
+  let maxKeys, windowMs, now;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options))
+      throw new Error("invalid bucket limiter options");
+    const maxOpt = options.maxKeys, windowOpt = options.windowMs,
+      nowOpt = options.now;
+    maxKeys = maxOpt === undefined ? 10000 : maxOpt;
+    windowMs = windowOpt === undefined ? 60000 : windowOpt;
+    now = nowOpt === undefined ? Date.now : nowOpt;
+  } catch {
+    throw new Error("invalid bucket limiter options");
+  }
   // AUTONOMOUS-NEXT2-A adversarial: unvalidated options failed
   // open -- maxKeys:NaN made the distinct-key cap comparison
   // always false (unbounded map, the exact AUTONOMOUS-B bug),
@@ -107,7 +124,61 @@ async function readJson(req) {
 function bearer(req) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? "")?.[1];
 }
-export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, maxInflight = 256, flags = undefined, ceremony = null, trustedProxies = undefined, logger = null} = {}) {
+export function createNetworkServer(session, options = {}) {
+  // B51-C: options were destructured (a throwing getter crashed
+  // construction raw) and ceremony/flags/session methods were
+  // re-read per request, so swapping ceremony.begin or
+  // flags.enabled after wiring retargeted the auth routes /
+  // opened a flag-off route, and the enabled typeof-check and
+  // call could see different functions. Snapshot every option
+  // and wiring method exactly once (intrinsic bind); unreadable
+  // wiring fails closed (no ceremony, flags unavailable rather
+  // than the rpc lab default, trust nobody), never raw.
+  const flagsUnavailable = Object.freeze({
+    enabled: () => false, opEnabled: () => false });
+  const opt = (field, fallback) => {
+    try {
+      if (!options || typeof options !== "object" ||
+          Array.isArray(options)) return fallback;
+      const value = options[field];
+      return value === undefined ? fallback : value;
+    } catch { return fallback; }
+  };
+  const host = opt("host", "127.0.0.1");
+  const port = opt("port", 0);
+  const readiness = opt("readiness", null);
+  const maxInflight = opt("maxInflight", 256);
+  // Explicit non-object options must not fall through to the
+  // rpc() lab-flag default; omitted options keep it (tests).
+  let flags;
+  if (!options || typeof options !== "object" ||
+      Array.isArray(options))
+    flags = options === undefined ? undefined : flagsUnavailable;
+  else {
+    // A throwing flags getter is unavailable, never the lab
+    // default opt() would fall back to.
+    try { flags = options.flags; } catch { flags = flagsUnavailable; }
+  }
+  const ceremony = opt("ceremony", null);
+  const trustedProxies = opt("trustedProxies", undefined);
+  const logger = opt("logger", null);
+  const pinMethod = (obj, name) => {
+    try {
+      // B63-C: array ceremony/flags/session pinned methods.
+      if (!obj || typeof obj !== "object" ||
+          Array.isArray(obj)) return null;
+      const fn = obj[name];
+      return typeof fn === "function"
+        ? Function.prototype.bind.call(fn, obj) : null;
+    } catch { return null; }
+  };
+  const ceremonyMethods = Object.freeze(Object.fromEntries(
+    ["begin", "finish", "requestDeviceApproval", "reviewDevice",
+     "decideDevice", "claimDevice", "recover"]
+      .map((name) => [name, pinMethod(ceremony, name)])));
+  const flagsEnabled = flags === undefined
+    ? null : pinMethod(flags, "enabled");
+  const sessionRotate = pinMethod(session, "rotate");
   // Codex HTTP lifecycle: configurable admission cap (default is
   // union's hardcoded 256); invalid values fail at construction.
   if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 256)
@@ -159,10 +230,9 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   // Any wiring defect is now simply "route does not exist".
   const ceremonyEnabled = (op) => {
     try {
-      return ceremony !== null && typeof ceremony === "object" &&
-        typeof ceremony[op.method] === "function" &&
-        flags !== undefined && typeof flags?.enabled === "function" &&
-        flags.enabled("oidc_ceremony") === true;
+      return typeof ceremonyMethods[op.method] === "function" &&
+        flagsEnabled !== null &&
+        flagsEnabled("oidc_ceremony") === true;
     } catch { return false; }
   };
   const tok = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{43}$/.test(v);
@@ -187,32 +257,32 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     [["/v1/auth/start", "/v1/enrollment/begin"],
       {method: "begin", bucket: "begin",
        fields: {spki: spkiShape},
-       fn: (access, d, source) => ceremony.begin(d.spki, undefined, source)}],
+       fn: (access, d, source) => ceremonyMethods.begin(d.spki, undefined, source)}],
     [["/v1/auth/callback", "/v1/enrollment/finish"],
       {method: "finish", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.finish(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.finish(d.handle, d.callback, d.signature)}],
     [["/v1/auth/approval/request", "/v1/enrollment/request-approval"],
       {method: "requestDeviceApproval", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.requestDeviceApproval(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.requestDeviceApproval(d.handle, d.callback, d.signature)}],
     [["/v1/auth/approval/review", "/v1/enrollment/review"],
       {method: "reviewDevice", bucket: "auth",
        protected: true, fields: {id: tok, spki: spkiShape},
-       fn: (access, d) => ceremony.reviewDevice(access, d.id, d.spki)}],
+       fn: (access, d) => ceremonyMethods.reviewDevice(access, d.id, d.spki)}],
     [["/v1/auth/approval/decide", "/v1/enrollment/decide"],
       {method: "decideDevice", bucket: "auth",
        protected: true,
        fields: {id: tok, handle: tok, approve: (v) => typeof v === "boolean", signature: sigShape},
-       fn: (access, d) => ceremony.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
+       fn: (access, d) => ceremonyMethods.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
     [["/v1/auth/approval/claim", "/v1/enrollment/claim"],
       {method: "claimDevice", bucket: "claim",
        fields: {id: tok, signature: sigShape},
-       fn: (access, d) => ceremony.claimDevice(d.id, d.signature)}],
+       fn: (access, d) => ceremonyMethods.claimDevice(d.id, d.signature)}],
     [["/v1/auth/recovery"],
       {method: "recover", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.recover(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.recover(d.handle, d.callback, d.signature)}],
   ];
   const ceremonyOps = new Map(ceremonyOpDefs.flatMap(
     ([paths, op]) => paths.map((path) => [path, op])));
@@ -381,7 +451,10 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
           return fail(res, 400, "invalid_request");
         if (!refreshAllowed(req.socket.remoteAddress ?? "unknown", value.refresh))
           return fail(res, 429, "rate_limited");
-        const pair = await session.rotate(value.refresh);
+        // B51-C: pinned at wiring; shapeless session fails
+        // sign_in, never a raw TypeError 500.
+        if (!sessionRotate) throw new NetworkFailure("sign_in");
+        const pair = await sessionRotate(value.refresh);
         return send(res, 200, {version: 1, result: pair});
       }
       const result = await dispatch(access, value);

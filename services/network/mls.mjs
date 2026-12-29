@@ -31,6 +31,64 @@ const blobOk = (v) => typeof v === "string" && v.length >= 1 &&
   v.length <= 65536 && /^[A-Za-z0-9_-]+$/.test(v);
 const hash = (v) => createHash("sha256").update(v).digest("base64url");
 const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
+// B48-C snapshot parity for the coordination seams (B47-C
+// closed the direct auth/provider constructors; mls.mjs data
+// was still re-read after awaits inside the transaction, so
+// a flipping getter validated one package/device/add-list
+// and stored another). Snapshot known fields once at entry;
+// unreadable data is the pinned invalid_request. JSON/RPC
+// transport data is plain and unaffected.
+const snapshotData = (data, fields, allowedKeys = null) => {
+  try {
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      return null;
+    // B65-C: Object.keys saw only enumerable string keys, so
+    // a non-enumerable or symbol extra (e.g. plaintext)
+    // laundered past an exact-shape op. Own keys exactly.
+    // B66-A: an extra inherited from the prototype
+    // laundered the same way and reached the transaction.
+    // Every key in the prototype chain (short of
+    // Object.prototype) must be an allowed key.
+    if (allowedKeys) {
+      for (let o = data; o && o !== Object.prototype;
+          o = Object.getPrototypeOf(o))
+        if (!Reflect.ownKeys(o).every(
+            (k) => allowedKeys.includes(k)))
+          return null;
+    }
+    const out = {};
+    for (const f of fields) if (f in data) out[f] = data[f];
+    return out;
+  } catch { return null; }
+};
+const snapshotList = (value, item) => {
+  try {
+    if (!Array.isArray(value)) return null;
+    // B65-C: length was re-read every iteration, so a Proxy
+    // array flipping length past the cap after the check
+    // looped unbounded over index reads. Length exactly
+    // once, capped; entries by index only (iterator never
+    // invoked, B64-C parity).
+    const len = value.length;
+    if (!Number.isSafeInteger(len) || len < 0 || len > 256)
+      return null;
+    const out = [];
+    for (let i = 0; i < len; i++) out.push(item(value[i]));
+    return out;
+  } catch { return null; }
+};
+const pinnedQuery = (db) => {
+  let query;
+  // B61-C: array/function txn client carrying query queued
+  // revocations / pruned retention; shapeless is refused.
+  try {
+    query = db && typeof db === "object" && !Array.isArray(db)
+      ? db.query : null;
+  } catch { query = null; }
+  check(typeof query === "function");
+  // B52-C: intrinsic bind -- db.query's own bind must not
+  // substitute an unvalidated query fn.
+  return { query: Function.prototype.bind.call(query, db) };};
 // B32-B BB4: join(",") over any iterable hashed a bare string
 // as its characters, coerced non-strings (123 -> "123"), kept
 // duplicates, and collided distinct rosters (["a,b","c"] vs
@@ -39,13 +97,32 @@ const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0
 // cap the list; the join encoding (and every stored hash for
 // a valid roster) is unchanged.
 export const rosterHash = (deviceIds) => {
-  check(Array.isArray(deviceIds) && deviceIds.length >= 1 &&
-    deviceIds.length <= 10000 && deviceIds.every(uuidOk));
-  return hash([...new Set(deviceIds)].sort().join(","));
+  // B48-C: every(uuidOk) read each element, then new Set()
+  // re-read them -- a flipping element hashed a roster that
+  // was never validated. Read each element exactly once.
+  let ids = null;
+  try {
+    if (Array.isArray(deviceIds)) {
+      // B65-C: length exactly once (see snapshotList); a
+      // flipping length re-read 300+ times pre-fix.
+      const len = deviceIds.length;
+      if (Number.isSafeInteger(len) && len >= 1 && len <= 10000) {
+        ids = [];
+        for (let i = 0; i < len; i++) ids.push(deviceIds[i]);
+      }
+    }
+  } catch { ids = null; }
+  check(ids && ids.every(uuidOk));
+  return hash([...new Set(ids)].sort().join(","));
 };
 
 // Run inside the very same transaction that invalidates this device.
 export async function queueDeviceRevocation(db, accountId, deviceId) {
+  // B48-C: shapeless db / non-uuid ids crashed raw or reached
+  // the driver; this runs inside the revocation transaction,
+  // so a raw throw there is an opaque 500 on device revoke.
+  db = pinnedQuery(db);
+  check(uuidOk(accountId) && uuidOk(deviceId));
   const { rows } = await db.query(
     `SELECT m.room_id FROM orbit_mls_members m
      JOIN orbit_mls_groups g ON g.room_id=m.room_id
@@ -128,22 +205,32 @@ export async function queueDeviceRevocation(db, accountId, deviceId) {
 // per-run batch), so operators see the full backlog first.
 // Runs inside the caller's transaction (`db` is a txn client,
 // same contract as queueDeviceRevocation).
-export async function pruneMlsRetention(db, {
-  now = Date.now(), retentionDays, batch = 500,
-  dryRun = true, enabled = false,
-} = {}) {
+export async function pruneMlsRetention(db, options = {}) {
+  // B48-C: destructuring threw raw on null/throwing-getter
+  // options before the enabled gate could fail closed.
+  let now, retentionDays, batch, dryRun, enabled;
+  try {
+    check(options && typeof options === "object" &&
+      !Array.isArray(options));
+    ({ now = Date.now(), retentionDays, batch = 500,
+      dryRun = true, enabled = false } = options);
+  } catch (e) {
+    if (e?.code === "invalid_request") throw e;
+    check(false);
+  }
   const zero = { groups: 0, members: 0, commits: 0, welcomes: 0,
     rekeyQueue: 0, keyPackages: 0, claimAudit: 0 };
   if (enabled !== true)
     return { enabled: false, dryRun: true, retentionDays: retentionDays ?? null,
       cutoff: null, candidateGroups: 0, excludedPendingRekeyGroups: 0,
       counts: { ...zero } };
-  check(db && typeof db.query === "function" &&
-    Number.isInteger(retentionDays) && retentionDays >= 30 &&
+  db = pinnedQuery(db);
+  check(Number.isInteger(retentionDays) && retentionDays >= 30 &&
     retentionDays <= 3650 &&
-    Number.isInteger(batch) && batch >= 1 && batch <= 5000);
+    Number.isInteger(batch) && batch >= 1 && batch <= 5000 &&
+    (typeof now === "number" || now instanceof Date));
   const when = new Date(now);
-  check(!Number.isNaN(+when));
+  check(Number.isFinite(+when));
   const cutoff = new Date(+when - retentionDays * 86400_000);
   const auditCutoff =
     new Date(+when - Math.max(retentionDays, 30) * 86400_000);
@@ -272,6 +359,46 @@ export async function pruneMlsRetention(db, {
 }
 
 export function mlsService(database, resolve, clock = Date.now) {
+  // B48-C: constructor parity -- shapeless database/resolve
+  // or a non-function clock constructed fine and crashed the
+  // first op raw; database.transaction was re-read per op.
+  // Pin wiring once (bound, so method-style fakes keep this).
+  let transact;
+  // B61-C: array/function database pinned its transaction.
+  try {
+    transact = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+  } catch { transact = null; }
+  if (typeof transact !== "function" || typeof resolve !== "function")
+    throw new Error("mls database/resolve must be functions");
+  // B52-C: intrinsic bind (see pinnedQuery).
+  transact = Function.prototype.bind.call(transact, database);  if (typeof clock !== "function")
+    throw new Error("mls clock must be a function");
+  // A throwing/non-finite clock fails every op closed as
+  // unavailable (AR1), including mid-transaction reads.
+  const tick = () => {
+    let value;
+    try { value = clock(); } catch { value = NaN; }
+    check(Number.isFinite(value), "unavailable");
+    return value;
+  };
+  // Principal snapshot: resolve() results were re-read after
+  // awaits (device/account could flip between the roster
+  // check and the insert); shapeless principals reached the
+  // driver as undefined params.
+  const principal = async (db, access) => {
+    const p = await resolve(db, access);
+    let accountId, deviceId;
+    // B61-C: array/function principal bound registration.
+    try {
+      if (p && typeof p === "object" && !Array.isArray(p)) {
+        accountId = p.accountId; deviceId = p.deviceId;
+      }
+    }
+    catch { accountId = deviceId = null; }
+    check(uuidOk(accountId) && uuidOk(deviceId), "unavailable");
+    return { accountId, deviceId };
+  };
   // B9-B AE2: key-package (<=30 d ttl) and welcome (7 d)
   // expiries minted from the JS clock were only tested
   // `expires_at > now`, so rows minted while the clock was
@@ -283,19 +410,20 @@ export function mlsService(database, resolve, clock = Date.now) {
   // 24 h drain caps for years. Remaining life beyond the
   // whole possible lifetime (+60 s skew) is a broken clock.
   const PKG_MAX_MS = 30 * 24 * 3600_000 + 60_000;
-  const pkgMax = () => new Date(clock() + PKG_MAX_MS);
+  const pkgMax = () => new Date(tick() + PKG_MAX_MS);
   // B22-B AR1: mlsService was the one clock-using service
   // with no finite-clock guard (polls AB6, attachments,
   // scheduled dispatchDue all fail closed), so a NaN clock
   // reached the DB as an Invalid Date and every clock-using
   // op failed with an opaque driver error. Fail closed
   // unavailable before any query/mutation.
-  const nowMs = () => {
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
-    return now;
-  };
+  const nowMs = () => tick();
   async function registerKeyPackage(access, data) {
+    data = snapshotData(data,
+      ["package", "ttlMinutes", "ciphersuite", "lastResort",
+       "credentialThumbprint"],
+      ["package", "ttlMinutes", "ciphersuite", "lastResort",
+       "credentialThumbprint"]);
     // Ciphersuite is pinned to the RFC 9420 MTI suite 0x0001; other
     // suites (including experimental PQ suites) are rejected until a
     // reviewed library and negotiation policy exist.
@@ -312,8 +440,8 @@ export function mlsService(database, resolve, clock = Date.now) {
       Object.keys(data).every(k => ["package","ttlMinutes","ciphersuite",
         "lastResort","credentialThumbprint"].includes(k)));
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       // REV-02 stock cap: serialize registrations per device and cap
       // unexpired unconsumed packages (100 regular / 5 last-resort),
       // so one device cannot flood storage with 64 KiB blobs.
@@ -327,13 +455,13 @@ export function mlsService(database, resolve, clock = Date.now) {
         `DELETE FROM orbit_mls_key_packages WHERE device_id=$1
            AND (expires_at <= $2 OR expires_at > $3
              OR (consumed_at IS NOT NULL AND consumed_at < $2 - interval '7 days'))`,
-        [p.deviceId, new Date(clock()), pkgMax()]);
+        [p.deviceId, new Date(tick()), pkgMax()]);
       const held = await one(db,
         `SELECT count(*) FILTER (WHERE NOT last_resort)::int AS regular,
            count(*) FILTER (WHERE last_resort)::int AS "lastResort"
          FROM orbit_mls_key_packages WHERE device_id=$1
            AND consumed_at IS NULL AND expires_at>$2 AND expires_at<=$3`,
-        [p.deviceId, new Date(clock()), pkgMax()]);
+        [p.deviceId, new Date(tick()), pkgMax()]);
       {
         const key = await one(db,
           "SELECT thumbprint FROM orbit_device_keys WHERE device_id=$1",
@@ -358,7 +486,7 @@ export function mlsService(database, resolve, clock = Date.now) {
          FROM orbit_mls_key_packages WHERE package_hash=$1`,
         [hash(data.package)]);
       if (priorPkg) {
-        const nowMs = clock();
+        const nowMs = tick();
         check(priorPkg.device_id === p.deviceId &&
           priorPkg.account_id === p.accountId &&
           priorPkg.credential_thumbprint === data.credentialThumbprint &&
@@ -370,14 +498,14 @@ export function mlsService(database, resolve, clock = Date.now) {
           `SELECT count(*)::int AS n FROM orbit_mls_key_packages
            WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
              AND expires_at<=$3 AND NOT last_resort`,
-          [p.deviceId, new Date(clock()), pkgMax()]);
+          [p.deviceId, new Date(tick()), pkgMax()]);
         return { id: priorPkg.id, expiresAt: priorPkg.expires_at,
           stock: stock.n, replenish: stock.n < 5, duplicate: true };
       }
       check(data.lastResort ? held.lastResort < 5 : held.regular < 100,
         "rate_limited");
       const id = randomUUID();
-      const expiresAt = new Date(clock() + data.ttlMinutes * 60000);
+      const expiresAt = new Date(tick() + data.ttlMinutes * 60000);
       try {
         await db.query(
           `INSERT INTO orbit_mls_key_packages
@@ -395,32 +523,33 @@ export function mlsService(database, resolve, clock = Date.now) {
         `SELECT count(*)::int AS n FROM orbit_mls_key_packages
          WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
            AND expires_at<=$3 AND NOT last_resort`,
-        [p.deviceId, new Date(clock()), pkgMax()]);
+        [p.deviceId, new Date(tick()), pkgMax()]);
       return { id, expiresAt, stock: stock.n, replenish: stock.n < 5 };
     });
   }
 
   async function keyPackageStatus(access) {
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       const row = await one(db,
         `SELECT count(*) FILTER (WHERE NOT last_resort)::int AS stock,
            count(*) FILTER (WHERE last_resort)::int AS "lastResort",
            min(expires_at) AS "nextExpiry"
          FROM orbit_mls_key_packages WHERE device_id=$1
            AND consumed_at IS NULL AND expires_at>$2 AND expires_at<=$3`,
-        [p.deviceId, new Date(clock()), pkgMax()]);
+        [p.deviceId, new Date(tick()), pkgMax()]);
       return { ...row, replenish: row.stock < 5 };
     });
   }
 
   // Consume one unexpired package for a target device (exactly once).
   async function claimKeyPackage(access, data) {
+    data = snapshotData(data, ["deviceId"], ["deviceId"]);
     check(data && uuidOk(data.deviceId) && Object.keys(data).length === 1);
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       check(data.deviceId !== p.deviceId, "unavailable");
       const target = await one(db,
         "SELECT account_id FROM orbit_devices WHERE id=$1 AND revoked_at IS NULL FOR SHARE",
@@ -434,7 +563,7 @@ export function mlsService(database, resolve, clock = Date.now) {
            AND NOT r.closed ORDER BY r.id LIMIT 1 FOR SHARE OF r, a, b`,
           [p.accountId, target.account_id]), "unavailable");
       }
-      const now = new Date(clock());
+      const now = new Date(tick());
       // REV-03: serialize claims per claimer account. Without this,
       // concurrent claims from two devices of one account both read
       // the drain count below the cap and both consume, exceeding
@@ -468,8 +597,8 @@ export function mlsService(database, resolve, clock = Date.now) {
                  AND kp.consumed_at <= $4
                  AND NOT EXISTS (SELECT 1 FROM orbit_mls_claim_audit a
                    WHERE a.package_id=kp.id)) AS total`,
-        [p.accountId, data.deviceId, new Date(clock() - 24 * 3600_000),
-         new Date(clock() + 60_000)]);
+        [p.accountId, data.deviceId, new Date(tick() - 24 * 3600_000),
+         new Date(tick() + 60_000)]);
       drain.target = Number(drain.target); drain.total = Number(drain.total);
       check(drain.target < 10 && drain.total < 50, "rate_limited");
       const audit = (packageId, lastResort) => db.query(
@@ -529,9 +658,10 @@ export function mlsService(database, resolve, clock = Date.now) {
 
   // Create group state at epoch 0 with the creator device as sole member.
   async function createGroup(access, data) {
+    data = snapshotData(data, ["room"], ["room"]);
     check(data && uuidOk(data.room) && Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       const room = await roomMember(db, p, data.room);
       // Group rooms: only the room owner may create MLS state, so a
       // member cannot squat the group as sole roster member.
@@ -612,21 +742,49 @@ export function mlsService(database, resolve, clock = Date.now) {
   // is produced by the client's MLS library; we validate coordination
   // invariants only.
   async function commit(access, data) {
+    // B66-C: commit/queueWelcome/add-entries were the
+    // exact-shape holdouts (B65-C): enumerable, non-
+    // enumerable and symbol extras (e.g. plaintext) were
+    // silently dropped and the op reached the transaction.
+    data = snapshotData(data,
+      ["room", "commitId", "epoch", "commit", "add", "remove"],
+      ["room", "commitId", "epoch", "commit", "add", "remove"]);
+    if (data) {
+      // Add/remove lists (and each add entry) snapshotted
+      // once: authority checks and member inserts must name
+      // the same devices the epoch check validated.
+      if (data.add !== undefined)
+        data.add = snapshotList(data.add, (d) => {
+          const entry = snapshotData(d, ["deviceId", "accountId"],
+            ["deviceId", "accountId"]);
+          if (!entry) throw new Error("unreadable add entry");
+          return entry;
+        });
+      if (data.remove !== undefined)
+        data.remove = snapshotList(data.remove, (d) => d);
+      if (data.add === null || data.remove === null) data = null;
+    }
     // B30-B AZ3: epoch was any non-negative integer; >2^31-1
     // reached the integer epoch columns as an opaque driver
     // error instead of invalid_request (same bound in
     // queueWelcome/fetchCommits below).
+    // B67-C: a commit AT the integer bound advances to
+    // 2147483648 (next = epoch + 1 below), overflowing the
+    // integer epoch columns as an opaque driver error.
+    // Advancing TO the bound (epoch 2147483646) stays valid;
+    // queueWelcome/assertSendAllowed at the bound are
+    // unaffected (no advance there).
     check(data && uuidOk(data.room) && uuidOk(data.commitId) &&
       Number.isInteger(data.epoch) && data.epoch >= 0 &&
-      data.epoch <= 2147483647 && blobOk(data.commit) &&
+      data.epoch <= 2147483646 && blobOk(data.commit) &&
       Array.isArray(data.add ?? []) && Array.isArray(data.remove ?? []) &&
       (data.add ?? []).every((d) => d && uuidOk(d.deviceId) && uuidOk(d.accountId)) &&
       (data.remove ?? []).every(uuidOk));
     const changes = [...(data.add ?? []).map(d => d.deviceId), ...(data.remove ?? [])];
     check(changes.length <= 256 && new Set(changes).size === changes.length);
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       await roomMember(db, p, data.room);
       // B16-B AL1: commit was not desired-state -- an exact
       // lost-response retry failed cursor_ahead (the commit
@@ -686,7 +844,7 @@ export function mlsService(database, resolve, clock = Date.now) {
       // rate-limited the device indefinitely (verified; AE2
       // bounded claim-audit stamps, not this ledger). A stamp
       // beyond the window (+60 s skew) is a broken clock.
-      const commitNow = clock();
+      const commitNow = tick();
       const { n: recentCommits } = await one(db,
         `SELECT count(*)::int AS n FROM orbit_mls_commits
          WHERE sender_device=$1 AND created_at > $2
@@ -793,8 +951,9 @@ export function mlsService(database, resolve, clock = Date.now) {
   // a current roster device of an active member with a non-revoked
   // device, and no roster device is revoked/inactive.
   async function assertSendAllowed(db, room, epoch, accountId, deviceId) {
-    check(db && typeof db.query === "function" && uuidOk(room) &&
-      uuidOk(accountId) && uuidOk(deviceId) && Number.isInteger(epoch));
+    db = pinnedQuery(db);
+    check(uuidOk(room) && uuidOk(accountId) && uuidOk(deviceId) &&
+      Number.isInteger(epoch) && epoch >= 0 && epoch <= 2147483647);
     const g = await one(db,
       `SELECT g.epoch,g.suspended FROM orbit_mls_groups g
        JOIN orbit_rooms r ON r.id=g.room_id
@@ -819,9 +978,10 @@ export function mlsService(database, resolve, clock = Date.now) {
   }
 
   async function state(access, data) {
+    data = snapshotData(data, ["room"], ["room"]);
     check(data && uuidOk(data.room) && Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       await roomMember(db, p, data.room);
       const g = await one(db,
         "SELECT epoch,roster_hash,suspended FROM orbit_mls_groups WHERE room_id=$1",
@@ -850,12 +1010,14 @@ export function mlsService(database, resolve, clock = Date.now) {
   // welcome for a newly added device; only that device can claim it,
   // exactly once, before expiry.
   async function queueWelcome(access, data) {
+    data = snapshotData(data, ["room", "deviceId", "epoch", "welcome"],
+      ["room", "deviceId", "epoch", "welcome"]);
     check(data && uuidOk(data.room) && uuidOk(data.deviceId) &&
       Number.isInteger(data.epoch) && data.epoch >= 0 &&
       data.epoch <= 2147483647 && blobOk(data.welcome));
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       await roomMember(db, p, data.room);
       check(data.deviceId !== p.deviceId);
       // B17-B AM1: queueWelcome was not desired-state -- an
@@ -901,7 +1063,7 @@ export function mlsService(database, resolve, clock = Date.now) {
              (id,room_id,device_id,epoch,welcome,expires_at)
            VALUES($1,$2,$3,$4,$5,$6)`,
           [id, data.room, data.deviceId, data.epoch, data.welcome,
-            new Date(clock() + 7 * 24 * 3600_000)]);
+            new Date(tick() + 7 * 24 * 3600_000)]);
       } catch (e) {
         if (e.code === "23505") check(false, "id_conflict");
         throw e;
@@ -912,8 +1074,8 @@ export function mlsService(database, resolve, clock = Date.now) {
 
   async function claimWelcomes(access) {
     nowMs(); // AR1
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       // REV-02 claim grace: redeliver for 10 minutes after first
       // claim so a client crash between claim and durable local
       // storage does not lose the welcome. Clients dedupe by id.
@@ -956,7 +1118,7 @@ export function mlsService(database, resolve, clock = Date.now) {
                AND NOT r.closed AND a.active AND NOT g.suspended
              FOR SHARE OF r, g, m, a)
          RETURNING id,room_id,epoch,welcome`,
-        [p.deviceId, new Date(clock())]);
+        [p.deviceId, new Date(tick())]);
       return rows.map((r) => ({ id: r.id, room: r.room_id,
         epoch: r.epoch, welcome: r.welcome }));
     });
@@ -966,14 +1128,16 @@ export function mlsService(database, resolve, clock = Date.now) {
   // each epoch after their cursor. Room members only; blobs are
   // client ciphertext, never plaintext.
   async function fetchCommits(access, data) {
+    data = snapshotData(data, ["room", "afterEpoch", "limit"],
+      ["room", "afterEpoch", "limit"]);
     check(data && uuidOk(data.room) &&
       Number.isInteger(data.afterEpoch) && data.afterEpoch >= -1 &&
       data.afterEpoch <= 2147483647 &&
       (data.limit === undefined ||
         (Number.isInteger(data.limit) && data.limit >= 1 && data.limit <= 50)) &&
       Object.keys(data).every(k => ["room","afterEpoch","limit"].includes(k)));
-    return database.transaction(async (db) => {
-      const p = await resolve(db, access);
+    return transact(async (db) => {
+      const p = await principal(db, access);
       await roomMember(db, p, data.room);
       // Room membership alone is insufficient: only a current MLS roster
       // device may fetch commits, and never before its admission transition.

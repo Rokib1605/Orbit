@@ -52,7 +52,7 @@ test("deployed config requires fixed https OIDC redirect URI", () => {
   const base = { ADDA_MODE: "production",
     DATABASE_URL: "postgres://u:p@db.synthetic.adda-sec02-synthetic.com/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.synthetic.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "x",
-    OIDC_CLIENT_SECRET: "x".repeat(32),
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
     // SEC-02 G2 fixture repoint: production pins App Links host.
     ADDA_APP_LINK_HOST: "app.synthetic.adda-sec02-synthetic.com" };
   assert.throws(() => loadConfig(base), /OIDC_REDIRECT_URI/);

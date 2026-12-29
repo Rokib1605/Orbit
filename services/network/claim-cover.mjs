@@ -44,8 +44,35 @@ const PENDING = ["offered", "claimed"];
 const LIVE = ["offered", "claimed", "active"];
 
 export function claimCoverService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -193,7 +220,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
       !/[\u0000-\u001f\u007f\p{Cf}]/u.test(taskLabel)));
     const expiresMs = parseIsoInstantMs(input.expiresAt);
     check(expiresMs !== null);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const room = await member(db, principal, input.room);
@@ -262,7 +289,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
   async function claim(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const { row, room } = await load(db, principal, id, now);
@@ -295,7 +322,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
   async function accept(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const { row, room } = await load(db, principal, id, now);
@@ -339,7 +366,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
   async function decline(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const { row, room } = await load(db, principal, id, now);
@@ -373,7 +400,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
   async function end(access, data) {
     const id = snap(() => { exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const { row } = await load(db, principal, id, now);
@@ -399,7 +426,7 @@ export function claimCoverService(database, resolve, clock = Date.now) {
     const roomId = snap(() => {
       exactKeys(data, ["room"]); return data.room; });
     check(uuid(roomId));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const room = await member(db, principal, roomId);

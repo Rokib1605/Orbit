@@ -120,7 +120,21 @@ test("AV4 privacy preview validates count shapes from the db adapter", async () 
     "datesOwned", "dateReminders", "dateTimezone",
     "digestChanges", "digestState", "covers",
     "universeConsents", "universeAppearance", "homeCircles",
-    "circleCheckins", "skyPref", "focusSessions"]; // +B47-B
+    "circleCheckins", "skyPref", "focusSessions",
+    "pulseOptIn", "pulses",
+    "echoAnswers", "wrappedConsents",
+    "thoughtConsents", "blindRounds",
+    "invisibleCallPref", "teleportHandovers",
+    "digitalTouches", "watchSessions", "ghostMessages",
+    "mutualWishes", "memoryEntries",
+    "memorySearches", "translationGlossary",
+    "draftHandovers", "switchProposals",
+    "saidSessions", "jokeEntries",
+    "micSessions", "minuteSessions",
+    "soundTables", "bluffRounds", "shieldPosts",
+    "verseSessions", "fusionSessions", "shotSessions",
+    "meshRelay", "mysterySessions", "surpriseSessions", "favourLoops", "splitLedgers", "promisePacts", "fairDraws", "borrowBoard", "momentPools", "xGateEvaluations", "doubleLockConsents",
+    "messageLayerAudiences", "vaultConsents"]; // +B63-B // +B61-A pin (B60-B category) // +B59-B // +B58-B // +B57-B // +B56-B // +B55-B // +B54-B // +B53-B // +B52-B // +B51-B // +B50-B // +B49-B // +B48-B +B47-B
   const good = Object.fromEntries(fields.map((f) => [f, 0]));
   const preview = (row) => exportPreview(
     { query: async () => ({ rows: [row] }) }, UUID, T);

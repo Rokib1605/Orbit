@@ -6,7 +6,21 @@
 // string TTLs coerced. Sibling factories (calls, attachments,
 // object-store) already validate numeric options — do the same.
 const ttlOk = (v) => Number.isInteger(v) && v >= 1 && v <= 86_400_000;
-export function presence({ typingTtlMs = 6000, presenceTtlMs = 45000 } = {}) {
+export function presence(options = {}) {
+  // B57-C: options were destructured in the signature, so
+  // a throwing getter / null crashed raw instead of the
+  // pinned TTL refusal. Snapshot each field exactly once;
+  // unreadable/shapeless options fail the TTL check below.
+  let typingTtlMs, presenceTtlMs;
+  try {
+    if (options && typeof options === "object" &&
+        !Array.isArray(options)) {
+      const typing = options.typingTtlMs;
+      const present = options.presenceTtlMs;
+      typingTtlMs = typing === undefined ? 6000 : typing;
+      presenceTtlMs = present === undefined ? 45000 : present;
+    }
+  } catch { typingTtlMs = undefined; presenceTtlMs = undefined; }
   if (!ttlOk(typingTtlMs) || !ttlOk(presenceTtlMs))
     throw new Error("presence TTLs must be integers 1..86400000");
   const typing = new Map(); // room -> Map(accountId -> expiresAt)
@@ -157,10 +171,69 @@ const presenceCheck = (c, code = "invalid_request") => {
 const presenceOne = async (db, sql, params = []) =>
   (await db.query(sql, params)).rows[0];
 
-export function presenceService(database, resolve, clock = Date.now, {
-  typingTtlMs = 6000,
-  presenceTtlMs = 45000,
-} = {}) {
+export function presenceService(database, resolve, clock = Date.now,
+  options = {}) {
+  // B53-A BA53-3: options were destructured in the
+  // signature, so a throwing inCall getter crashed
+  // construction raw. Snapshot each field once; unreadable
+  // inCall wiring becomes a probe that fails closed below
+  // (opted-in members stay hidden), never a raw crash and
+  // never an exposure. Absent inCall keeps today's
+  // behaviour (nobody hidden, no pref query).
+  const snapOpt = (field, dflt) => {
+    try {
+      const value = options[field];
+      return value === undefined ? dflt : value;
+    } catch { return undefined; }
+  };
+  const typingTtlMs = snapOpt("typingTtlMs", 6000);
+  const presenceTtlMs = snapOpt("presenceTtlMs", 45000);
+  let inCall = null, inCallUnreadable = false;
+  try { inCall = options.inCall ?? null; }
+  catch { inCallUnreadable = true; }
+  const inCallFn = inCallUnreadable
+    ? () => { throw new Error("inCall wiring unreadable"); }
+    : typeof inCall === "function" ? inCall : null;
+  // B53-A BA53-3: a throwing / non-boolean probe failed
+  // OPEN (opted-in in-call members became visible). Only
+  // exact false means not-in-call; anything unreadable
+  // fails closed for members who opted to hide.
+  const probeLive = (accountId) => {
+    if (!inCallFn) return false;
+    try {
+      const live = inCallFn(accountId);
+      return live === false ? false : true;
+    } catch { return true; }
+  };
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    presenceCheck(pinnedTx !== null, "unavailable");
+    presenceCheck(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: a throwing / non-function clock crashed ops
+  // raw; normalize to NaN so the existing finite-clock
+  // guards fail closed.
+  const clockFn = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   if (!ttlOk(typingTtlMs) || !ttlOk(presenceTtlMs))
     throw new Error("presence TTLs must be integers 1..86400000");
   const typing = new Map(); // room -> account -> device -> expiresAt
@@ -172,8 +245,16 @@ export function presenceService(database, resolve, clock = Date.now, {
     Number.isFinite(now) && Number.isFinite(expiresAt) &&
     expiresAt > now && expiresAt - now <= ttl;
   const saneClock = () => {
-    const now = clock();
-    presenceCheck(Number.isFinite(now), "unavailable");
+    let now;
+    try { now = clockFn(); } catch { now = NaN; }
+    // B52-A BA52-1: finite-only let a past-Date-maximum
+    // clock reach blindLive's query param as an Invalid
+    // Date (raw RangeError from pg serialization) and mint
+    // stamps past the Date range. Fail closed unavailable;
+    // small epoch clocks stay usable (no wire date here).
+    presenceCheck(Number.isFinite(now) &&
+      now >= -8.64e15 && now + presenceTtlMs <= 8.64e15,
+      "unavailable");
     return now;
   };
 
@@ -208,8 +289,8 @@ export function presenceService(database, resolve, clock = Date.now, {
       ? data.visible : undefined;
     presenceCheck(typeof visible === "boolean" &&
       Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       // B30-B AZ5: visible:false stored a hidden entry until
       // expiry (the pure factory deletes); roomState paid a
       // device query for it per read and sweep later counted
@@ -228,12 +309,54 @@ export function presenceService(database, resolve, clock = Date.now, {
     });
   }
 
+  // B51-B F12: typing is suppressed for participants
+  // while a blind round is live in the room (pending or
+  // composing, unexpired) -- a typing signal inside a
+  // round would leak exactly what blind typing hides.
+  // Checked against the round table regardless of the
+  // f12 flag, so rounds opened while the flag was on stay
+  // suppressed if it is turned off mid-round.
+  async function blindLive(db, principal, room, now) {
+    const row = await presenceOne(db,
+      `SELECT 1 FROM orbit_blind_rounds
+       WHERE room_id=$1 AND state IN ('pending','composing')
+         AND expires_at>$2
+         AND (initiator=$3 OR peer=$3) LIMIT 1`,
+      [room, new Date(now), principal.accountId]);
+    return !!row;
+  }
+
   async function setTyping(access, data) {
     const room = data && typeof data === "object" ? data.room : undefined;
     presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       await authorizeRoom(db, principal, room);
+      if (await blindLive(db, principal, room, saneClock())) {
+        // Suppressed: store nothing, and clear any entry
+        // from before the round so it cannot reappear.
+        const existing = typing.get(room);
+        existing?.get(principal.accountId)
+          ?.delete(principal.deviceId);
+        return {};
+      }
+      // B53-A BA53-2: typing signalled while invisible in a
+      // live call was stored, then reappeared inside its
+      // TTL when the call ended or the pref flipped (the
+      // blind-round leak above, F02 mirror). Suppress and
+      // clear exactly like a live blind round. The pref
+      // query runs only when the probe says in-call (or
+      // fails closed), so idle typing pays nothing.
+      if (probeLive(principal.accountId) &&
+          await presenceOne(db,
+            `SELECT 1 FROM orbit_invisible_call_prefs
+             WHERE account_id=$1 AND invisible`,
+            [principal.accountId])) {
+        const existing = typing.get(room);
+        existing?.get(principal.accountId)
+          ?.delete(principal.deviceId);
+        return {};
+      }
       if (!typing.has(room)) typing.set(room, new Map());
       const roomMap = typing.get(room);
       if (!roomMap.has(principal.accountId)) roomMap.set(principal.accountId, new Map());
@@ -246,8 +369,8 @@ export function presenceService(database, resolve, clock = Date.now, {
   async function clearTyping(access, data) {
     const room = data && typeof data === "object" ? data.room : undefined;
     presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       // B21-B AQ5: clearTyping required current membership,
       // so an exact lost-response retry (or clear-on-leave)
       // after leaving / room closure / a block failed
@@ -269,14 +392,16 @@ export function presenceService(database, resolve, clock = Date.now, {
   async function roomState(access, data) {
     const room = data && typeof data === "object" ? data.room : undefined;
     presenceCheck(presenceUuid(room) && Object.keys(data).length === 1);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       await authorizeRoom(db, principal, room);
       // B20-B AP5: roomState was the one service read without
       // the finite-clock guard -- under NaN every stamp read
       // expired and the read DELETED live typing/online entries
       // for the room's members. Fail closed like setTyping.
       const now = saneClock();
+      const blind = await blindLive(db, principal, room, now);
+      if (blind) typing.delete(room);
       const { rows: members } = await db.query(
         "SELECT account_id FROM orbit_members WHERE room_id=$1 AND active",
         [room]);
@@ -293,6 +418,25 @@ export function presenceService(database, resolve, clock = Date.now, {
         [principal.accountId, [...memberIds]]);
       const blockedIds = new Set(blocks.map((b) =>
         b.actor === principal.accountId ? b.target : b.actor));
+      // B52-B F02 invisible call: members who opted
+      // invisible AND are in a live call hide online+typing
+      // from other members (self still sees self; the call
+      // peer knows via the call). Checked regardless of
+      // the f02 flag (blind-round parity): a flag flip
+      // mid-call must not expose them. Table exists from
+      // migration 053; inCall absent = no hiding.
+      const hiddenIds = new Set();
+      if (inCallFn) {
+        const { rows: prefs } = await db.query(
+          `SELECT account_id FROM orbit_invisible_call_prefs
+           WHERE invisible AND account_id=ANY($1::uuid[])`,
+          [[...memberIds]]);
+        for (const r of prefs) {
+          if (r.account_id === principal.accountId) continue;
+          // BA53-3: probeLive fails closed (see above).
+          if (probeLive(r.account_id)) hiddenIds.add(r.account_id);
+        }
+      }
       const deviceActive = async (accountId, deviceId) => Boolean(
         await presenceOne(db,
           `SELECT 1 FROM orbit_devices WHERE id=$1 AND account_id=$2
@@ -309,12 +453,14 @@ export function presenceService(database, resolve, clock = Date.now, {
             devices.delete(deviceId);
           } else live = true;
         }
-        if (live && accountId !== principal.accountId &&
-            !blockedIds.has(accountId)) typingNow.push(accountId);
+        if (live && !blind && accountId !== principal.accountId &&
+            !blockedIds.has(accountId) &&
+            !hiddenIds.has(accountId)) typingNow.push(accountId);
       }
       const onlineNow = [];
       for (const accountId of memberIds) {
-        if (blockedIds.has(accountId)) continue;
+        if (blockedIds.has(accountId) ||
+            hiddenIds.has(accountId)) continue;
         const devices = online.get(accountId);
         if (!devices) continue;
         let live = false;
@@ -344,7 +490,7 @@ export function presenceService(database, resolve, clock = Date.now, {
   }
   // Remove expired signals and prune empty maps so idle rooms and
   // accounts do not accumulate. Returns entries removed.
-  function sweep(now = clock()) {
+  function sweep(now = clockFn()) {
     // B20-B AP5: sweep(NaN) deleted every signal (stampLive
     // false read as expired); a broken clock reclaims nothing.
     if (!Number.isFinite(now)) return 0;

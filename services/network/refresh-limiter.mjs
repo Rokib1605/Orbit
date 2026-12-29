@@ -4,15 +4,36 @@
 import {createHash} from "node:crypto";
 import {performance} from "node:perf_hooks";
 
-export function createRefreshLimiter({clock=()=>performance.now(),windowMs=60_000,
-  perToken=30,globalLimit=6000,maxKeys=12000}={}) {
+export function createRefreshLimiter(options={}) {
+  // B55-C: options were destructured in the signature, so a
+  // throwing getter / null options crashed construction raw
+  // instead of the pinned configuration TypeError (verified),
+  // and a throwing clock crashed allow() raw in the auth
+  // refresh path (verified). Snapshot each option exactly
+  // once; unreadable/shapeless wiring is the pinned
+  // TypeError, a broken clock denies admission.
+  let clock,windowMs,perToken,globalLimit,maxKeys;
+  try {
+    if (!options || typeof options!=="object" ||
+        Array.isArray(options)) throw new Error("options");
+    const c=options.clock, w=options.windowMs, t=options.perToken,
+      g=options.globalLimit, k=options.maxKeys;
+    clock=c===undefined?()=>performance.now():c;
+    windowMs=w===undefined?60_000:w;
+    perToken=t===undefined?30:t;
+    globalLimit=g===undefined?6000:g;
+    maxKeys=k===undefined?12000:k;
+  } catch {
+    throw new TypeError("Invalid refresh limiter configuration");
+  }
   if (typeof clock!=="function" || [windowMs,perToken,globalLimit,maxKeys].some(n=>!Number.isSafeInteger(n)||n<1))
     throw new TypeError("Invalid refresh limiter configuration");
   const tokens=new Map();
   let total=0,globalUntil=0;
   function allow(token) {
     if (typeof token!=="string") return false;
-    const now=clock();
+    let now;
+    try { now=clock(); } catch { return false; }
     if (!Number.isFinite(now)) return false;
     if (now>=globalUntil) {total=0;globalUntil=now+windowMs;}
     // Check the global ceiling before hashing or allocating an entry.

@@ -36,9 +36,96 @@ const blobOk = (v) => typeof v === "string" && v.length >= 1 &&
   v.length <= 262144 && /^[A-Za-z0-9_-]+$/.test(v);
 const FORBIDDEN_KEYS = ["plaintext", "plainText", "privateKey",
   "secretKey", "groupSecret", "exporterSecret", "keyMaterial"];
-const noForbidden = (obj) => obj && typeof obj === "object" &&
-  !Array.isArray(obj) &&
-  FORBIDDEN_KEYS.every((k) => !(k in obj));
+// B66-A: B65-C refused the exact names above, but case,
+// separator and suffix variants of the same fields
+// (PrivateKey, private_key, PLAIN_TEXT, exporter_secret,
+// keyMaterial2, secret, sharedSecret) were accepted and
+// silently ignored. Judge every own/inherited key name
+// normalized (lowercase, non-alphanumerics and trailing
+// digits stripped) against the forbidden set. Only the
+// exact "plaintext" key may be allowed (encrypt input /
+// decrypt output); an alias of it stays forbidden.
+// Unreadable key enumeration is forbidden (fail closed),
+// never a raw throw out of the boundary.
+const FORBIDDEN_NORMALIZED = new Set([
+  "plaintext", "privatekey", "secretkey", "groupsecret",
+  "exportersecret", "keymaterial", "secret",
+  "sharedsecret", "signingkey", "password", "token",
+  "accesstoken", "refreshtoken", "identitykey",
+  "sessionkey", "chainkey", "rootkey", "epochsecret",
+  "senderkey",
+  // B67-C: plural and sibling variants of the same fields
+  // (privateKeys, apiKey, encryptionKey, keyPair,
+  // credentials, seedPhrase, ...) crossed the boundary.
+  "plaintexts", "privatekeys", "secretkeys", "groupsecrets",
+  "exportersecrets", "keymaterials", "secrets",
+  "sharedsecrets", "signingkeys", "passwords", "tokens",
+  "accesstokens", "refreshtokens", "identitykeys",
+  "sessionkeys", "chainkeys", "rootkeys", "epochsecrets",
+  "senderkeys", "apikey", "apikeys", "encryptionkey",
+  "encryptionkeys", "decryptionkey", "decryptionkeys",
+  "masterkey", "masterkeys", "keypair", "keypairs",
+  "credential", "credentials", "seedphrase", "mnemonic",
+]);
+const normalizeKey = (k) => typeof k === "string"
+  ? k.toLowerCase().replace(/[^a-z0-9]/g, "")
+      .replace(/[0-9]+$/, "")
+  : typeof k === "symbol"
+    ? normalizeKey(k.description ?? "") : "";
+// B67-A: compound names embedding a plaintext/key-
+// material stem (myPrivateKey, plainTextBytes,
+// initSecret, authToken, seedPhrase) and symbol keys
+// describing one were accepted and silently ignored;
+// the whole-name set above missed them. No legitimate
+// adapter arg/result/entry field embeds these stems.
+const FORBIDDEN_STEMS = ["plaintext", "privatekey",
+  "secret", "keymaterial", "password", "accesstoken",
+  "refreshtoken", "authtoken", "bearertoken",
+  "credential", "seedphrase", "exporter"];
+const FORBIDDEN_COMPOUNDS = new Set(["epochkey",
+  "encryptionkey", "decryptionkey", "masterkey",
+  "apikey", "senderdatakey", "derivedkey"]);
+const isForbiddenName = (k) => {
+  const n = normalizeKey(k);
+  return FORBIDDEN_NORMALIZED.has(n) ||
+    FORBIDDEN_COMPOUNDS.has(n) ||
+    FORBIDDEN_STEMS.some((stem) => n.includes(stem));
+};
+const hasForbiddenKey = (obj, allowPlaintext = false) => {
+  try {
+    for (let o = obj; o && o !== Object.prototype;
+        o = Object.getPrototypeOf(o)) {
+      for (const k of Reflect.ownKeys(o)) {
+        if (allowPlaintext && k === "plaintext") continue;
+        if (isForbiddenName(k)) return true;
+      }
+    }
+    return false;
+  } catch { return true; }
+};
+const noForbidden = (obj, allowPlaintext = false) =>
+  Boolean(obj) && typeof obj === "object" &&
+  !Array.isArray(obj) && !hasForbiddenKey(obj, allowPlaintext);
+// B65-C: caller/library lists were spread-copied, so a custom
+// Symbol.iterator was invoked and judged instead of the
+// elements (a length-0 list yielded members/Welcomes/roster
+// that were never elements; an endless iterator hung the op),
+// mirroring B64-C promotion evidence. Bounded snapshot:
+// length read exactly once and capped, entries captured by
+// index reads only, the iterator is never invoked. Returns
+// null for a shapeless/over-cap/unreadable array; a non-array
+// passes through so the existing pinned refusal decides.
+const boundedList = (v, max) => {
+  try {
+    if (!Array.isArray(v)) return v;
+    const len = v.length;
+    if (!Number.isSafeInteger(len) || len < 0 || len > max)
+      return null;
+    const out = [];
+    for (let i = 0; i < len; i++) out.push(v[i]);
+    return out;
+  } catch { return null; }
+};
 
 export const MLS_CIPHERSUITE_MTI = 1;
 const LIBRARY_METHODS = ["createGroup", "addMembers", "removeMembers",
@@ -61,22 +148,35 @@ export function mlsGroupLifecycle(options = {}) {
   // off never touches the library getters.
   let lib = null, libraryIdentity = null;
   try {
-    const enabled = options?.enabled, library = options?.library;
+    // B59-C: array options/library carrying enabled+methods
+    // minted a ready adapter (media-grants B58-C parity);
+    // arrays are shapeless wiring, adapter stays disabled.
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options)) throw new Error("options");
+    const enabled = options.enabled, library = options.library;
     if (enabled === true && library &&
-        typeof library === "object") {
+        typeof library === "object" && !Array.isArray(library)) {
       const name = library.name, version = library.version,
         ciphersuite = library.ciphersuite;
       const methods = Object.fromEntries(
         LIBRARY_METHODS.map((m) => [m, library[m]]));
+      // B66-C: control-char/newline/edge-space identity
+      // strings minted a spoofable status() identity.
       if (typeof name === "string" && name.length >= 1 &&
           name.length <= 64 &&
+          /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(name) &&
           typeof version === "string" && version.length >= 1 &&
           version.length <= 64 &&
+          /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(version) &&
           ciphersuite === MLS_CIPHERSUITE_MTI &&
           LIBRARY_METHODS.every(
             (m) => typeof methods[m] === "function")) {
+        // B51-C: intrinsic bind (b37-integrator parity): the
+        // library method's own bind must not substitute a
+        // different function than the validated one.
         lib = Object.fromEntries(LIBRARY_METHODS.map(
-          (m) => [m, methods[m].bind(library)]));
+          (m) => [m, Function.prototype.bind.call(
+            methods[m], library)]));
         libraryIdentity = { name, version,
           ciphersuite: MLS_CIPHERSUITE_MTI };
       }
@@ -94,7 +194,14 @@ export function mlsGroupLifecycle(options = {}) {
   const enqueue = (roomId, fn) => {
     const tail = queues.get(roomId) ?? Promise.resolve();
     const run = tail.then(fn, fn);
-    queues.set(roomId, run.catch(() => {}));
+    const settled = run.catch(() => {});
+    queues.set(roomId, settled);
+    // B49-C: settled queue tails were retained per room
+    // forever (unbounded map growth across rooms). Reclaim
+    // only if no newer op has replaced this tail.
+    settled.then(() => {
+      if (queues.get(roomId) === settled) queues.delete(roomId);
+    });
     return run;
   };
 
@@ -118,10 +225,21 @@ export function mlsGroupLifecycle(options = {}) {
     // between the check and `g.epoch = out.epoch` applied an
     // unvalidated epoch. Welcome entries are snapshotted in
     // validateWelcomes. Throwing result getter = unavailable.
-    try { out = { ...out }; } catch { check(false, "unavailable"); }
-    check(FORBIDDEN_KEYS.every((k) =>
-      (allowPlaintext && k === "plaintext") || !(k in out)),
-      "unavailable");
+    // B65-C: the forbidden check ran only on the spread, so
+    // non-enumerable plaintext/key material was dropped by
+    // the spread and laundered. Check the original (via `in`,
+    // catching non-enumerable/inherited) before snapshotting,
+    // and the snapshot after.
+    const forbidden = (o) =>
+      !hasForbiddenKey(o, allowPlaintext);
+    try {
+      check(forbidden(out), "unavailable");
+      out = { ...out };
+      check(forbidden(out), "unavailable");
+    } catch (e) {
+      if (e instanceof NetworkFailure) throw e;
+      check(false, "unavailable");
+    }
     return out;
   };
   // B46-C: op args were read up to three times (uuid check,
@@ -129,10 +247,17 @@ export function mlsGroupLifecycle(options = {}) {
   // under one room and acted on another, defeating per-room
   // serialization. Snapshot first, validate/enqueue the snapshot;
   // a throwing getter/Proxy is invalid_request.
-  const snapArgs = (args, extra = () => ({})) => {
+  const snapArgs = (args, extra = () => ({}),
+      allowPlaintext = false) => {
     let snap;
     try {
       check(args && typeof args === "object" && !Array.isArray(args));
+      // B65-C: plaintext/key-material fields on op args were
+      // spread-copied and silently ignored (enumerable) or
+      // dropped (non-enumerable) instead of refused at the
+      // boundary as documented. Only encrypt's plaintext
+      // input is intended plaintext.
+      check(!hasForbiddenKey(args, allowPlaintext));
       snap = { ...args };
       Object.assign(snap, extra(snap));
     } catch (e) {
@@ -157,8 +282,7 @@ export function mlsGroupLifecycle(options = {}) {
   async function createGroup(args = {}) {
     requireReady();
     const snap = snapArgs(args, (a) => ({ memberDeviceIds:
-      Array.isArray(a.memberDeviceIds) ? [...a.memberDeviceIds]
-        : a.memberDeviceIds }));
+      boundedList(a.memberDeviceIds, 256) }));
     return enqueue(snap.roomId, () => createGroupLocked(snap));
   }
   async function createGroupLocked({ roomId, creatorDeviceId,
@@ -179,16 +303,30 @@ export function mlsGroupLifecycle(options = {}) {
   }
 
   function validateWelcomes(welcomes, expectedDevices) {
-    check(Array.isArray(welcomes) &&
-      welcomes.length === expectedDevices.length, "unavailable");
+    // B49-C: snapshot the live library array once; length and
+    // entries were re-read during iteration, so a flipping
+    // element validated for one device and minted a Welcome
+    // for another.
+    // B65-C: bounded index snapshot (see boundedList); the
+    // welcome list's iterator is never invoked.
+    const list = boundedList(welcomes, 257);
+    check(Array.isArray(list), "unavailable");
+    check(list.length === expectedDevices.length, "unavailable");
     const seen = new Set(), out = [];
-    for (const w of welcomes) {
+    for (const w of list) {
       // B46-C: snapshot each entry once (validate-then-map
       // re-read deviceId/welcome).
       let entry;
-      try { entry = w && typeof w === "object" ? { ...w } : null; }
+      // B59-C: spread laundered an array entry carrying
+      // deviceId/welcome into a plain object, defeating
+      // noForbidden's array refusal (verified).
+      try { entry = w && typeof w === "object" &&
+        !Array.isArray(w) ? { ...w } : null; }
       catch { check(false, "unavailable"); }
-      check(noForbidden(entry) && uuidOk(entry.deviceId) &&
+      // B65-C: non-enumerable forbidden fields on the entry
+      // were spread-dropped before noForbidden saw them.
+      check(noForbidden(w) && noForbidden(entry) &&
+        uuidOk(entry.deviceId) &&
         blobOk(entry.welcome) &&
         expectedDevices.includes(entry.deviceId) &&
         !seen.has(entry.deviceId), "unavailable");
@@ -210,6 +348,14 @@ export function mlsGroupLifecycle(options = {}) {
     const g = groupOf(roomId);
     if (method !== "removeMembers")
       check(!g.suspended, "unavailable");
+    // B67-C: a group AT the mls.mjs integer bound
+    // (processWelcome epoch 2147483647, B66-C) committed to
+    // 2147483648 here -- an epoch no coordination commit
+    // can name or advance. Refuse before the library call
+    // so library and adapter state cannot fork; a failed
+    // remove still leaves the group suspended (fail-closed
+    // sends, removeMembersLocked sets it before commit).
+    check(g.epoch < 2147483647, "unavailable");
     const out = await call(method,
       { roomId, epoch: g.epoch, ...arg });
     check(out.epoch === g.epoch + 1 && blobOk(out.commit), "unavailable");
@@ -224,10 +370,21 @@ export function mlsGroupLifecycle(options = {}) {
   async function addMembers(args = {}) {
     requireReady();
     const snap = snapArgs(args, (a) => ({
-      deviceIds: Array.isArray(a.deviceIds) ? [...a.deviceIds]
-        : a.deviceIds,
-      keyPackages: Array.isArray(a.keyPackages)
-        ? a.keyPackages.map((k) => k && { ...k }) : a.keyPackages }));
+      deviceIds: boundedList(a.deviceIds, 256),
+      // B59-C: array key-package entries spread-laundered
+      // like welcome entries above; keep them shapeless.
+      // B62-C: function entries spread-laundered likewise.
+      // B65-C: bounded index snapshot of the list itself, and
+      // non-enumerable forbidden fields on an entry refuse
+      // instead of spread-dropping.
+      keyPackages: (() => {
+        const list = boundedList(a.keyPackages, 256);
+        return Array.isArray(list)
+          ? list.map((k) => k && typeof k === "object" &&
+              !Array.isArray(k) && noForbidden(k)
+              ? { ...k } : null)
+          : list;
+      })() }));
     return enqueue(snap.roomId, () => addMembersLocked(snap));
   }
   async function addMembersLocked({ roomId, deviceIds, keyPackages } = {}) {
@@ -254,7 +411,7 @@ export function mlsGroupLifecycle(options = {}) {
   async function removeMembers(args = {}) {
     requireReady();
     const snap = snapArgs(args, (a) => ({ deviceIds:
-      Array.isArray(a.deviceIds) ? [...a.deviceIds] : a.deviceIds }));
+      boundedList(a.deviceIds, 256) }));
     return enqueue(snap.roomId, () => removeMembersLocked(snap));
   }
   async function removeMembersLocked({ roomId, deviceIds } = {}) {
@@ -294,13 +451,24 @@ export function mlsGroupLifecycle(options = {}) {
     // deduplicated by the Set and roster size was unbounded
     // (createGroup caps at creator + 256); a malformed library
     // result must fail closed, not shrink the roster.
+    // B49-C: snapshot the roster array once (see
+    // validateWelcomes): every/Set/includes/Set re-read the
+    // live array, so a flipping element validated as the
+    // joining device and stored a roster without it.
+    // B65-C: bounded index snapshot (see boundedList); the
+    // roster list's iterator is never invoked.
+    const roster = boundedList(out.roster, 257);
+    check(Array.isArray(roster), "unavailable");
+    // B66-C: epoch beyond the mls.mjs integer bound
+    // (2147483647) minted a group no commit could advance.
     check(Number.isSafeInteger(out.epoch) && out.epoch >= 0 &&
-      Array.isArray(out.roster) && out.roster.length >= 1 &&
-      out.roster.length <= 257 && out.roster.every(uuidOk) &&
-      new Set(out.roster).size === out.roster.length &&
-      out.roster.includes(deviceId), "unavailable");
+      out.epoch <= 2147483647 &&
+      roster.length >= 1 && roster.length <= 257 &&
+      roster.every(uuidOk) &&
+      new Set(roster).size === roster.length &&
+      roster.includes(deviceId), "unavailable");
     const g = { epoch: out.epoch, suspended: false,
-      roster: new Set(out.roster) };
+      roster: new Set(roster) };
     groups.set(roomId, g);
     return view(roomId, g);
   }
@@ -311,7 +479,7 @@ export function mlsGroupLifecycle(options = {}) {
   // must be a ciphertext blob distinct from the input.
   async function encrypt(args = {}) {
     requireReady();
-    const snap = snapArgs(args);
+    const snap = snapArgs(args, () => ({}), true);
     return enqueue(snap.roomId, () => encryptLocked(snap));
   }
   async function encryptLocked({ roomId, deviceId, plaintext } = {}) {
@@ -340,6 +508,7 @@ export function mlsGroupLifecycle(options = {}) {
     const out = await call("decrypt",
       { roomId, epoch, deviceId, ciphertext }, { allowPlaintext: true });
     check(typeof out.plaintext === "string" &&
+      out.plaintext.length >= 1 &&
       out.plaintext.length <= 65536, "unavailable");
     return { room: roomId, epoch, plaintext: out.plaintext };
   }

@@ -43,6 +43,11 @@ const check = (c, code = "invalid_request") => {
 };
 const PROVIDERS = ["fcm", "apns", "webpush"];
 const KINDS = ["message", "call", "reminder", "meetup"];
+// B58-C: an array carrying the fields destructured like a
+// plain options/args object and minted the vault/adapter
+// (object-store B49-C parity). Only a plain object may wire
+// or address the vault; arrays are shapeless.
+const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
 const idOk = (v) => typeof v === "string" && v.length >= 1 && v.length <= 128;
 const tokenOk = (v) => typeof v === "string" && /^[!-~]{16,512}$/.test(v);
 // B46-C: `k.length === 32` trusted a Uint8Array subclass getter:
@@ -56,8 +61,11 @@ export function copyPushVaultKey(k) {
   try {
     if (!(k instanceof Uint8Array)) return null;
     const typedArray = Object.getPrototypeOf(Uint8Array).prototype;
-    const intrinsic = (name) =>
-      Object.getOwnPropertyDescriptor(typedArray, name).get.call(k);
+      // B53-C: intrinsic call -- the accessor's own .call
+      // must not substitute the length/buffer read.
+      const intrinsic = (name) =>
+        Function.prototype.call.call(
+          Object.getOwnPropertyDescriptor(typedArray, name).get, k);
     if (intrinsic("byteLength") !== 32) return null;
     const copy = Buffer.from(new Uint8Array(intrinsic("buffer"),
       intrinsic("byteOffset"), 32));
@@ -72,6 +80,11 @@ const aad = (accountId, deviceId, provider) =>
 export function sealPushToken(key, accountId, deviceId, provider, token) {
   const keyCopy = copyPushVaultKey(key);
   check(keyCopy !== null, "unavailable");
+  // B49-C: shapeless ids/token crashed raw in cipher/AAD
+  // (toJSON throw, null token) or sealed unbounded plaintext.
+  // Same shapes register() enforces, pinned at the boundary.
+  check(idOk(accountId) && idOk(deviceId) &&
+    PROVIDERS.includes(provider) && tokenOk(token));
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", keyCopy, iv);
   cipher.setAAD(aad(accountId, deviceId, provider));
@@ -83,13 +96,32 @@ export function sealPushToken(key, accountId, deviceId, provider, token) {
 export function openPushToken(key, accountId, deviceId, provider, sealed) {
   const keyCopy = copyPushVaultKey(key);
   check(keyCopy !== null, "unavailable");
+  // B49-C: snapshot the sealed row once and bound every field
+  // before decoding (12-byte IV / 16-byte tag / <=512-byte
+  // token body, canonical base64url charset): flipping or
+  // oversized fields previously reached the decipher raw or
+  // authenticated different bytes than were checked.
+  let snap = null;
+  try {
+    if (sealed && typeof sealed === "object" && !Array.isArray(sealed))
+      snap = { v: sealed.v, iv: sealed.iv, tag: sealed.tag,
+        body: sealed.body };
+  } catch { snap = null; }
+  const b64 = (v, min, max) => typeof v === "string" &&
+    v.length >= min && v.length <= max &&
+    /^[A-Za-z0-9_-]+$/.test(v);
+  check(idOk(accountId) && idOk(deviceId) &&
+    PROVIDERS.includes(provider) && snap &&
+    (snap.v === undefined || snap.v === 1) &&
+    b64(snap.iv, 16, 16) && b64(snap.tag, 22, 22) &&
+    b64(snap.body, 22, 683), "unavailable");
   try {
     const decipher = createDecipheriv("aes-256-gcm", keyCopy,
-      Buffer.from(sealed.iv, "base64url"));
+      Buffer.from(snap.iv, "base64url"));
     decipher.setAAD(aad(accountId, deviceId, provider));
-    decipher.setAuthTag(Buffer.from(sealed.tag, "base64url"));
+    decipher.setAuthTag(Buffer.from(snap.tag, "base64url"));
     return Buffer.concat([decipher.update(
-      Buffer.from(sealed.body, "base64url")), decipher.final()])
+      Buffer.from(snap.body, "base64url")), decipher.final()])
       .toString("utf8");
   } catch { check(false, "unavailable"); }
 }
@@ -98,7 +130,10 @@ export function pushTokenVault(options = {}) {
   // B46-C: snapshot options once; a throwing getter is the
   // pinned unavailable, not a construction crash (B44-A parity).
   let enabled, mode, key;
-  try { ({ enabled = false, mode, key } = options ?? {}); }
+  try {
+    if (!plain(options)) check(false, "unavailable");
+    ({ enabled = false, mode, key } = options);
+  }
   catch { check(false, "unavailable"); }
   check(enabled === true, "unavailable");
   check(mode === "lab" || mode === "staging", "unavailable");
@@ -113,8 +148,10 @@ export function pushTokenVault(options = {}) {
     synthetic: true,
     register(args = {}) {
       let accountId, deviceId, provider, token;
-      try { ({ accountId, deviceId, provider, token } = args ?? {}); }
-      catch { check(false); }
+      try {
+        if (!plain(args)) check(false);
+        ({ accountId, deviceId, provider, token } = args);
+      } catch (e) { if (e?.code) throw e; check(false); }
       check(idOk(accountId) && idOk(deviceId) &&
         PROVIDERS.includes(provider) && tokenOk(token));
       // One token belongs to one device+provider: re-registering it
@@ -133,8 +170,10 @@ export function pushTokenVault(options = {}) {
     },
     unregister(args = {}) {
       let deviceId, provider;
-      try { ({ deviceId, provider } = args ?? {}); }
-      catch { check(false); }
+      try {
+        if (!plain(args)) check(false);
+        ({ deviceId, provider } = args);
+      } catch (e) { if (e?.code) throw e; check(false); }
       check(idOk(deviceId) && PROVIDERS.includes(provider));
       return { provider,
         registered: false,
@@ -144,8 +183,10 @@ export function pushTokenVault(options = {}) {
     // the provider adapter and nothing else; there is no list/export.
     resolveForDispatch(args = {}) {
       let deviceId, provider;
-      try { ({ deviceId, provider } = args ?? {}); }
-      catch { check(false); }
+      try {
+        if (!plain(args)) check(false);
+        ({ deviceId, provider } = args);
+      } catch (e) { if (e?.code) throw e; check(false); }
       check(idOk(deviceId) && PROVIDERS.includes(provider));
       const row = rows.get(rowKey(deviceId, provider));
       check(row, "unavailable");
@@ -154,7 +195,8 @@ export function pushTokenVault(options = {}) {
     },
     has: (args = {}) => {
       try {
-        const { deviceId, provider } = args ?? {};
+        if (!plain(args)) return false;
+        const { deviceId, provider } = args;
         return idOk(deviceId) && PROVIDERS.includes(provider) &&
           rows.has(rowKey(deviceId, provider));
       } catch { return false; }
@@ -193,11 +235,20 @@ export function fcmDispatchAdapter(options = {}) {
   let enabled, vault, projectId, getAccessToken, fetchImpl,
     resolveForDispatch;
   try {
+    if (!plain(options)) check(false, "unavailable");
     ({ enabled = false, vault, projectId, getAccessToken,
-      fetchImpl = globalThis.fetch } = options ?? {});
-    resolveForDispatch = vault?.resolveForDispatch;
+      fetchImpl = globalThis.fetch } = options);
+    // B60-C: an array vault carrying resolveForDispatch
+    // wired dispatch (plain-args parity); shapeless vault
+    // fails construction closed unavailable.
+    resolveForDispatch = plain(vault)
+      ? vault.resolveForDispatch : null;
+    // B51-C: intrinsic bind (b37-integrator parity): the
+    // resolver's own bind must not substitute another token
+    // store than the one validated at wiring.
     if (typeof resolveForDispatch === "function")
-      resolveForDispatch = resolveForDispatch.bind(vault);
+      resolveForDispatch = Function.prototype.bind.call(
+        resolveForDispatch, vault);
   } catch { check(false, "unavailable"); }
   check(enabled === true, "unavailable");
   check(typeof resolveForDispatch === "function", "unavailable");
@@ -233,11 +284,16 @@ export function fcmDispatchAdapter(options = {}) {
       // A refusal (missing/tampered/stale seal) propagates as
       // unavailable before any provider call is made.
       const token = await resolveForDispatch({ deviceId, provider });
+      // B49-C: a shapeless vault result was sent to the
+      // provider verbatim, and a whitespace/CRLF/oversized
+      // access token reached the Authorization header. Both
+      // are pinned unavailable before any provider call.
+      check(tokenOk(token), "unavailable");
       let accessToken;
       try { accessToken = await getAccessToken(); }
       catch { check(false, "unavailable"); }
-      check(typeof accessToken === "string" && accessToken.length >= 16,
-        "unavailable");
+      check(typeof accessToken === "string" &&
+        /^[!-~]{16,4096}$/.test(accessToken), "unavailable");
       let response;
       try {
         response = await fetchImpl(endpoint, {
@@ -260,17 +316,40 @@ export function fcmDispatchAdapter(options = {}) {
       // throwing response getter fails closed unavailable.
       let status, payload = null;
       try {
-        status = response?.status;
-        payload = await response.json();
+        // B60-C: an array response/payload carrying
+        // status/name claimed provider acceptance, and an
+        // array error/detail mapped to expired (prune).
+        // Shapeless provider shapes are unavailable, never
+        // delivered and never expired.
+        if (!plain(response)) throw new Error("response");
+        status = response.status;
+        // B56-C: read json exactly once and call it
+        // intrinsically -- a flipping getter / substituted
+        // call must not parse a different body than the
+        // status was read from.
+        const json = response.json;
+        payload = typeof json === "function"
+          ? await Function.prototype.call.call(json, response)
+          : null;
       } catch { /* handled below */ }
       let name, errStatus, details, errMessage;
       try {
+        if (!plain(payload)) payload = null;
         name = payload?.name;
-        errStatus = payload?.error?.status;
-        details = payload?.error?.details;
-        errMessage = payload?.error?.message;
+        // B56-C: snapshot payload.error exactly once -- it
+        // was re-read per field, so a flipping error getter
+        // (benign status, UNREGISTERED details on a later
+        // read) pruned a live token from an inconsistent
+        // provider payload.
+        const rawError = payload?.error;
+        const error = plain(rawError) ? rawError : null;
+        errStatus = error?.status;
+        details = error?.details;
+        errMessage = error?.message;
       } catch { check(false, "unavailable"); }
       if (status === 200 && typeof name === "string" &&
+          name.length <= 256 &&
+          /^[A-Za-z0-9/_-]+$/.test(name) &&
           name.startsWith(`projects/${projectId}/messages/`))
         return { ok: true, delivered: "provider_accepted",
           providerMessageId: name };
@@ -280,10 +359,17 @@ export function fcmDispatchAdapter(options = {}) {
       // closed unavailable like any other config error.
       let errCode;
       try {
-        errCode = Array.isArray(details)
-          ? details.find(
-              (d) => typeof d?.errorCode === "string")?.errorCode
-          : undefined;
+        // B49-C: find() read errorCode, then ?.errorCode
+        // re-read it -- a flip to UNREGISTERED pruned a live
+        // token on a malformed payload. Snapshot each
+        // detail's errorCode exactly once.
+        if (Array.isArray(details))
+          for (const d of [...details].slice(0, 16)) {
+            const candidate = plain(d) ? d.errorCode : null;
+            if (typeof candidate === "string") {
+              errCode = candidate; break;
+            }
+          }
       } catch { check(false, "unavailable"); }
       // B38-C adversarial: a bare 404/NOT_FOUND is also what a
       // wrong/unprovisioned project returns; mapping it to
@@ -310,13 +396,17 @@ export function fcmDispatchAdapter(options = {}) {
 export function mockFcmAdapter(options = {}) {
   let expiredDevices, maxLog;
   try {
-    ({ expiredDevices = [], maxLog = 1000 } = options ?? {});
+    if (!plain(options)) check(false);
+    ({ expiredDevices = [], maxLog = 1000 } = options);
     expiredDevices = Array.isArray(expiredDevices)
       ? [...expiredDevices] : expiredDevices;
   } catch { check(false); }
   check(Array.isArray(expiredDevices) && expiredDevices.length <= 10000 &&
     expiredDevices.every(idOk));
-  check(Number.isSafeInteger(maxLog) && maxLog >= 0);
+  // B56-C: cap the log bound itself (syntheticPushProvider
+  // B50-C parity; maxLog 1e12 retained unbounded here).
+  check(Number.isSafeInteger(maxLog) && maxLog >= 0 &&
+    maxLog <= 10000);
   const expired = new Set(expiredDevices);
   const log = [];
   return {

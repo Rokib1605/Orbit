@@ -102,8 +102,35 @@ function nextOccurrence(month, day, tz, now) {
 }
 
 export function dateKeeperService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -282,7 +309,7 @@ export function dateKeeperService(database, resolve, clock = Date.now) {
       row.remind_days_before === input.remindDaysBefore &&
       rooms.length === input.rooms.length &&
       rooms.every((r, i) => r === input.rooms[i]);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const me = principal.accountId;
@@ -366,7 +393,7 @@ export function dateKeeperService(database, resolve, clock = Date.now) {
   // Own + visible-to-me, server-filtered, soonest occurrence
   // first in the viewer's timezone.
   async function list(access) {
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const me = principal.accountId;
@@ -426,7 +453,7 @@ export function dateKeeperService(database, resolve, clock = Date.now) {
     const id = snap(() => {
       exactKeys(data, ["id"]); return data.id; });
     check(uuid(id));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       nowMs();
       const me = principal.accountId;
@@ -458,7 +485,7 @@ export function dateKeeperService(database, resolve, clock = Date.now) {
       exactKeys(data, ["id", "on"]);
       return { id: data.id, on: data.on }; });
     check(uuid(id) && typeof on === "boolean");
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const me = principal.accountId;
@@ -492,7 +519,7 @@ export function dateKeeperService(database, resolve, clock = Date.now) {
     const timezone = snap(() => {
       exactKeys(data, ["timezone"]); return data.timezone; });
     check(timezoneOk(timezone));
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       const now = nowMs();
       const me = principal.accountId;

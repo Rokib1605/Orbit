@@ -196,7 +196,14 @@ export function validateIceCandidate(candidate, options) {
 export function validateSdp(args = {}, options) {
   const allowPrivateHost = privateHostAllowed(options);
   let type, sdp;
-  try { type = args?.type; sdp = args?.sdp; }
+  // B59-C: an array carrying type/sdp destructured like a
+  // plain args object and validated (validateSignalPayload
+  // decoded-object parity); arrays are shapeless.
+  try {
+    if (!args || typeof args !== "object" || Array.isArray(args))
+      check(false);
+    type = args.type; sdp = args.sdp;
+  }
   catch { check(false); }
   check(["offer", "answer"].includes(type));
   check(typeof sdp === "string" && sdp.length >= 1 &&
@@ -207,9 +214,16 @@ export function validateSdp(args = {}, options) {
   // free-form lines (header injection into a peer parser) refuse.
   check(lines.every((l) => /^[a-z]=[^\r\n]{0,1024}$/.test(l)));
   check(lines[0] === "v=0");
-  check(lines.some((l) => /^o=- \d{1,20} \d{1,20} IN IP[46] \S{1,64}$/.test(l)));
-  check(lines.includes("s=-"));
-  check(lines.some((l) => /^t=\d{1,20} \d{1,20}$/.test(l)));
+  // B50-C: exactly one o=/s=/t= session line; duplicates made
+  // the pinned origin/session ambiguous across parsers.
+  check(lines.filter((l) => l.startsWith("o=")).length === 1 &&
+    /^o=- \d{1,20} \d{1,20} IN IP[46] \S{1,64}$/
+      .test(lines.find((l) => l.startsWith("o="))));
+  check(lines.filter((l) => l === "s=-").length === 1 &&
+    lines.filter((l) => l.startsWith("s=")).length === 1);
+  check(lines.filter((l) => l.startsWith("t=")).length === 1 &&
+    /^t=\d{1,20} \d{1,20}$/
+      .test(lines.find((l) => l.startsWith("t="))));
   // DTLS-SRTP only: SDES keying and plaintext RTP profiles refuse.
   check(!lines.some((l) => l.startsWith("a=crypto:")));
   check(!lines.some((l) => /^m=\S+ \d+ RTP\/AVP( |$)/.test(l)));
@@ -265,13 +279,27 @@ export function validateSdp(args = {}, options) {
     const m = /^m=(audio|video|application) (\d{1,5}) (\S{1,32})(?: .*)?$/
       .exec(l);
     check(m !== null);
-    check(Number(m[2]) <= 65535);
+    // B50-C: port 0 is a disabled m-section; this protocol has
+    // no renegotiation, so it is ambiguous, never a live section.
+    check(Number(m[2]) >= 1 && Number(m[2]) <= 65535);
     check(["UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF",
       "UDP/DTLS/SCTP", "TCP/DTLS/SCTP"].includes(m[3]));
     media.push(m[1]);
   }
   check(media.length >= 1 && media.length <= 8);
-  check(lines.filter((l) => l.startsWith("a=mid:")).length >= media.length);
+  // B50-C: exactly one unique bounded mid per m-section, and a
+  // BUNDLE group may only name mids that exist; duplicates /
+  // phantom mids made section identity ambiguous to the peer.
+  const mids = lines.filter((l) => l.startsWith("a=mid:"))
+    .map((l) => l.slice("a=mid:".length));
+  check(mids.length === media.length &&
+    mids.every((mid) => /^[A-Za-z0-9_-]{1,64}$/.test(mid)) &&
+    new Set(mids).size === mids.length);
+  for (const l of lines.filter((x) => x.startsWith("a=group:"))) {
+    const g = /^a=group:BUNDLE((?: [A-Za-z0-9_-]{1,64}){1,8})$/.exec(l);
+    check(g !== null &&
+      g[1].trim().split(" ").every((mid) => mids.includes(mid)));
+  }
   const candidates = lines.filter((l) => l.startsWith("a=candidate:"));
   check(candidates.length <= 64);
   for (const c of candidates)
@@ -299,15 +327,22 @@ export function validateSignalPayload(kind, payload, options = {}) {
     check(Object.keys(decoded).every((k) =>
       ["candidate", "sdpMid", "sdpMLineIndex", "usernameFragment"]
         .includes(k)));
-    if (decoded.candidate === null || decoded.candidate === "")
-      return { kind, endOfCandidates: true };
-    const summary = validateIceCandidate(decoded.candidate, options);
+    // B50-C: metadata validated on BOTH arms (end-of-candidates
+    // previously bypassed it) and usernameFragment bounded to
+    // the ICE ufrag shape; it was any JSON value of any size.
     check(decoded.sdpMid === undefined || decoded.sdpMid === null ||
       (typeof decoded.sdpMid === "string" && decoded.sdpMid.length <= 64));
     check(decoded.sdpMLineIndex === undefined ||
       decoded.sdpMLineIndex === null ||
       (Number.isInteger(decoded.sdpMLineIndex) &&
         decoded.sdpMLineIndex >= 0 && decoded.sdpMLineIndex <= 16));
+    check(decoded.usernameFragment === undefined ||
+      decoded.usernameFragment === null ||
+      (typeof decoded.usernameFragment === "string" &&
+        /^[A-Za-z0-9+/]{4,256}$/.test(decoded.usernameFragment)));
+    if (decoded.candidate === null || decoded.candidate === "")
+      return { kind, endOfCandidates: true };
+    const summary = validateIceCandidate(decoded.candidate, options);
     return { kind, endOfCandidates: false, candidate: summary };
   }
   check(decoded.type === kind &&
@@ -330,11 +365,14 @@ export function turnConfigContract(args = {}) {
   let enabled, urls, secret, accountId, ttlSeconds, relayRequired, now;
   try {
     enabled = args.enabled;
-    urls = Array.isArray(args.urls) ? [...args.urls] : args.urls;
+    // B56-C: urls read exactly once (turn.mjs parity).
+    const urlsOpt = args.urls;
+    urls = Array.isArray(urlsOpt) ? [...urlsOpt] : urlsOpt;
     secret = args.secret; accountId = args.accountId;
-    ttlSeconds = args.ttlSeconds === undefined ? 600 : args.ttlSeconds;
+    ttlSeconds = args.ttlSeconds;
+    if (ttlSeconds === undefined) ttlSeconds = 600;
     relayRequired = args.relayRequired !== false;
-    now = args.now === undefined ? Date.now() : args.now;
+    now = args.now; if (now === undefined) now = Date.now();
   } catch { check(false, "unavailable"); }
   check(enabled === true, "unavailable");
   check(Array.isArray(urls) && urls.length >= 1 && urls.length <= 4 &&
@@ -366,26 +404,38 @@ export function validateIceServers(iceServers, options = {}) {
   // username/credential validated are never re-read.
   let now, entries;
   try {
-    now = options?.now === undefined ? Date.now() : options.now;
+    // B59-C: array/null options carrying now validated like
+    // plain options (privateHostAllowed parity missed here).
+    if (options !== undefined &&
+        (!options || typeof options !== "object" ||
+         Array.isArray(options))) check(false);
+    now = options?.now; if (now === undefined) now = Date.now();
     entries = Array.isArray(iceServers) ? [...iceServers] : iceServers;
   } catch { check(false); }
   check(Array.isArray(entries) && entries.length >= 1 &&
-    entries.length <= 8 && Number.isFinite(now));
+    entries.length <= 8 && Number.isSafeInteger(now));
   for (const entry of entries) {
     check(entry && typeof entry === "object" && !Array.isArray(entry));
     let urls, username, credential;
     try {
-      urls = Array.isArray(entry.urls) ? [...entry.urls] : [entry.urls];
+      // B56-C: entry urls read exactly once (turn parity).
+      const urlsOpt = entry.urls;
+      urls = Array.isArray(urlsOpt) ? [...urlsOpt] : [urlsOpt];
       username = entry.username; credential = entry.credential;
     } catch { check(false); }
     check(urls.length >= 1 && urls.length <= 4 &&
       urls.every((u) => typeof u === "string" && u.length <= 256 &&
-        /^(?:turns?|stuns?):/.test(u) && !u.includes("@")));
+        /^(?:turns?|stuns?):/.test(u) && !u.includes("@")) &&
+      // B50-C: duplicate URLs handed to clients verbatim.
+      new Set(urls).size === urls.length);
     const isTurn = urls.some((u) => u.startsWith("turn"));
     if (isTurn) {
+      // B50-C: credential bounded + token charset (turn.mjs
+      // mints 28-char base64); CRLF/oversized values previously
+      // reached the client verbatim.
       check(typeof username === "string" &&
         typeof credential === "string" &&
-        credential.length >= 16);
+        /^[A-Za-z0-9+/=_-]{16,256}$/.test(credential));
       const m = /^(\d{1,12}):[A-Za-z0-9_-]{1,64}$/.exec(username);
       check(m !== null, "unavailable"); // static username = long-lived cred
       const expiryMs = Number(m[1]) * 1000;

@@ -51,7 +51,7 @@ async function fixture(t, sessionOptions = {}) {
 }
 
 test("flags: default off everywhere, lab/staging-ack opt-in, production forced off + startup-refused", () => {
-  assert.equal(schemaVersion, 45);
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B)
   for (const [flag, ops] of [["f51_sky_clock", F51],
       ["f47_focus_orbit", F47]]) {
     assert.equal(parseFlags(`${flag}:on`).get(flag), true);
@@ -372,7 +372,7 @@ test("privacy categories + cleanup: sky/focus counted wouldDelete, focus rows ex
   const exp = await f.s.privacy.exportPreview(f.A);
   assert.equal(exp.categories.skyPref, 1);
   assert.equal(exp.categories.focusSessions, 1);
-  assert.equal(Object.keys(exp.categories).length, 50);
+  assert.equal(Object.keys(exp.categories).length, 90) // +layers/vault (B63-B) // +B52-B // +echo/wrapped (B49-B);
   const manifest = await f.s.privacy.exportManifestPreview(f.A);
   const picked = manifest.sections.flatMap(
     (s) => Object.keys(s.counts));
@@ -381,7 +381,7 @@ test("privacy categories + cleanup: sky/focus counted wouldDelete, focus rows ex
   const del = await f.s.privacy.deletionPreview(f.A);
   assert.equal(del.wouldDelete.skyPref, 1);
   assert.equal(del.wouldDelete.focusSessions, 1);
-  assert.equal(Object.keys(del.wouldDelete).length, 41);
+  assert.equal(Object.keys(del.wouldDelete).length, 81) // +B52-B // +echo/wrapped (B49-B);
   // Cleanup: focus session older than 90 days deleted; sky
   // pref (own pref, no expiry) retained.
   await f.query(
