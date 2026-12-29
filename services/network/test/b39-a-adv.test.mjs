@@ -164,13 +164,16 @@ test("availability: set snapshots data before resolve await", async (t) => {
 test("mls: addMembers cannot grow roster past 257", async () => {
   const library = {
     name: "test-double", version: "0.0.0", ciphersuite: 1,
+    // B73-A: per-device Welcome blobs (B72-C refuses
+    // one Welcome blob shared by two devices; the
+    // shared blob("w") fixture was stale).
     createGroup: async ({ memberDeviceIds }) => ({ epoch: 0,
       commit: blob("c0"), welcomes: memberDeviceIds.map((d) =>
-        ({ deviceId: d, welcome: blob("w") })) }),
+        ({ deviceId: d, welcome: blob("w" + d) })) }),
     addMembers: async ({ epoch, deviceIds }) =>
       ({ epoch: epoch + 1, commit: blob("ca"),
         welcomes: deviceIds.map((d) =>
-          ({ deviceId: d, welcome: blob("w") })) }),
+          ({ deviceId: d, welcome: blob("w" + d) })) }),
     removeMembers: async ({ epoch }) =>
       ({ epoch: epoch + 1, commit: blob("cr"), welcomes: [] }),
     update: async ({ epoch }) =>

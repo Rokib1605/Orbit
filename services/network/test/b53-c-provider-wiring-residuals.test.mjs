@@ -36,7 +36,13 @@ const fakeDb = (rows = []) => ({
 
 test("ceremony: intrinsic call, pinned database, broken clock", async () => {
   const begin = async () => "orig";
-  begin.call = () => "EVIL";
+  // B74-A stale-fixture fix: B73-C refuses an op with
+  // extra own properties, so poison .call through the
+  // prototype chain instead of an own property; the
+  // intrinsic-call assertion is unchanged.
+  const beginProto = Object.create(Function.prototype);
+  beginProto.call = () => "EVIL";
+  Object.setPrototypeOf(begin, beginProto);
   const db = { transaction: async () => "orig-tx" };
   let seenTx = null;
   const ceremony = createAuthCeremony(db, {
@@ -50,7 +56,11 @@ test("ceremony: intrinsic call, pinned database, broken clock", async () => {
   assert.equal(await ceremony.begin("spki", "sample"), "orig");
   assert.equal(seenTx, "orig-tx");
   const throwing = async () => "orig";
-  throwing.call = () => { throw new Error("raw-call-boom"); };
+  const throwingProto = Object.create(Function.prototype);
+  throwingProto.call = () => {
+    throw new Error("raw-call-boom");
+  };
+  Object.setPrototypeOf(throwing, throwingProto);
   const ceremony2 = createAuthCeremony({}, {
     fixture: true, env: { ADDA_MODE: "lab" }, clock: () => NOW,
     loadEnrollment: async () => ({ begin: throwing }),
