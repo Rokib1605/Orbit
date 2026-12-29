@@ -2,11 +2,27 @@
 // production process must refuse to start on missing/weak config
 // instead of silently falling back to lab defaults. Secrets are
 // validated for presence/shape only and never logged or returned.
+import { createHash, createHmac } from "node:crypto";
 import { domainToASCII, domainToUnicode } from "node:url";
 import { schemaVersion } from "./database.mjs";
 import { parseFlags, PROTOTYPE_FEATURES } from "./flags.mjs";
 import { parseTrustedProxies } from "./source-attribution.mjs";
 import { redactForLog } from "./log-redaction.mjs";
+
+// B72-C: Object.prototype pollution must not supply
+// wiring values the caller never set (exact-shape
+// checks stop at Object.prototype, plain reads
+// inherited the polluted fields). Values inherited
+// from a caller's own prototype still count (REV-13);
+// only the polluted root prototype is ignored. The
+// value is read exactly once.
+const ownValue = (obj, key) => {
+  for (let o = obj; o && o !== Object.prototype;
+      o = Object.getPrototypeOf(o))
+    if (Object.prototype.hasOwnProperty.call(o, key))
+      return obj[key];
+  return undefined;
+};
 
 // REV-12 adversarial: hostname checks must see through the
 // aliases resolvers/libpq accept but a literal set misses:
@@ -97,11 +113,92 @@ function isTemplateHostLabel(label) {
       "yoursite", "your-site", "placeholder", "domain",
       "hostname", "mydomain", "mysite", "yourcompany",
       "mycompany", "myhost", "myserver", "yourhost",
-      "yourserver"].includes(label) ||
+      "yourserver", "yourwebsite", "mywebsite",
+      // B70-A: bare template labels ("id.yourapp.com",
+      // "id.company.com", "id.sample.com", "id.demo.com")
+      // passed as real provider hosts; only hyphenated/
+      // prefixed forms were refused.
+      // B70-B: change-me/todo/foobar/yourapp and
+      // domain-name/app-name template labels.
+      // B70-C: template name labels.
+      "yourweb", "myweb", "yourapp", "myapp", "appname", "company",
+      "organization", "website", "sample", "demo", "fake", "dummy",
+      "mock", "stub", "sandbox", "changeme", "todo", "lorem",
+      "temporary", "insert", "xxx", "foo", "test", "change-me",
+      "foobar", "domain-name", "app-name", "domainname", "websitename",
+"companyname", "sitename", "yourname",
+// B71-A+C union template name labels (deduped).
+"yourbusiness", "company-name", "businessname",
+"brandname", "productname", "projectname",
+"ourapp", "theapp", "comingsoon",
+"underconstruction", "yourbrand",
+// B72-C: hyphenated name labels + squashed
+// template labels (coming-soon, loremipsum,
+// sampleapp) passed as real hosts.
+"coming-soon", "under-construction",
+"business-name", "brand-name", "yourcompanyname",
+"mybusiness", "loremipsum", "sampleapp", "demoapp",
+// B73-A: more template name labels.
+// B73-C: squashed template labels + tbd/none/
+// undefined/null labels passed as real hosts.
+      "name-goes-here", "yourbrandname", "brand-name-here",
+      "company-website", "my-organisation", "organisation-name",
+      "organization-name", "yourorganisation", "myorganisation", "tbd",
+      "none", "undefined", "null", "yourdomainname", "yourwebsitename",
+      "insertname", "companywebsite", "businesswebsite",
+      "samplewebsite", "demowebsite", "testwebsite", "placeholdertext",
+      // B74-A: more template labels.
+      "domain-name-here", "put-name-here", "lorem-ipsum",
+      "fill-in-name", "to-be-determined", "work-in-progress",
+      "prototype", "unnamed", "untitled", "no-name", "noname"].includes(label) ||
     /^your-[a-z0-9-]+$/.test(label) ||
-    /^my-(domain|site|host|server|company)$/.test(label) ||
-    /^(placeholder|example|sample)-[a-z0-9-]+$/
-      .test(label);
+    /^(my|our|the)-(domain|site|host|server|company|website|app|business|organisation|organization)$/
+      .test(label) ||
+  /^\d+(sample|demo|test|fake|dummy|mock|stub|sandbox|temp|temporary|insert|todo|changeme|lorem|foo|xxx|company|placeholder|example)$/.test(label) ||
+    // B69-B: numbered/prefixed/suffixed template labels
+    // ("example1", "placeholder123", "test-domain",
+    // "demo-domain", "fake-domain", "insert-domain",
+    // "domain-here") passed as real provider hosts.
+    /^(example|placeholder|yourdomain|mydomain|mysite|yoursite|mywebsite|yourwebsite|myapp|yourapp|sample|demo|test|fake|dummy|mock|stub|sandbox|temp|temporary|insert|todo|changeme|lorem|foo|xxx|company|organization|appname|domainname|websitename|companyname|sitename|yourname|comingsoon|underconstruction|yourbusiness|businessname|yourbrand|brandname)-?\d+$/
+      .test(label) ||
+    /^(placeholder|example|sample|test|demo|fake|temp|dummy|fixture|insert|enter|replace|todo)-[a-z0-9-]+$/
+      .test(label) ||
+    /^(domain|site|host|server|website|app|name|company|brand|business|organization|product|project|service|platform|client|customer|account|user)-here$/
+      .test(label) ||
+    // B70-B: numbered generic labels (domain123) and
+    // template-suffix labels (adda-example,
+    // adda-placeholder) passed as real hosts.
+/^(domain|website|hostname|site|host|server|company|demo|sample|test|app|fake|dummy|todo|changeme|acme|contoso|globex|initech|brand|business|product|project|service|platform|portal|client|customer|account|user|organization)\d+$/.test(label) ||
+    // B73-B: brand/website/mock-company template
+  // labels and numbered your-company labels.
+  /^(my|your|our|the)-brand(-name)?$/.test(label) ||
+  /^(company|business|brand|product|project|organization)-website$/.test(label) ||
+  /^website-name$/.test(label) ||
+  /^(domain|brand|company|business|website|site|host|name)-name-here$/.test(label) ||
+  /^mock-(company|domain|site|website|app|business)$/.test(label) ||
+  /^your(company|business|brand|website|domain|site|app)\d+$/.test(label) ||
+  /-(example|placeholder|sample|dummy|fixture|todo|changeme|change-me)$/
+      .test(label) ||
+  // B73-C: generic <head>-site/name/domain,
+  // staging/dev/mock-...-site, squashed and
+  // hyphenated *-here template labels.
+  /^(company|business|website|site|domain|brand|app|product|project|service|platform|organization|account|customer|client|user|portal|host|server)-(site|website|name|domain)$/.test(label) ||
+  /^(staging|dev|mock|stub|sandbox|changeme|lorem|foo|xxx|temp|temporary|new|add|type|put)-(site|website|domain|app|company|business|brand|name)$/.test(label) ||
+  /^(a|an)-(company|site|website|domain|business|brand|app)$/.test(label) ||
+  /^(yourname|name|company|brand|business|website|domain|site|app|logo|text|content|image|picture)here$/.test(label) ||
+  /^(photo|logo|text|content|image|picture)-here$/.test(label) ||
+  // B74-B: *-goes-here, foo-bar-baz/hello-world,
+  // generic-/some- and under-construction template
+  // labels passed as real hosts.
+  /^(company|business|brand|website|site|domain|name)-goes-here$/.test(label) ||
+  /^(foo-bar-baz|hello-world|generic-(company|website|site|domain|brand|business)|some-(company|website|site|domain|brand|business)|website-under-construction|site-under-construction|coming-soon-page|page-coming-soon|default-(website|site|domain))$/.test(label) ||
+  // B74-C: default/generic/this/some/any,
+  // coming-soon-page, my-own-*, fill-* labels.
+  /^(default|generic|this|some|any)-(company|site|website|domain|business|brand|app|name|host|server)$/.test(label) ||
+  /^(coming-soon|under-construction)-(page|site|website)$/.test(label) ||
+  /^site-under-construction$/.test(label) ||
+  /^(my|our|the)-own-(domain|site|website|company|app)$/.test(label) ||
+  /^fill-(name|domain|site|website|company|brand)$/.test(label);
 }
 function isPlaceholderHostname(hostname) {
   const host = normalizedHost(hostname);
@@ -140,6 +237,89 @@ function isPlaceholderHostname(hostname) {
   // IdP/App-Link registration can exist there as
   // written) passed as real provider hosts.
   if (labels.some(isTemplateHostLabel)) return true;
+  // B70-B: registrable template/example-company label
+  // (website.com, site.com, host.com, acme.com,
+  // contoso.com, fabrikam.com, myapp.com); the same
+  // word as a subdomain of a real domain stays allowed.
+  if (["website", "site", "host", "acme", "contoso",
+      "fabrikam", "northwind", "myapp", "globex", "initech",
+      // B73-A: fictional-company registrable labels.
+      // B73-B: more example-company labels.
+      "wayne", "stark", "cyberdyne", "tyrell", "weyland", "oscorp",
+      "hooli", "piedpiper", "dundermifflin", "soylent", "umbrella",
+      // B74-A: more fictional-company labels.
+      // B74-B: more fictional-company labels.
+      "lexcorp", "vault-tec", "blackmesa", "aperture",
+      "massivedynamic", "vandelay", "kramerica", "spacely", "wonka",
+      "vought", "bluth", "hogwarts", "westeros", "black-mesa",
+      "dunder-mifflin", "weyland-yutani", "pied-piper",
+      "massive-dynamic"]
+      .includes(labels.at(-2))) return true;
+  // B71-A: example-company with a corporate suffix
+  // (acme-inc.com, contoso-ltd.com) registrable label.
+  if (/^(acme|contoso|fabrikam|northwind|globex|initech|umbrella|wayne|stark|cyberdyne|tyrell|weyland|oscorp|hooli|lexcorp|blackmesa|aperture|vandelay|kramerica|spacely|wonka|vought|bluth|dunder-mifflin|black-mesa|weyland-yutani|pied-piper|lex)-(inc|ltd|llc|corp|company|industries|enterprises|traders|corporation|systems|solutions|technologies|labs|holdings|international|global|industrial)$/
+        .test(labels.at(-2) ?? "") ||
+      /^(acme|contoso|fabrikam|northwind|globex|initech|wayne|stark|cyberdyne|tyrell|weyland|oscorp|hooli|lexcorp|blackmesa|aperture|vandelay|kramerica|spacely|wonka|vought|bluth|lex)(-(inc|ltd|llc|corp|company|group|tech|labs|co|corporation|holdings|systems)-?\d*|\d+)$/
+      .test(labels.at(-2) ?? "")) return true;
+  // B70-C: ephemeral tunnel subdomains are not a
+  // registrable IdP/App-Link host either.
+  if (["ngrok.io", "ngrok-free.app", "ngrok.app",
+      "trycloudflare.com", "loca.lt", "serveo.net",
+      "duckdns.org", "no-ip.com", "dyndns.org",
+      "glitch.me", "replit.app", "hf.space",
+      "streamlit.app",
+      // B72-A: more tunnel/dynamic-DNS/dev hosts.
+      // B72-B: more tunnel/dynamic-DNS suffixes
+      // (localhost.run/pinggy/ts.net tunnels,
+      // ddns/no-ip/hopto/zapto/sytes/dynu/mooo/
+      // gotdns/homeip dynamic DNS) passed non-lab.
+// B72-C: more tunnel/dynamic-DNS
+// suffixes (localtunnel/bore/cfargotunnel/
+// ts.net/dynu/noip/...) are not registrable
+// hosts either.
+      "ts.net", "pinggy.link", "pinggy.io", "bore.pub",
+      "localtunnel.me", "zrok.io", "tunnelmole.net", "ddns.net",
+      "hopto.org", "zapto.org", "sytes.net", "noip.com", "dynu.com",
+      "dynv6.net", "afraid.org", "serveousercontent.com",
+      "instatunnel.my", "ngrok-free.dev", "devtunnels.ms",
+      "github.dev", "gitpod.io", "codespaces.dev", "localhost.run",
+      "lhr.life", "no-ip.org", "mooo.com", "gotdns.ch", "homeip.net",
+      "tunnelto.dev", "cfargotunnel.com", "expose.sh", "pagekite.me",
+      "localxpose.io", "myftp.org", "freemyip.com", "changeip.com",
+      // B73-A: wildcard-DNS/dynamic-DNS/request-bin
+      // hosts (nip.io/sslip.io/lvh.me wildcard DNS,
+      // freeddns/ddnsfree/dynns/myddns dynamic DNS,
+      // webhook.site/requestbin/pipedream/beeceptor/
+      // mocky/postman-echo/httpbin test endpoints).
+      // B73-B: more DDNS/tunnel suffixes.
+      // B73-C: wildcard-DNS/dynamic-DNS/router-DDNS
+      // suffixes are not registrable hosts either.
+      "freeddns.org", "ddnsfree.com", "dynns.com", "myddns.me",
+      "tunnel.dev", "localhost.direct", "lvh.me", "nip.io", "sslip.io",
+      "xip.io", "traefik.me", "vcap.me", "webhook.site",
+      "requestbin.com", "pipedream.net", "beeceptor.com", "mocky.io",
+      "postman-echo.com", "httpbin.org", "dedyn.io", "nsupdate.info",
+      "spdns.org", "dynu.net", "dnsdynamic.org", "servegame.com",
+      "redirectme.net", "no-ip.biz", "dyndns.com", "ddns.org",
+      "myfritz.net", "synology.me", "asuscomm.com", "tplinkdns.com",
+      "localtest.me", "telebit.cloud", "dyn.com", "now-dns.com",
+      "dlinkddns.com", "myqnapcloud.com", "fritz.net", "localcan.dev",
+      "cpolar.io", "cpolar.top", "natappfree.cc",
+      // B74-A: request-bin/dynamic-DNS hosts.
+      // B74-B: more DDNS/webhook/wildcard hosts.
+      // B74-C: wildcard-localhost/request-bin/
+      // dynamic-DNS suffixes likewise.
+      "requestcatcher.com", "hookbin.com", "putsreq.com",
+      "mockbin.org", "noip.me", "ddns.me", "dyndns-home.com",
+      "selfip.com", "homeunix.com", "is-a-geek.com", "doesntexist.com",
+      "mine.nu", "ath.cx", "bounceme.net", "ddnsgeek.com", "ipv64.net",
+      "dyn.ee", "webhookrelay.com", "smee.io", "mockapi.io",
+      "localho.st", "local.gd", "webhook.cool", "postb.in",
+      "httpbun.com", "no-ip.net", "dynalias.com", "dynalias.net",
+      "dnsalias.com", "dnsalias.net", "myvnc.com", "serveftp.com",
+      "chickenkiller.com", "crabdance.com", "kozow.com",
+      "loseyourip.com", "ooguy.com", "theworkpc.com"].some(
+      (t) => host.endsWith("." + t))) return true;
   if (["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
       "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
       "co.in", "com.br", "com.cn", "com.tw", "co.jp",
@@ -160,7 +340,93 @@ function isPlaceholderHostname(hostname) {
       "fly.dev", "onrender.com", "railway.app",
       "deno.dev", "surge.sh", "bitbucket.io",
       "readthedocs.io", "blob.core.windows.net",
-      "cloudfunctions.net"].includes(host))
+      // B70-B: tunnel/dynamic-DNS and free-hosting
+      // bare suffixes, CentralNic-style co.com/uk.com
+      // and the amazonaws.com apex.
+      // B70-C: more bare public suffixes + ephemeral
+      // tunnel/platform hosts (no registrable domain
+      // to own, or a tunnel endpoint, as written).
+      "cloudfunctions.net", "ngrok.io", "ngrok-free.app",
+      "trycloudflare.com", "duckdns.org", "amazonaws.com",
+      "blogspot.com", "wordpress.com", "co.com", "uk.com", "us.com",
+      "eu.com", "de.com", "loca.lt", "serveo.net", "no-ip.com",
+      "dyndns.org", "gov.uk", "nhs.uk", "me.uk", "sch.uk", "net.uk",
+      "ltd.uk", "plc.uk", "edu.sg", "gov.sg", "ac.nz", "school.nz",
+"glitch.me", "replit.app", "hf.space", "streamlit.app",
+// B71-A+B union bare public suffixes (deduped).
+"org.in", "gov.in", "ac.in", "edu.pk", "gov.pk", "org.pk", "net.pk",
+"net.in", "org.il", "asn.au", "org.nz", "net.nz",
+"org.sg", "net.za",
+      // B72-A: more bare suffixes + tunnel apexes.
+// B72-B: more bare ccSLDs and the tunnel/
+// dynamic-DNS apexes above (no registrable
+// domain to own as written).
+// B72-C: bare tunnel/dynamic
+// suffixes above.
+      "com.kh", "com.mm", "co.ke", "com.ng", "co.tz", "com.gh",
+      "ts.net", "pinggy.link", "pinggy.io", "bore.pub",
+      "localtunnel.me", "zrok.io", "tunnelmole.net", "ddns.net",
+      "hopto.org", "zapto.org", "sytes.net", "noip.com", "dynu.com",
+      "dynv6.net", "afraid.org", "serveousercontent.com",
+      "instatunnel.my", "ngrok-free.dev", "devtunnels.ms",
+      "github.dev", "gitpod.io", "codespaces.dev", "or.ke", "ac.ke",
+      "org.ng", "org.gh", "or.tz", "org.kh", "org.mm", "gov.bn",
+      "edu.bn", "com.fj", "org.fj", "localhost.run", "lhr.life",
+      "no-ip.org", "mooo.com", "gotdns.ch", "homeip.net",
+      "tunnelto.dev", "cfargotunnel.com", "expose.sh", "pagekite.me",
+      "localxpose.io", "myftp.org", "freemyip.com", "changeip.com",
+      // B73-A: wildcard-DNS/dynamic-DNS/request-bin
+      // hosts (nip.io/sslip.io/lvh.me wildcard DNS,
+      // freeddns/ddnsfree/dynns/myddns dynamic DNS,
+      // webhook.site/requestbin/pipedream/beeceptor/
+      // mocky/postman-echo/httpbin test endpoints).
+      // B73-B: more DDNS/tunnel suffixes.
+      // B73-B: more bare ccSLDs.
+      // B73-C: bare tunnel apexes + bare ccSLDs.
+      "freeddns.org", "ddnsfree.com", "dynns.com", "myddns.me",
+      "tunnel.dev", "localhost.direct", "lvh.me", "nip.io", "sslip.io",
+      "xip.io", "traefik.me", "vcap.me", "webhook.site",
+      "requestbin.com", "pipedream.net", "beeceptor.com", "mocky.io",
+      "postman-echo.com", "httpbin.org", "dedyn.io", "nsupdate.info",
+      "spdns.org", "dynu.net", "dnsdynamic.org", "servegame.com",
+      "redirectme.net", "no-ip.biz", "dyndns.com", "ddns.org",
+      "myfritz.net", "synology.me", "asuscomm.com", "tplinkdns.com",
+      "com.et", "co.ug", "com.tz", "gov.za", "edu.gh", "gov.ng",
+      "edu.ng", "com.jm", "com.tt", "co.cr", "com.gt", "com.uy",
+      "com.bo", "com.ec", "localtest.me", "telebit.cloud", "dyn.com",
+      "now-dns.com", "dlinkddns.com", "myqnapcloud.com", "fritz.net",
+      "localcan.dev", "cpolar.io", "cpolar.top", "natappfree.cc",
+      // B74-A: request-bin/dynamic-DNS hosts.
+      "requestcatcher.com", "hookbin.com", "putsreq.com",
+      "mockbin.org", "noip.me", "ddns.me",
+      "dyndns-home.com", "selfip.com", "homeunix.com",
+      "is-a-geek.com", "doesntexist.com", "mine.nu",
+      "ath.cx", "bounceme.net", "ddnsgeek.com",
+      "co.bd", "org.np", "net.np", "org.lk", "org.my", "net.my",
+      "org.th", "org.vn", "org.ph", "net.ph", "or.id", "web.id",
+      "my.id", "biz.id", "sch.id", "ac.id", "go.id", "mil.id",
+      "desa.id", "ponpes.id",
+      // B74-A: more bare ccSLDs.
+      // B74-B: more bare ccSLDs + tunnel apexes.
+      // B74-C: bare tunnel apexes + bare ccSLDs.
+      "com.py", "com.do", "com.hn", "com.ni", "com.sv", "com.pa",
+      "co.ao", "com.mz", "com.na", "com.bw", "co.zm", "com.zw",
+      "co.ve", "co.bw", "com.la", "com.mv", "com.qa", "com.kw",
+      "org.hu", "com.ro", "ipv64.net", "dyn.ee", "webhookrelay.com",
+      "smee.io", "requestcatcher.com", "hookbin.com", "mockapi.io",
+      "localho.st", "local.gd", "webhook.cool", "putsreq.com",
+      "postb.in", "mockbin.org", "httpbun.com", "no-ip.net", "noip.me",
+      "ddns.me", "dynalias.com", "dynalias.net", "dnsalias.com",
+      "dnsalias.net", "myvnc.com", "serveftp.com", "bounceme.net",
+      "mine.nu", "chickenkiller.com", "crabdance.com", "kozow.com",
+      "loseyourip.com", "ooguy.com", "theworkpc.com", "mil.bd",
+      "firm.in", "ind.in", "gen.in", "res.in", "mil.in", "edu.my",
+      "gov.my", "mil.my", "name.my", "ac.th", "go.th", "net.th",
+      "or.th", "in.th", "net.vn", "edu.vn", "gov.vn", "info.vn",
+      "pro.vn", "biz.vn", "name.vn", "edu.ph", "gov.ph", "mil.ph",
+      "net.id", "gov.np", "edu.np", "mil.np", "name.np", "info.np",
+      "pro.np", "net.lk", "edu.lk", "gov.lk", "sch.lk", "gob.pk",
+      "com.bt", "org.af"].includes(host))
     return true;
   return host === "invalid" || host.endsWith(".invalid") ||
     host === "example" || host.endsWith(".example") ||
@@ -175,7 +441,17 @@ function isPlaceholderHostname(hostname) {
       "oz", "pirate", "root", "null", "oss", "geek",
       "glue", "gopher", "indy", "micro", "parody",
       "fur", "coin", "emc", "bazar", "zil", "wallet",
-      "nft", "dao", "cyb", "frl", "uu", "dyn"].some(
+      // B70-B: .tor/.i2p non-DNS naming TLDs.
+      "nft", "dao", "cyb", "frl", "uu", "dyn", "tor",
+      // B71-A: .lib non-DNS naming TLD.
+      // B72-B: more non-DNS naming TLDs.
+      "i2p", "lib", "free", "gnu", "dns", "mesh", "overlay", "zt",
+      "blockchain", "bitcoin",
+      // B73-B: more non-DNS naming TLDs.
+      "hns", "ipfs", "ens", "handshake",
+      // B74-A: more non-DNS naming TLDs.
+      // B74-B: more non-DNS naming TLDs.
+      "sol", "kred", "luxe", "ipns", "polygon", "dweb", "web3"].some(
       (tld) => host === tld || host.endsWith("." + tld)) ||
     ["example.com", "example.net", "example.org"].some(
       (d) => host === d || host.endsWith("." + d));
@@ -203,8 +479,95 @@ function isPlaceholderDbHostname(hostname) {
       "neo", "oz", "pirate", "root", "null", "oss",
       "geek", "glue", "gopher", "indy", "micro",
       "parody", "fur", "coin", "emc", "bazar", "zil",
-      "wallet", "nft", "dao", "cyb", "frl", "uu", "dyn"]
+      "wallet", "nft", "dao", "cyb", "frl", "uu", "dyn",
+      // B72-B: more non-DNS naming TLDs.
+      "tor", "i2p", "lib", "free", "gnu", "dns", "mesh", "overlay",
+      "zt", "blockchain", "bitcoin",
+      // B73-B: more non-DNS naming TLDs.
+      "hns", "ipfs", "ens", "handshake",
+      // B74-A: more non-DNS naming TLDs.
+      // B74-B: more non-DNS naming TLDs.
+      "sol", "kred", "luxe", "ipns", "polygon", "dweb", "web3"]
       .includes(labels.at(-1)) ||
+    // B70-B: registrable template/example-company
+    // label (db.acme.com), provider-host parity.
+    ["website", "site", "host", "acme", "contoso",
+      "fabrikam", "northwind", "myapp", "globex", "initech",
+      // B73-A: fictional-company registrable labels.
+      // B73-B: more example-company labels.
+      "wayne", "stark", "cyberdyne", "tyrell", "weyland", "oscorp",
+      "hooli", "piedpiper", "dundermifflin", "soylent", "umbrella",
+      // B74-A: more fictional-company labels.
+      // B74-B: more fictional-company labels.
+      "lexcorp", "vault-tec", "blackmesa", "aperture",
+      "massivedynamic", "vandelay", "kramerica", "spacely", "wonka",
+      "vought", "bluth", "hogwarts", "westeros", "pied-piper",
+      "black-mesa", "dunder-mifflin", "weyland-yutani",
+      "massive-dynamic"]
+      .includes(labels.at(-2)) ||
+    // B71-A: example-company corporate suffix DB host.
+    /^(acme|contoso|fabrikam|northwind|globex|initech|umbrella|wayne|stark|cyberdyne|tyrell|weyland|oscorp|hooli|lexcorp|blackmesa|aperture|vandelay|kramerica|spacely|wonka|vought|bluth|dunder-mifflin|black-mesa|weyland-yutani|pied-piper|lex)-(inc|ltd|llc|corp|company|industries|enterprises|traders|corporation|systems|solutions|technologies|labs|holdings|international|global|industrial)$/
+          .test(labels.at(-2) ?? "") ||
+        /^(acme|contoso|fabrikam|northwind|globex|initech|wayne|stark|cyberdyne|tyrell|weyland|oscorp|hooli|lexcorp|blackmesa|aperture|vandelay|kramerica|spacely|wonka|vought|bluth|lex)(-(inc|ltd|llc|corp|company|group|tech|labs|co|corporation|holdings|systems)-?\d*|\d+)$/
+      .test(labels.at(-2) ?? "") ||
+    // B70-C: tunnel DB host (see above).
+    ["ngrok.io", "ngrok-free.app", "ngrok.app",
+        "trycloudflare.com", "loca.lt", "serveo.net",
+        "duckdns.org", "no-ip.com", "dyndns.org",
+        "glitch.me", "replit.app", "hf.space",
+        "streamlit.app",
+      // B72-A: more tunnel/dynamic-DNS/dev hosts.
+      // B72-B: more tunnel/dynamic-DNS suffixes
+      // (localhost.run/pinggy/ts.net tunnels,
+      // ddns/no-ip/hopto/zapto/sytes/dynu/mooo/
+      // gotdns/homeip dynamic DNS) passed non-lab.
+// B72-C: more tunnel/dynamic-DNS
+// suffixes (localtunnel/bore/cfargotunnel/
+// ts.net/dynu/noip/...) are not registrable
+// hosts either.
+      "ts.net", "pinggy.link", "pinggy.io", "bore.pub",
+      "localtunnel.me", "zrok.io", "tunnelmole.net", "ddns.net",
+      "hopto.org", "zapto.org", "sytes.net", "noip.com", "dynu.com",
+      "dynv6.net", "afraid.org", "serveousercontent.com",
+      "instatunnel.my", "ngrok-free.dev", "devtunnels.ms",
+      "github.dev", "gitpod.io", "codespaces.dev", "localhost.run",
+      "lhr.life", "no-ip.org", "mooo.com", "gotdns.ch", "homeip.net",
+      "tunnelto.dev", "cfargotunnel.com", "expose.sh", "pagekite.me",
+      "localxpose.io", "myftp.org", "freemyip.com", "changeip.com",
+      // B73-A: wildcard-DNS/dynamic-DNS/request-bin
+      // hosts (nip.io/sslip.io/lvh.me wildcard DNS,
+      // freeddns/ddnsfree/dynns/myddns dynamic DNS,
+      // webhook.site/requestbin/pipedream/beeceptor/
+      // mocky/postman-echo/httpbin test endpoints).
+      // B73-B: more DDNS/tunnel suffixes.
+      // B73-C: wildcard-DNS/dynamic-DNS/router-DDNS
+      // suffixes are not registrable hosts either.
+      "freeddns.org", "ddnsfree.com", "dynns.com", "myddns.me",
+      "tunnel.dev", "localhost.direct", "lvh.me", "nip.io", "sslip.io",
+      "xip.io", "traefik.me", "vcap.me", "webhook.site",
+      "requestbin.com", "pipedream.net", "beeceptor.com", "mocky.io",
+      "postman-echo.com", "httpbin.org", "dedyn.io", "nsupdate.info",
+      "spdns.org", "dynu.net", "dnsdynamic.org", "servegame.com",
+      "redirectme.net", "no-ip.biz", "dyndns.com", "ddns.org",
+      "myfritz.net", "synology.me", "asuscomm.com", "tplinkdns.com",
+      "localtest.me", "telebit.cloud", "dyn.com", "now-dns.com",
+      "dlinkddns.com", "myqnapcloud.com", "fritz.net", "localcan.dev",
+      "cpolar.io", "cpolar.top", "natappfree.cc",
+      // B74-A: request-bin/dynamic-DNS hosts.
+      // B74-B: more DDNS/webhook/wildcard hosts.
+      // B74-C: wildcard-localhost/request-bin/
+      // dynamic-DNS suffixes likewise.
+      "requestcatcher.com", "hookbin.com", "putsreq.com",
+      "mockbin.org", "noip.me", "ddns.me", "dyndns-home.com",
+      "selfip.com", "homeunix.com", "is-a-geek.com", "doesntexist.com",
+      "mine.nu", "ath.cx", "bounceme.net", "ddnsgeek.com", "ipv64.net",
+      "dyn.ee", "webhookrelay.com", "smee.io", "mockapi.io",
+      "localho.st", "local.gd", "webhook.cool", "postb.in",
+      "httpbun.com", "no-ip.net", "dynalias.com", "dynalias.net",
+      "dnsalias.com", "dnsalias.net", "myvnc.com", "serveftp.com",
+      "chickenkiller.com", "crabdance.com", "kozow.com",
+      "loseyourip.com", "ooguy.com", "theworkpc.com"].some(
+      (t) => host.endsWith("." + t)) ||
     labels.some(isTemplateHostLabel) ||
     ["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
       "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
@@ -223,7 +586,93 @@ function isPlaceholderDbHostname(hostname) {
       "fly.dev", "onrender.com", "railway.app",
       "deno.dev", "surge.sh", "bitbucket.io",
       "readthedocs.io", "blob.core.windows.net",
-      "cloudfunctions.net"].includes(host);
+      // B70-B: tunnel/dynamic-DNS and free-hosting
+      // bare suffixes, CentralNic-style co.com/uk.com
+      // and the amazonaws.com apex.
+      // B70-C: more bare public suffixes + ephemeral
+      // tunnel/platform hosts (no registrable domain
+      // to own, or a tunnel endpoint, as written).
+      "cloudfunctions.net", "ngrok.io", "ngrok-free.app",
+      "trycloudflare.com", "duckdns.org", "amazonaws.com",
+      "blogspot.com", "wordpress.com", "co.com", "uk.com", "us.com",
+      "eu.com", "de.com", "loca.lt", "serveo.net", "no-ip.com",
+      "dyndns.org", "gov.uk", "nhs.uk", "me.uk", "sch.uk", "net.uk",
+      "ltd.uk", "plc.uk", "edu.sg", "gov.sg", "ac.nz", "school.nz",
+"glitch.me", "replit.app", "hf.space", "streamlit.app",
+// B71-A+B union bare public suffixes (deduped).
+"org.in", "gov.in", "ac.in", "edu.pk", "gov.pk", "org.pk", "net.pk",
+"net.in", "org.il", "asn.au", "org.nz", "net.nz",
+"org.sg", "net.za",
+      // B72-A: more bare suffixes + tunnel apexes.
+// B72-B: more bare ccSLDs and the tunnel/
+// dynamic-DNS apexes above (no registrable
+// domain to own as written).
+// B72-C: bare tunnel/dynamic
+// suffixes above.
+      "com.kh", "com.mm", "co.ke", "com.ng", "co.tz", "com.gh",
+      "ts.net", "pinggy.link", "pinggy.io", "bore.pub",
+      "localtunnel.me", "zrok.io", "tunnelmole.net", "ddns.net",
+      "hopto.org", "zapto.org", "sytes.net", "noip.com", "dynu.com",
+      "dynv6.net", "afraid.org", "serveousercontent.com",
+      "instatunnel.my", "ngrok-free.dev", "devtunnels.ms",
+      "github.dev", "gitpod.io", "codespaces.dev", "or.ke", "ac.ke",
+      "org.ng", "org.gh", "or.tz", "org.kh", "org.mm", "gov.bn",
+      "edu.bn", "com.fj", "org.fj", "localhost.run", "lhr.life",
+      "no-ip.org", "mooo.com", "gotdns.ch", "homeip.net",
+      "tunnelto.dev", "cfargotunnel.com", "expose.sh", "pagekite.me",
+      "localxpose.io", "myftp.org", "freemyip.com", "changeip.com",
+      // B73-A: wildcard-DNS/dynamic-DNS/request-bin
+      // hosts (nip.io/sslip.io/lvh.me wildcard DNS,
+      // freeddns/ddnsfree/dynns/myddns dynamic DNS,
+      // webhook.site/requestbin/pipedream/beeceptor/
+      // mocky/postman-echo/httpbin test endpoints).
+      // B73-B: more DDNS/tunnel suffixes.
+      // B73-B: more bare ccSLDs.
+      // B73-C: bare tunnel apexes + bare ccSLDs.
+      "freeddns.org", "ddnsfree.com", "dynns.com", "myddns.me",
+      "tunnel.dev", "localhost.direct", "lvh.me", "nip.io", "sslip.io",
+      "xip.io", "traefik.me", "vcap.me", "webhook.site",
+      "requestbin.com", "pipedream.net", "beeceptor.com", "mocky.io",
+      "postman-echo.com", "httpbin.org", "dedyn.io", "nsupdate.info",
+      "spdns.org", "dynu.net", "dnsdynamic.org", "servegame.com",
+      "redirectme.net", "no-ip.biz", "dyndns.com", "ddns.org",
+      "myfritz.net", "synology.me", "asuscomm.com", "tplinkdns.com",
+      "com.et", "co.ug", "com.tz", "gov.za", "edu.gh", "gov.ng",
+      "edu.ng", "com.jm", "com.tt", "co.cr", "com.gt", "com.uy",
+      "com.bo", "com.ec", "localtest.me", "telebit.cloud", "dyn.com",
+      "now-dns.com", "dlinkddns.com", "myqnapcloud.com", "fritz.net",
+      "localcan.dev", "cpolar.io", "cpolar.top", "natappfree.cc",
+      // B74-A: request-bin/dynamic-DNS hosts.
+      "requestcatcher.com", "hookbin.com", "putsreq.com",
+      "mockbin.org", "noip.me", "ddns.me",
+      "dyndns-home.com", "selfip.com", "homeunix.com",
+      "is-a-geek.com", "doesntexist.com", "mine.nu",
+      "ath.cx", "bounceme.net", "ddnsgeek.com",
+      "co.bd", "org.np", "net.np", "org.lk", "org.my", "net.my",
+      "org.th", "org.vn", "org.ph", "net.ph", "or.id", "web.id",
+      "my.id", "biz.id", "sch.id", "ac.id", "go.id", "mil.id",
+      "desa.id", "ponpes.id",
+      // B74-A: more bare ccSLDs.
+      // B74-B: more bare ccSLDs + tunnel apexes.
+      // B74-C: bare tunnel apexes + bare ccSLDs.
+      "com.py", "com.do", "com.hn", "com.ni", "com.sv", "com.pa",
+      "co.ao", "com.mz", "com.na", "com.bw", "co.zm", "com.zw",
+      "co.ve", "co.bw", "com.la", "com.mv", "com.qa", "com.kw",
+      "org.hu", "com.ro", "ipv64.net", "dyn.ee", "webhookrelay.com",
+      "smee.io", "requestcatcher.com", "hookbin.com", "mockapi.io",
+      "localho.st", "local.gd", "webhook.cool", "putsreq.com",
+      "postb.in", "mockbin.org", "httpbun.com", "no-ip.net", "noip.me",
+      "ddns.me", "dynalias.com", "dynalias.net", "dnsalias.com",
+      "dnsalias.net", "myvnc.com", "serveftp.com", "bounceme.net",
+      "mine.nu", "chickenkiller.com", "crabdance.com", "kozow.com",
+      "loseyourip.com", "ooguy.com", "theworkpc.com", "mil.bd",
+      "firm.in", "ind.in", "gen.in", "res.in", "mil.in", "edu.my",
+      "gov.my", "mil.my", "name.my", "ac.th", "go.th", "net.th",
+      "or.th", "in.th", "net.vn", "edu.vn", "gov.vn", "info.vn",
+      "pro.vn", "biz.vn", "name.vn", "edu.ph", "gov.ph", "mil.ph",
+      "net.id", "gov.np", "edu.np", "mil.np", "name.np", "info.np",
+      "pro.np", "net.lk", "edu.lk", "gov.lk", "sch.lk", "gob.pk",
+      "com.bt", "org.af"].includes(host);
 }
 // SEC-02 G1b: template credential placeholders
 // (replace-with-*/replace-via-*). Case/whitespace-insensitive;
@@ -241,6 +690,559 @@ const PLACEHOLDER_WORDS = new Set([
   "fixture", "dummy", "sample", "todo", "xxx",
   "your-client-id", "your-client-secret",
 ]);
+const TEMPLATE_CREDENTIAL_HASHES = new Set();
+// B70-C: base64/base64url digest encodings of the
+// same template words are equally derivable;
+// base64 is case-sensitive, so this set is judged
+// against the raw (un-lowercased) value.
+const TEMPLATE_CREDENTIAL_HASHES_B64 = new Set();
+for (const word of ["", "abc", "test", "example",
+    "placeholder", "secret", "password", "password123",
+    "letmein", "admin", "default", "welcome", "qwerty",
+    "changeme", "hello", "foo", "adda", "orbit",
+    "evidence", "true", "success", "approved", "pass",
+    // B70-A: wider template-hash words (IdP/app names,
+    // generic secret compounds, environment words) were
+    // publicly derivable credentials.
+    // B70-B: hash of a template compound / product
+    // name (secret123, client-secret, zitadel, oidc).
+    "demo", "sample", "fixture", "dummy", "todo", "zitadel", "oidc",
+    "client", "12345678", "production", "staging", "temporary",
+    "lorem", "client-secret", "your-secret", "secret-key", "api-key",
+    "adda-app", "insert", "replace", "foobar", "administrator",
+    "secret123", "changeme123", "admin123", "client_id", "logto",
+// B71-A+B union: digit-extended/common
+// template words (deduped).
+"secret1234", "password1234",
+"1234567890", "gate",
+    // B71-B: hash of a generic secret compound or
+    // a common-password word (adda-secret,
+    // football, qwerty123) was a derivable
+    // credential (weakOrCommon parity).
+    "adda-secret", "super-secret", "top-secret",
+    "jwt-secret", "auth-secret", "session-secret",
+    "oidc-secret", "admin-password",
+    "master-password", "db-password", "football",
+    "iloveyou", "qwerty123", "123456789", "monkey",
+    "dragon", "sunshine", "princess", "superman",
+    "trustno1", "zxcvbnm", "charlie", "computer",
+    "starwars", "pokemon", "batman", "shadow",
+    "master", "killer", "hockey", "pepper", "ginger",
+    "marlboro", "diamond", "golden", "silver",
+    "summer", "winter", "spring", "autumn", "michael",
+    "jennifer", "michelle", "jessica", "internet",
+    // B72-A: digit-extended template words.
+    // B72-B: hash of more common-password words
+    // and generic compounds was derivable.
+    "welcome123", "hello123", "password1", "passw0rd", "adda123",
+    // B73-A: digit-extended/app-year template words.
+    "letmein123", "admin1234", "adda2026", "orbit2026",
+    "orbit123", "secret12345", "changeme1", "qwerty1234", "letmein123",
+    "soccer", "baseball", "basketball", "purple", "banana", "orange",
+    "jordan", "harley", "ranger", "buster", "tennis", "system-secret",
+    "internal-secret", "production-secret", "live-secret",
+    "real-secret", "main-secret", "primary-secret", "global-secret",
+    "system-password", "internal-password", "postgres-password",
+    "oidc-client-secret", "adda-client-secret", "app-secret-key",
+    // B73-B: weak+123, leet and vault/provider
+    // compound template-hash words.
+    // B73-C: punctuated/space-padded/hyphenated
+    // template forms hashed likewise.
+    "banana123", "football123", "monkey123", "p@ssw0rd", "s3cret",
+    "vault-secret", "vault-password", "secret-access-key",
+    "aws-secret-access-key", "azure-client-secret",
+    "stripe-secret-key", "firebase-api-key", "password!", " password",
+    "pass-word", "password123!",
+    // B74-A: digit-extended template words.
+    // B74-B: more common/provider-compound words.
+    // B74-C: digit-extended/hyphenated/CRLF forms.
+    "pass123456", "hello2026", "foobar123456", "demo123456",
+    "qwertyuiop", "asdf123456", "cricket123", "dhaka123",
+    "bangladesh123", "123456789012", "andrew123", "liverpool",
+    "chocolate", "1q2w3e4r", "oauth-client-secret",
+    "twilio-auth-token", "pass123", "abc123", "abcd1234",
+    "password-123", "password_123", "secret1", "admin1", "welcome1",
+    "password\r\n"])
+// B71-A: capitalized variant and sha3-256/md5
+// template hashes were publicly derivable too.
+  for (const variant of [word, word.toUpperCase(),
+      word ? word[0].toUpperCase() + word.slice(1) : word,
+      word + "\n",
+      // B72-C: reversed template word
+      // hash is equally derivable.
+      [...word].reverse().join("")])
+for (const algo of ["md5", "sha1", "sha256",
+    "sha384", "sha512", "sha3-256",
+    // B72-A: other-algorithm template hashes.
+    "sha512-256", "sha3-512", "shake128",
+    // B73-A: remaining other-algorithm hashes.
+    "shake256", "blake2b512", "sha3-384",
+    "blake2s256",
+    // B74-A: ripemd160/sha224 template hashes.
+    "ripemd160", "sha224"]) {
+      const h = createHash(algo, algo.startsWith("shake")
+        ? { outputLength: 32 } : undefined)
+        .update(variant)
+        .digest("hex");
+      TEMPLATE_CREDENTIAL_HASHES.add(h);
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 64));
+      // B74-A: ripemd160 pair / sha224 padded forms.
+      if (algo === "ripemd160")
+        TEMPLATE_CREDENTIAL_HASHES.add(h +
+          createHash("ripemd160")
+            .update(variant + "1").digest("hex")
+            .slice(0, 24));
+      if (algo === "sha224")
+        TEMPLATE_CREDENTIAL_HASHES.add(
+          h + h.slice(0, 8));
+      // B71-C: truncated (32-char) and double-hash
+      // forms are equally publicly derivable.
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 32));
+      // B72-C: 40/48-char truncations too.
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 40));
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 48));
+      // B73-C: 56-char, tail and middle windows.
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 56));
+      if (h.length > 32)
+        TEMPLATE_CREDENTIAL_HASHES.add(h.slice(-32));
+      if (h.length >= 48)
+        TEMPLATE_CREDENTIAL_HASHES.add(h.slice(16, 48));
+      // B74-C: 20/24-char, tail-24, offset windows.
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 24));
+      TEMPLATE_CREDENTIAL_HASHES.add(h.slice(0, 20));
+      if (h.length > 24)
+        TEMPLATE_CREDENTIAL_HASHES.add(h.slice(-24));
+      if (h.length >= 40)
+        TEMPLATE_CREDENTIAL_HASHES.add(h.slice(8, 40));
+      if (h.length >= 56)
+        TEMPLATE_CREDENTIAL_HASHES.add(h.slice(24, 56));
+      TEMPLATE_CREDENTIAL_HASHES.add(createHash("sha256")
+        .update(h).digest("hex"));
+      const d = createHash(algo, algo.startsWith("shake")
+        ? { outputLength: 32 } : undefined)
+        .update(variant).digest();
+      for (const enc of ["base64", "base64url"]) {
+        TEMPLATE_CREDENTIAL_HASHES_B64.add(d.toString(enc));
+        TEMPLATE_CREDENTIAL_HASHES_B64.add(
+          d.toString(enc).replace(/=+$/, ""));
+        TEMPLATE_CREDENTIAL_HASHES_B64.add(
+          d.toString(enc).slice(0, 32));
+      }
+      // B72-C: hash of the base64/base64url digest
+      // form, and the double hash in base64 form.
+      for (const enc of ["base64", "base64url"]) {
+        TEMPLATE_CREDENTIAL_HASHES.add(createHash("sha256")
+          .update(d.toString(enc)).digest("hex"));
+        TEMPLATE_CREDENTIAL_HASHES_B64.add(
+          createHash("sha256").update(
+            createHash(algo).update(variant)
+              .digest("hex")).digest(enc));
+      }
+    }
+// B69-B: a credential that is a hash of a public
+// value (client id, issuer/App-Link/DB host) is
+// derivable by anyone who can read the config.
+// B73-C: plain base32/rot13 encoding of a template
+// word is equally derivable (helpers local to the
+// plain-encoding loop below).
+const b73Base32 = (x) => {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, val = 0, out = "";
+  for (const b of Buffer.from(x)) {
+    val = (val << 8) | b; bits += 8;
+    while (bits >= 5) {
+      out += A[(val >>> (bits - 5)) & 31]; bits -= 5;
+    }
+  }
+  if (bits) out += A[(val << (5 - bits)) & 31];
+  return out;
+};
+const b73Rot13 = (x) => x.replace(/[a-z]/gi, (c) => {
+  const b = c <= "Z" ? 65 : 97;
+  return String.fromCharCode(
+    b + (c.charCodeAt(0) - b + 13) % 26);
+});
+// B71-C: plain hex/base64 encoding of a template
+// word (+ digit suffix) is not a credential either.
+for (const word of ["password", "secret", "test",
+    "example", "placeholder", "changeme", "admin",
+    "letmein", "welcome", "default", "qwerty", "demo",
+    "sample", "fixture", "dummy", "adda", "orbit",
+    "zitadel", "oidc", "client-secret"])
+  for (const variant of [word, word + "123",
+      word + "123456", word + "12345678",
+      word + "1234567890"]) {
+    TEMPLATE_CREDENTIAL_HASHES.add(
+      Buffer.from(variant).toString("hex"));
+    TEMPLATE_CREDENTIAL_HASHES.add(b73Rot13(variant));
+    TEMPLATE_CREDENTIAL_HASHES_B64.add(
+      b73Base32(variant));
+    // B74-C: lowercase / =-padded base32 likewise.
+    TEMPLATE_CREDENTIAL_HASHES_B64.add(
+      b73Base32(variant).toLowerCase());
+    for (const pad of ["=", "==", "==="])
+      TEMPLATE_CREDENTIAL_HASHES_B64.add(
+        b73Base32(variant) + pad);
+    for (const enc of ["base64", "base64url"]) {
+      TEMPLATE_CREDENTIAL_HASHES_B64.add(
+        Buffer.from(variant).toString(enc));
+      TEMPLATE_CREDENTIAL_HASHES_B64.add(
+        Buffer.from(variant).toString(enc)
+          .replace(/=+$/, ""));
+    }
+  }
+
+// B74-B: base32hex encoding of a public value is
+// the same anyone-can-derive placeholder as base32.
+const base32HexOf = (x) => {
+  const A = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+  let bits = 0, val = 0, out = "";
+  for (const byte of Buffer.from(x)) {
+    val = (val << 8) | byte; bits += 8;
+    while (bits >= 5) {
+      out += A[(val >>> (bits - 5)) & 31]; bits -= 5;
+    }
+  }
+  if (bits) out += A[(val << (5 - bits)) & 31];
+  return out;
+};
+// B74-B: md5/sha1/ripemd160 pair hashes of a
+// template word are publicly derivable credentials.
+for (const word of ["test", "password", "secret",
+    "example", "placeholder", "changeme", "admin",
+    "letmein", "welcome", "default", "qwerty",
+    "demo", "sample", "fixture", "dummy", "adda",
+    "orbit", "zitadel", "oidc", "client-secret"])
+  for (const suffix of ["1", "2", "x"]) {
+    TEMPLATE_CREDENTIAL_HASHES.add(
+      createHash("md5").update(word).digest("hex") +
+      createHash("md5").update(word + suffix)
+        .digest("hex"));
+    TEMPLATE_CREDENTIAL_HASHES.add(
+      createHash("sha1").update(word).digest("hex") +
+      createHash("sha1").update(word + suffix)
+        .digest("hex").slice(0, 24));
+    TEMPLATE_CREDENTIAL_HASHES.add(
+      createHash("ripemd160").update(word)
+        .digest("hex") +
+      createHash("ripemd160").update(word + suffix)
+        .digest("hex").slice(0, 24));
+  }
+function isHashOfPublic(value, publics) {
+  // B70-C: base64/base64url digest encodings and the
+  // https://host form of a public host are the same
+  // publicly derivable credential as the hex form.
+  if (typeof value !== "string" || !value) return false;
+  const raw = value.trim().replace(
+    /^(?:[\{\[](?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)[\}\]]|(?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)(?:--|[:=$\s_|\/.\#@-]))/i, ""),
+    v = raw.toLowerCase();
+  // B70-B+C merged (integrator, strict superset): B's
+  // expanded public forms (full URL verbatim,
+  // secret:-prefixed/suffixed, public pairs, sha384)
+  // judged in hex, and C's base64/base64url digest
+  // encodings + https://host forms judged against the
+  // raw value. B's hex-shape early return is dropped
+  // only so the base64 arm can run; a non-matching
+  // value still returns false.
+  const pubs = [...new Set(publics.filter(
+    (pub) => typeof pub === "string" && pub.length >= 4))];
+  const forms = new Set();
+  for (const pub of pubs)
+    for (const form of [pub, pub.toLowerCase(),
+        pub.toUpperCase(),
+        ...(pub.includes("://")
+          ? [pub + "/", pub + "/callback"]
+          : ["https://" + pub, "https://" + pub + "/"]),
+        ...(pub.includes(".")
+          ? [`https://${pub.toLowerCase()}`,
+             `https://${pub.toLowerCase()}/`] : []),
+"secret:" + pub, pub + ":secret",
+        // B71-B: password-prefixed, newline,
+        // reversed, squashed and encoded public
+        // forms hashed to a derivable credential.
+        "password:" + pub, pub + ":password",
+        pub + "\n", [...pub].reverse().join(""),
+        pub.toLowerCase().replace(/[^a-z0-9]/g, ""),
+        Buffer.from(pub).toString("hex"),
+        Buffer.from(pub).toString("base64"),
+// B71-A: separator-less secret-squash forms.
+"secret" + pub, pub + "secret",
+        // B72-A: client-secret/token-prefixed forms.
+        "client-secret:" + pub, "token:" + pub,
+        // B72-B: labelled/padded/port/mail forms
+        // of a public value hashed likewise.
+        "client:" + pub, "client_id:" + pub,
+        "issuer:" + pub, "host:" + pub,
+        "adda:" + pub, pub + "123", "123" + pub,
+        // B73-A: IdP-labelled, client_id=,
+        // callback/discovery public forms.
+        "oidc:" + pub, "zitadel:" + pub,
+        "logto:" + pub, "client_id=" + pub,
+        pub + "/callback", pub + ":443/callback",
+        ...(pub.includes("://")
+          ? [pub + "/.well-known/" +
+              "openid-configuration"]
+          : ["https://" + pub + "/callback",
+             "https://" + pub +
+               "/.well-known/openid-configuration"]),
+        " " + pub, pub + " ", pub + ":443",
+        "admin@" + pub,
+        // B73-B: host/callback and IdP/environment-
+        // labelled public forms hashed likewise.
+        pub + "/callback", "zitadel:" + pub,
+        "logto:" + pub, "production:" + pub,
+        "staging:" + pub,
+        // B74-A: secret=/www/port/registrable,
+        // Caesar/atbash/base32 public forms.
+        "secret=" + pub, "www." + pub, pub + ":8443",
+        ...(pub.split(".").length >= 3 &&
+            !pub.includes("://")
+          ? [pub.split(".").slice(1).join(".")] : []),
+        ...Array.from({ length: 25 }, (_, i) =>
+          pub.replace(/[a-z]/gi, (c) => { const b = c <= "Z" ? 65 : 97; return String.fromCharCode(b + (c.charCodeAt(0) - b + i + 1) % 26); })),
+        pub.replace(/[a-z]/gi, (c) => {
+          const b = c <= "Z" ? 65 : 97;
+          return String.fromCharCode(
+            b + 25 - (c.charCodeAt(0) - b)); }),
+        b73Base32(pub),
+        // B74-B: bearer/basic, bracketed and JSON
+        // public forms, parent-domain/subdomain/
+        // mailbox forms and OAuth endpoint paths
+        // hashed likewise.
+        "Bearer " + pub, "Basic " + pub,
+        "[" + pub + "]", "(" + pub + ")",
+        "<" + pub + ">", JSON.stringify(pub),
+        ...(pub.includes(".") &&
+            !pub.includes("://") &&
+            pub.split(".").length >= 3
+          ? (() => {
+              const parent = pub.split(".")
+                .slice(1).join(".");
+              return [parent, "https://" + parent,
+                "https://" + parent + "/callback",
+                "www." + parent, "auth." + parent,
+                "login." + parent, "api." + parent,
+                "support@" + parent,
+                "noreply@" + parent,
+                "admin@" + parent];
+            })() : []),
+        ...(!pub.includes("://")
+          ? [pub + "/oauth/v2/authorize",
+             pub + "/oauth/v2/token",
+             "https://" + pub + "/oauth/v2/authorize",
+             "https://" + pub + "/oauth/v2/token",
+             pub + "/oauth2/authorize",
+             pub + "/oidc/auth"]
+          : [pub + "/oauth/v2/authorize",
+             pub + "/oauth/v2/token"]),
+        // B74-C: http form, non-default port,
+        // auth-callback and labelled publics.
+        ...(pub.includes("://") ? [] :
+          ["http://" + pub, "http://" + pub + "/",
+           "http://" + pub + "/callback",
+           pub + ":8443", pub + "/auth/callback",
+           "https://" + pub + "/auth/callback"]),
+        "clientId=" + pub, "secret=" + pub,
+        "auth:" + pub, "orbit:" + pub, "prod:" + pub])
+      forms.add(form);
+  for (const a of pubs)
+    for (const b of pubs)
+      if (a !== b) {
+        for (const sep of [":", "-", "_", "", "@"])
+          forms.add(a + sep + b);
+        // B73-A: app-labelled pair form.
+        forms.add("adda:" + a + ":" + b);
+        // B74-A: query-string pair form.
+        // B74-B: OAuth query-string public pair.
+        forms.add("client_id=" + a +
+          "&redirect_uri=" + b);
+        forms.add(a + "?client_id=" + b);
+      }
+  // B73-A: HMAC of one public value keyed by
+  // another is equally anyone-can-derive.
+  if (pubs.some((a) => pubs.some((b) => a !== b &&
+      v === createHmac("sha256", a).update(b)
+        .digest("hex"))))
+    return true;
+  // B74-A: HMAC-SHA512 pair and secret-keyed/
+  // secret-message HMAC forms likewise.
+  if (pubs.some((a) =>
+      v === createHmac("sha256", "secret").update(a)
+        .digest("hex") ||
+      v === createHmac("sha256", a).update("secret")
+        .digest("hex") ||
+      pubs.some((b) => a !== b &&
+        v === createHmac("sha512", a).update(b)
+          .digest("hex").slice(0, 64))))
+    return true;
+  return [...forms].some((form) =>
+["md5", "sha1", "sha256", "sha384", "sha512",
+  "sha3-256", "sha512-256", "sha3-512", "shake128",
+  // B73-A: remaining other-algorithm hashes.
+  "shake256", "blake2b512", "sha3-384",
+  "blake2s256"].some((algo) => {
+      const d = createHash(algo, algo.startsWith("shake")
+        ? { outputLength: 32 } : undefined)
+        .update(form).digest();
+      const h = d.toString("hex");
+      // B71-C: truncated and double-hash forms.
+      const dbl = createHash("sha256").update(h).digest();
+      return v === h || v === h.slice(0, 64) ||
+        v === h.slice(0, 32) || v === h.slice(0, 40) ||
+        v === h.slice(0, 48) || v === h.slice(0, 56) ||
+        (h.length > 32 && v === h.slice(-32)) ||
+        (h.length >= 48 && v === h.slice(16, 48)) ||
+        // B74-C: 20/24-char, tail/offset windows.
+        v === h.slice(0, 24) || v === h.slice(0, 20) ||
+        (h.length > 24 && v === h.slice(-24)) ||
+        (h.length >= 40 && v === h.slice(8, 40)) ||
+        (h.length >= 56 && v === h.slice(24, 56)) ||
+        // B72-C: hash of the base64 digest form.
+        v === createHash("sha256")
+          .update(d.toString("base64")).digest("hex") ||
+        v === createHash("sha256")
+          .update(d.toString("base64url"))
+          .digest("hex") ||
+        v === dbl.toString("hex") ||
+        ["base64", "base64url"].some((enc) =>
+          raw === d.toString(enc) ||
+          raw === d.toString(enc).replace(/=+$/, "") ||
+          raw === d.toString(enc).slice(0, 32) ||
+          raw === dbl.toString(enc));
+    }));
+}
+// B70-B: shared derived-from-public predicate
+// (auth-ceremony/provider parity): host squash,
+// reversed host squash, hex/base64 encodings of the
+// client id / host, and hash-of-public forms.
+// B72-A: rot13 / base32 of a public value is the
+// same publicly derivable secret as hex/base64.
+const rot13Of = (x) => x.replace(/[a-z]/gi, (c) => {
+  const b = c <= "Z" ? 65 : 97;
+  return String.fromCharCode(
+    b + (c.charCodeAt(0) - b + 13) % 26);
+});
+const base32Of = (x) => {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, val = 0, out = "";
+  for (const byte of Buffer.from(x)) {
+    val = (val << 8) | byte; bits += 8;
+    while (bits >= 5) {
+      out += A[(val >>> (bits - 5)) & 31]; bits -= 5;
+    }
+  }
+  if (bits) out += A[(val << (5 - bits)) & 31];
+  return out;
+};
+function secretDerivedFromPublic(secret, clientId, publics) {
+  if (typeof secret !== "string") return false;
+  const squash = (x) =>
+    x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const s = squash(secret);
+  const values = (Array.isArray(publics) ? publics : [])
+    .filter((h) => typeof h === "string" && h);
+  const hosts = values.map((h) => h.includes("://")
+    ? (URL.parse(h)?.hostname ?? "") : h)
+    .filter(Boolean);
+  const hostSquashes = hosts
+    // B74-C: reversed-label host squash likewise.
+    .flatMap((h) => [h, h.split(".").slice(1).join("."),
+      h.split(".").reverse().join("."),
+      h.split(".").slice(1).reverse().join(".")])
+    .map(squash).filter((h) => h.length >= 8);
+  const encoded = [clientId, ...hosts]
+    .filter((x) => typeof x === "string" && x.length >= 4)
+    .flatMap((x) => [
+      Buffer.from(x).toString("hex"),
+      Buffer.from(x).toString("base64"),
+      Buffer.from(x).toString("base64url"),
+      // B71-A: encodings of the reversed public value.
+      Buffer.from(x).reverse().toString("hex"),
+      Buffer.from(x).reverse().toString("base64"),
+      Buffer.from(x).reverse().toString("base64url"),
+      rot13Of(x), base32Of(x),
+      // B74-A: hex of a Caesar-shifted public value.
+      ...Array.from({ length: 25 }, (_, i) =>
+        Buffer.from(x.replace(/[a-z]/gi, (c) => {
+          const b = c <= "Z" ? 65 : 97;
+          return String.fromCharCode(
+            b + (c.charCodeAt(0) - b + i + 1) % 26);
+        })).toString("hex")),
+      rot13Of(x), base32Of(x), base32HexOf(x)])
+    .map(squash).filter((x) => x.length >= 12);
+  // B72-B: rot13/atbash of the host/client squash
+  // and the base32 encoding of the client id /
+  // host are the same anyone-can-derive
+  // placeholder (B71-A rot13 residual).
+  const rot13 = (x) => x.replace(/[a-z]/g, (c) =>
+    String.fromCharCode(
+      97 + (c.charCodeAt(0) - 97 + 13) % 26));
+  const atbash = (x) => x.replace(/[a-z]/g, (c) =>
+    String.fromCharCode(219 - c.charCodeAt(0)));
+  const base32 = (x) => {
+    const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = 0, val = 0, out = "";
+    for (const b of Buffer.from(x)) {
+      val = (val << 8) | b; bits += 8;
+      while (bits >= 5) {
+        out += A[(val >>> (bits - 5)) & 31];
+        bits -= 5;
+      }
+    }
+    if (bits > 0)
+      out += A[(val << (5 - bits)) & 31];
+    return out;
+  };
+  const transformed = [...hostSquashes,
+      ...(typeof clientId === "string"
+        ? [squash(clientId)] : [])]
+    .filter((h) => h.length >= 8)
+    .flatMap((h) => [rot13(h), atbash(h),
+      // B74-B: caesar/atbash of the reversed
+      // host/client squash likewise.
+      rot13([...h].reverse().join("")),
+      atbash([...h].reverse().join("")),
+      ...Array.from({ length: 25 }, (_, i) =>
+        [...h].reverse().join("")
+          .replace(/[a-z]/g, (c) =>
+            String.fromCharCode(97 +
+              (c.charCodeAt(0) - 97 + i + 1) % 26))),
+      // B73-A: any Caesar shift of the host/client
+      // squash is the same derived placeholder.
+        // B73-B: any caesar shift of the host/client
+        // squash, not only rot13.
+      // B73-C: any Caesar shift of the host/client
+      // squash is equally anyone-can-derive.
+      ...Array.from({ length: 25 }, (_, i) =>
+        h.replace(/[a-z]/g, (c) => String.fromCharCode(
+          97 + (c.charCodeAt(0) - 97 + i + 1) % 26))),
+      // B74-A: Caesar of the reversed squash and
+      // the label-reversed host squash.
+      ...Array.from({ length: 25 }, (_, i) =>
+        [...h].reverse().join("")
+          .replace(/[a-z]/g, (c) =>
+            String.fromCharCode(97 +
+              (c.charCodeAt(0) - 97 + i + 1) % 26))),
+      ...hosts.map((host) => squash(
+          host.split(".").reverse().join(".")))
+        .filter((x) => x.length >= 8)]);
+  const encoded32 = [clientId, ...hosts]
+    .filter((x) => typeof x === "string" &&
+      x.length >= 4)
+    .flatMap((x) => [base32(x),
+      // B74-A: base32 of the reversed public value.
+      base32([...x].reverse().join(""))])
+    .map(squash)
+    .filter((x) => x.length >= 12);
+  return (s && (transformed.some((h) =>
+        s.includes(h)) ||
+      encoded32.some((x) => s.includes(x)) ||
+      hostSquashes.some((h) => s.includes(h) ||
+      s.includes([...h].reverse().join(""))) ||
+      encoded.some((x) => s.includes(x) ||
+          s.includes([...x].reverse().join(""))))) ||
+    isHashOfPublic(secret, [clientId, ...values, ...hosts]);
+}
 function isPlaceholderCredential(value) {
   if (typeof value !== "string") return false;
   const v = value.trim().toLowerCase();
@@ -296,6 +1298,10 @@ function isPlaceholderCredential(value) {
   if (v === "123e4567-e89b-12d3-a456-426614174000" ||
       /^0{8}-0{4}-[0-9a-f]{4}-[0-9a-f]{4}-0{11}[0-9a-f]$/.test(v) ||
       /^([0-9a-f])\1{7}-\1{4}-4\1{3}-[89ab]\1{3}-\1{12}$/.test(v) ||
+      // B70-A: repeated-digit UUID without version/
+      // variant nibbles, and bare template client ids.
+      /^([0-9a-f])\1{7}-\1{4}-\1{4}-\1{4}-\1{12}$/.test(v) ||
+      v === "demo" || v === "client-id" ||
       /^(my|demo)-[a-z0-9][a-z0-9-]*$/.test(norm))
     return true;
   if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(v))
@@ -305,6 +1311,158 @@ function isPlaceholderCredential(value) {
   if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*]*$/
       .test(v.replace(/[-_. ]/g, "")))
     return true;
+  // B69-B: a hash of a template/weak word is a
+  // publicly derivable credential (promotion checker
+  // refuses the same hashes as artifacts), as are the
+  // famous example/namespace UUIDs beyond the RFC one.
+  if (TEMPLATE_CREDENTIAL_HASHES.has(
+        v.replace(/^(?:[\{\[](?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)[\}\]]|(?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)(?:--|[:=$\s_|\/.\#@-]))/, "")) ||
+      TEMPLATE_CREDENTIAL_HASHES_B64.has(value.trim()
+        .replace(/^(?:[\{\[](?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)[\}\]]|(?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha512-256|sha-?512|sha3-?256|sha3-512|shake128|shake256|blake2s256|blake2b512|sha3-384|ripemd160)(?:--|[:=$\s_|\/.\#@-]))/i, "")) ||
+      ["550e8400-e29b-41d4-a716-446655440000",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b812-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b814-9dad-11d1-80b4-00c04fd430c8",
+        "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "01234567-89ab-cdef-0123-456789abcdef",
+        // B70-B: deadbeef example UUID.
+        "deadbeef-dead-beef-dead-beefdeadbeef"]
+        .includes(v))
+    return true;
+  // B70-A: generic "<word>-secret" compounds
+  // ("default-secret-1", "adda-secret-1234",
+  // "client-secret-12"), template phrases
+  // ("lorem-ipsum-...", "foo-bar-..."), the typed
+  // "administrator<digits>" and block-repeat patterns
+  // ("aaaa1111bbbb2222") passed as credentials. A
+  // generated value merely containing "secret" among
+  // other words ("generated-secret-value-xk9m") is
+  // not refused: the compound must be exactly a
+  // generic head + secret/password + optional digits,
+  // or a template head + secret/password.
+// B71-A+B union: wider generic heads (A strong/
+// secure/hidden/magic, B admin/db/root/api/...),
+// B key/token tails, A secret-password doubles
+// and generic "<word>-client" ids.
+// B72-A: genuine/primary/otp/encryption/signing/
+  // backup/recovery/reset heads, passphrase/
+  // credential/passwd/pwd tails, one-time-password.
+  // B72 integrator: A+B compound regexes ORed (exact superset).
+  if (/^(default|temporary|temp|dev|staging|prod|adda|client|oidc|zitadel|xxx|app|auth|session|jwt|super|top|very|my|your|strong|secure|private|hidden|magic|master|admin|db|database|root|user|login|shared|api|access|bearer|service|account|genuine|primary|initial|otp|totp|mfa|encryption|signing|backup|recovery|reset)-(secret|password|key|token|passphrase|credential|credentials|passwd|pwd)(-(secret|password))?(-[0-9x]+)?$/
+      .test(norm) ||
+    /^(default|temporary|temp|dev|staging|prod|adda|client|oidc|zitadel|xxx|app|auth|session|jwt|super|top|very|my|your|strong|secure|private|hidden|magic|master|admin|db|database|root|user|login|shared|api|access|bearer|service|account|system|internal|production|live|real|main|primary|global|postgres)(-client)?-(secret|password|key|token)(-(secret|password|key|token))?(-[0-9x]+)?$/
+      .test(norm) ||
+      /^one-time-(password|secret|code)(-[0-9x]+)?$/
+        .test(norm) ||
+      // B73-A: vault/kms/hmac/company/wifi/database
+      // compounds, signing-key/session-cookie/
+      // public-key forms and wider generic client
+      // ids (exact compound only; a generated value
+      // merely containing the head still passes, and
+      // adda-client itself stays allowed).
+      /^(vault|kms|hmac|team|company|business|wifi|network|postgres|mysql|redis|mongo|mariadb|mongodb)-(secret|password|passphrase|credential|credentials|key|token)(-[0-9x]+)?$/
+        .test(norm) ||
+      /^(jwt|oauth|oidc|sso)-(signing|encryption)-(key|secret)(-[0-9x]+)?$/
+        .test(norm) ||
+      /^(session-cookie|public-key)(-[0-9x]+)?$/
+        .test(norm) ||
+      /^adda-(web|mobile|android|ios|desktop|spa|native)-client$/
+        .test(norm) ||
+      /^(mobile-app|web-app|android|ios|confidential|openid|logto)-client$/
+        .test(norm) ||
+      /^client-?id-?\d+$/.test(norm) ||
+      /^(app|adda|orbit)\d+$/.test(norm) ||
+      // B73-B: vault/KMS-style and provider
+      // secret-access-key compounds.
+      /^(vault|kms|hsm|pki|tls|ssl|ssh|gpg|pgp)-(secret|password|key|token|passphrase|credential)(-[0-9x]+)?$/
+        .test(norm) ||
+      /^(secret-access-key|aws-secret-access-key|azure-client-secret|stripe-secret-key|firebase-api-key|gcp-service-account-key)(-[0-9x]+)?$/
+        .test(norm) ||
+      // B73-C: gateway/proxy/oauth2/public heads,
+      // credential tails on the B72-C heads,
+      // secret/token/password/credential/key
+      // doubles, service-account/internal-api keys.
+      /^(gateway|proxy|oauth2|public)-(secret|password|key|token|passphrase|credential|credentials|passwd|pwd)(-[0-9x]+)?$/.test(norm) ||
+      /^(sso|identity|idp|oauth|openid|cookie|webhook|csrf|refresh|signing|encryption)-(credential|credentials)(-[0-9x]+)?$/.test(norm) ||
+      /^(secret|password|token|credential|key)-(secret|password|token|credential|key)(-[0-9x]+)?$/.test(norm) ||
+      /^service-account-(key|secret|token|credential)(-[0-9x]+)?$/.test(norm) ||
+      /^(internal|system|production|live|real|main|primary|global|postgres)-api-(key|secret|token)(-[0-9x]+)?$/.test(norm) ||
+      // B74-A: provider/service compounds and wider
+      // generic client ids (exact compound only).
+      /^(github|gitlab|google|microsoft|discord|telegram|twilio|sendgrid|firebase|supabase|cloudflare)-(api-key|auth-token|bot-token|client-secret|service-key|secret|password|token|key|credential)(-[0-9x]+)?$/.test(norm) ||
+      /^(smtp|vpn|ldap|saml|webauthn|fcm|turn|kafka|bot|deploy|pipeline|runner)-(secret|password|key|token|credential|signing-key|server-key)(-[0-9x]+)?$/.test(norm) ||
+      /^(orbit-web|adda-oidc|adda-oauth|adda-sso|adda-auth|the|our|live|real|official|private|internal|partner|customer|user|account|tenant|company|team|admin|system|platform|gateway|website|device|phone|electron|angular|vue|node|python|kotlin)-client$/.test(norm) ||
+      /^(adda|zitadel|logto)-client-id$/.test(norm) ||
+      // B74-B: provider-app compounds, private-key
+      // forms, infra tokens and connection-string
+      // placeholders (exact compound only).
+      /^(oauth|google|github|gitlab|facebook|discord|slack|apple|microsoft|azure|aws|gcp|firebase|supabase|twilio|sendgrid|mailgun|smtp|ldap|saml)-(client-secret|app-secret|api-key|auth-token|access-token|signing-secret|bind-password|signing-key|secret|password|token|key)(-[0-9x]+)?$/.test(norm) ||
+      /^(rsa|ec|ed25519|ssh|tls|ssl|pgp|gpg|jwt)-(private|secret)-key(-[0-9x]+)?$/.test(norm) ||
+      /^(consul|nomad|terraform|ansible|docker|npm|pypi)-(token|password|secret|key)(-[0-9x]+)?$/.test(norm) ||
+      /^(pre-shared-key|shared-secret-key|connection-string|conn-string|database-url|db-url)(-[0-9x]+)?$/.test(norm) ||
+      // B74-C: platform/tenant/payment/cache heads,
+      // passphrase/credential-token doubles,
+      // <head>-api-key, 2fa/verification compounds.
+      /^(backend|frontend|mobile|web|android|ios|desktop|server|platform|portal|tenant|customer|vendor|partner|merchant|payment|billing|cache|queue|storage|bucket)-(secret|password|key|token|passphrase|credential|credentials|passwd|pwd)(-?[0-9x]+)?$/.test(norm) ||
+      /^(passphrase-(secret|password|key|token|credential)|secret-passphrase|credential-token|token-credential)(-?[0-9x]+)?$/.test(norm) ||
+      /^(private|public|shared|master|service|client|app|web|mobile|server|backend|frontend|platform|tenant|customer)-api-(key|secret|token)(-?[0-9x]+)?$/.test(norm) ||
+      /^(2fa|two-factor|verification|verify|confirmation|activation|invite|invitation|registration|signup)-(secret|password|key|token|code)(-?[0-9x]+)?$/.test(norm) ||
+      /^(password-reset-secret|forgot-password)(-?[0-9x]+)?$/.test(norm) ||
+      /^(sso|identity|idp|oauth|openid|cookie|webhook|csrf|refresh|signing|encryption)-(credential|credentials)(-?[0-9x]+)?$/.test(norm) ||
+      /^(secret|password|token|credential|key)-(secret|password|token|credential|key)(-?[0-9x]+)?$/.test(norm) ||
+      /^service-account-(key|secret|token|credential)(-?[0-9x]+)?$/.test(norm) ||
+      /^(internal|system|production|live|real|main|primary|global|postgres)-api-(key|secret|token)(-?[0-9x]+)?$/.test(norm) ||
+      // B72-C compound heads (integrator exact-OR).
+      /^(default|temporary|temp|dev|staging|prod|adda|client|oidc|zitadel|xxx|app|auth|session|jwt|super|top|very|my|your|strong|secure|private|hidden|magic|master|admin|db|database|root|user|login|shared|api|access|bearer|service|account|sso|identity|idp|oauth|openid|signing|encryption|cookie|webhook|csrf|refresh)-(secret|password|key|token)(-(secret|password))?(-[0-9x]+)?$/
+        .test(norm) ||
+      /^(secret|password)-(secret|password)(-[0-9x]+)?$/
+        .test(norm) ||
+      /^(app|web|mobile|oidc|oauth|public|frontend|backend|zitadel|adda-app|orbit|main|primary|default|prod|production|staging|dev|service|api|server|native|desktop|spa|webapp)-client$/
+        .test(norm) || /^client-?\d+$/.test(norm) ||
+      /^client-(app|web|mobile|oidc|oauth)$/
+        .test(norm) ||
+      // B72-C generic client ids (integrator exact-OR).
+      /^(app|web|mobile|oidc|oauth|public|frontend|backend|zitadel|sso|auth|login|identity|idp)-client$|^(client-app|(oidc|oauth|app|web|mobile|sso|auth|login|identity|idp)-client-id)$/
+        .test(norm) || v === "client123" ||
+      // B73-B: wider generic client ids.
+      /^(logto|confidential)-client$/.test(norm) ||
+      /^app\d+$/.test(norm) ||
+      /^(web|mobile|spa|public|native|desktop|webapp)-client-?\d+$/.test(norm) ||
+      // B73-C: platform/confidential/oauth2 client
+      // ids, numbered generic clients, pure-digit
+      // ids, adda-<platform>-client.
+      /^(android|ios|flutter|react|confidential|oauth2)-client(-id)?$/.test(norm) ||
+      /^(android|ios|public|confidential|oauth2)-client-id$/.test(norm) ||
+      /^client-id-\d+$/.test(norm) || /^\d+$/.test(norm) ||
+      /^(app|client)[a-z0-9]$/.test(norm) ||
+      /^adda-(web|mobile|android|ios|app)-client$/.test(norm) ||
+      // B74-B: wider generic client ids (adda-client
+      // itself stays allowed; only its -id form and
+      // the generic heads are refused).
+      /^adda-client-id$/.test(norm) ||
+      /^(orbit|zitadel|logto|frontend|backend|api|service|server|user|customer|account|portal|platform|product|project|company|business|brand|domain|site|host|generic|default|main|primary|prod|production|staging|dev)-client(-id)?$/.test(norm) ||
+      /^(app|web|mobile|oidc|oauth|sso|auth|login|identity|idp|client-app|client-web|client-mobile|adda|orbit|main|primary|default|prod|production|staging|dev|service|api|server|native|desktop|spa|webapp|frontend|backend|zitadel|public)-client-\d+$/.test(norm) ||
+      /^client-(app|web|mobile)-\d+$/.test(norm) ||
+      // B74-C: generic -client-id and numbered
+      // platform client ids.
+      /^(server|service|api|native|desktop|spa|frontend|backend|zitadel|logto|openid|main|primary|default|prod|production|staging|dev|flutter|react)-client-id$/.test(norm) ||
+      /^adda-(web|mobile|android|ios|app|desktop|spa|native)-client-id$/.test(norm) ||
+      /^(android|ios|flutter|react|oauth2|confidential|logto|openid)-client-\d+$/.test(norm) ||
+      /^(lorem-ipsum|foo-bar)(-[a-z0-9]+)*$/.test(norm) ||
+      /^administrator[0-9!@#$%^&*._-]*$/.test(v) ||
+      /^([a-z0-9])\1{3,}([a-z0-9])\2{3,}([a-z0-9])\3{3,}([a-z0-9])\4{3,}$/
+        .test(v.replace(/[-_. ]/g, "")) ||
+      // B71-A: three-block repeat (aaa111bbb222ccc333).
+      /^([a-z0-9])\1{2,}([a-z0-9])\2{2,}([a-z0-9])\3{2,}([a-z0-9])\4{2,}([a-z0-9])\5{2,}([a-z0-9])\6{2,}$/
+        .test(v.replace(/[-_. ]/g, "")))
+    return true;
+  // B69-B: placeholder word as the suffix token of a
+  // credential compound ("client-secret-test-123",
+  // "adda-secret-example-99").
+  if (/(secret|client|credential|password|token|key|id|value)-(test|example|sample|dummy|fixture|demo)(-\d+)?$/
+      .test(norm))
+    return true;
   // B68-B: leetspeak spellings of the weak words
   // ("p@ssw0rd...", "s3cret...", "adm1n...") and
   // common-password-list words with only a digit/
@@ -313,15 +1471,21 @@ function isPlaceholderCredential(value) {
   // placeholder class. A common word inside a longer
   // passphrase ("football-club-secret-99") still
   // passes: the suffix may carry no letters.
+  // B72-B: app-name + year (+ digits) is a typed
+  // placeholder, not a generated credential.
+  if (/^(adda|orbit|zitadel|logto)[-_]\d{4}([-_][0-9]+)?$/
+      .test(norm) ||
+      /^(adda|orbit|zitadel|logto)\d{4}[0-9]*$/.test(v))
+    return true;
   const weakOrCommon = new Set((
-    "password|passwd|letmein|admin|secret|default|" +
+    "password|passwd|letmein|admin|administrator|secret|default|" +
     "welcome|qwerty|changeme|iloveyou|football|" +
     "monkey|dragon|sunshine|princess|superman|" +
-    "trustno1|zxcvbnm|charlie|computer|" +
+    "trustno1|trustno|zxcvbnm|charlie|computer|" +
     "starwars|pokemon|batman|shadow|master|killer|" +
     "hockey|pepper|ginger|marlboro|diamond|golden|" +
     "silver|summer|winter|spring|autumn|michael|" +
-    "jennifer|michelle|jessica|internet").split("|"));
+    "jennifer|michelle|jessica|internet|soccer|baseball|basketball|purple|banana|orange|jordan|harley|ranger|buster|tennis|andrew|liverpool|chocolate|arsenal|chelsea|yankees|strawberry|coffee|cookie").split("|"));
   if (new RegExp(
       `^(${[...weakOrCommon].join("|")})` +
       "[0-9!@#$%^&*._-]*$").test(v))
@@ -329,13 +1493,23 @@ function isPlaceholderCredential(value) {
   // Leet form judged at a split point, so a digit
   // suffix ("p@ssw0rd123456") is not itself leet-mapped
   // into letters that would hide the weak head.
+  // B70-B: $-for-s, !-for-i and +-for-t leet
+  // (p@$$w0rd, $3cret, adm!n) hid the weak head.
   const unleet = (head) => head.replace(/@/g, "a")
     .replace(/0/g, "o").replace(/1/g, "i")
     .replace(/3/g, "e").replace(/4/g, "a")
-    .replace(/5/g, "s").replace(/7/g, "t");
+    .replace(/5/g, "s").replace(/7/g, "t")
+    .replace(/\$/g, "s").replace(/!/g, "i")
+    .replace(/\+/g, "t")
+    // B73-B: 6/8/9 leet (6olden, 8atman, 5pr1n9).
+    .replace(/6/g, "g").replace(/8/g, "b")
+    .replace(/9/g, "g");
   for (let i = 4; i <= v.length; i++)
     if (/^[0-9!@#$%^&*._-]*$/.test(v.slice(i)) &&
-        weakOrCommon.has(unleet(v.slice(0, i))))
+        (weakOrCommon.has(unleet(v.slice(0, i))) ||
+          // B73-B: 1-for-l leet (f00tb411).
+          weakOrCommon.has(unleet(v.slice(0, i)
+            .replace(/1/g, "l")))))
       return true;
   const tokens = norm.split("-").filter(
     (t) => t && !/^\d+$/.test(t));
@@ -369,12 +1543,72 @@ function isPlaceholderCredential(value) {
     if (steps >= (alnum.length - 1) * 0.75) return true;
     if (downSteps >= (alnum.length - 1) * 0.75)
       return true;
+    // B71-A: step-2 sequences (acegikmoqsuwy...) are
+    // the same typed-placeholder class.
+    let step2 = 0;
+    for (let i = 1; i < alnum.length; i++)
+      if (Math.abs(alnum.charCodeAt(i) -
+          alnum.charCodeAt(i - 1)) === 2) step2++;
+    if (step2 >= (alnum.length - 1) * 0.75) return true;
+    // B72-A: step-3 sequences (adgjmpsvy...) and
+    // constant-digit strings (pi/Fibonacci/primes).
+    // B72-B: step-3 sequences (adgjmpsvy...) are
+    // the same typed-placeholder class.
+    let step3 = 0;
+    for (let i = 1; i < alnum.length; i++)
+      if (Math.abs(alnum.charCodeAt(i) -
+          alnum.charCodeAt(i - 1)) === 3) step3++;
+    if (step3 >= (alnum.length - 1) * 0.75) return true;
+    // B73-B: step-4/5 sequences (aeimquy...,
+    // afkpuz...) are the same typed class.
+    // B74-B: step-6..9 sequences likewise.
+    for (const step of [4, 5, 6, 7, 8, 9]) {
+      let n = 0;
+      for (let i = 1; i < alnum.length; i++)
+        if (Math.abs(alnum.charCodeAt(i) -
+            alnum.charCodeAt(i - 1)) === step) n++;
+      if (n >= (alnum.length - 1) * 0.75) return true;
+    }
+    if (["3141592653589793", "1123581321345589",
+        "2357111317192329",
+        // B73-A: e/phi/sqrt(2)/sqrt(3)/gamma and
+        // odd/even digit-sequence prefixes.
+        "2718281828459045", "1618033988749894",
+        "1414213562373095", "1732050807568877",
+        "5772156649015328", "1357924680",
+        "2468135790"].some(
+        (c) => alnum.startsWith(c))) return true;
     // B67-A+B: keyboard-column walks join row walks.
+    // B73-A: alternating letter/digit sequences
+    // (a1b2c3..., 1a2b3c...) are typed placeholders.
+    if (alnum.length >= 12) {
+      const alt = (lettersFirst) => {
+        let ok = true;
+        for (let i = 0; i < alnum.length; i++) {
+          const isLetter = /[a-z]/.test(alnum[i]);
+          if (isLetter !== ((i % 2 === 0) ===
+              lettersFirst)) { ok = false; break; }
+          if (i >= 2) {
+            const d = alnum.charCodeAt(i) -
+              alnum.charCodeAt(i - 2);
+            if (d !== 1 &&
+                !(alnum[i - 2] === "9" &&
+                  alnum[i] === "0")) { ok = false; break; }
+          }
+        }
+        return ok;
+      };
+      if (alt(true) || alt(false)) return true;
+    }
     for (const row of ["qwertyuiop", "asdfghjkl",
         "zxcvbnm", "1234567890",
         "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
+        // B74-B: QWERTZ/AZERTY keyboard rows.
+        "qwertzuiop", "azertyuiop",
         "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
-        "qazwsxedcrfvtgbyhnujm"]) {
+        "qazwsxedcrfvtgbyhnujm", "qazxswedcvfrtgbnhyujm",
+        // B69-B: diagonal walks ("1q2w3e4r...").
+        "1q2w3e4r5t6y7u8i9o0p", "q1w2e3r4t5y6u7i8o9p0"]) {
       for (const dir of [row, [...row].reverse().join("")]) {
         let best = 0;
         for (let i = 0; i < dir.length; i++)
@@ -511,7 +1745,7 @@ export function loadConfig(env = process.env) {
       "PGSSLMINPROTOCOLVERSION", "PGSSLMAXPROTOCOLVERSION",
       "PGREALM",
       "USER", "USERNAME"])
-    env[k] = source[k];
+    env[k] = ownValue(source, k);
   } catch {
     const err = new Error("Invalid configuration: env must be readable");
     err.code = "invalid_config";
@@ -535,6 +1769,12 @@ export function loadConfig(env = process.env) {
   const deployed = mode !== "lab";
 
   const databaseUrl = env.DATABASE_URL ?? "";
+  // B72-C: DATABASE_URL was length-unbounded (a
+  // 5000-char password passed); cap total length
+  // like the issuer/redirect cap below. Policy
+  // bound for the integrator to confirm/raise.
+  if (databaseUrl.length > 2048)
+    errors.push("DATABASE_URL must be at most 2048 characters");
   // A13 (REV-03 review): lab must never point at a remote database
   // (prototype flags default on in lab); deployed remote databases
   // require TLS verify-full or an explicit operator acknowledgement
@@ -773,11 +2013,160 @@ export function loadConfig(env = process.env) {
             .includes(dbUser.trim().toLowerCase())))
         errors.push("DATABASE_URL user must not be a placeholder in production or with ADDA_IDP set");
       const oidcSecret = env.OIDC_CLIENT_SECRET ?? "";
+      // B70-B: squashed/reversed reuse across DB and
+      // OIDC compromises both like the verbatim form.
+      const squashReuse = (x) =>
+        x.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const dbSquash = squashReuse(dbPass);
+      const secretSquashReuse = squashReuse(oidcSecret);
       if (dbPass.length >= 12 && oidcSecret &&
           (oidcSecret === dbPass ||
             oidcSecret.includes(dbPass) ||
-            dbPass.includes(oidcSecret)))
+            dbPass.includes(oidcSecret) ||
+            (dbSquash.length >= 12 && secretSquashReuse &&
+              (secretSquashReuse.includes(dbSquash) ||
+                dbSquash.includes(secretSquashReuse) ||
+                secretSquashReuse.includes(
+                  [...dbSquash].reverse().join("")) ||
+                // B73-B: a caesar-shifted copy of the
+                // other credential is the same reuse.
+                Array.from({ length: 25 }, (_, i) =>
+                  dbSquash.replace(/[a-z]/g, (c) =>
+                    String.fromCharCode(97 +
+                      (c.charCodeAt(0) - 97 + i + 1)
+                        % 26)))
+                  .some((f) =>
+                    secretSquashReuse.includes(f)) ||
+                // B71-B: a rotated copy of the other
+                // credential is the same reuse.
+                (secretSquashReuse.length ===
+                    dbSquash.length &&
+                  (dbSquash + dbSquash)
+                    .includes(secretSquashReuse)))) ||
+            // B72-B: plain hex/base64 encoding of
+            // the other credential is the same reuse.
+            [dbPass, oidcSecret].some((value, i) => {
+              const other =
+                (i ? dbPass : oidcSecret).trim();
+              return value.length >= 12 && [
+                Buffer.from(value).toString("hex"),
+                Buffer.from(value).toString("base64"),
+                Buffer.from(value)
+                  .toString("base64url"),
+                // B73-B: base32 encoding likewise.
+                base32Of(value),
+                // B74-B: base32hex, upper-case hex and
+                // reversed-base64 encodings likewise.
+                base32HexOf(value),
+                Buffer.from(value).toString("hex")
+                  .toUpperCase(),
+                [...Buffer.from(value)
+                  .toString("base64")].reverse()
+                  .join(""),
+                [...Buffer.from(value)
+                  .toString("base64url")].reverse()
+                  .join(""),
+              ].includes(other);
+            }) ||
+            // B71-B: one credential hashed as the
+            // other (secret = sha256(db password) or
+            // the reverse) compromises both.
+            [dbPass, oidcSecret].some((value, i) =>
+              value.length >= 12 &&
+              ["md5", "sha1", "sha256", "sha384", "sha512",
+                  "sha3-256",
+                  // B73-B: other-algorithm hash reuse.
+                  "sha512-256", "sha3-512", "shake128",
+                  "blake2s256",
+                  // B74-B: remaining algorithm reuse.
+                  "sha224", "sha3-384", "shake256",
+                  "blake2b512", "ripemd160"]
+                .some((algo) => {
+                  const d = createHash(algo,
+                    algo.startsWith("shake")
+                      ? { outputLength: 32 } : undefined)
+                    .update(value).digest();
+                  // B72-B: algo-prefixed, truncated,
+                  // double-hash and md5-pair forms of
+                  // the other credential likewise.
+                  const other = (i ? dbPass : oidcSecret)
+                    .trim().replace(
+                      // B73-B: {SHA256}-style prefix too.
+                      /^(?:\{(?:md5|sha-?1|sha-?256|sha-?384|sha-?512|sha3-?256|sha512-256|shake128|blake2s256)\}|(?:md5|sha1|sha256|sha384|sha512|sha3-256|sha512-256|shake128|blake2s256)[:=$])/i,
+                      "");
+                  const hex = d.toString("hex");
+                  return other === hex ||
+                    other === hex.slice(0, 64) ||
+                    other === hex.slice(0, 32) ||
+                    // B73-B: 40/48 truncations and hash
+                    // of the base64 form likewise.
+                    other === hex.slice(0, 40) ||
+                    other === hex.slice(0, 48) ||
+                    // B74-B: 56/tail windows, short-
+                    // digest padding, md5-pair, hash
+                    // of the hex form and HMAC reuse.
+                    other === hex.slice(0, 56) ||
+                    other === hex.slice(-32) ||
+                    (hex.length < 64 &&
+                      other === hex +
+                        hex.slice(0, 64 - hex.length)) ||
+                    other === createHash("md5")
+                      .update(value).digest("hex") +
+                      createHash("md5")
+                        .update(value + "1")
+                        .digest("hex") ||
+                    other === createHash("sha256")
+                      .update(Buffer.from(value)
+                        .toString("hex")).digest("hex") ||
+                    other === createHmac("sha256", value)
+                      .update("secret").digest("hex") ||
+                    other === createHash("sha256")
+                      .update(Buffer.from(value)
+                        .toString("base64"))
+                      .digest("hex") ||
+                    other === createHash("sha256")
+                      .update(hex).digest("hex") ||
+                    other === createHash("md5")
+                      .update(value).digest("hex") +
+                      createHash("md5")
+                        .update(value + "x")
+                        .digest("hex") ||
+                    other === d.toString("base64") ||
+                    other === d.toString("base64url");
+                }))))
         errors.push("OIDC_CLIENT_SECRET must differ from the DATABASE_URL password in production or with ADDA_IDP set");
+      // B69-B: DB password built from / hashed from
+      // public config (DB/issuer/App-Link host, client
+      // id) mirrors the OIDC-secret derivation rule;
+      // it passed while the secret form was refused.
+      const squashDb = (x) =>
+        x.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const dbPublicHosts = [db.hostname,
+        URL.parse(env.OIDC_ISSUER ?? "")?.hostname ?? "",
+        env.ADDA_APP_LINK_HOST ?? ""];
+      const dbHostSquashes = dbPublicHosts
+        // B74-C: reversed-label host squash likewise.
+    .flatMap((h) => [h, h.split(".").slice(1).join("."),
+      h.split(".").reverse().join("."),
+      h.split(".").slice(1).reverse().join(".")])
+        .map(squashDb).filter((h) => h.length >= 8);
+      const clientSquashDb =
+        squashDb(env.OIDC_CLIENT_ID ?? "");
+      if (dbPass && ((squashDb(dbPass) &&
+            (dbHostSquashes.some(
+              (h) => squashDb(dbPass).includes(h)) ||
+              (clientSquashDb.length >= 8 &&
+                squashDb(dbPass).includes(clientSquashDb)))) ||
+          isHashOfPublic(dbPass,
+            [...dbPublicHosts, env.OIDC_CLIENT_ID ?? ""]) ||
+          // B70-B: full-URL hash / encoded / reversed
+          // public derivation (secret parity).
+          secretDerivedFromPublic(dbPass,
+            env.OIDC_CLIENT_ID ?? "",
+            [db.hostname, env.OIDC_ISSUER ?? "",
+              env.OIDC_REDIRECT_URI ?? "",
+              env.ADDA_APP_LINK_HOST ?? ""])))
+        errors.push("DATABASE_URL password must not be derived from public config in production or with ADDA_IDP set");
     }
   } else if (deployed) {
     errors.push("DATABASE_URL must specify a PostgreSQL host and database");
@@ -801,6 +2190,12 @@ export function loadConfig(env = process.env) {
     if (issuer?.protocol !== "https:" || issuer.username || issuer.password ||
         issuer.search || issuer.hash)
       errors.push("OIDC_ISSUER must be an https URL outside lab mode");
+    // B72-C: issuer/redirect URLs were length-
+    // unbounded (5000-char paths passed, auth/provider
+    // parity). 2048 matches the provider proof
+    // redirect cap; policy bound to confirm/raise.
+    if (oidc.issuer.length > 2048)
+      errors.push("OIDC_ISSUER must be at most 2048 characters outside lab mode");
     if (!oidc.clientId.trim()) errors.push("OIDC_CLIENT_ID is required outside lab mode");
     if (mode === "production" && issuer &&
         (isPlaceholderHostname(issuer.hostname) ||
@@ -821,6 +2216,8 @@ export function loadConfig(env = process.env) {
     if (redirect?.protocol !== "https:" || redirect.username ||
         redirect.password || redirect.search || redirect.hash)
       errors.push("OIDC_REDIRECT_URI must be a fixed https URL outside lab mode");
+    if ((env.OIDC_REDIRECT_URI ?? "").length > 2048)
+      errors.push("OIDC_REDIRECT_URI must be at most 2048 characters outside lab mode");
     // REV-13 adversarial: the redirect host got none of the
     // issuer's placeholder/loopback scrutiny, so production
     // accepted https://foo.localhost/callback (and the IdP arm
@@ -839,6 +2236,14 @@ export function loadConfig(env = process.env) {
     // sends, so a trimmed-looking id would fail at the IdP.
     if (/\s/.test(oidc.clientId))
       errors.push("OIDC_CLIENT_ID must not contain whitespace outside lab mode");
+    // B71-C: unbounded / control-bearing credentials
+    // passed deployed (auth/provider parity).
+    if (oidc.clientId.length > 255 ||
+        /[\x00-\x1f\x7f]/.test(oidc.clientId))
+      errors.push("OIDC_CLIENT_ID must be at most 255 characters without control characters outside lab mode");
+    if ((env.OIDC_CLIENT_SECRET ?? "").length > 512 ||
+        /[\x00-\x1f\x7f]/.test(env.OIDC_CLIENT_SECRET ?? ""))
+      errors.push("OIDC_CLIENT_SECRET must be at most 512 characters without control characters outside lab mode");
     // SEC-02 G6: issuer trailing slash / non-canonical path.
     // iss is re-asserted byte-exact in provider.finish and
     // discovery returns the canonical issuer, so
@@ -941,13 +2346,33 @@ export function loadConfig(env = process.env) {
     // App-Link host ("id.adda-app.com-123456",
     // "adda-app-com-secret-99") is derived from public
     // config, not secret.
-    const hostSquashes = [
-      URL.parse(oidc.issuer)?.hostname ?? "", appLinkHost]
+    // B69-B: DB host joins issuer/App-Link (a secret
+    // built from the database host passed), and a
+    // secret that is a hash of any public value
+    // (client id / hosts) is derivable, not secret.
+    const publicHosts = [
+      URL.parse(oidc.issuer)?.hostname ?? "", appLinkHost,
+      URL.parse(env.DATABASE_URL ?? "")?.hostname ?? "",
+      URL.parse(env.OIDC_REDIRECT_URI ?? "")?.hostname ?? ""];
+    const hostSquashes = publicHosts
       .flatMap((h) => [h,
-        h.split(".").slice(1).join(".")])
+        h.split(".").slice(1).join("."),
+        // B74-C: reversed-label squash likewise.
+        h.split(".").reverse().join("."),
+        h.split(".").slice(1).reverse().join(".")])
       .map(squash).filter((h) => h.length >= 8);
-    if (secretSquash && hostSquashes.some(
-        (h) => secretSquash.includes(h)))
+    if ((secretSquash && hostSquashes.some(
+        (h) => secretSquash.includes(h))) ||
+        isHashOfPublic(env.OIDC_CLIENT_SECRET ?? "",
+          [...publicHosts, oidc.clientId]) ||
+        // B70-B: full-URL hash / encoded / reversed
+        // public derivation (auth/provider parity).
+        secretDerivedFromPublic(
+          env.OIDC_CLIENT_SECRET ?? "", oidc.clientId,
+          [oidc.issuer, env.OIDC_REDIRECT_URI ?? "",
+            appLinkHost,
+            URL.parse(env.DATABASE_URL ?? "")?.hostname
+              ?? ""]))
       errors.push("OIDC_CLIENT_SECRET must not be derived from the issuer/App-Link host when ADDA_IDP is set or in production");
   }
   // SEC-02 G2: production without ADDA_IDP used to silently drop
@@ -1104,12 +2529,35 @@ export function loadConfig(env = process.env) {
       !(env.ADDA_REGISTRATION_ALLOWLIST ?? "").split(",")
         .some(v => v.trim()))
     errors.push("ADDA_REGISTRATION=allowlist requires ADDA_REGISTRATION_ALLOWLIST");
+  // B73-C: the allowlist was length/count unbounded
+  // (auth-ceremony parity caps: 8192 chars / 256
+  // entries / 320 per entry, no control/space inside
+  // an entry).
+  const allowlistEntries =
+    (env.ADDA_REGISTRATION_ALLOWLIST ?? "").split(",")
+      .map(v => v.trim()).filter(Boolean);
+  if ((env.ADDA_REGISTRATION_ALLOWLIST ?? "").length > 8192 ||
+      allowlistEntries.length > 256 ||
+      // B74-C: a duplicate entry is ambiguous wiring
+      // (auth-ceremony parity), not a wider allowlist.
+      new Set(allowlistEntries).size !==
+        allowlistEntries.length ||
+      allowlistEntries.some(v => v.length > 320 ||
+        /[\x00-\x20\x7f]/.test(v)))
+    errors.push("ADDA_REGISTRATION_ALLOWLIST must be at most 8192 characters, 256 entries of at most 320 characters");
 
   // REV-05: the OIDC loopback-HTTP seam exists only so the mock-IdP
   // ceremony test can run discovery/JWKS/token against 127.0.0.1.
   // It is a startup error in any deployed mode, so it can never
   // weaken a staging/production issuer to plain HTTP.
-  if (deployed && env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK === "1")
+  // B74-C: a non-"1" value ("true"/"yes") was inert
+  // everywhere, so operator intent silently differed
+  // from runtime; only "0"/"1" are wiring values.
+  if ((env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK !== undefined &&
+        env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK !== "" &&
+        !["0", "1"].includes(
+          env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK)) ||
+      (deployed && env.ADDA_OIDC_ALLOW_HTTP_LOOPBACK === "1"))
     errors.push("ADDA_OIDC_ALLOW_HTTP_LOOPBACK is lab/test-only and refused outside lab mode");
 
   const logLevel = env.ADDA_LOG_LEVEL ?? "info";

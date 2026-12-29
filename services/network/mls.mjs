@@ -113,7 +113,14 @@ export const rosterHash = (deviceIds) => {
     }
   } catch { ids = null; }
   check(ids && ids.every(uuidOk));
-  return hash([...new Set(ids)].sort().join(","));
+  // B69-C: a roster past the 257 adapter/coordination
+  // cap (B68-C commit bound) still hashed here, so a
+  // divergence check could bless a roster no adapter
+  // group or coordination commit can hold. Unique
+  // devices cap at 257; duplicates are the same roster.
+  const unique = [...new Set(ids)];
+  check(unique.length <= 257);
+  return hash(unique.sort().join(","));
 };
 
 // Run inside the very same transaction that invalidates this device.
@@ -210,10 +217,26 @@ export async function pruneMlsRetention(db, options = {}) {
   // options before the enabled gate could fail closed.
   let now, retentionDays, batch, dryRun, enabled;
   try {
-    check(options && typeof options === "object" &&
-      !Array.isArray(options));
-    ({ now = Date.now(), retentionDays, batch = 500,
-      dryRun = true, enabled = false } = options);
+    // B69-C: inherited enabled/dryRun armed deletion
+    // (destructuring reads the prototype chain) and
+    // extra options were silently ignored, unlike the
+    // exact-shape ops below. Plain object, exact own
+    // keys, each field read exactly once (cleanup.mjs
+    // passes exactly this shape).
+    const proto = options && typeof options === "object" &&
+      !Array.isArray(options)
+      ? Object.getPrototypeOf(options) : undefined;
+    check(proto === Object.prototype || proto === null);
+    check(Reflect.ownKeys(options).every((k) =>
+      ["now", "retentionDays", "batch", "dryRun", "enabled"]
+        .includes(k)));
+    now = options.now; retentionDays = options.retentionDays;
+    batch = options.batch; dryRun = options.dryRun;
+    enabled = options.enabled;
+    if (now === undefined) now = Date.now();
+    if (batch === undefined) batch = 500;
+    if (dryRun === undefined) dryRun = true;
+    if (enabled === undefined) enabled = false;
   } catch (e) {
     if (e?.code === "invalid_request") throw e;
     check(false);
