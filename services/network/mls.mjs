@@ -856,6 +856,21 @@ export function mlsService(database, resolve, clock = Date.now) {
         `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
          AND removed_epoch IS NULL`, [data.room, p.deviceId]);
       check(sender, "unavailable");
+      // B68-C: coordination roster grew without bound
+      // across commits (256 changes each) past the
+      // adapter's 257 roster cap (B39-A create/add/
+      // processWelcome), minting a group no adapter
+      // state can hold. Refuse a resulting roster over
+      // the cap before any mutation; adds of existing /
+      // removes of absent devices still fail their own
+      // checks below, so this count is exact for valid
+      // transitions and only over-counts invalid ones.
+      const { n: rosterNow } = await one(db,
+        `SELECT count(*)::int AS n FROM orbit_mls_members
+         WHERE room_id=$1 AND removed_epoch IS NULL`,
+        [data.room]);
+      check(rosterNow + (data.add ?? []).length -
+        (data.remove ?? []).length <= 257);
       // C-F1 (REV-03 review): add authority. Previously any roster
       // member could add (or re-add after owner removal) any active
       // member's device, defeating REV-02 removal authority. Now

@@ -84,6 +84,25 @@ function isLocalHostname(hostname) {
   const first = numericIpv4FirstOctet(host);
   return first === 127 || first === 0;
 }
+// B68-B: hyphenated/generic template labels
+// ("your-own-domain", "my-domain", "mydomain",
+// "placeholder-domain", "domain", "hostname") passed
+// as real provider hosts; only whole labels
+// yourdomain/placeholder/example were refused. A
+// "my-<app>" subdomain of a real domain stays allowed:
+// only my-<domain/site/host/server/company> is the
+// template shape.
+function isTemplateHostLabel(label) {
+  return ["example", "yourdomain", "your-domain",
+      "yoursite", "your-site", "placeholder", "domain",
+      "hostname", "mydomain", "mysite", "yourcompany",
+      "mycompany", "myhost", "myserver", "yourhost",
+      "yourserver"].includes(label) ||
+    /^your-[a-z0-9-]+$/.test(label) ||
+    /^my-(domain|site|host|server|company)$/.test(label) ||
+    /^(placeholder|example|sample)-[a-z0-9-]+$/
+      .test(label);
+}
 function isPlaceholderHostname(hostname) {
   const host = normalizedHost(hostname);
   // SEC-02 G1/G1c: the staging template's example.com hosts (and
@@ -120,10 +139,7 @@ function isPlaceholderHostname(hostname) {
   // "appspot.com" — no registrable domain to own, so no
   // IdP/App-Link registration can exist there as
   // written) passed as real provider hosts.
-  if (labels.some((l) => ["example", "yourdomain",
-      "your-domain", "yoursite", "your-site",
-      "placeholder"].includes(l)))
-    return true;
+  if (labels.some(isTemplateHostLabel)) return true;
   if (["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
       "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
       "co.in", "com.br", "com.cn", "com.tw", "co.jp",
@@ -131,14 +147,35 @@ function isPlaceholderHostname(hostname) {
       "herokuapp.com", "netlify.app", "vercel.app",
       "firebaseapp.com", "web.app", "pages.dev",
       "workers.dev", "s3.amazonaws.com",
-      "azurewebsites.net", "cloudfront.net"].includes(host))
+      "azurewebsites.net", "cloudfront.net",
+      // B68-B: more bare public suffixes (ccSLDs and
+      // platform suffixes with no registrable domain
+      // to own as written).
+      "gov.au", "edu.au", "gov.bd", "edu.bd", "ac.bd",
+      "info.bd", "co.za", "org.za", "com.sg", "com.hk",
+      "com.mx", "com.ar", "co.il", "com.tr", "com.pl",
+      "co.th", "com.vn", "com.ph", "com.my", "com.pk",
+      "com.np", "com.lk", "com.eg", "com.sa", "com.ua",
+      "co.id", "com.co", "com.pe", "com.ve", "run.app",
+      "fly.dev", "onrender.com", "railway.app",
+      "deno.dev", "surge.sh", "bitbucket.io",
+      "readthedocs.io", "blob.core.windows.net",
+      "cloudfunctions.net"].includes(host))
     return true;
   return host === "invalid" || host.endsWith(".invalid") ||
     host === "example" || host.endsWith(".example") ||
     host === "test" || host.endsWith(".test") ||
     ["local", "internal", "onion", "home", "lan",
       "corp", "intranet", "alt", "arpa", "localdomain",
-      "bit", "eth", "private"].some(
+      "bit", "eth", "private",
+      // B68-B: non-DNS naming TLDs (OpenNIC/Handshake/
+      // Unstoppable-style) are not public provider or
+      // App-Link hosts either.
+      "crypto", "exit", "bbs", "chan", "libre", "neo",
+      "oz", "pirate", "root", "null", "oss", "geek",
+      "glue", "gopher", "indy", "micro", "parody",
+      "fur", "coin", "emc", "bazar", "zil", "wallet",
+      "nft", "dao", "cyb", "frl", "uu", "dyn"].some(
       (tld) => host === tld || host.endsWith("." + tld)) ||
     ["example.com", "example.net", "example.org"].some(
       (d) => host === d || host.endsWith("." + d));
@@ -154,11 +191,39 @@ function isPlaceholderHostname(hostname) {
 function isPlaceholderDbHostname(hostname) {
   const host = normalizedHost(hostname);
   const labels = host.split(".");
-  return ["invalid", "example", "test"]
+  // B68-A/B: a bare public suffix (github.io, co.uk,
+  // run.app -- no registrable domain to own), non-DNS
+  // naming TLDs (.onion/.bit/.eth/.crypto/...) and
+  // hyphenated/generic template labels (B68-B shared
+  // predicate) passed as the production database
+  // host. Private naming (db.internal/db.local)
+  // stays legitimate.
+  return ["invalid", "example", "test", "onion", "bit",
+      "eth", "crypto", "exit", "bbs", "chan", "libre",
+      "neo", "oz", "pirate", "root", "null", "oss",
+      "geek", "glue", "gopher", "indy", "micro",
+      "parody", "fur", "coin", "emc", "bazar", "zil",
+      "wallet", "nft", "dao", "cyb", "frl", "uu", "dyn"]
       .includes(labels.at(-1)) ||
-    labels.some((l) => ["example", "yourdomain",
-      "your-domain", "yoursite", "your-site",
-      "placeholder"].includes(l));
+    labels.some(isTemplateHostLabel) ||
+    ["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
+      "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
+      "co.in", "com.br", "com.cn", "com.tw", "co.jp",
+      "co.kr", "github.io", "gitlab.io", "appspot.com",
+      "herokuapp.com", "netlify.app", "vercel.app",
+      "firebaseapp.com", "web.app", "pages.dev",
+      "workers.dev", "s3.amazonaws.com",
+      "azurewebsites.net", "cloudfront.net",
+      "gov.au", "edu.au", "gov.bd", "edu.bd", "ac.bd",
+      "info.bd", "co.za", "org.za", "com.sg", "com.hk",
+      "com.mx", "com.ar", "co.il", "com.tr", "com.pl",
+      "co.th", "com.vn", "com.ph", "com.my", "com.pk",
+      "com.np", "com.lk", "com.eg", "com.sa", "com.ua",
+      "co.id", "com.co", "com.pe", "com.ve", "run.app",
+      "fly.dev", "onrender.com", "railway.app",
+      "deno.dev", "surge.sh", "bitbucket.io",
+      "readthedocs.io", "blob.core.windows.net",
+      "cloudfunctions.net"].includes(host);
 }
 // SEC-02 G1b: template credential placeholders
 // (replace-with-*/replace-via-*). Case/whitespace-insensitive;
@@ -214,6 +279,17 @@ function isPlaceholderCredential(value) {
   if (/(^|-)(change-me|changeme|replace-me|replace-with|replace-this|insert|todo|fill-in|fill-this|placeholder)(-|$)/.test(norm) ||
       /(^|-)your-([a-z]+-)*(here|id|secret)(-|$)/.test(norm))
     return true;
+  // B68-B: a placeholder word as the first token of a
+  // compound credential ("test-client-id",
+  // "example-secret-...", "your-client",
+  // "client-id-here", squashed "testclientid123") is
+  // the same copied template shape as my-*/demo-*.
+  if (/^your-/.test(norm) ||
+      /^(test|example|sample|dummy|fixture)-(client|secret|id|password|credential|token|key|account|user|app|value)(-|$)/.test(norm) ||
+      /(^|-)(client|secret|credential|password|token|key|id|value)-here(-|$)/.test(norm) ||
+      /^(test|example|sample|dummy|fixture)(client|secret)/
+        .test(v.replace(/[-_. ]/g, "")))
+    return true;
   // B67-B: RFC example UUID, nil-ish UUID and
   // repeated-digit UUID copied from docs, plus
   // my-*/demo-* template ids, passed as credentials.
@@ -229,6 +305,38 @@ function isPlaceholderCredential(value) {
   if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*]*$/
       .test(v.replace(/[-_. ]/g, "")))
     return true;
+  // B68-B: leetspeak spellings of the weak words
+  // ("p@ssw0rd...", "s3cret...", "adm1n...") and
+  // common-password-list words with only a digit/
+  // separator suffix ("iloveyou!2026#42",
+  // "football-...-digits") are the same typed-
+  // placeholder class. A common word inside a longer
+  // passphrase ("football-club-secret-99") still
+  // passes: the suffix may carry no letters.
+  const weakOrCommon = new Set((
+    "password|passwd|letmein|admin|secret|default|" +
+    "welcome|qwerty|changeme|iloveyou|football|" +
+    "monkey|dragon|sunshine|princess|superman|" +
+    "trustno1|zxcvbnm|charlie|computer|" +
+    "starwars|pokemon|batman|shadow|master|killer|" +
+    "hockey|pepper|ginger|marlboro|diamond|golden|" +
+    "silver|summer|winter|spring|autumn|michael|" +
+    "jennifer|michelle|jessica|internet").split("|"));
+  if (new RegExp(
+      `^(${[...weakOrCommon].join("|")})` +
+      "[0-9!@#$%^&*._-]*$").test(v))
+    return true;
+  // Leet form judged at a split point, so a digit
+  // suffix ("p@ssw0rd123456") is not itself leet-mapped
+  // into letters that would hide the weak head.
+  const unleet = (head) => head.replace(/@/g, "a")
+    .replace(/0/g, "o").replace(/1/g, "i")
+    .replace(/3/g, "e").replace(/4/g, "a")
+    .replace(/5/g, "s").replace(/7/g, "t");
+  for (let i = 4; i <= v.length; i++)
+    if (/^[0-9!@#$%^&*._-]*$/.test(v.slice(i)) &&
+        weakOrCommon.has(unleet(v.slice(0, i))))
+      return true;
   const tokens = norm.split("-").filter(
     (t) => t && !/^\d+$/.test(t));
   if (tokens.length >= 2 &&
@@ -639,11 +747,37 @@ export function loadConfig(env = process.env) {
         dbPass = decodeURIComponent(db.password ?? "");
       } catch { /* malformed encoding refused above */ }
       const pass = dbPass.trim().toLowerCase();
+      // B68-A/B: the narrower B67-B DB rule left the
+      // rest of the placeholder class open (squashed-
+      // weak, keyboard/descending walks, example UUID,
+      // my-/demo-/leet shapes the OIDC rule refuses);
+      // judge the DB password by the full
+      // isPlaceholderCredential at any length (A;
+      // superset of B's >= 12 arm), plus the base
+      // replace/change and weak-word shapes. A template
+      // DB user is the same unedited-template shape,
+      // and one credential reused as DB password and
+      // OIDC secret compromises both. Values are never
+      // echoed.
       if (dbPass && ((dbUser && dbPass === dbUser) ||
+          isPlaceholderCredential(dbPass) ||
           /^(replace|change|changeme)/.test(pass) ||
           /(^|[-_])(change-me|replace-with|placeholder|your-password)([-_]|$)/.test(pass) ||
           /^(password|passwd|letmein|admin|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(pass)))
         errors.push("DATABASE_URL password must not be a placeholder in production or with ADDA_IDP set");
+      if (dbUser &&
+          (/^(your[-_]|my[-_]|demo[-_]|replace[-_]|changeme)/i
+            .test(dbUser.trim()) ||
+          ["placeholder", "example", "fixture", "dummy",
+            "sample", "todo", "xxx", "test"]
+            .includes(dbUser.trim().toLowerCase())))
+        errors.push("DATABASE_URL user must not be a placeholder in production or with ADDA_IDP set");
+      const oidcSecret = env.OIDC_CLIENT_SECRET ?? "";
+      if (dbPass.length >= 12 && oidcSecret &&
+          (oidcSecret === dbPass ||
+            oidcSecret.includes(dbPass) ||
+            dbPass.includes(oidcSecret)))
+        errors.push("OIDC_CLIENT_SECRET must differ from the DATABASE_URL password in production or with ADDA_IDP set");
     }
   } else if (deployed) {
     errors.push("DATABASE_URL must specify a PostgreSQL host and database");
@@ -787,11 +921,34 @@ export function loadConfig(env = process.env) {
     const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
     const clientSquash = squash(oidc.clientId);
     const secretSquash = squash(env.OIDC_CLIENT_SECRET ?? "");
-    if (clientSquash.length >= 6 && secretSquash &&
-        (secretSquash === clientSquash ||
-          (secretSquash.startsWith(clientSquash) &&
-            /^\d+$/.test(secretSquash.slice(clientSquash.length)))))
+    // B68-A: a separator-resquashed client id embedded
+    // anywhere in the secret, its reverse, or the public
+    // issuer/App-Link host as the secret is the same
+    // derived-from-public placeholder (raw containment
+    // above only saw the verbatim client id).
+    const publicSquashes = [clientSquash,
+      [...clientSquash].reverse().join(""),
+      squash(URL.parse(oidc.issuer)?.hostname ?? ""),
+      squash(appLinkHost)];
+    if ((secretSquash && publicSquashes.some((pub) =>
+        pub.length >= 8 && secretSquash.includes(pub))) ||
+        (clientSquash.length >= 6 && secretSquash &&
+          (secretSquash === clientSquash ||
+            (secretSquash.startsWith(clientSquash) &&
+              /^\d+$/.test(secretSquash.slice(clientSquash.length))))))
       errors.push("OIDC_CLIENT_SECRET must differ from OIDC_CLIENT_ID when ADDA_IDP is set or in production");
+    // B68-B: a secret built from the public issuer or
+    // App-Link host ("id.adda-app.com-123456",
+    // "adda-app-com-secret-99") is derived from public
+    // config, not secret.
+    const hostSquashes = [
+      URL.parse(oidc.issuer)?.hostname ?? "", appLinkHost]
+      .flatMap((h) => [h,
+        h.split(".").slice(1).join(".")])
+      .map(squash).filter((h) => h.length >= 8);
+    if (secretSquash && hostSquashes.some(
+        (h) => secretSquash.includes(h)))
+      errors.push("OIDC_CLIENT_SECRET must not be derived from the issuer/App-Link host when ADDA_IDP is set or in production");
   }
   // SEC-02 G2: production without ADDA_IDP used to silently drop
   // the App Links requirement (idp=null, no host accepted), so

@@ -303,8 +303,12 @@ test("privacy counts + cleanup 180d", async (t) => {
   assert.ok(picked.includes("covers"));
   // Cleanup past 180d removes cover + audit (backdated rows;
   // a future JS clock is refused by the cleanup skew guard).
+  // B68-A: backdate from the fixed cleanup clock, not the
+  // real DB clock -- once real time passed NOW + 1d the
+  // row was only ~180d old at cleanup and survived.
   await f.query(`UPDATE orbit_covers
-    SET created_at = created_at - interval '181 days'`);
+    SET created_at = to_timestamp(${NOW / 1000})
+      - interval '181 days'`);
   const cleanup = databaseCleanup(f.db, () => NOW);
   const counts = await cleanup.runOnce();
   assert.equal(counts.coversExpired, 1);

@@ -34,6 +34,16 @@ const uuidOk = (v) => typeof v === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
 const blobOk = (v) => typeof v === "string" && v.length >= 1 &&
   v.length <= 262144 && /^[A-Za-z0-9_-]+$/.test(v);
+// B68-C: coordinated blobs (commit/welcome/key package)
+// cap at 65536 in mls.mjs blobOk; the adapter's 262144
+// cap let it advance library state on a commit/welcome
+// coordination can never store, forking the two. Those
+// blobs use the coordination cap here; ciphertext keeps
+// the larger cap (65536 plaintext + library overhead is
+// not a coordinated blob).
+const coordinatedBlobOk = (v) => typeof v === "string" &&
+  v.length >= 1 && v.length <= 65536 &&
+  /^[A-Za-z0-9_-]+$/.test(v);
 const FORBIDDEN_KEYS = ["plaintext", "plainText", "privateKey",
   "secretKey", "groupSecret", "exporterSecret", "keyMaterial"];
 // B66-A: B65-C refused the exact names above, but case,
@@ -81,7 +91,19 @@ const normalizeKey = (k) => typeof k === "string"
 const FORBIDDEN_STEMS = ["plaintext", "privatekey",
   "secret", "keymaterial", "password", "accesstoken",
   "refreshtoken", "authtoken", "bearertoken",
-  "credential", "seedphrase", "exporter"];
+  "credential", "seedphrase", "exporter",
+  // B68-A/C: compounds embedding the remaining key
+  // stems (mySigningKey, apiKeyValue, mnemonicPhrase,
+  // sessionKeyBytes, keyPairHex) and bare
+  // seed/private/passphrase crossed; the whole-name
+  // set only judged exact names. No legitimate field
+  // embeds these (keyPackages embeds none).
+  "signingkey", "sessionkey", "chainkey", "rootkey",
+  "identitykey", "senderkey", "encryptionkey",
+  "decryptionkey", "masterkey", "apikey", "keypair",
+  "mnemonic", "passphrase", "epochkey", "derivedkey",
+  "senderdatakey", "accesskey", "authkey", "private",
+  "seed"];
 const FORBIDDEN_COMPOUNDS = new Set(["epochkey",
   "encryptionkey", "decryptionkey", "masterkey",
   "apikey", "senderdatakey", "derivedkey"]);
@@ -92,16 +114,40 @@ const isForbiddenName = (k) => {
     FORBIDDEN_STEMS.some((stem) => n.includes(stem));
 };
 const hasForbiddenKey = (obj, allowPlaintext = false) => {
-  try {
-    for (let o = obj; o && o !== Object.prototype;
+  // B68-A: only top-level names were judged, so key
+  // material nested in a meta object/list
+  // ({meta:{privateKey}}, [{privateKey}]) crossed the
+  // boundary silently on args, entries and results.
+  // Recurse bounded (depth 6, cycle = forbidden) over
+  // own data properties; an accessor-valued field is
+  // shapeless wiring (its value cannot be judged
+  // without invoking it), and the exact-plaintext
+  // allowance applies only at the top level.
+  const seen = new Set();
+  const walk = (value, depth, top) => {
+    if (!value || typeof value !== "object") return false;
+    if (depth > 6 || seen.has(value)) return true;
+    seen.add(value);
+    for (let o = value; o && o !== Object.prototype;
         o = Object.getPrototypeOf(o)) {
       for (const k of Reflect.ownKeys(o)) {
-        if (allowPlaintext && k === "plaintext") continue;
+        if (top && allowPlaintext && k === "plaintext")
+          continue;
         if (isForbiddenName(k)) return true;
       }
+      if (Array.isArray(o)) break;
+    }
+    for (const k of Reflect.ownKeys(value)) {
+      if (k === "length" && Array.isArray(value)) continue;
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (!desc) return true;
+      if (!("value" in desc)) return true;
+      if (walk(desc.value, depth + 1, false)) return true;
     }
     return false;
-  } catch { return true; }
+  };
+  try { return walk(obj, 0, true); }
+  catch { return true; }
 };
 const noForbidden = (obj, allowPlaintext = false) =>
   Boolean(obj) && typeof obj === "object" &&
@@ -294,7 +340,7 @@ export function mlsGroupLifecycle(options = {}) {
     const out = await call("createGroup",
       { roomId, creatorDeviceId, memberDeviceIds: members,
         ciphersuite: MLS_CIPHERSUITE_MTI });
-    check(out.epoch === 0 && blobOk(out.commit), "unavailable");
+    check(out.epoch === 0 && coordinatedBlobOk(out.commit), "unavailable");
     const welcomes = validateWelcomes(out.welcomes, members);
     const g = { epoch: 0, suspended: false,
       roster: new Set([creatorDeviceId, ...members]) };
@@ -327,7 +373,7 @@ export function mlsGroupLifecycle(options = {}) {
       // were spread-dropped before noForbidden saw them.
       check(noForbidden(w) && noForbidden(entry) &&
         uuidOk(entry.deviceId) &&
-        blobOk(entry.welcome) &&
+        coordinatedBlobOk(entry.welcome) &&
         expectedDevices.includes(entry.deviceId) &&
         !seen.has(entry.deviceId), "unavailable");
       seen.add(entry.deviceId);
@@ -358,7 +404,7 @@ export function mlsGroupLifecycle(options = {}) {
     check(g.epoch < 2147483647, "unavailable");
     const out = await call(method,
       { roomId, epoch: g.epoch, ...arg });
-    check(out.epoch === g.epoch + 1 && blobOk(out.commit), "unavailable");
+    check(out.epoch === g.epoch + 1 && coordinatedBlobOk(out.commit), "unavailable");
     const welcomes = validateWelcomes(out.welcomes ?? [], add);
     for (const d of add) g.roster.add(d);
     for (const d of remove) g.roster.delete(d);
@@ -399,7 +445,7 @@ export function mlsGroupLifecycle(options = {}) {
     // packages are client/library blobs, never inspected here.
     check(Array.isArray(keyPackages) && keyPackages.length === add.length &&
       keyPackages.every((k) => noForbidden(k) && uuidOk(k.deviceId) &&
-        blobOk(k.package) && add.includes(k.deviceId)) &&
+        coordinatedBlobOk(k.package) && add.includes(k.deviceId)) &&
       new Set(keyPackages.map((k) => k.deviceId)).size === add.length);
     return commit(roomId, "addMembers",
       { deviceIds: add,
@@ -444,7 +490,7 @@ export function mlsGroupLifecycle(options = {}) {
     return enqueue(snap.roomId, () => processWelcomeLocked(snap));
   }
   async function processWelcomeLocked({ roomId, deviceId, welcome } = {}) {
-    check(uuidOk(roomId) && uuidOk(deviceId) && blobOk(welcome));
+    check(uuidOk(roomId) && uuidOk(deviceId) && coordinatedBlobOk(welcome));
     check(!groups.has(roomId), "id_conflict");
     const out = await call("processWelcome", { roomId, deviceId, welcome });
     // B38-C adversarial: duplicate roster entries were silently

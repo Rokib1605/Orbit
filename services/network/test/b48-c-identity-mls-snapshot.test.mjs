@@ -326,6 +326,10 @@ test("mls commit snapshot: add/remove/blob validated value is used", async () =>
       return { rows: [{ epoch: 0, roster_hash: "h", suspended: false }] };
     if (sql.includes("count(*)::int AS n FROM orbit_mls_commits"))
       return { rows: [{ n: 0 }] };
+    // B68-C integrator: roster-count query (fixture
+    // shape only; a real count(*) always returns a row).
+    if (sql.includes("count(*)::int AS n FROM orbit_mls_members"))
+      return { rows: [{ n: 1 }] };
     if (sql.includes("FROM orbit_mls_members WHERE room_id=$1 AND device_id"))
       return { rows: params[1] === B ? [{ 1: 1 }] : [] };
     if (sql.includes("SELECT owner FROM orbit_rooms"))

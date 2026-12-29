@@ -102,11 +102,26 @@ const EMPTY_SHA256 =
 // of "", "abc", "test", "0", ...) are filled
 // placeholders exactly like the empty-string hash.
 const TEMPLATE_HASHES = new Set();
+// B68-A/B: the word list missed the obvious filled
+// values ("hello", "foo", "secret", "evidence", the
+// app names, "password123", ...), and a sha256
+// template hash truncated to 40 hex passed as a
+// commit. Truncations join the set (they can only
+// match the 40-hex commit shape).
 for (const word of ["", "abc", "test", "0", "1", "null",
-    "{}", "[]", "example", "placeholder", "todo", "pass"])
-  for (const algo of ["sha1", "sha256"])
-    TEMPLATE_HASHES.add(
-      createHash(algo).update(word).digest("hex"));
+    "{}", "[]", "example", "placeholder", "todo", "pass",
+    "hello", "world", "hello world", "foo", "bar",
+    "secret", "evidence", "artifact", "promotion",
+    "adda", "orbit", "changeme", "password",
+    "password123", "letmein", "admin", "default",
+    "sample", "demo", "fixture", "synthetic", "staging",
+    "production", "owner", "review", "device", "123456",
+    "qwerty", "lorem", "welcome", "dummy"])
+  for (const algo of ["sha1", "sha256"]) {
+    const h = createHash(algo).update(word).digest("hex");
+    TEMPLATE_HASHES.add(h);
+    TEMPLATE_HASHES.add(h.slice(0, 40));
+  }
 
 // B67-B: the same copied-from-docs class beyond the
 // empty-string hashes — git empty tree/blob and
@@ -129,7 +144,10 @@ const KNOWN_TEMPLATE_HEX = new Set([
 ]);
 const sentinelHex = (v) => {
   if (KNOWN_TEMPLATE_HEX.has(v) || TEMPLATE_HASHES.has(v)) return true;
-  if (new Set(v).size <= 2) return true;
+  // B68-B: a hash built from only a few hex symbols
+  // (<= 5 of 16; a genuine commit/artifact hash uses
+  // ~15) is a filled placeholder, however non-periodic.
+  if (new Set(v).size <= 5) return true;
   for (let p = 1; p <= v.length / 2; p++) {
     let periodic = true;
     for (let i = p; i < v.length; i++)
@@ -150,6 +168,10 @@ const timeOk = (v) => typeof v === "string" &&
     .test(v) && Number.isFinite(Date.parse(v)) &&
   new Date(Date.parse(v)).toISOString()
     .startsWith(v.slice(0, 19));
+
+// B68-B: bounded memo for manifest-derived artifact
+// hashes (pure function of commit/feature/kind).
+const DERIVED_CACHE = new Map();
 
 export function emptyPromotionManifest(commit) {
   return {
@@ -285,6 +307,13 @@ export function evaluatePromotion(manifest, options = {}) {
     commit.replace(/(.)(.)/g, "$2$1")];
   // B64-C: artifact hash -> first kind + slots using it.
   const artifactUse = new Map();
+  // B68-B: per-(hash,kind) cross-kind-copy verdict
+  // cache, so
+  // the wider checks below stay cheap on a clean
+  // manifest (6 distinct hashes, 336 entries). A later
+  // conflicting hash still poisons earlier slots via
+  // artifactUse.conflict when it is itself judged.
+  const reuseCache = new Map();
   for (const raw of evidenceEntries) {
     const entry = snap(() => ({
       keysOk: exactKeys(raw, ["feature", "kind", "result",
@@ -331,11 +360,51 @@ export function evaluatePromotion(manifest, options = {}) {
     // commit embedded at an offset, or reversed, is the
     // same derived placeholder; a genuine artifact hash
     // does not contain the 40-hex commit either way.
-    const derived = [commit, e.feature, e.kind,
-      `${e.feature}:${e.kind}`].map((s) =>
-      createHash("sha256").update(s).digest("hex"));
-    if (!shaOk(e.artifactSha256) ||
-        derived.includes(e.artifactSha256) ||
+    // B68-A/B: other join orders/separators, case and
+    // newline variants, the manifest timestamps, the
+    // environment label and a double hash of the
+    // commit are the same anyone-can-derive
+    // placeholder, as is a derived hash with a few
+    // digits tweaked (near-duplicate <= 8 of a derived
+    // hash, B67-B class). Cacheable derivations are
+    // memoised (B); per-entry timestamps/environment
+    // are hashed uncached (A).
+    const derivedKey =
+      `${commit}:${e.feature}:${e.kind}`;
+    if (!DERIVED_CACHE.has(derivedKey)) {
+      if (DERIVED_CACHE.size > 8192) DERIVED_CACHE.clear();
+      DERIVED_CACHE.set(derivedKey, [commit, e.feature,
+        e.kind, `${e.feature}:${e.kind}`,
+        `${e.kind}:${e.feature}`, e.feature + e.kind,
+        `${e.feature}-${e.kind}`, `${e.kind}-${e.feature}`,
+        `${e.feature}/${e.kind}`, `${e.kind}/${e.feature}`,
+        `${commit}:${e.kind}`, `${e.kind}:${commit}`,
+        `${commit}:${e.feature}`,
+        `${commit}:${e.feature}:${e.kind}`,
+        `${e.feature}:${e.kind}:${commit}`,
+        commit + e.feature, commit + e.kind,
+        commit.toUpperCase(), commit + "\n",
+        `${e.kind}:pass`, `${e.feature}:${e.kind}:pass`,
+        ENVIRONMENTS[e.kind],
+        `${e.kind}:${ENVIRONMENTS[e.kind]}`,
+        createHash("sha256").update(commit).digest("hex"),
+      ].map((s) =>
+        createHash("sha256").update(s).digest("hex")));
+    }
+    const derived = [...DERIVED_CACHE.get(derivedKey),
+      ...[generatedAt, e.capturedAt, e.environment]
+        .map((s) => typeof s === "string"
+          ? createHash("sha256").update(s).digest("hex")
+          : "")];
+    const nearDerived = shaOk(e.artifactSha256) &&
+      derived.some((d) => {
+        let diff = 0;
+        for (let i = 0; i < 64; i++)
+          if (d[i] !== e.artifactSha256[i] && ++diff > 8)
+            return false;
+        return true;
+      });
+    if (!shaOk(e.artifactSha256) || nearDerived ||
         commitForms.some((form) =>
           e.artifactSha256.includes(form)))
       reasons.push(`artifact_hash_${e.kind}`);
@@ -360,23 +429,82 @@ export function evaluatePromotion(manifest, options = {}) {
     // artifacts differ in ~60 positions, so this cannot
     // refuse a real pair in practice.
     if (shaOk(e.artifactSha256)) {
+      // B68-B: the copied hash transformed (reversed,
+      // byte-reversed, nibble-swapped, rotated) or
+      // tweaked in 9-16 positions was eligible 56;
+      // genuine distinct artifacts differ in ~60 of 64
+      // positions under every such transform.
       const nearDup = (other) => {
         let diff = 0;
         for (let i = 0; i < 64; i++)
           if (other[i] !== e.artifactSha256[i] &&
-              ++diff > 8) return false;
+              ++diff > 16) return false;
         return true;
       };
-      const self = artifactUse.get(e.artifactSha256);
-      const conflicts = [];
-      for (const [otherHash, use] of artifactUse) {
-        if (otherHash === e.artifactSha256) {
-          if (use.conflict || use.kind !== e.kind)
-            conflicts.push(use);
-        } else if ((use.conflict || use.kind !== e.kind) &&
-            nearDup(otherHash)) {
-          conflicts.push(use);
+      const copiedFrom = (other) => {
+        if (nearDup(other) ||
+            nearDup([...other].reverse().join("")) ||
+            nearDup(other.match(/../g).reverse().join("")) ||
+            nearDup(other.replace(/(.)(.)/g, "$2$1")))
+          return true;
+        for (let off = 1; off < 64; off++) {
+          let diff = 0;
+          for (let i = 0; i < 64; i++)
+            if (other[(i + off) % 64] !==
+                e.artifactSha256[i] && ++diff > 16)
+              break;
+          if (diff <= 16) return true;
         }
+        return false;
+      };
+      const self = artifactUse.get(e.artifactSha256);
+      // B68-A: the same copied hash transformed --
+      // reversed, byte-reversed, nibble-swapped, or
+      // rotated by any offset (cyclic substring, incl.
+      // rotated transforms, which B68-B's nearDup
+      // rotation of the original alone misses) -- is
+      // the same placeholder across kinds; a genuine
+      // distinct artifact is never a transform of
+      // another. Judged alongside B68-B copiedFrom
+      // (near-duplicate <= 16 under transforms).
+      const transformed = (other) => {
+        const forms = [other, [...other].reverse().join(""),
+          other.match(/../g).reverse().join(""),
+          other.replace(/(.)(.)/g, "$2$1")];
+        return forms.some((form) =>
+          (form + form).includes(e.artifactSha256));
+      };
+      const cacheKey = `${e.artifactSha256}:${e.kind}`;
+      const conflicts = [];
+      if (reuseCache.get(cacheKey)) {
+        // Same hash+kind already judged copied: this
+        // slot is poisoned too (earlier slots were
+        // poisoned when first judged, or via
+        // use.conflict by the conflicting entry).
+        if (self && !self.conflict) {
+          self.conflict = true;
+          for (const [f, k] of self.slots) {
+            satisfied.get(f).delete(k);
+            blockers[f].push(`artifact_reuse_${k}`);
+          }
+        }
+        reasons.push(`artifact_reuse_${e.kind}`);
+      } else if (!reuseCache.has(cacheKey) || self?.conflict) {
+        for (const [otherHash, use] of artifactUse) {
+          if (otherHash === e.artifactSha256) {
+            if (use.conflict || use.kind !== e.kind)
+              conflicts.push(use);
+          } else if ((use.conflict ||
+              use.kind !== e.kind) &&
+              copiedFrom(otherHash)) {
+            conflicts.push(use);
+          } else if ((use.conflict ||
+              use.kind !== e.kind) &&
+              transformed(otherHash)) {
+            conflicts.push(use);
+          }
+        }
+        reuseCache.set(cacheKey, conflicts.length > 0);
       }
       if (conflicts.length) {
         for (const use of conflicts) {

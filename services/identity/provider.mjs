@@ -45,6 +45,13 @@ const isPlaceholderCredential = (value) => {
   if (/(^|-)(change-me|changeme|replace-me|replace-with|replace-this|insert|todo|fill-in|fill-this|placeholder)(-|$)/.test(norm) ||
       /(^|-)your-([a-z]+-)*(here|id|secret)(-|$)/.test(norm))
     return true;
+  // B68-A/C: B67-B config parity -- RFC example/nil-ish/
+  // repeated-digit UUID and my-*/demo-* template ids.
+  if (v === "123e4567-e89b-12d3-a456-426614174000" ||
+      /^0{8}-0{4}-[0-9a-f]{4}-[0-9a-f]{4}-0{11}[0-9a-f]$/.test(v) ||
+      /^([0-9a-f])\1{7}-\1{4}-4\1{3}-[89ab]\1{3}-\1{12}$/.test(v) ||
+      /^(my|demo)-[a-z0-9][a-z0-9-]*$/.test(norm))
+    return true;
   if (/^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*._-]*$/.test(v) ||
       /^(password|passwd|letmein|admin|secret|default|welcome|qwerty)[0-9!@#$%^&*]*$/
         .test(v.replace(/[-_. ]/g, "")))
@@ -58,16 +65,24 @@ const isPlaceholderCredential = (value) => {
   const alnum = v.replace(/[^a-z0-9]/g, "");
   if (alnum.length >= 8) {
     let steps = 0;
+    // B68-A/C: descending sequences (B67-B config parity).
+    let downSteps = 0;
     for (let i = 1; i < alnum.length; i++) {
       const d = alnum.charCodeAt(i) - alnum.charCodeAt(i - 1);
       if (d === 1 ||
           (alnum[i - 1] === "9" && alnum[i] === "0"))
         steps++;
+      if (d === -1 ||
+          (alnum[i - 1] === "0" && alnum[i] === "9"))
+        downSteps++;
     }
     if (steps >= (alnum.length - 1) * 0.75) return true;
+    if (downSteps >= (alnum.length - 1) * 0.75)
+      return true;
     for (const row of ["qwertyuiop", "asdfghjkl",
         "zxcvbnm", "1234567890",
         "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
+        "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p",
         "qazwsxedcrfvtgbyhnujm"]) {
       for (const dir of [row, [...row].reverse().join("")]) {
         let best = 0;
@@ -89,9 +104,18 @@ const secretDerivedFromClientId = (clientId, secret) => {
       typeof secret !== "string") return false;
   const squash = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   const c = squash(clientId), s = squash(secret);
-  return c.length >= 6 && s.length > 0 &&
-    (s === c || (s.startsWith(c) &&
-      /^\d+$/.test(s.slice(c.length))));
+  // B68-A/C: raw containment either direction (B67-B) and
+  // separator-resquashed/reversed client id embedded in
+  // the secret (config parity).
+  return (clientId.length >= 8 &&
+      (secret.includes(clientId) ||
+        clientId.includes(secret))) ||
+    (c.length >= 8 && s.length > 0 &&
+      (s.includes(c) ||
+        s.includes([...c].reverse().join("")))) ||
+    (c.length >= 6 && s.length > 0 &&
+      (s === c || (s.startsWith(c) &&
+        /^\d+$/.test(s.slice(c.length)))));
 };
 // B67-A: canonical real host parity (config.mjs
 // B66-A/B67-A): label <= 63, host <= 253, alpha-only
@@ -135,6 +159,21 @@ const isPlaceholderOrLocalHost = (hostname) => {
     labels.at(-3) === "example" &&
     ["co", "org", "com", "net", "ac"].includes(labels.at(-2)) &&
     /^[a-z]{2}$/.test(labels.at(-1));
+  // B68-A/C: template labels anywhere and bare public
+  // suffixes (B67-B config parity).
+  if (labels.some((l) => ["example", "yourdomain",
+      "your-domain", "yoursite", "your-site",
+      "placeholder"].includes(l)))
+    return true;
+  if (["co.uk", "org.uk", "ac.uk", "com.au", "net.au",
+      "org.au", "co.nz", "com.bd", "net.bd", "org.bd",
+      "co.in", "com.br", "com.cn", "com.tw", "co.jp",
+      "co.kr", "github.io", "gitlab.io", "appspot.com",
+      "herokuapp.com", "netlify.app", "vercel.app",
+      "firebaseapp.com", "web.app", "pages.dev",
+      "workers.dev", "s3.amazonaws.com",
+      "azurewebsites.net", "cloudfront.net"].includes(host))
+    return true;
   return exampleCcSld ||
     host === "localhost" || host.endsWith(".localhost") ||
     ["invalid", "example", "test", "local", "internal",
