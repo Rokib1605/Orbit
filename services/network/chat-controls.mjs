@@ -3,6 +3,25 @@
 // preference, saved-message bookmarks. Drafts are local-only.
 // Optimistic versioning prevents multi-device overwrite races.
 import { NetworkFailure } from "./delivery.mjs";
+import { MAX_AHEAD_366D_MS, parseIsoInstantMs,
+  parseIsoWithOffsetMs } from "./time.mjs";
+
+// muteUntil tri-state (unchanged semantics, INT-next9-A grammar):
+//   undefined -> { kind: "absent" }  no change to the stored mute
+//   null      -> { kind: "unmute" }  clears the mute (only way to)
+//   string    -> { kind: "mute", ms } ISO-8601 with offset only
+//                (shared time.mjs grammar), strictly future and
+//                <= now + 366 days; a past instant is rejected,
+//                never treated as an unmute or stored expired.
+// Anything else (epoch number, offset-less/date-only string,
+// rollover date, array, boolean, ...) -> null, which the caller
+// maps to the existing invalid_request.
+export function parseMuteUntil(value, nowMs) {
+  if (value === undefined) return { kind: "absent" };
+  if (value === null) return { kind: "unmute" };
+  const ms = parseIsoWithOffsetMs(value, nowMs, MAX_AHEAD_366D_MS);
+  return ms === null ? null : { kind: "mute", ms };
+}
 
 const uuid = (v) =>
   typeof v === "string" &&
@@ -41,13 +60,22 @@ export function chatControls(database, resolve, clock = Date.now) {
         fields[key] = data[key];
       }
     }
+    let muteMs = null;
+    const setNow = clock();
     if (data.muteUntil !== undefined) {
+      // B14-B AJ2: grammar/calendar/offset only here. The
+      // future window used to run before the transaction, so
+      // an exact lost-response retry arriving after muteUntil
+      // failed invalid_request and the AH6 no-op replay below
+      // could never run (the AI1 mirror). The window now
+      // applies inside, after membership + the no-op check,
+      // to a genuinely state-changing mute only. Absent is
+      // handled by the guard above; null is unmute.
       if (data.muteUntil === null) fields.muteUntil = null;
       else {
-        const at = new Date(data.muteUntil);
-        check(Number.isFinite(at.getTime()) && at.getTime() > clock() &&
-          at.getTime() <= clock() + 366 * 24 * 3600_000);
-        fields.muteUntil = at;
+        muteMs = parseIsoInstantMs(data.muteUntil);
+        check(muteMs !== null);
+        fields.muteUntil = new Date(muteMs);
       }
     }
     check(Object.keys(fields).length > 0);
@@ -62,10 +90,6 @@ export function chatControls(database, resolve, clock = Date.now) {
         [principal.accountId, data.room],
       );
       const currentVersion = existing?.version ?? 0;
-      if (data.expectedVersion !== undefined &&
-          data.expectedVersion !== currentVersion) {
-        throw new NetworkFailure("id_conflict");
-      }
       const next = {
         pinned: fields.pinned ?? existing?.pinned ?? false,
         archived: fields.archived ?? existing?.archived ?? false,
@@ -74,6 +98,46 @@ export function chatControls(database, resolve, clock = Date.now) {
           : existing?.mute_until ?? null,
         readReceipts: fields.readReceipts ?? existing?.read_receipts ?? true,
       };
+      // B12-B AH6: a set that changes nothing still bumped
+      // the version, and a lost-response retry carrying the
+      // original expectedVersion then failed id_conflict
+      // even though the desired state was already stored
+      // (verified: set pinned expectedVersion 0 -> v1, exact
+      // retry id_conflict, bare no-op set -> v2, breaking
+      // every other device's expectedVersion). A no-op set
+      // is an idempotent replay: return the stored row
+      // unchanged, whatever expectedVersion it carried. A
+      // set that would change state still enforces
+      // expectedVersion exactly as before.
+      // B29-B AY3: AH6's no-op replay required an existing
+      // row, so a first set equal to the implicit defaults
+      // inserted version 1 -- and the next device's first real
+      // change carrying expectedVersion 0 then id_conflicted
+      // although nothing had ever changed. A fresh default set
+      // is the same no-op: return the default view at
+      // version 0 and store nothing.
+      if (!existing && !next.pinned && !next.archived &&
+          next.muteUntil === null && next.readReceipts)
+        return { room: data.room, pinned: false, archived: false,
+          muteUntil: null, readReceipts: true, version: 0 };
+      if (existing &&
+          next.pinned === existing.pinned &&
+          next.archived === existing.archived &&
+          next.readReceipts === existing.read_receipts &&
+          (next.muteUntil === null
+            ? existing.mute_until === null
+            : existing.mute_until !== null &&
+              +next.muteUntil === +existing.mute_until))
+        return view(existing);
+      // AJ2: a state-changing mute must still be strictly
+      // future and within the 366-day horizon, against the
+      // single clock read taken above.
+      if (muteMs !== null)
+        check(muteMs > setNow && muteMs <= setNow + MAX_AHEAD_366D_MS);
+      if (data.expectedVersion !== undefined &&
+          data.expectedVersion !== currentVersion) {
+        throw new NetworkFailure("id_conflict");
+      }
       const row = await one(
         db,
         `INSERT INTO orbit_chat_prefs(account_id,room_id,pinned,archived,
@@ -111,6 +175,20 @@ export function chatControls(database, resolve, clock = Date.now) {
       typeof data.saved === "boolean");
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // B5-B AA2: unsave must not require current membership.
+      // The 1000 cap counts every saved row, but a bookmark in a
+      // room the account was removed from (or that closed) was
+      // hidden from savedList AND un-unsavable (member check),
+      // so inaccessible rows permanently consumed cap slots
+      // (verified). Deleting one's own bookmark row needs no
+      // room access; it can only lower the count.
+      if (!data.saved) {
+        await db.query(
+          "DELETE FROM orbit_saved_messages WHERE account_id=$1 AND event_id=$2",
+          [principal.accountId, data.eventId],
+        );
+        return { eventId: data.eventId, saved: false };
+      }
       await member(db, principal, data.room);
       if (data.saved) {
         const event = await one(
@@ -123,21 +201,42 @@ export function chatControls(database, resolve, clock = Date.now) {
           [data.eventId, data.room, principal.accountId],
         );
         check(event, "unavailable");
+        // B3-B: saved bookmarks were uncapped (verified 1001st
+        // save accepted; savedList only ever returns 200, so
+        // rows past any cap are pure storage growth at
+        // saved_set's 60/min). Cap at 1000 per account, exact
+        // under a per-account advisory lock (namespace
+        // 246187112, new; taken after the room lock in member(),
+        // and no other path takes 112, so no lock cycle).
+        // Re-saving an already-saved event stays idempotent
+        // at cap.
+        await db.query(
+          "SELECT pg_advisory_xact_lock(246187112, hashtext($1))",
+          [principal.accountId]);
+        const already = await one(db,
+          `SELECT 1 FROM orbit_saved_messages
+           WHERE account_id=$1 AND event_id=$2`,
+          [principal.accountId, data.eventId]);
+        if (!already) {
+          const { n } = await one(db,
+            `SELECT count(*)::int AS n FROM orbit_saved_messages
+             WHERE account_id=$1`, [principal.accountId]);
+          check(n < 1000, "rate_limited");
+        }
         await db.query(
           `INSERT INTO orbit_saved_messages(account_id,room_id,event_id)
            VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
           [principal.accountId, data.room, data.eventId],
         );
-      } else {
-        await db.query(
-          "DELETE FROM orbit_saved_messages WHERE account_id=$1 AND event_id=$2",
-          [principal.accountId, data.eventId],
-        );
       }
-      return { eventId: data.eventId, saved: data.saved };
+      return { eventId: data.eventId, saved: true };
     });
   }
 
+  // B28-B AX5: LIMIT was 200 while save() caps at 1000, so
+  // saved messages past the newest 200 were unreachable through
+  // the API (no cursor). Return up to the save cap; the response
+  // stays bounded by that same cap.
   async function savedList(access) {
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
@@ -150,7 +249,7 @@ export function chatControls(database, resolve, clock = Date.now) {
          JOIN orbit_events e ON e.room_id=s.room_id AND e.id=s.event_id
          WHERE s.account_id=$1 AND e.seq > m.joined_after AND e.kind='message'
            AND NOT EXISTS (SELECT 1 FROM orbit_events d
-             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete') ORDER BY s.saved_at DESC LIMIT 200`,
+             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete') ORDER BY s.saved_at DESC LIMIT 1000`,
         [principal.accountId],
       );
       return rows;

@@ -1,7 +1,4 @@
 import {randomUUID as uuid} from "node:crypto";
-import {mkdtemp,rm} from "node:fs/promises";
-import {tmpdir} from "node:os";
-import {join} from "node:path";
 import pg from "pg";
 import {PGlite} from "@electric-sql/pglite";
 import {migrate,postgres} from "../database.mjs";
@@ -20,12 +17,12 @@ export async function testDatabase(t) {
     db=postgres(real,{schema});
     cleanup=async()=>{try{await admin.query("DROP SCHEMA "+schema+" CASCADE");}finally{await admin.end();}};
   } else {
-    const dir=await mkdtemp(join(tmpdir(),"orbit-test-"));
-    const raw=new PGlite(dir);
+    // Fresh in-memory database per test. The delivery restart harness
+    // intentionally retains its separate disk-backed PGlite data directory.
+    const raw=new PGlite();
     db={transaction:work=>raw.transaction(work),close:()=>raw.close()};
-    cleanup=()=>rm(dir,{recursive:true,force:true});
   }
-  t.after(async()=>{try{await db.close();}finally{await cleanup();}});
+  t.after(async()=>{try{await db.close();}finally{await cleanup?.();}});
   await migrate(db);
   return db;
 }

@@ -42,14 +42,17 @@ async function setup(t) {
 }
 const blob = (n) => Buffer.from("synthetic-" + n).toString("base64url");
 
-test("key packages: register, claim once, expiry, duplicate rejected",
+test("key packages: register, claim once, expiry, duplicate replayed",
   async (t) => {
     const { people, s, tokens, advance } = await setup(t);
-    await s.mls.registerKeyPackage(tokens[1],
+    const kp1 = await s.mls.registerKeyPackage(tokens[1],
       { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: "T".repeat(43) });
-    await assert.rejects(s.mls.registerKeyPackage(tokens[1],
-      { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: "T".repeat(43) }),
-      (e) => e.code === "id_conflict");
+    // B17-B AM2: exact retry replays duplicate (was id_conflict
+    // pin); consumed packages still conflict (b17-b-adv).
+    const kp1Retry = await s.mls.registerKeyPackage(tokens[1],
+      { package: blob("kp1"), ttlMinutes: 60, credentialThumbprint: "T".repeat(43) });
+    assert.equal(kp1Retry.id, kp1.id);
+    assert.equal(kp1Retry.duplicate, true);
     const claimed = await s.mls.claimKeyPackage(tokens[0],
       { deviceId: people[1].deviceId });
     assert.equal(claimed.package, blob("kp1"));
@@ -67,8 +70,11 @@ test("epochs: add, stale, replay, concurrent conflict, removal rekey",
     const { db, people, group, s, tokens } = await setup(t);
     const created = await s.mls.createGroup(tokens[0], { room: group });
     assert.equal(created.epoch, 0);
-    await assert.rejects(s.mls.createGroup(tokens[0], { room: group }),
-      (e) => e.code === "room_conflict");
+    // B13-B AI4: creator's own retry is duplicate:true, not
+    // room_conflict (contract change, see b13-b-adv AI4).
+    const recreated = await s.mls.createGroup(tokens[0], { room: group });
+    assert.equal(recreated.duplicate, true);
+    assert.equal(recreated.epoch, 0);
     // Non-roster device cannot commit.
     await assert.rejects(s.mls.commit(tokens[1], {
       room: group, commitId: uuid(), epoch: 0, commit: blob("c0"),
@@ -156,11 +162,14 @@ test("welcome queue: member queues, target claims once", async (t) => {
     room: group, commitId: uuid(), epoch: 0, commit: blob("add"),
     add: [{ accountId: people[1].accountId, deviceId: people[1].deviceId }],
   });
-  await s.mls.queueWelcome(tokens[0], { room: group,
+  const welcome1 = await s.mls.queueWelcome(tokens[0], { room: group,
     deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") });
-  await assert.rejects(s.mls.queueWelcome(tokens[0], { room: group,
-    deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") }),
-    (e) => e.code === "id_conflict");
+  // B17-B AM1: exact retry replays duplicate (was id_conflict
+  // pin); a different blob for the slot still conflicts.
+  const welcomeRetry = await s.mls.queueWelcome(tokens[0], { room: group,
+    deviceId: people[1].deviceId, epoch: 1, welcome: blob("welcome1") });
+  assert.equal(welcomeRetry.id, welcome1.id);
+  assert.equal(welcomeRetry.duplicate, true);
   // Non-member device gets nothing; target claims, with REV-02
   // 10-minute redelivery grace (client dedupes by welcome id).
   assert.deepEqual(await s.mls.claimWelcomes(tokens[2]), []);

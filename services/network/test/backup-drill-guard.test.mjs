@@ -27,7 +27,7 @@ test("backup drill refuses without explicit disposable ack", () => {
 
 test("backup drill refuses non-loopback and non-postgres URLs", () => {
   for (const url of [
-    "postgres://u@db.example.com:5432/adda",
+    "postgres://u@db.adda-sec02-synthetic.com:5432/adda",
     "postgres://u@10.0.0.5:5432/adda",
     "mysql://u@127.0.0.1/adda",
     "not a url",

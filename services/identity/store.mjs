@@ -2,11 +2,14 @@ import { installPhone } from "../alpha/phone.mjs";
 import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomInt, randomUUID } from "node:crypto";
-import { check, Rejected, secret, digest } from "./provider-support.mjs";
-export { check, Rejected, secret, digest } from "./provider-support.mjs";
+import { secret, digest, Rejected, check } from "./provider-support.mjs";
+export { secret, digest, Rejected, check };
 const minute = 60_000,
   ttl = 10 * minute;
 export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}) {
+  // REV-15 adversarial: only exact true installs the alpha
+  // phone/delivery lab; a truthy "false" previously did.
+  alpha1 = alpha1 === true;
   const db = new DatabaseSync(path);
   db.exec(`
  PRAGMA foreign_keys=ON;
@@ -45,19 +48,35 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     );
   }
   function account(issuer, subject, alias) {
-    check(typeof subject === "string" && !!subject);
+    // B6-B AB5: only subject was shape-checked. A 100k alias
+    // was stored and echoed in state/friends, and a null
+    // issuer was silently swallowed by INSERT OR IGNORE
+    // (NOT NULL conflict ignored, account() returned
+    // undefined -- verified). Bound every field like the
+    // provider does (sub <=255, alias sliced to 30 there;
+    // 128 here is generous) and require the row to exist.
+    check(typeof issuer === "string" && issuer.length >= 1 &&
+      issuer.length <= 512 && typeof subject === "string" &&
+      subject.length >= 1 && subject.length <= 255 &&
+      typeof alias === "string" && alias.length >= 1 &&
+      alias.length <= 128, 400);
+    // B30-B AZ2: INSERT OR IGNORE froze the first-seen alias
+    // forever; every login re-presents the current IdP alias,
+    // so follow it (id/issuer/subject identity unchanged).
     run(
-      "INSERT OR IGNORE INTO users VALUES(?,?,?,?)",
+      "INSERT INTO users VALUES(?,?,?,?) ON CONFLICT(issuer,subject) DO UPDATE SET alias=excluded.alias",
       randomUUID(),
       issuer,
       subject,
       alias,
     );
-    return get(
+    const row = get(
       "SELECT id,alias FROM users WHERE issuer=? AND subject=?",
       issuer,
       subject,
     );
+    check(row, 400);
+    return row;
   }
   function devices(uid) {
     prune();
@@ -82,6 +101,21 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     return { access, refresh };
   }
   function register(uid, credential, label) {
+    // B6-B AB5: credential/label were unvalidated -- a 100k
+    // public key, 100k label and negative counter were stored
+    // verbatim (verified). WebAuthn credential ids/keys are
+    // small; the server already slices labels to 36.
+    check(typeof uid === "string" && uid.length >= 1 &&
+      credential && typeof credential === "object" &&
+      typeof credential.id === "string" &&
+      credential.id.length >= 1 && credential.id.length <= 1024 &&
+      credential.publicKey instanceof Uint8Array &&
+      credential.publicKey.length >= 1 &&
+      credential.publicKey.length <= 4096 &&
+      Number.isSafeInteger(credential.counter) &&
+      credential.counter >= 0 && credential.counter <= 4294967295 &&
+      typeof label === "string" && label.length >= 1 &&
+      label.length <= 64, 400);
     return tx(() => {
       prune();
       const count = get(
@@ -121,6 +155,16 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     });
   }
   function authenticate(uid, credential, previous, counter) {
+    // B6-B AB5: the signature counter could regress (verified
+    // -5 -> -100 accepted), defeating clone detection at this
+    // layer if the caller/library check is bypassed. Counters
+    // are uint32 and must increase, except the always-zero
+    // authenticators WebAuthn allows (0 -> 0).
+    check(typeof uid === "string" && typeof credential === "string" &&
+      Number.isSafeInteger(previous) && previous >= 0 &&
+      previous <= 4294967295 && Number.isSafeInteger(counter) &&
+      counter >= 0 && counter <= 4294967295 &&
+      (counter > previous || (counter === 0 && previous === 0)), 400);
     return tx(() => {
       const d = get(
         "SELECT * FROM devices WHERE credential=? AND uid=? AND status='trusted' AND counter=?",
@@ -139,6 +183,12 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     });
   }
   function actor(access, pending = false) {
+    // B34-B BD4: a non-string/unbounded access token reached
+    // createHash().update() as an opaque TypeError (or a whole
+    // 100k hash) instead of 401 sign_in. Real tokens are the
+    // 43-char secret() shape; 128 is generous.
+    check(typeof access === "string" && access.length <= 128,
+      401, "sign_in");
     prune();
     const a = get(
       "SELECT s.id sid,d.id device,d.uid,d.status,d.deadline,u.alias FROM sessions s JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid WHERE s.access=? AND s.until>? AND d.status IN ('trusted','pending')",
@@ -156,6 +206,8 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
     return a;
   }
   function rotate(token) {
+    check(typeof token === "string" && token.length <= 128,
+      401, "sign_in"); // BD4, as actor
     const result = tx(() => {
       prune();
       const hash = digest(token || "");
@@ -239,9 +291,18 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       run("DELETE FROM invites WHERE hash=?", digest(code));
       run("INSERT OR IGNORE INTO friends VALUES(?,?)", ...pair);
     } else if (op === "block") {
-      check(typeof id === "string" && id !== uid);
+      // B5-B AA5: blocking required an existing friendship
+      // (the DELETE's changes count was checked), so a stranger
+      // or group co-member could not be blocked here -- the
+      // network service explicitly allows that (MB22:
+      // "blocking must not require friendship"). Require only
+      // that the target account exists (bounds blocks rows to
+      // real accounts, like the network check), then unfriend
+      // if needed.
+      check(typeof id === "string" && id !== uid &&
+        get("SELECT id FROM users WHERE id=?", id));
       const pair = [uid, id].sort();
-      check(run("DELETE FROM friends WHERE a=? AND b=?", ...pair).changes);
+      run("DELETE FROM friends WHERE a=? AND b=?", ...pair);
       run("INSERT OR IGNORE INTO blocks VALUES(?,?)", uid, id);
       for (const [owner, recipient] of [
         [uid, id],
@@ -253,6 +314,11 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
           owner,
         );
     } else if (op === "unblock") {
+      // B5-B AA5: unblock was the one relationship op with no
+      // id type check; a non-string id reached the SQLite
+      // binder and threw an opaque TypeError (500) instead of
+      // a clean rejection (verified).
+      check(typeof id === "string", 400);
       for (const [owner, recipient] of [
         [uid, id],
         [id, uid],
@@ -288,9 +354,16 @@ export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}
       ...relationships(a.uid),
     };
   }
-  function mutate(access, { op, id, code }) {
+  function mutate(access, data) {
+    // BD4: null/string data destructured-threw TypeError.
+    // Auth still runs first (BC4 pattern); shape is 400 after.
+    const { op, id, code } =
+      data && typeof data === "object" && !Array.isArray(data)
+        ? data : {};
     return tx(() => {
       const a = actor(access, op === "logout");
+      check(data && typeof data === "object" && !Array.isArray(data),
+        400, "invalid_request");
       const uid = a.uid;
       const device = () =>
         get("SELECT * FROM devices WHERE uid=? AND id=?", uid, id);

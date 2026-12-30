@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import pg from "pg";
 import { PGlite } from "@electric-sql/pglite";
-import { migrate, postgres } from "../database.mjs";
+import { migrate, postgres, schemaVersion } from "../database.mjs";
 import { delivery } from "../delivery.mjs";
 
 const real = process.env.ORBIT_TEST_DATABASE_URL;
@@ -232,6 +232,10 @@ test("session-bound delivery, token rotation, reuse detection and device revocat
   await h.restart();
   s=sessions({transaction:h.transaction},clock);
   assert.equal((await s.delivery.sync(renewed.access,{room:group})).next,1);
+  // REV-07: replaying the just-used token within the 10 s grace would
+  // mint one grace pair (covered in rev07-a); advance past grace so
+  // this asserts the original after-grace reuse-nukes-family rule.
+  now+=11_000;
   await assert.rejects(s.rotate(first.refresh),rejected("sign_in"));
   await assert.rejects(s.delivery.send(renewed.access,packet(group)),rejected("sign_in"));
   await assert.rejects(s.rotate(renewed.refresh),rejected("sign_in"));
@@ -243,10 +247,14 @@ test("session-bound delivery, token rotation, reuse detection and device revocat
   await assert.rejects(s.delivery.sync(fourth.access,{room:group}),rejected("sign_in"));
   await assert.rejects(s.rotate(fourth.refresh),rejected("sign_in"));
   const fifth=await s.issue(verify(a));
+  // REV-07 grace: concurrent same-token rotation = winner + exactly
+  // one grace pair; a third presentation is reuse and nukes the
+  // family, killing both pairs.
   const concurrent=await Promise.allSettled([s.rotate(fifth.refresh),s.rotate(fifth.refresh)]);
-  assert.equal(concurrent.filter(r=>r.status==="fulfilled").length,1);
-  const winner=concurrent.find(r=>r.status==="fulfilled").value;
-  await assert.rejects(s.delivery.sync(winner.access,{room:group}),rejected("sign_in"));
+  assert.equal(concurrent.filter(r=>r.status==="fulfilled").length,2);
+  await assert.rejects(s.rotate(fifth.refresh),rejected("sign_in"));
+  for (const r of concurrent)
+    await assert.rejects(s.delivery.sync(r.value.access,{room:group}),rejected("sign_in"));
   const sixth=await s.issue(verify(a));
   now+=24*60*60_000;
   await assert.rejects(s.rotate(sixth.refresh),rejected("sign_in"));
@@ -328,7 +336,7 @@ test("upgrade an existing session and direct thread from migration 002", async t
   await s.relationships.block(B,a.accountId);
   await assert.rejects(s.delivery.sync(A,{room:direct}),rejected("unavailable"));
   const versions=await h.transaction(db=>db.query("SELECT version FROM orbit_migrations ORDER BY version"));
-  assert.deepEqual(versions.rows.map(v=>v.version),Array.from({length:29},(_,i)=>i+1));
+  assert.deepEqual(versions.rows.map(v=>v.version),Array.from({length:schemaVersion},(_,i)=>i+1));
 });
 
 test("versioned network dispatch rejects unknown operations and binds actor to token", async t => {

@@ -14,10 +14,10 @@ import { createNetworkServer } from "../http.mjs";
 const blob = (n) => Buffer.from("synthetic-" + n).toString("base64url");
 const deployed = (flags, extra = {}) => ({
   ADDA_MODE: "staging", ADDA_FLAGS: flags,
-  DATABASE_URL: "postgres://adda@db.example.com/adda?sslmode=verify-full",
-  OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "adda",
+  DATABASE_URL: "postgres://adda@db.adda-sec02-synthetic.com/adda?sslmode=verify-full",
+  OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
   OIDC_CLIENT_SECRET: "x".repeat(32),
-  OIDC_REDIRECT_URI: "https://app.example.com/callback", ...extra,
+  OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback", ...extra,
 });
 
 test("REV-02 staging prototype opt-in requires synthetic-data ack", () => {

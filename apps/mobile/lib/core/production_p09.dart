@@ -4,7 +4,7 @@
 library;
 
 /// P09 OIDC callback validation: exact https app-link,
-/// state/nonce match (constant-shape), code bounds, error
+/// state match, unique query fields, code bounds, error
 /// allowlist; raw values never echoed in labels.
 enum CallbackIssue {
   malformed,
@@ -25,16 +25,35 @@ List<CallbackIssue> validateOidcCallback(
   required String expectedState,
 }) {
   final issues = <CallbackIssue>[];
-  Uri? uri;
+  if (raw.isEmpty ||
+      raw.length > 4096 ||
+      expectedHost.isEmpty ||
+      !expectedPath.startsWith('/') ||
+      RegExp(r'[\x00-\x20\x7f]|%(?![0-9a-fA-F]{2})').hasMatch(raw)) {
+    return [CallbackIssue.malformed];
+  }
+  final Uri uri;
+  final Map<String, List<String>> values;
   try {
     uri = Uri.parse(raw);
+    values = uri.queryParametersAll;
   } catch (_) {
     return [CallbackIssue.malformed];
   }
   if (uri.scheme != 'https') issues.add(CallbackIssue.notHttps);
   if (uri.host != expectedHost) issues.add(CallbackIssue.hostMismatch);
   if (uri.path != expectedPath) issues.add(CallbackIssue.pathMismatch);
-  final q = uri.queryParameters;
+  // Reject normalization of credentials, explicit ports or dot segments.
+  // The registered callback has no query until the IdP appends its fields.
+  final endpoint = raw.split('?').first;
+  if (endpoint != 'https://$expectedHost$expectedPath' ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasPort ||
+      values.values.any((items) => items.length != 1)) {
+    issues.add(CallbackIssue.malformed);
+  }
+  final q = values.map((key, items) => MapEntry(key, items.singleOrNull));
   if (q['state'] != expectedState || expectedState.length < 16)
     issues.add(CallbackIssue.stateMismatch);
   final code = q['code'];
@@ -44,7 +63,12 @@ List<CallbackIssue> validateOidcCallback(
   const allowed = {'code', 'state', 'session_state', 'iss'};
   if (q.keys.any((k) => !allowed.contains(k)))
     issues.add(CallbackIssue.extraParams);
-  if (uri.hasFragment) issues.add(CallbackIssue.malformed);
+  if (uri.hasFragment ||
+      (code != null && RegExp(r'[\x00-\x20\x7f]').hasMatch(code))) {
+    if (!issues.contains(CallbackIssue.malformed)) {
+      issues.add(CallbackIssue.malformed);
+    }
+  }
   return issues;
 }
 

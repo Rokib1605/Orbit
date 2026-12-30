@@ -22,9 +22,15 @@ const send=(res,status,value)=>{
 };
 const fail=(res,status,code)=>send(res,status,{version:1,error:{code}});
 
+const labMode=()=>
+  (process.env.ADDA_MODE === undefined ? "lab" : process.env.ADDA_MODE)==="lab";
+
 export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.1",port=0}={}) {
+  // REV-10 adversarial: unknown ADDA_MODE fails closed too.
+  // REV-15 adversarial: string port = unix-socket path to
+  // listen(), bypassing the loopback TCP bind (see http.mjs).
   if (fixture!==true || !["127.0.0.1","::1"].includes(host) ||
-      ["staging","production"].includes(process.env.ADDA_MODE))
+      !Number.isInteger(port) || port<0 || port>65535 || !labMode())
     throw new Error("Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes");
   const auth=await enrollment(database,{fixture:true});
   const ops=new Map([
@@ -38,6 +44,13 @@ export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.
   let inflight=0, requests=0, resetAt=0;
   const server=createServer(async(req,res)=>{
     try {
+      // REV-17 adversarial: REV-16 re-checked ADDA_MODE at
+      // listen(), but flipping lab -> production AFTER listen
+      // still served fixture-identity requests (verified 400
+      // invalid_request, not refusal). Re-check per request,
+      // and again immediately before dispatch below in case
+      // the mode flips while the body is uploading.
+      if (!labMode()) return fail(res,403,"unavailable");
       const address=server.address();
       if (!address || req.headers.host!==`${host==="::1"?"[::1]":host}:${address.port}` ||
         req.headers.origin!==undefined) return fail(res,403,"unavailable");
@@ -71,6 +84,7 @@ export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.
         const access=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization??"")?.[1];
         if (op.protected && !access) return fail(res,401,"sign_in");
         if (!op.protected && req.headers.authorization!==undefined) return fail(res,400,"invalid_request");
+        if (!labMode()) return fail(res,403,"unavailable");
         const result=await op.fn(access,payload.data);
         return send(res,200,{version:1,result});
       } finally {inflight--;}
@@ -85,6 +99,13 @@ export async function createEnrollmentLab(database,{fixture=false,host="127.0.0.
   server.setTimeout(15_000,socket=>socket.destroy());
   return {
     listen:()=>new Promise((resolve,reject)=>{
+      // REV-16 adversarial: ADDA_MODE was checked only at
+      // construction; flipping it lab -> production between
+      // createEnrollmentLab() and listen() still bound the
+      // fixture-identity lab in a deployed mode (verified).
+      // Re-check at bind time, the moment the lab goes live.
+      if (!labMode())
+        return reject(new Error("Enrollment lab requires an explicit synthetic loopback fixture outside deployed modes"));
       const failed=error=>reject(error);
       server.once("error",failed);
       server.listen(port,host,()=>{
