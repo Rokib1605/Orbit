@@ -236,7 +236,8 @@ test("database: snapshot postgres options, pinned migrate tx",
     db.transaction = async (fn) => {
       ran++;
       return fn({ query: async (sql, params) =>
-        sql.includes("SELECT version FROM orbit_migrations")
+        // B97-B: ledger read now also selects checksum.
+        sql.includes("FROM orbit_migrations WHERE version=$1")
           ? { rows: [{ version: params[0] }] } : { rows: [] } });
     };
     const pending = migrate(db);

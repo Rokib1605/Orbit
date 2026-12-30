@@ -630,6 +630,11 @@ export function mlsService(database, resolve, clock = Date.now) {
             last_resort,claimed_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
         [randomUUID(), p.accountId, p.deviceId, data.deviceId,
          packageId, lastResort, now]);
+      // B83-C: a package whose credential thumbprint no
+      // longer matches the enrolled device key (key
+      // rotation, or a legacy NULL binding) must not be
+      // handed out as bound to this device; both claim
+      // arms require the current binding (EXISTS below).
       const row = await one(db,
         `UPDATE orbit_mls_key_packages
            SET consumed_at=$2, claimed_by_account=$3, claimed_by_device=$4
@@ -637,6 +642,9 @@ export function mlsService(database, resolve, clock = Date.now) {
                    WHERE device_id=$1 AND consumed_at IS NULL
                      AND expires_at>$2 AND expires_at<=$5
                      AND NOT last_resort
+                     AND EXISTS (SELECT 1 FROM orbit_device_keys dk
+                       WHERE dk.device_id=orbit_mls_key_packages.device_id
+                         AND dk.thumbprint=orbit_mls_key_packages.credential_thumbprint)
                    ORDER BY created_at LIMIT 1
                    FOR UPDATE SKIP LOCKED)
          RETURNING id,package,expires_at,credential_thumbprint,ciphersuite`,
@@ -654,7 +662,11 @@ export function mlsService(database, resolve, clock = Date.now) {
         `SELECT id,package,expires_at,credential_thumbprint,ciphersuite
            FROM orbit_mls_key_packages
          WHERE device_id=$1 AND consumed_at IS NULL AND expires_at>$2
-           AND expires_at<=$3 AND last_resort ORDER BY created_at LIMIT 1`,
+           AND expires_at<=$3 AND last_resort
+           AND EXISTS (SELECT 1 FROM orbit_device_keys dk
+             WHERE dk.device_id=orbit_mls_key_packages.device_id
+               AND dk.thumbprint=orbit_mls_key_packages.credential_thumbprint)
+           ORDER BY created_at LIMIT 1`,
         [data.deviceId, now, pkgMax()]);
       check(last, "unavailable");
       // REV-03: last-resort packages stay reusable, but every claim
@@ -836,6 +848,15 @@ export function mlsService(database, resolve, clock = Date.now) {
           rosterHash: g.roster_hash, suspended: g.suspended,
           duplicate: true };
       }
+      // B83-C: the identical commit blob under a fresh
+      // commit id (another room, or a later epoch) is a
+      // replay -- a real MLS commit is bound to its
+      // group/epoch and cannot be valid twice. The
+      // exact same-id retry returned above; any stored
+      // row with this hash now is a different commit.
+      check(!await one(db,
+        `SELECT 1 FROM orbit_mls_commits WHERE commit_hash=$1`,
+        [hash(data.commit)]), "id_conflict");
       // Lock devices before groups, matching revocation lock order.
       for (const d of [...(data.add ?? [])].sort((a, b) => a.deviceId.localeCompare(b.deviceId))) {
         check(await one(db,
@@ -877,7 +898,11 @@ export function mlsService(database, resolve, clock = Date.now) {
       check(recentCommits < 60, "rate_limited");
       const sender = await one(db,
         `SELECT 1 FROM orbit_mls_members WHERE room_id=$1 AND device_id=$2
-         AND removed_epoch IS NULL`, [data.room, p.deviceId]);
+         AND removed_epoch IS NULL
+         AND EXISTS (SELECT 1 FROM orbit_devices d
+           WHERE d.id=orbit_mls_members.device_id
+             AND d.revoked_at IS NULL)`,
+        [data.room, p.deviceId]);
       check(sender, "unavailable");
       // B68-C: coordination roster grew without bound
       // across commits (256 changes each) past the
@@ -1082,11 +1107,28 @@ export function mlsService(database, resolve, clock = Date.now) {
         check(priorWelcome.welcome === data.welcome, "id_conflict");
         return { id: priorWelcome.id, duplicate: true };
       }
+      // B83-C: the identical Welcome blob for a
+      // different admission slot (later re-add, another
+      // room/device) is a replay; the exact same-slot
+      // retry returned above.
+      check(!await one(db,
+        `SELECT 1 FROM orbit_mls_welcomes WHERE welcome=$1`,
+        [data.welcome]), "id_conflict");
       const group = await groupState(db, data.room);
       check(!group.suspended && group.epoch === data.epoch && data.epoch > 0, "unavailable");
+      // B83-C: the admission-commit sender must still
+      // be a current, non-revoked roster device (a
+      // sender who removed themselves in that commit
+      // could otherwise queue the Welcome after exit).
       check(await one(db,
         `SELECT 1 FROM orbit_mls_commits WHERE room_id=$1 AND sender_device=$2
-         AND epoch_from=$3`, [data.room, p.deviceId, data.epoch - 1]), "unavailable");
+         AND epoch_from=$3
+         AND EXISTS (SELECT 1 FROM orbit_mls_members sm
+           JOIN orbit_devices sd ON sd.id=sm.device_id
+           WHERE sm.room_id=$1 AND sm.device_id=$2
+             AND sm.removed_epoch IS NULL
+             AND sd.revoked_at IS NULL)`,
+        [data.room, p.deviceId, data.epoch - 1]), "unavailable");
       check(await one(db,
         `SELECT 1 FROM orbit_mls_members m
          JOIN orbit_members a ON a.room_id=m.room_id AND a.account_id=m.account_id
@@ -1198,6 +1240,19 @@ export function mlsService(database, resolve, clock = Date.now) {
          WHERE room_id=$1 AND epoch_from>$2 AND epoch_from >= $4
            AND commit IS NOT NULL ORDER BY epoch_from LIMIT $3`,
         [data.room, data.afterEpoch, data.limit ?? 50, Math.max(0, member.added_epoch - 1)]);
+      // B83-C: a NULL-blob (legacy) or missing commit
+      // row was silently skipped and `next` advanced
+      // past the gap, forking the fetching client from
+      // the ledger. The page must start exactly at the
+      // first expected epoch_from and be contiguous;
+      // an empty page is only valid when no commit is
+      // owed between the cursor and the group epoch.
+      const firstExpected = Math.max(data.afterEpoch + 1,
+        member.added_epoch - 1);
+      check(rows.every((r, i) =>
+          r.epochFrom === firstExpected + i) &&
+        (rows.length > 0 || firstExpected > group.epoch - 1),
+        "unavailable");
       return { commits: rows,
         next: rows.at(-1)?.epochFrom ?? data.afterEpoch };
     });

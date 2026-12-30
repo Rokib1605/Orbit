@@ -14,10 +14,20 @@
 //   notifications.mjs provider boundary send({deviceId, provider,
 //   kind, dedupKey}) -> {ok:true} | {expired:true} | throw.
 //   Wake-up only payload (kind + dedupKey data, no title/body/
-//   sender/content). Delivery is claimed ONLY on a provider 200
-//   with a message name; UNREGISTERED/invalid-token responses map
-//   to {expired:true} (dispatcher prunes via removeTarget); 429/5xx/
-//   network errors throw transient. Without project id, access-token
+//   sender/content; per-kind collapse/TTL from
+//   PUSH_WAKEUP_POLICY). Delivery is claimed ONLY on a provider
+//   200 with a message name. B87-B classification (see
+//   notifications.mjs): UNREGISTERED / invalid-token
+//   INVALID_ARGUMENT -> {expired:true} (prune);
+//   SENDER_ID_MISMATCH / payload INVALID_ARGUMENT /
+//   THIRD_PARTY_AUTH_ERROR / PERMISSION_DENIED ->
+//   {permanent:true} (drop, never prune -- a wrong-project
+//   credential makes EVERY token mismatch, and pruning the
+//   whole registry on an operator config error is exactly
+//   the B38-C mass-prune failure);
+//   quota/unavailable/internal/auth-refresh/network/malformed
+//   throw transient, carrying a bounded retryAfterMs when the
+//   provider sent Retry-After. Without project id, access-token
 //   provider, vault, or the b37_push_vault gate, construction fails
 //   closed `unavailable` — there is no silent no-op sender.
 // - mockFcmAdapter(): explicitly labelled synthetic double for lab
@@ -35,8 +45,10 @@
 // still integrator-injected (KMS is an owner gate) and plaintext
 // still exists only inside register() input and the dispatch
 // adapter's provider call.
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
+import { PUSH_WAKEUP_POLICY, wakeupDedupKeyOk }
+  from "./notifications.mjs";
 
 const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
@@ -129,10 +141,10 @@ export function openPushToken(key, accountId, deviceId, provider, sealed) {
 export function pushTokenVault(options = {}) {
   // B46-C: snapshot options once; a throwing getter is the
   // pinned unavailable, not a construction crash (B44-A parity).
-  let enabled, mode, key;
+  let enabled, mode, key, maxRows;
   try {
     if (!plain(options)) check(false, "unavailable");
-    ({ enabled = false, mode, key } = options);
+    ({ enabled = false, mode, key, maxRows = 10000 } = options);
   }
   catch { check(false, "unavailable"); }
   check(enabled === true, "unavailable");
@@ -141,7 +153,12 @@ export function pushTokenVault(options = {}) {
   // silently change vault behaviour; never hand it back out.
   let currentKey = copyPushVaultKey(key);
   check(currentKey !== null, "unavailable");
+  // B88-C: bounded table (sibling maxBlobs parity).
+  check(Number.isSafeInteger(maxRows) && maxRows >= 1 &&
+    maxRows <= 100000, "unavailable");
   const rows = new Map(); // `${deviceId}\n${provider}` -> row
+  const byTokenHash = new Map(); // sha256(token) -> rowKey (move index)
+  const tokenHash = (t) => createHash("sha256").update(t).digest("hex");
   const rowKey = (deviceId, provider) => deviceId + "\n" + provider;
 
   return {
@@ -157,15 +174,26 @@ export function pushTokenVault(options = {}) {
       // One token belongs to one device+provider: re-registering it
       // elsewhere moves it (push-tokens.mjs C-F9 semantics), decided
       // by opening existing seals only inside the vault.
-      for (const [k, row] of rows) {
-        if (k === rowKey(deviceId, provider)) continue;
-        if (row.provider === provider &&
-            openPushToken(currentKey, row.accountId, row.deviceId, row.provider,
-              row.sealed) === token)
-          rows.delete(k);
-      }
-      rows.set(rowKey(deviceId, provider), { accountId, deviceId, provider,
+      // B88-C: move is provider-agnostic (contract: one hash,
+      // one device) via hash index -- no decrypting other rows.
+      const hash = tokenHash(token);
+      const selfKey = rowKey(deviceId, provider);
+      const priorKey = byTokenHash.get(hash);
+      const priorRow = priorKey ? rows.get(priorKey) : undefined;
+      const moving = priorRow && priorKey !== selfKey &&
+        openPushToken(currentKey, priorRow.accountId,
+          priorRow.deviceId, priorRow.provider,
+          priorRow.sealed) === token;
+      if (!rows.has(selfKey) && !moving && rows.size >= maxRows)
+        check(false, "rate_limited");
+      if (moving) rows.delete(priorKey);
+      const replaced = rows.get(selfKey);
+      if (replaced?.hash && replaced.hash !== hash &&
+          byTokenHash.get(replaced.hash) === selfKey)
+        byTokenHash.delete(replaced.hash);
+      rows.set(selfKey, { accountId, deviceId, provider, hash,
         sealed: sealPushToken(currentKey, accountId, deviceId, provider, token) });
+      byTokenHash.set(hash, selfKey);
       return { provider, registered: true };
     },
     unregister(args = {}) {
@@ -175,9 +203,13 @@ export function pushTokenVault(options = {}) {
         ({ deviceId, provider } = args);
       } catch (e) { if (e?.code) throw e; check(false); }
       check(idOk(deviceId) && PROVIDERS.includes(provider));
+      const k = rowKey(deviceId, provider);
+      const row = rows.get(k);
+      if (row?.hash && byTokenHash.get(row.hash) === k)
+        byTokenHash.delete(row.hash);
       return { provider,
         registered: false,
-        removed: rows.delete(rowKey(deviceId, provider)) };
+        removed: rows.delete(k) };
     },
     // Internal dispatch-only read. Returns the plaintext token to
     // the provider adapter and nothing else; there is no list/export.
@@ -277,8 +309,7 @@ export function fcmDispatchAdapter(options = {}) {
       check(JSON.stringify(keys) ===
         JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
         idOk(deviceId) && provider === "fcm" && KINDS.includes(kind) &&
-        typeof dedupKey === "string" && dedupKey.length >= 1 &&
-        dedupKey.length <= 128);
+        wakeupDedupKeyOk(dedupKey));
       // B41-C: await -- the durable vault (push-tokens.mjs) reads
       // the sealed row from the DB; the in-memory vault is sync.
       // A refusal (missing/tampered/stale seal) propagates as
@@ -303,10 +334,25 @@ export function fcmDispatchAdapter(options = {}) {
           body: JSON.stringify({ message: {
             token,
             data: { kind, dedupKey },
-            android: { priority: kind === "call" ? "HIGH" : "NORMAL",
-              ttl: "60s" },
+            // B87-B: collapse/TTL per PUSH_WAKEUP_POLICY -- an
+            // offline device keeps only the latest sync wake-up
+            // of a kind (calls collapse only with themselves),
+            // and a stale wake-up expires instead of waking the
+            // client for a sync it no longer needs.
+            android: { priority: PUSH_WAKEUP_POLICY[kind].priority,
+              ttl: `${PUSH_WAKEUP_POLICY[kind].ttlSeconds}s`,
+              collapse_key: PUSH_WAKEUP_POLICY[kind].collapse ===
+                  "dedupKey" ? dedupKey : kind },
             apns: { headers: { "apns-priority": "5",
-              "apns-push-type": "background" },
+              "apns-push-type": "background",
+              // apns-collapse-id is capped at 64 bytes; a longer
+              // call dedupKey simply does not collapse on APNs.
+              ...((PUSH_WAKEUP_POLICY[kind].collapse === "dedupKey"
+                    ? dedupKey : kind).length <= 64
+                ? { "apns-collapse-id":
+                    PUSH_WAKEUP_POLICY[kind].collapse === "dedupKey"
+                      ? dedupKey : kind }
+                : {}) },
               payload: { aps: { "content-available": 1 } } },
           } }),
         });
@@ -314,7 +360,7 @@ export function fcmDispatchAdapter(options = {}) {
       // B46-C: snapshot status/payload fields exactly once; the
       // validated message name is the returned one, and a
       // throwing response getter fails closed unavailable.
-      let status, payload = null;
+      let status, payload = null, retryAfterMs = null;
       try {
         // B60-C: an array response/payload carrying
         // status/name claimed provider acceptance, and an
@@ -331,6 +377,20 @@ export function fcmDispatchAdapter(options = {}) {
         payload = typeof json === "function"
           ? await Function.prototype.call.call(json, response)
           : null;
+        // B87-B: snapshot Retry-After exactly once, intrinsically
+        // (B56-C rule). Only delta-seconds counts; HTTP-dates and
+        // junk are ignored, and the hint is capped at the
+        // dispatcher's 1 h retry ceiling.
+        const headers = response.headers;
+        const get = headers && typeof headers === "object"
+          ? headers.get : null;
+        const rawHint = typeof get === "function"
+          ? Function.prototype.call.call(get, headers, "retry-after")
+          : null;
+        if (typeof rawHint === "string" &&
+            /^\d{1,6}$/.test(rawHint.trim()))
+          retryAfterMs = Math.min(3600_000,
+            Number(rawHint.trim()) * 1000);
       } catch { /* handled below */ }
       let name, errStatus, details, errMessage;
       try {
@@ -357,16 +417,21 @@ export function fcmDispatchAdapter(options = {}) {
       // TypeError when details was a non-array with a non-
       // function find; malformed provider payloads must fail
       // closed unavailable like any other config error.
+      // B87-B: details may carry several entries (FcmError plus
+      // field violations); snapshot each errorCode exactly once
+      // (B49-C) and keep the first KNOWN FCM code, so a benign
+      // first entry cannot mask UNREGISTERED behind it and an
+      // unknown code cannot invent a classification.
+      const KNOWN = ["UNREGISTERED", "SENDER_ID_MISMATCH",
+        "INVALID_ARGUMENT", "THIRD_PARTY_AUTH_ERROR",
+        "QUOTA_EXCEEDED", "UNAVAILABLE", "INTERNAL"];
       let errCode;
       try {
-        // B49-C: find() read errorCode, then ?.errorCode
-        // re-read it -- a flip to UNREGISTERED pruned a live
-        // token on a malformed payload. Snapshot each
-        // detail's errorCode exactly once.
         if (Array.isArray(details))
-          for (const d of [...details].slice(0, 16)) {
+          for (let di = 0; di < Math.min(details.length, 16); di++) { const d = details[di];
             const candidate = plain(d) ? d.errorCode : null;
-            if (typeof candidate === "string") {
+            if (typeof candidate === "string" &&
+                KNOWN.includes(candidate)) {
               errCode = candidate; break;
             }
           }
@@ -374,19 +439,41 @@ export function fcmDispatchAdapter(options = {}) {
       // B38-C adversarial: a bare 404/NOT_FOUND is also what a
       // wrong/unprovisioned project returns; mapping it to
       // expired would prune every live token on a config
-      // error. Only an explicit UNREGISTERED detail (or the
-      // invalid-token INVALID_ARGUMENT below) proves the
-      // registration itself is dead.
+      // error. Only an explicit dead-registration detail
+      // (UNREGISTERED, or the invalid-token INVALID_ARGUMENT)
+      // proves the registration itself is dead.
       if (errCode === "UNREGISTERED" ||
           (status === 400 && errCode === "INVALID_ARGUMENT" &&
             /registration|token/i.test(String(errMessage ?? ""))))
         return { expired: true };
-      // 429/5xx/auth/config errors are transient-or-operator
-      // failures: throw so the dispatcher retries/backoffs and the
-      // failure is visible, never report fake delivery. Provider
-      // error text (may echo the token) is not propagated.
-      check(false, status === 429 || status >= 500
-        ? "rate_limited" : "unavailable");
+      // B87-B permanent: identical bytes can never succeed --
+      // payload INVALID_ARGUMENT (well-formed FcmError detail
+      // required; malformed details stay transient-unavailable
+      // per B39), sender mismatch, APNs sender-auth config,
+      // IAM permission. Drop without pruning: the token is not
+      // proven dead (see header). Status must corroborate the
+      // detail (FCM pairs SENDER_ID_MISMATCH with 403 and
+      // THIRD_PARTY_AUTH_ERROR with 401); an uncorroborated
+      // detail on a malformed payload stays transient (B49-C
+      // flip pin: 404 + SENDER_ID_MISMATCH is unavailable).
+      if ((status === 403 && errCode === "SENDER_ID_MISMATCH") ||
+          (status === 401 && errCode === "THIRD_PARTY_AUTH_ERROR") ||
+          (status === 400 && errCode === "INVALID_ARGUMENT") ||
+          (status === 403 && errStatus === "PERMISSION_DENIED" &&
+            errCode === undefined))
+        return { permanent: true };
+      // Quota/unavailable/internal/auth-refresh (a fresh access
+      // token is fetched per send) and unknown/malformed shapes
+      // are transient: throw so the dispatcher retries/backoffs
+      // and the failure is visible, never report fake delivery.
+      // Provider error text (may echo the token) is not
+      // propagated; a bounded Retry-After hint rides along.
+      const failure = new NetworkFailure(
+        status === 429 || status >= 500 ||
+          errCode === "QUOTA_EXCEEDED"
+          ? "rate_limited" : "unavailable");
+      if (retryAfterMs !== null) failure.retryAfterMs = retryAfterMs;
+      throw failure;
     },
   };
 }
@@ -394,20 +481,29 @@ export function fcmDispatchAdapter(options = {}) {
 // Labelled synthetic double for lab tests only. Records wake-up
 // fields, claims NO delivery (delivered:false on every result).
 export function mockFcmAdapter(options = {}) {
-  let expiredDevices, maxLog;
+  let expiredDevices, permanentDevices, maxLog;
   try {
     if (!plain(options)) check(false);
-    ({ expiredDevices = [], maxLog = 1000 } = options);
-    expiredDevices = Array.isArray(expiredDevices)
-      ? [...expiredDevices] : expiredDevices;
+    ({ expiredDevices = [], permanentDevices = [],
+      maxLog = 1000 } = options);
+    expiredDevices = Array.isArray(expiredDevices) &&
+        expiredDevices.length <= 10000
+      ? expiredDevices.slice() : expiredDevices;
+    permanentDevices = Array.isArray(permanentDevices) &&
+        permanentDevices.length <= 10000
+      ? permanentDevices.slice() : permanentDevices;
   } catch { check(false); }
   check(Array.isArray(expiredDevices) && expiredDevices.length <= 10000 &&
     expiredDevices.every(idOk));
+  check(Array.isArray(permanentDevices) &&
+    permanentDevices.length <= 10000 &&
+    permanentDevices.every(idOk));
   // B56-C: cap the log bound itself (syntheticPushProvider
   // B50-C parity; maxLog 1e12 retained unbounded here).
   check(Number.isSafeInteger(maxLog) && maxLog >= 0 &&
     maxLog <= 10000);
   const expired = new Set(expiredDevices);
+  const permanent = new Set(permanentDevices);
   const log = [];
   return {
     synthetic: true,
@@ -427,13 +523,14 @@ export function mockFcmAdapter(options = {}) {
       check(JSON.stringify(keys) ===
         JSON.stringify(["dedupKey", "deviceId", "kind", "provider"]) &&
         idOk(deviceId) && provider === "fcm" && KINDS.includes(kind) &&
-        typeof dedupKey === "string" && dedupKey.length >= 1 &&
-        dedupKey.length <= 128);
+        wakeupDedupKeyOk(dedupKey));
       log.push({ deviceId, provider, kind, dedupKey });
       if (log.length > maxLog) log.splice(0, log.length - maxLog);
       return expired.has(deviceId)
         ? { expired: true, synthetic: true, delivered: false }
-        : { ok: true, synthetic: true, delivered: false };
+        : permanent.has(deviceId)
+          ? { permanent: true, synthetic: true, delivered: false }
+          : { ok: true, synthetic: true, delivered: false };
     },
   };
 }

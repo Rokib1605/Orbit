@@ -5,8 +5,29 @@
 // delivery and is kept separate from messaging correctness.
 //
 // Provider boundary: a real adapter (FCM/APNs/WebPush) implements
-// send({deviceId, provider, kind, dedupKey}) and returns
-// {ok:true} or {expired:true} or throws for transient failure.
+// send({deviceId, provider, kind, dedupKey}) and returns exactly
+// one classification (B87-B):
+//   {ok:true}        provider accepted the wake-up (not delivery
+//                    to the device, never message delivery proof)
+//   {expired:true}   registration token is dead (UNREGISTERED /
+//                    invalid token): prune it hash-guarded,
+//                    never retry this target
+//   {permanent:true} identical retry can never succeed (payload
+//                    rejected, sender mismatch/auth/IAM config
+//                    -- which a wrong credential triggers for
+//                    every token, so never prune on it): drop the
+//                    wake-up, do NOT prune -- the token is not
+//                    proven dead, the next event tries fresh
+//   throw / other    transient (quota, 5xx, network, malformed
+//                    result): bounded retry with backoff; a
+//                    bounded retryAfterMs on the thrown error or
+//                    result is a minimum wait (provider
+//                    Retry-After), capped at the 1 h ceiling
+// Ambiguous results (more than one of ok/expired/permanent
+// exact-true) are transient: never prune or drop on ambiguity.
+// dedupKey is an opaque event id, never free text: the charset
+// below is enforced here and in every adapter, so sender names
+// or message snippets cannot ride in provider data payloads.
 // NOTE: orbit_push_tokens currently stores token HASHES, which no
 // provider can dispatch to. Before real delivery, tokens must move
 // to a sealed vault (encrypted at rest with a KMS/secret-managed
@@ -19,22 +40,72 @@ const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
 };
 const KINDS = ["message", "call", "reminder", "meetup"];
+// B87-B background-sync wake-up semantics per kind. A wake-up
+// only tells the client to sync; it carries no content, so a
+// later wake-up supersedes an undelivered earlier one of the
+// same kind (collapse), except calls, which collapse only with
+// themselves. TTL bounds how long a provider may hold the
+// wake-up for an offline device before it is stale: a call
+// wake-up after a minute rings nothing, a message wake-up an
+// hour later still usefully triggers one sync.
+export const PUSH_WAKEUP_POLICY = Object.freeze({
+  message: Object.freeze({ priority: "NORMAL", ttlSeconds: 3600,
+    collapse: "kind" }),
+  call: Object.freeze({ priority: "HIGH", ttlSeconds: 60,
+    collapse: "dedupKey" }),
+  reminder: Object.freeze({ priority: "NORMAL", ttlSeconds: 900,
+    collapse: "kind" }),
+  meetup: Object.freeze({ priority: "NORMAL", ttlSeconds: 3600,
+    collapse: "kind" }),
+});
+export const wakeupDedupKeyOk = (v) => typeof v === "string" &&
+  /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(v);
+// Bounded provider Retry-After hint, read exactly once. Only a
+// finite non-negative number counts; clamped to the retry
+// ceiling so a hostile/buggy provider cannot park a job.
+const retryAfterOf = (holder) => {
+  try {
+    const v = holder?.retryAfterMs;
+    return typeof v === "number" && Number.isFinite(v) && v >= 0
+      ? Math.min(3600_000, Math.floor(v)) : null;
+  } catch { return null; }
+};
+const backoffMs = (attempt, hint) => Math.max(
+  Math.min(3600_000, 60_000 * 2 ** attempt), hint ?? 0);
+// Snapshot one provider result's classification exactly once
+// (B50-C rule); shapeless/array/throwing results are transient.
+const classify = (raw) => {
+  try {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      return { outcome: "transient", hint: null };
+    const snap = { ok: raw.ok, expired: raw.expired,
+      permanent: raw.permanent };
+    const hint = retryAfterOf(raw);
+    const trues = [snap.ok, snap.expired, snap.permanent]
+      .filter((v) => v === true).length;
+    if (trues !== 1) return { outcome: "transient", hint };
+    return { outcome: snap.ok === true ? "ok"
+      : snap.expired === true ? "expired" : "permanent", hint };
+  } catch { return { outcome: "transient", hint: null }; }
+};
 
 export function notificationDispatcher(options = {}) {
   // B50-C: snapshot wiring fields exactly once; a throwing
   // options getter is the pinned invalid_request, not raw.
   check(options && typeof options === "object" &&
     !Array.isArray(options));
-  let database, pushTokens, provider, clock, maxAttempts, quietCheck;
+  let database, pushTokens, provider, clock, maxAttempts, quietCheck,
+    coalesceMs;
   try {
     database = options.database; pushTokens = options.pushTokens;
     provider = options.provider;
     // B53-C: exactly one read per option (getter flip).
     const clockOpt = options.clock, maxOpt = options.maxAttempts,
-      quietOpt = options.quietCheck;
+      quietOpt = options.quietCheck, coalesceOpt = options.coalesceMs;
     clock = clockOpt === undefined ? Date.now : clockOpt;
     maxAttempts = maxOpt === undefined ? 5 : maxOpt;
     quietCheck = quietOpt === undefined ? null : quietOpt;
+    coalesceMs = coalesceOpt === undefined ? 0 : coalesceOpt;
   } catch { check(false); }
   check(typeof clock === "function");
   // B50-C: pin database.transaction bound at construction
@@ -67,7 +138,7 @@ export function notificationDispatcher(options = {}) {
   // Re-reading them per dispatch let swapping methods after
   // construction retarget sends/targets; a throwing getter
   // is the pinned invalid_request, not a raw crash.
-  let providerSend = null, targetsFn = null, removeFn = null;
+  let providerSend = null, targetsFn = null, removeFn = null, providerKind = null;
   try {
     // B60-C: array provider/pushTokens carrying the methods
     // wired the dispatcher (B59-C residual); arrays are
@@ -75,13 +146,17 @@ export function notificationDispatcher(options = {}) {
     providerSend = provider && typeof provider === "object" &&
         !Array.isArray(provider)
       ? provider.send : null;
+    const declared = provider && typeof provider === "object" &&
+        !Array.isArray(provider) ? provider.provider : null;
+    providerKind = ["fcm", "apns", "webpush"].includes(declared)
+      ? declared : null;
     targetsFn = pushTokens && typeof pushTokens === "object" &&
         !Array.isArray(pushTokens)
       ? pushTokens.targets : null;
     removeFn = pushTokens && typeof pushTokens === "object" &&
         !Array.isArray(pushTokens)
       ? pushTokens.removeTarget : null;
-  } catch { providerSend = targetsFn = removeFn = null; }
+  } catch { providerSend = targetsFn = removeFn = providerKind = null; }
   check(typeof providerSend === "function" &&
     typeof targetsFn === "function");
   // B52-A BA52-4: intrinsic bind -- the provider function's
@@ -97,12 +172,21 @@ export function notificationDispatcher(options = {}) {
   // not burn the dedup key; retries recheck and drop when quiet.
   check(quietCheck === null || typeof quietCheck === "function");
   check(Number.isInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10);
+  // B87-B opt-in background-sync coalescing window (0 = off,
+  // today's behaviour): after a message wake-up actually sent
+  // or queued for an account, further message events inside
+  // the window need no second wake-up -- the client's one sync
+  // fetches the whole inbox. Call/reminder/meetup never
+  // coalesce (each is separately time-sensitive).
+  check(Number.isInteger(coalesceMs) && coalesceMs >= 0 &&
+    coalesceMs <= 60_000);
   const seen = new Map(); // dedupKey -> expiresAt
   const inflightDispatch = new Map(); // dedupKey -> Promise<retained>
   // Retries are per-target: only the device whose send threw is
   // retried, never the whole account fan-out (a succeeded device
   // must not be re-notified because a sibling device failed).
   const retries = []; // {accountId, deviceId, provider, kind, dedupKey, roomId, attempt, nextAt}
+  const coalescedUntil = new Map(); // [accountId] -> expiresAt
 
   async function muted(accountId, roomId) {
     if (!roomId || transactionFn === null) return false;
@@ -166,8 +250,8 @@ export function notificationDispatcher(options = {}) {
     // B7-B AC3: accountId was unbounded (it is retained in the
     // dedup map key and retry jobs); bound it like dedupKey.
     check(typeof accountId === "string" && accountId.length >= 1 &&
-      accountId.length <= 128 && typeof dedupKey === "string" &&
-      dedupKey.length >= 1 && dedupKey.length <= 128 && KINDS.includes(kind) &&
+      accountId.length <= 128 && wakeupDedupKeyOk(dedupKey) &&
+      KINDS.includes(kind) &&
       // B12-B AH4: roomId was unvalidated -- an object/huge
       // value was retained verbatim in retry jobs and handed
       // to the mute query (verified dispatch accepted {}).
@@ -235,6 +319,19 @@ export function notificationDispatcher(options = {}) {
       unburn();
       throw error;
     }
+    // B87-B: coalesce only after mute/quiet (a suppressed
+    // wake-up starts no window and burns no dedup key) and
+    // only for message sync wake-ups. The dedup key stays
+    // burned: the in-flight sync covers this event too. A
+    // stepped-clock stamp further out than the whole window
+    // is not coalescing (AD6 rule).
+    if (coalesceMs > 0 && kind === "message") {
+      const until = coalescedUntil.get(accountId);
+      if (until !== undefined && until > now &&
+          until - now <= coalesceMs)
+        return { sent: 0, coalesced: true };
+      if (until !== undefined) coalescedUntil.delete(accountId);
+    }
     let targets;
     try {
       targets = await targetsFn(accountId);
@@ -287,7 +384,9 @@ export function notificationDispatcher(options = {}) {
             ? tokenHash : undefined });
         if (cleanTargets.length >= 30) break;
       }
-      targets = cleanTargets;
+      targets = providerKind
+        ? cleanTargets.filter((t) => t.provider === providerKind)
+        : cleanTargets;
     } catch (error) {
       // AUTONOMOUS-NEXT2-A: the dedup key was burned before the
       // target lookup, so a transient DB failure permanently
@@ -308,50 +407,37 @@ export function notificationDispatcher(options = {}) {
       unburn();
       return { sent: 0, expired: 0, targets: 0 };
     }
-    let sent = 0, expired = 0, queued = 0;
+    let sent = 0, expired = 0, queued = 0, permanent = 0;
     for (const target of targets) {
+      let outcome, hint = null;
       try {
-        const rawResult = await providerSend({ deviceId: target.deviceId,
-          provider: target.provider, kind, dedupKey });
-        // B50-C: snapshot ok/expired exactly once; both-true
-        // is ambiguous and must not prune a live token.
-        let result;
-        try {
-          // B60-C: an array result carrying ok/expired
-          // counted as sent/pruned; shapeless is transient.
-          result = rawResult && typeof rawResult === "object" &&
-              !Array.isArray(rawResult)
-            ? { ok: rawResult.ok, expired: rawResult.expired } : {};
-        } catch { result = {}; }
-        if (result.ok === true && result.expired === true)
-          throw new Error("ambiguous provider result");
-        // B12-B AH4: any non-expired result counted as sent,
-        // so a provider returning {ok:false} (or null/{})
-        // silently lost the wake-up with no retry queued
-        // (verified sent:1, pendingRetries 0). Only ok:true
-        // is a send; expired:true is expiry; anything else
-        // takes the transient-failure retry path below.
-        if (result?.expired === true) {
-          expired++;
-          // B20-B AP4: an expired token stayed registered, so
-          // every later dispatch re-tried the dead target until
-          // 90-day cleanup. Prune it hash-guarded (see
-          // push-tokens.removeTarget); a prune failure never
-          // loses the other targets' results.
-          if (removeFn && typeof target.tokenHash === "string")
-            await removeFn(target.deviceId,
-              target.provider, target.tokenHash).catch(() => {});
-        }
-        else if (result?.ok === true) sent++;
-        else throw new Error("invalid provider result");
-      } catch {
-        if (retries.length < 1000) {
-          queued++;
-          retries.push({ accountId, deviceId: target.deviceId,
-            provider: target.provider, tokenHash: target.tokenHash,
-            kind, dedupKey, roomId,
-            attempt: 1, nextAt: now + 60_000 });
-        }
+        outcome = classify(await providerSend({
+          deviceId: target.deviceId, provider: target.provider,
+          kind, dedupKey }));
+        hint = outcome.hint;
+        outcome = outcome.outcome;
+      } catch (error) {
+        outcome = "transient";
+        hint = retryAfterOf(error);
+      }
+      if (outcome === "expired") {
+        expired++;
+        // B20-B AP4: an expired token stayed registered, so
+        // every later dispatch re-tried the dead target until
+        // 90-day cleanup. Prune it hash-guarded (see
+        // push-tokens.removeTarget); a prune failure never
+        // loses the other targets' results.
+        if (removeFn && typeof target.tokenHash === "string")
+          await removeFn(target.deviceId,
+            target.provider, target.tokenHash).catch(() => {});
+      } else if (outcome === "ok") sent++;
+      else if (outcome === "permanent") permanent++;
+      else if (retries.length < 1000) {
+        queued++;
+        retries.push({ accountId, deviceId: target.deviceId,
+          provider: target.provider, tokenHash: target.tokenHash,
+          kind, dedupKey, roomId,
+          attempt: 1, nextAt: now + backoffMs(0, hint) });
       }
     }
     // B21-B AQ3: all targets expired (or every failure hit a
@@ -362,7 +448,24 @@ export function notificationDispatcher(options = {}) {
     // the AJ6 no-targets mirror. Unburn only our reservation;
     // any send or queued retry keeps the key burned.
     if (sent === 0 && queued === 0) unburn();
-    return { sent, expired, targets: targets.length };
+    // B87-B: the coalescing window starts only when a wake-up
+    // actually left or is queued to leave; an all-expired /
+    // all-permanent fan-out woke nobody. Bounded like `seen`,
+    // but a full map fails open (send) -- coalescing is an
+    // optimisation, never a reason to lose a wake-up.
+    if (coalesceMs > 0 && kind === "message" &&
+        (sent > 0 || queued > 0)) {
+      if (coalescedUntil.size >= 10000 &&
+          !coalescedUntil.has(accountId))
+        for (const [k, exp] of coalescedUntil)
+          if (exp <= now || exp - now > coalesceMs)
+            coalescedUntil.delete(k);
+      if (coalescedUntil.size < 10000 ||
+          coalescedUntil.has(accountId))
+        coalescedUntil.set(accountId, now + coalesceMs);
+    }
+    return { sent, expired, targets: targets.length,
+      ...(permanent > 0 ? { permanent } : {}) };
   }
 
   // B28-B AX1: the dedup key is burned before the muted/quiet/
@@ -450,36 +553,45 @@ export function notificationDispatcher(options = {}) {
         }
         if (isQuiet) { dropped++; continue; }
       }
-      attempted++;
+      let stillRegistered;
       try {
-        const rawResult = await providerSend({ deviceId: job.deviceId,
-          provider: job.provider, kind: job.kind,
-          dedupKey: job.dedupKey });
-        // B50-C: snapshot once; both-true requeues, never prunes.
-        let result;
-        try {
-          // B60-C: an array result carrying ok/expired
-          // counted as sent/pruned; shapeless is transient.
-          result = rawResult && typeof rawResult === "object" &&
-              !Array.isArray(rawResult)
-            ? { ok: rawResult.ok, expired: rawResult.expired } : {};
-        } catch { result = {}; }
-        if (result.ok === true && result.expired === true)
-          throw new Error("ambiguous provider result");
-        // AH4: same result contract as dispatch -- a
-        // malformed/{ok:false} result requeues with backoff
-        // instead of counting as delivered.
-        if (result?.ok !== true && result?.expired !== true)
-          throw new Error("invalid provider result");
-        if (result?.expired === true && removeFn &&
-            typeof job.tokenHash === "string")
-          await removeFn(job.deviceId,
-            job.provider, job.tokenHash).catch(() => {});
+        const current = await targetsFn(job.accountId);
+        stillRegistered = Array.isArray(current) &&
+          current.slice(0, 300).some((t) => {
+            try { return t && typeof t === "object" &&
+              !Array.isArray(t) && t.deviceId === job.deviceId &&
+              t.provider === job.provider; } catch { return false; }
+          });
       } catch {
         if (retries.length < 1000)
           retries.push({ ...job, attempt: job.attempt + 1,
             nextAt: now + Math.min(3600_000, 60_000 * 2 ** job.attempt) });
+        continue;
       }
+      if (!stillRegistered) { dropped++; continue; }
+      attempted++;
+      let outcome, hint = null;
+      try {
+        const classified = classify(await providerSend({
+          deviceId: job.deviceId, provider: job.provider,
+          kind: job.kind, dedupKey: job.dedupKey }));
+        outcome = classified.outcome;
+        hint = classified.hint;
+      } catch (error) {
+        outcome = "transient";
+        hint = retryAfterOf(error);
+      }
+      if (outcome === "expired" && removeFn &&
+          typeof job.tokenHash === "string")
+        await removeFn(job.deviceId,
+          job.provider, job.tokenHash).catch(() => {});
+      // B87-B: permanent drops the job (identical retry can
+      // never succeed); expired already pruned above; only
+      // transient requeues, honouring the provider hint.
+      else if (outcome === "permanent") dropped++;
+      else if (outcome === "transient" && retries.length < 1000)
+        retries.push({ ...job, attempt: job.attempt + 1,
+          nextAt: now + backoffMs(job.attempt, hint) });
     }
     return { attempted, dropped, pending: retries.length };
   }
@@ -498,14 +610,18 @@ export function syntheticPushProvider(options = {}) {
   check(options && typeof options === "object" && !Array.isArray(options));
   // B50-C: snapshot options + expiredDevices elements once;
   // the validated device is the expired device.
-  let expiredDevices, maxLog;
+  let expiredDevices, permanentDevices, maxLog;
   try {
     const expiredOpt = options.expiredDevices,
+      permanentOpt = options.permanentDevices,
       maxLogOpt = options.maxLog;
     expiredDevices = expiredOpt === undefined ? [] : expiredOpt;
+    permanentDevices = permanentOpt === undefined ? [] : permanentOpt;
     maxLog = maxLogOpt === undefined ? 1000 : maxLogOpt;
     if (Array.isArray(expiredDevices))
       expiredDevices = expiredDevices.slice(0, 10001);
+    if (Array.isArray(permanentDevices))
+      permanentDevices = permanentDevices.slice(0, 10001);
   } catch { check(false); }
   // REV-16 adversarial: maxLog:NaN/Infinity made the bounded
   // log unbounded (log.length > NaN is always false, verified).
@@ -519,7 +635,14 @@ export function syntheticPushProvider(options = {}) {
     expiredDevices.length <= 10000 &&
     expiredDevices.every((d) => typeof d === "string" &&
       d.length >= 1 && d.length <= 128));
+  // B87-B: permanentDevices models the permanent classification
+  // (same shape rules as expiredDevices, AT3).
+  check(Array.isArray(permanentDevices) &&
+    permanentDevices.length <= 10000 &&
+    permanentDevices.every((d) => typeof d === "string" &&
+      d.length >= 1 && d.length <= 128));
   const expired = new Set(expiredDevices);
+  const permanent = new Set(permanentDevices);
   const log = [];
   return {
     synthetic: true,
@@ -553,13 +676,13 @@ export function syntheticPushProvider(options = {}) {
         typeof snap.deviceId === "string" &&
         snap.deviceId.length >= 1 && snap.deviceId.length <= 128 &&
         ["fcm", "apns", "webpush"].includes(snap.provider) &&
-        KINDS.includes(snap.kind) &&
-        typeof snap.dedupKey === "string" &&
-        snap.dedupKey.length >= 1 && snap.dedupKey.length <= 128);
+        KINDS.includes(snap.kind) && wakeupDedupKeyOk(snap.dedupKey));
       log.push({ deviceId: snap.deviceId, provider: snap.provider,
         kind: snap.kind, dedupKey: snap.dedupKey });
       if (log.length > maxLog) log.splice(0, log.length - maxLog);
-      return expired.has(snap.deviceId) ? { expired: true } : { ok: true };
+      return expired.has(snap.deviceId) ? { expired: true }
+        : permanent.has(snap.deviceId) ? { permanent: true }
+        : { ok: true };
     },
   };
 }

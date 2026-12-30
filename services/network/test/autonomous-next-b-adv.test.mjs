@@ -7,6 +7,8 @@
 //  F5 http throttle bucket map grew unbounded on rotating keys
 import test from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { calculateJwkThumbprint } from "jose";
 import { featureFlags, PROTOTYPE_FEATURES } from "../flags.mjs";
 import { normalizeIp, attributeSource, parseTrustedProxies }
   from "../source-attribution.mjs";
@@ -60,28 +62,39 @@ const fakeDb = { transaction: async (cb) => cb({ query: async (sql) => ({
 
 test("F3 device-approval deadline bounded to the 300s window", async () => {
   const now = 1_800_000_000_000;
+  // B80: B78-B binds key to its JWK thumbprint, so the fake
+  // pair is a real P-256 key + its thumbprint (was null/"tp",
+  // which now fails before the deadline is even judged).
+  const pair = async () => {
+    const { publicKey } = generateKeyPairSync("ec",
+      { namedCurve: "prime256v1" });
+    return [publicKey,
+      await calculateJwkThumbprint(publicKey.export({ format: "jwk" }))];
+  };
   for (const bad of [Infinity, now + 10 * 365 * 86400e3, now + 300_001,
     now + 300_000.5, NaN, now, now - 1, "soon"]) {
     const a = deviceApprovals(fakeDb, () => now, {});
     await assert.rejects(
-      a.request({ issuer: "i", subject: "s" }, null, "tp", bad),
+      a.request({ issuer: "i", subject: "s" }, ...(await pair()), bad),
       (e) => e.code === "sign_in", String(bad));
   }
   const ok = deviceApprovals(fakeDb, () => now, {});
-  const r = await ok.request({ issuer: "i", subject: "s" }, null, "tp",
-    now + 300_000);
+  const r = await ok.request({ issuer: "i", subject: "s" },
+    ...(await pair()), now + 300_000);
   assert.equal(r.expiresAt.getTime(), now + 300_000);
   // Backward clock after request: pending is swept, cap freed.
   let t = now;
   const a2 = deviceApprovals(fakeDb, () => t, {});
   for (let i = 0; i < 5; i++)
-    await a2.request({ issuer: "i", subject: "s" }, null, "tp" + i, now + 60_000);
+    await a2.request({ issuer: "i", subject: "s" }, ...(await pair()),
+      now + 60_000);
   await assert.rejects(
-    a2.request({ issuer: "i", subject: "s" }, null, "tp-x", now + 60_000),
+    a2.request({ issuer: "i", subject: "s" }, ...(await pair()),
+      now + 60_000),
     (e) => e.code === "sign_in");
   t = now - 600_000; // clock stepped back: window exceeded, sweep frees
-  const r2 = await a2.request({ issuer: "i", subject: "s" }, null, "tp-y",
-    t + 60_000);
+  const r2 = await a2.request({ issuer: "i", subject: "s" },
+    ...(await pair()), t + 60_000);
   assert.ok(r2.id);
 });
 

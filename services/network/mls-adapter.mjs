@@ -65,6 +65,71 @@ const rot13Of = (x) => x.replace(/[a-z]/gi, (c) => {
 const atbashOf = (x) => x.replace(/[a-z]/gi, (c) =>
   String.fromCharCode(
     (c <= "Z" ? 155 : 219) - c.charCodeAt(0)));
+// B75-C: base32hex / any-Caesar / double-encoding /
+// UTF-16LE / quoted / spaced / labelled echo forms for
+// the encrypt/decrypt merely-encoded checks below.
+const base32HexOf = (x) => {
+  const A = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+  let bits = 0, val = 0, out = "";
+  for (const b of Buffer.from(x)) {
+    val = (val << 8) | b; bits += 8;
+    while (bits >= 5) {
+      out += A[(val >>> (bits - 5)) & 31]; bits -= 5;
+    }
+  }
+  if (bits) out += A[(val << (5 - bits)) & 31];
+  return out;
+};
+const caesarOf = (x, n) => x.replace(/[a-z]/gi, (c) => {
+  const b = c <= "Z" ? 65 : 97;
+  return String.fromCharCode(
+    b + (c.charCodeAt(0) - b + n) % 26);
+});
+const encodedEchoForms = (x) => {
+  const bytes = Buffer.from(x);
+  return [base32HexOf(x), base32HexOf(x).toLowerCase(),
+    ...Array.from({ length: 25 }, (_, i) =>
+      caesarOf(x, i + 1)),
+    Buffer.from(bytes.toString("base64url"))
+      .toString("hex"),
+    Buffer.from(bytes.toString("hex"))
+      .toString("base64url"),
+    Buffer.from(x, "utf16le").toString("hex"),
+    Buffer.from(x, "utf16le").toString("base64url"),
+    JSON.stringify(x), [...x].join(" "),
+    "plaintext:" + x, "ciphertext:" + x];
+};
+// B75-C: a single-byte-XOR encoding (base64url or hex)
+// of the source is merely encoded, not ciphertext /
+// plaintext. Judged by decoding, so no key is assumed.
+const isXorEcho = (value, source) => {
+  try {
+    const plain = Buffer.from(source);
+    const decoded = /^[A-Za-z0-9_-]+={0,2}$/.test(value)
+      ? Buffer.from(value, "base64url")
+      : /^[0-9a-fA-F]+$/.test(value) &&
+          value.length % 2 === 0
+        ? Buffer.from(value, "hex") : null;
+    if (!decoded || decoded.length !== plain.length ||
+        plain.length === 0) return false;
+    const key = decoded[0] ^ plain[0];
+    return key !== 0 && decoded.every(
+      (b, i) => (b ^ plain[i]) === key);
+  } catch { return false; }
+};
+// B75-C: a commit/Welcome that is merely an encoding
+// of the room/device id is not a fresh commit/Welcome.
+const idEchoForms = (id) => new Set([id,
+  [...id].reverse().join(""),
+  Buffer.from(id).toString("base64"),
+  Buffer.from(id).toString("base64").replace(/=+$/, ""),
+  Buffer.from(id).toString("base64url"),
+  Buffer.from(id).toString("hex"),
+  Buffer.from(id).toString("hex").toUpperCase(),
+  base32Of(id), base32Of(id).toLowerCase(),
+  base32HexOf(id), base32HexOf(id).toLowerCase(),
+  rot13Of(id), atbashOf(id),
+  ...encodedEchoForms(id)]);
 const coordinatedBlobOk = (v) => typeof v === "string" &&
   v.length >= 1 && v.length <= 65536 &&
   /^[A-Za-z0-9_-]+$/.test(v);
@@ -184,7 +249,8 @@ const isForbiddenName = (k) => {
     FORBIDDEN_COMPOUNDS.has(n) ||
     FORBIDDEN_STEMS.some((stem) => n.includes(stem));
 };
-const hasForbiddenKey = (obj, allowPlaintext = false) => {
+const hasForbiddenKey = (obj, allowPlaintext = false,
+    allowKeys = []) => {
   // B68-A: only top-level names were judged, so key
   // material nested in a meta object/list
   // ({meta:{privateKey}}, [{privateKey}]) crossed the
@@ -217,6 +283,13 @@ const hasForbiddenKey = (obj, allowPlaintext = false) => {
       for (const k of Reflect.ownKeys(o)) {
         if (top && allowPlaintext && k === "plaintext")
           continue;
+        // B83-C: exact-name exemptions only, and only
+        // where the caller passes them (the key-package
+        // credentialThumbprint binding field embeds the
+        // forbidden "credential" stem; variant names
+        // stay forbidden, and exact-shape checks still
+        // refuse the field anywhere it is not allowed).
+        if (allowKeys.includes(k)) continue;
         if (isForbiddenName(k)) return true;
       }
       if (Array.isArray(o)) break;
@@ -236,9 +309,11 @@ const hasForbiddenKey = (obj, allowPlaintext = false) => {
   try { return walk(obj, 0, true); }
   catch { return true; }
 };
-const noForbidden = (obj, allowPlaintext = false) =>
+const noForbidden = (obj, allowPlaintext = false,
+    allowKeys = []) =>
   Boolean(obj) && typeof obj === "object" &&
-  !Array.isArray(obj) && !hasForbiddenKey(obj, allowPlaintext);
+  !Array.isArray(obj) &&
+  !hasForbiddenKey(obj, allowPlaintext, allowKeys);
 // B69-C: op args and key-package/welcome entries
 // silently ignored extra fields (enumerable,
 // non-enumerable, symbol or inherited: epoch/ciphersuite
@@ -317,10 +392,12 @@ const exactMethod = (fn) => {
       return false;
     const pd = Object.getOwnPropertyDescriptor(fn,
       "prototype");
+    // B75-C: a constructor-less replacement prototype
+    // is not the constructor-only shape either.
     return !pd || ("value" in pd && pd.value &&
       typeof pd.value === "object" &&
-      Reflect.ownKeys(pd.value)
-        .every((k) => k === "constructor"));
+      Reflect.ownKeys(pd.value).length === 1 &&
+      pd.value.constructor === fn);
   } catch { return false; }
 };
 const ownValue = (obj, key) => {
@@ -395,6 +472,16 @@ export function mlsGroupLifecycle(options = {}) {
           // reviewed-library identity for status().
           !isForbiddenName(name) &&
           !isForbiddenName(version) &&
+          // B83-C: no reviewed MLS library is integrated
+          // yet (a05 OFF), so an identity claiming to be
+          // OpenMLS/mls-rs or audited/reviewed/certified
+          // is necessarily a caller-asserted spoof in
+          // status(). The integrator allowlists the real
+          // library identity when one is reviewed in.
+          ![name, version].some((v) =>
+            ["openmls", "mlsrs", "audited", "reviewed",
+              "certified"].some((stem) => v.toLowerCase()
+              .replace(/[^a-z0-9]/g, "").includes(stem))) &&
           LIBRARY_METHODS.every(
             (m) => exactMethod(methods[m]))) {
         // B51-C: intrinsic bind (b37-integrator parity): the
@@ -524,7 +611,7 @@ export function mlsGroupLifecycle(options = {}) {
   // serialization. Snapshot first, validate/enqueue the snapshot;
   // a throwing getter/Proxy is invalid_request.
   const snapArgs = (args, allowed, extra = () => ({}),
-      allowPlaintext = false) => {
+      allowPlaintext = false, allowKeys = []) => {
     let snap;
     try {
       check(exactShape(args, allowed));
@@ -533,10 +620,10 @@ export function mlsGroupLifecycle(options = {}) {
       // dropped (non-enumerable) instead of refused at the
       // boundary as documented. Only encrypt's plaintext
       // input is intended plaintext.
-      check(!hasForbiddenKey(args, allowPlaintext));
+      check(!hasForbiddenKey(args, allowPlaintext, allowKeys));
       snap = { ...args };
       check(exactShape(snap, allowed));
-      check(!hasForbiddenKey(snap, allowPlaintext));
+      check(!hasForbiddenKey(snap, allowPlaintext, allowKeys));
       Object.assign(snap, extra(snap));
     } catch (e) {
       if (e instanceof NetworkFailure) throw e;
@@ -577,19 +664,27 @@ export function mlsGroupLifecycle(options = {}) {
       out = await call("createGroup",
         { roomId, creatorDeviceId, memberDeviceIds: members,
           ciphersuite: MLS_CIPHERSUITE_MTI });
-      check(out.epoch === 0 && coordinatedBlobOk(out.commit),
+      check(out.epoch === 0 && coordinatedBlobOk(out.commit) &&
+        // B75-C: a commit merely encoding the room /
+        // creator id is not a fresh commit.
+        !idEchoForms(roomId).has(out.commit) &&
+        !idEchoForms(creatorDeviceId).has(out.commit),
         "unavailable");
       const welcomes = validateWelcomes(out.welcomes,
-        members, out.commit);
+        members, out.commit, [], roomId);
       const g = { epoch: 0, suspended: false,
-        roster: new Set([creatorDeviceId, ...members]) };
+        roster: new Set([creatorDeviceId, ...members]),
+        // B83-C: admission epoch per device, so decrypt
+        // before a device joined can fail closed.
+        admitted: new Map([creatorDeviceId, ...members]
+          .map((d) => [d, 0])) };
       groups.set(roomId, g);
       return { ...view(roomId, g), commit: out.commit, welcomes };
     } finally { release(); }
   }
 
   function validateWelcomes(welcomes, expectedDevices,
-      commitBlob, packageBlobs = []) {
+      commitBlob, packageBlobs = [], roomId = null) {
     // B49-C: snapshot the live library array once; length and
     // entries were re-read during iteration, so a flipping
     // element validated for one device and minted a Welcome
@@ -626,7 +721,12 @@ export function mlsGroupLifecycle(options = {}) {
         entry.welcome !== commitBlob &&
         // B73-C: a Welcome equal to an added device's
         // key package is not a fresh Welcome.
-        !packageBlobs.includes(entry.welcome),
+        !packageBlobs.includes(entry.welcome) &&
+        // B75-C: a Welcome merely encoding its device
+        // id (or the room id) is not a fresh Welcome.
+        !idEchoForms(entry.deviceId).has(entry.welcome) &&
+        !(roomId &&
+          idEchoForms(roomId).has(entry.welcome)),
         "unavailable");
       seen.add(entry.deviceId);
       seenWelcomes.add(entry.welcome);
@@ -661,11 +761,21 @@ export function mlsGroupLifecycle(options = {}) {
     // B73-C: a commit equal to an added device's key
     // package is not a fresh commit.
     check(out.epoch === g.epoch + 1 && coordinatedBlobOk(out.commit) &&
-      !packages.includes(out.commit), "unavailable");
+      !packages.includes(out.commit) &&
+      // B75-C: a commit merely encoding the room /
+      // acting device id is not a fresh commit.
+      ![roomId, arg.deviceId, ...(arg.deviceIds ?? [])]
+        .filter((id) => typeof id === "string")
+        .some((id) => idEchoForms(id).has(out.commit)),
+      "unavailable");
     const welcomes = validateWelcomes(out.welcomes ?? [], add,
-      out.commit, packages);
-    for (const d of add) g.roster.add(d);
-    for (const d of remove) g.roster.delete(d);
+      out.commit, packages, roomId);
+    for (const d of add) {
+      g.roster.add(d); g.admitted.set(d, out.epoch);
+    }
+    for (const d of remove) {
+      g.roster.delete(d); g.admitted.delete(d);
+    }
     g.epoch = out.epoch;
     if (method === "removeMembers") g.suspended = false;
     return { ...view(roomId, g), commit: out.commit, welcomes };
@@ -686,14 +796,18 @@ export function mlsGroupLifecycle(options = {}) {
         const list = boundedList(a.keyPackages, 256);
         return Array.isArray(list)
           ? list.map((k) => {
-              if (!exactShape(k, ["deviceId", "package"]) ||
-                  !noForbidden(k)) return null;
+              const shape = ["deviceId", "package",
+                "credentialThumbprint", "ciphersuite"];
+              if (!exactShape(k, shape) ||
+                  !noForbidden(k, false,
+                    ["credentialThumbprint"])) return null;
               const copy = { ...k };
-              return exactShape(copy, ["deviceId", "package"]) &&
-                noForbidden(copy) ? copy : null;
+              return exactShape(copy, shape) &&
+                noForbidden(copy, false,
+                  ["credentialThumbprint"]) ? copy : null;
             })
           : list;
-      })() }));
+      })() }), false, ["credentialThumbprint"]);
     return enqueue(snap.roomId, () => addMembersLocked(snap));
   }
   async function addMembersLocked({ roomId, deviceIds, keyPackages } = {}) {
@@ -708,18 +822,43 @@ export function mlsGroupLifecycle(options = {}) {
     // packages are client/library blobs, never inspected here.
     check(Array.isArray(keyPackages) && keyPackages.length === add.length &&
       keyPackages.every((k) =>
-        exactShape(k, ["deviceId", "package"]) &&
-        noForbidden(k) && uuidOk(k.deviceId) &&
-        coordinatedBlobOk(k.package) && add.includes(k.deviceId)) &&
+        exactShape(k, ["deviceId", "package",
+          "credentialThumbprint", "ciphersuite"]) &&
+        noForbidden(k, false, ["credentialThumbprint"]) &&
+        uuidOk(k.deviceId) &&
+        coordinatedBlobOk(k.package) && add.includes(k.deviceId) &&
+        // B83-C: the credential/ciphersuite binding
+        // mls.mjs claim returns may ride the entry to
+        // the library, but only as a complete, pinned
+        // pair (MTI suite 1, 43-char thumbprint, the
+        // registerKeyPackage shape). Absent stays
+        // allowed for existing callers; half-binding
+        // or a foreign suite refuses.
+        ((k.credentialThumbprint === undefined &&
+            k.ciphersuite === undefined) ||
+          (/^[A-Za-z0-9_-]{43}$/
+              .test(k.credentialThumbprint ?? "") &&
+            k.ciphersuite === MLS_CIPHERSUITE_MTI))) &&
       new Set(keyPackages.map((k) => k.deviceId)).size === add.length &&
       // B72-C: the same key package for two devices is
       // not one package per device.
       new Set(keyPackages.map((k) => k.package)).size ===
-        add.length);
+        add.length &&
+      // B83-C: one credential thumbprint bound to two
+      // added devices is not per-device binding.
+      new Set(keyPackages
+        .map((k) => k.credentialThumbprint)
+        .filter((v) => v !== undefined)).size ===
+        keyPackages.filter((k) =>
+          k.credentialThumbprint !== undefined).length);
     return commit(roomId, "addMembers",
       { deviceIds: add,
-        keyPackages: keyPackages.map((k) =>
-          ({ deviceId: k.deviceId, package: k.package })) },
+        keyPackages: keyPackages.map((k) => ({
+          deviceId: k.deviceId, package: k.package,
+          ...(k.credentialThumbprint !== undefined
+            ? { credentialThumbprint:
+                  k.credentialThumbprint,
+                ciphersuite: k.ciphersuite } : {}) })) },
       { add, packages: keyPackages.map((k) => k.package) });
   }
 
@@ -762,6 +901,13 @@ export function mlsGroupLifecycle(options = {}) {
   }
   async function processWelcomeLocked({ roomId, deviceId, welcome } = {}) {
     check(uuidOk(roomId) && uuidOk(deviceId) && coordinatedBlobOk(welcome));
+    // B83-C: a consumed Welcome merely encoding the
+    // room/device id is not a Welcome (produced
+    // Welcomes/commits were echo-checked in B75-C; the
+    // processWelcome input was not). Refuse before the
+    // library call so its state cannot advance on it.
+    check(!idEchoForms(roomId).has(welcome) &&
+      !idEchoForms(deviceId).has(welcome));
     check(!groups.has(roomId), "id_conflict");
     const release = reserveGroup();
     try {
@@ -787,7 +933,11 @@ export function mlsGroupLifecycle(options = {}) {
       new Set(roster).size === roster.length &&
       roster.includes(deviceId), "unavailable");
     const g = { epoch: out.epoch, suspended: false,
-      roster: new Set(roster) };
+      roster: new Set(roster),
+      // B83-C: the joiner is admitted at the welcome
+      // epoch; other roster devices predate it.
+      admitted: new Map(roster.map((d) =>
+        [d, d === deviceId ? out.epoch : 0])) };
     groups.set(roomId, g);
     return view(roomId, g);
     } finally { release(); }
@@ -843,9 +993,12 @@ export function mlsGroupLifecycle(options = {}) {
         .toString("base64url"),
       base32Of(base32Of(plaintext)),
       Buffer.from(rot13Of(plaintext))
-        .toString("base64url")]);
+        .toString("base64url"),
+      // B75-C: base32hex/Caesar/double/UTF-16 echoes.
+      ...encodedEchoForms(plaintext)]);
     check(blobOk(out.ciphertext) &&
       !echoes.has(out.ciphertext) &&
+      !isXorEcho(out.ciphertext, plaintext) &&
       out.epoch === g.epoch, "unavailable");
     return { room: roomId, epoch: g.epoch, ciphertext: out.ciphertext };
   }
@@ -860,6 +1013,9 @@ export function mlsGroupLifecycle(options = {}) {
     const g = groupOf(roomId);
     check(uuidOk(deviceId) && g.roster.has(deviceId) &&
       Number.isSafeInteger(epoch) && epoch >= 0 && epoch <= g.epoch &&
+      // B83-C: no decrypt before this device's admission
+      // epoch (pre-join / absence epochs after re-add).
+      epoch >= (g.admitted.get(deviceId) ?? 0) &&
       blobOk(ciphertext));
     const out = await call("decrypt",
       { roomId, epoch, deviceId, ciphertext }, { allowPlaintext: true });
@@ -890,12 +1046,16 @@ export function mlsGroupLifecycle(options = {}) {
         .toString("base64url"),
       base32Of(base32Of(ciphertext)),
       Buffer.from(rot13Of(ciphertext))
-        .toString("base64url")]);
+        .toString("base64url"),
+      // B75-C: base32hex/Caesar/double/UTF-16/quoted/
+      // spaced/labelled echoes likewise.
+      ...encodedEchoForms(ciphertext)]);
     check(typeof out.plaintext === "string" &&
       out.plaintext.length >= 1 &&
       out.plaintext.length <= 65536 &&
       new TextEncoder().encode(out.plaintext).length <= 65536 &&
-      !echoes.has(out.plaintext),
+      !echoes.has(out.plaintext) &&
+      !isXorEcho(out.plaintext, ciphertext),
       "unavailable");
     return { room: roomId, epoch, plaintext: out.plaintext };
   }

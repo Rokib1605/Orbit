@@ -1,7 +1,9 @@
 // Transport-neutral v1 dispatch. No listener, token issuance endpoint,
 // provider integration or production crypto in this module.
+import { performance } from "node:perf_hooks";
 import { NetworkFailure } from "./delivery.mjs";
 import { featureFlags } from "./flags.mjs";
+import { pinMetrics } from "./metrics.mjs";
 
 const statuses = new Map(Object.entries({
   invalid_request: 400, bad_reply: 400, sign_in: 401, unavailable: 403,
@@ -13,7 +15,12 @@ const reject=(code)=>{throw new NetworkFailure(code);};
 const exact=(data,keys)=>data && typeof data==="object" && !Array.isArray(data) &&
   Object.keys(data).length===keys.length && keys.every(k=>Object.hasOwn(data,k));
 
-export function rpc(session, flags = featureFlags()) {
+export function rpc(session, flags = featureFlags(), metrics = null) {
+  // B93-A: optional per-operation latency histogram, pinned
+  // once, fail-open (pinMetrics swallows throwing metrics).
+  // Labels are the known op name (unknown collapses, exactly
+  // like the bounded counters below) + fixed outcome code.
+  const m = pinMetrics(metrics);
   // B51-C provider/auth wiring snapshot: the MLS/media/push/
   // calling facades and flags.opEnabled were re-read per op, so
   // swapping session.mls (or session.calls/attachments/
@@ -813,7 +820,7 @@ export function rpc(session, flags = featureFlags()) {
     call_invite: ["callee","video"],
     call_accept: ["id","cameraConsent"],
     call_decline: ["id"], call_cancel: ["id"], call_hangup: ["id"],
-    call_state: ["id"], call_reconnect: ["id"],
+    call_state: ["id"], call_reconnect: ["id", "reconnecting"],
     call_signal: ["id","kind","payload"], call_signal_poll: ["id","after"],
     call_ice_servers: ["id"],
     availability_set: ["status","ttlMinutes","quietStart","quietEnd","clientAt"],
@@ -1064,6 +1071,7 @@ export function rpc(session, flags = featureFlags()) {
     mls_commit_fetch: ["room","afterEpoch","limit"],
   }));
   const handler = async (access,request)=>{
+    const startedAt = m ? performance.now() : 0;
     // B44-A adversarial: version/op/data were re-read at every
     // step, so an op getter returning a disabled op for method
     // dispatch and an always-on account op for the flag check
@@ -1113,11 +1121,17 @@ export function rpc(session, flags = featureFlags()) {
       await rateCheck(access, op);
       const result = await handler(access,data);
       count(op, "ok");
+      if (m) m.observe("rpc_operation_ms",
+        {op: methods.has(op) ? op : "unknown", outcome: "ok"},
+        performance.now() - startedAt);
       return {status:200,body:{version:1,result}};
     } catch(error) {
       const code=error instanceof NetworkFailure && statuses.has(error.code)
         ? error.code : "internal_error";
       count(op, code);
+      if (m) m.observe("rpc_operation_ms",
+        {op: methods.has(op) ? op : "unknown", outcome: code},
+        performance.now() - startedAt);
       // Do not serialize stack traces, queries, credentials or packet content.
       return {status:statuses.get(code)??500,body:{version:1,error:{code}}};
     }

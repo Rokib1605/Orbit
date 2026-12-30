@@ -91,8 +91,10 @@ test("store: register credential + mutate data snapshotted once", () => {
       pinned(401, "sign_in"));
     assert.throws(() => s.mutate(tokens.access, throwing("op")),
       pinned(400, "invalid_request"));
+    // B78-B: register shape failures are pinned
+    // invalid_request (was the check() default unavailable).
     assert.throws(() => s.register(user.id, throwing("id"), "X"),
-      pinned(400, "unavailable"));
+      pinned(400, "invalid_request"));
   } finally { s.close(); }
 });
 

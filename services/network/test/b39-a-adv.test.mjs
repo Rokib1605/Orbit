@@ -115,7 +115,7 @@ test("media: authorize cannot retarget, redeem principal bound", async () => {
   caller.deviceId = uuid(9);
   const up2 = await pending;
   assert.equal(up2.blobRef, "blob-ref-1");
-  assert.deepEqual(seen, [uuid(2), uuid(2)]);
+  assert.deepEqual(seen, [uuid(2), uuid(2), uuid(2)]); // B85 post-put re-auth
 });
 
 // D3: availability set validated data.* up front, then read

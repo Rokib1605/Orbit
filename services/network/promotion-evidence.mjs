@@ -172,6 +172,19 @@ const TEMPLATE_WORDS = ["", "abc", "test", "0", "1", "null",
   "pass123456", "hello2026", "foobar123456",
   "demo123456", "qwertyuiop", "asdf123456",
   "cricket123", "dhaka123", "bangladesh123",
+  // B75-A: year/common template words.
+  // B75-B: more common/digit/year template words.
+  "password2026", "admin2026", "secret2026", "welcome2026",
+  "qwerty2026", "letmein2026", "cricket", "dhaka", "bangladesh",
+  "adda2025", "orbit2025", "password123456", "admin123456",
+  "secret123456", "hello123456", "test123456", "demo2026",
+  "sample2026", "michael123", "jennifer123", "arsenal123",
+  "chelsea123", "coffee123", "cookie123", "strawberry", "yankees",
+  "arsenal", "chelsea", "coffee", "cookie", "cricket123456",
+  "dhaka2026", "bangladesh2026", "adda-app123", "provider123",
+  "owner123", "device123", "review123", "evidence2026", "123456789",
+  "1234567890", "qazwsx", "daniel123", "qwerty12345", "password12345",
+  "adda2027", "test2026",
   ...PROMOTION_EVIDENCE_KINDS.map(
     (k) => k.replaceAll("_", "-")),
   ...Object.values(ENVIRONMENTS).map(
@@ -271,6 +284,31 @@ for (const word of TEMPLATE_WORDS)
       .update(variant).digest("hex");
     TEMPLATE_HASHES.add(s3224 + s3224.slice(0, 8));
     TEMPLATE_HASHES.add(s3224.slice(0, 40));
+    // B75-B: md5 pair "3"/"a", sha1 pair "2",
+    // ripemd160 pair "2" and sha224 pair template
+    // hashes (and 40-hex commit-pin truncations).
+    for (const suffix of ["3", "a"]) {
+      const mp = m + createHash("md5")
+        .update(variant + suffix).digest("hex");
+      TEMPLATE_HASHES.add(mp);
+      TEMPLATE_HASHES.add(mp.slice(0, 40));
+    }
+    const s1pair2 = s1 + createHash("sha1")
+      .update(variant + "2").digest("hex")
+      .slice(0, 24);
+    TEMPLATE_HASHES.add(s1pair2);
+    TEMPLATE_HASHES.add(s1pair2.slice(0, 40));
+    const rmd2 = createHash("ripemd160")
+      .update(variant).digest("hex") +
+      createHash("ripemd160").update(variant + "2")
+        .digest("hex").slice(0, 24);
+    TEMPLATE_HASHES.add(rmd2);
+    TEMPLATE_HASHES.add(rmd2.slice(0, 40));
+    const s224pair = s224 + createHash("sha224")
+      .update(variant + "x").digest("hex")
+      .slice(0, 8);
+    TEMPLATE_HASHES.add(s224pair);
+    TEMPLATE_HASHES.add(s224pair.slice(0, 40));
   }
 
 // B67-B: the same copied-from-docs class beyond the
@@ -326,6 +364,23 @@ const KNOWN_TEMPLATE_HEX = new Set([
   "2828427124746190097603377448416915473745089618015217072925183664",
   "3162277660168379331998893544432718533719555139325216826775752442",
   "1098612288668109693952452369222535704902273844692057763105707480",
+  // B75-A: digits of sqrt(11..15)/ln(5)/ln(7)/
+  // log10(3)/e^2/(pi/2) likewise.
+  // B75-B: digits of sqrt(11)/ln(5)/log10(3)
+  // likewise (64-hex artifact and 40-hex pin).
+  "3316624790355399849114932736670686683927088545589353597058682146",
+  "3464101615137754587054892683011744733885610507620761256111613958",
+  "3605551275463989293119221267470495946251296573845246212710453056",
+  "3741657386773941385583748732316549301756019807778726946303745467",
+  "3872983346207416885179265399782399610832921705291590826587573766",
+  "1609437912434100374600759333226187639525601354268517721912647891",
+  "1945910149055313305105352743443179729637084729581861188459390149",
+  "0477121254719662437295027903255115309200128864190695864829865640",
+  "7389056098930650227230427460575007813180315570551847324087127822",
+  "1570796326794896619231321691639751442098584699687552910487472296",
+  "3316624790355399849114932736670686683927",
+  "1609437912434100374600759333226187639525",
+  "0477121254719662437295027903255115309200",
 ]);
 const sentinelHex = (v) => {
   if (KNOWN_TEMPLATE_HEX.has(v) || TEMPLATE_HASHES.has(v)) return true;
@@ -552,6 +607,17 @@ export function evaluatePromotion(manifest, options = {}) {
     };
     for (const a of pairs) {
       addPair(xorHex(a.hash, commitPad), a, null);
+      // B75-B: byte add/sub against the padded
+      // commit is the same derived copy as xor.
+      {
+        const ab0 = Buffer.from(a.hash, "hex");
+        const cb0 = Buffer.from(commitPad, "hex");
+        addPair(ab0.map((x, i) => (x + cb0[i]) % 256)
+          .toString("hex"), a, null);
+        addPair(ab0.map((x, i) =>
+          (x - cb0[i] + 256) % 256).toString("hex"),
+          a, null);
+      }
       for (const b of pairs) {
         if (a.kind === b.kind || a.hash === b.hash)
           continue;
@@ -583,7 +649,10 @@ export function evaluatePromotion(manifest, options = {}) {
         // hashes, sha3/blake pair hashes, HMAC pair,
         // byte avg/min/max, eighth and nibble
         // splices, xor-with-reversed pair forms.
-        for (const sep of ["|", "_", ";"])
+        // B75-A: more pair-hash separators.
+        for (const sep of ["|", "_", ";", "~", "+",
+            "=", "&", "?", "#", "@", "::", "--", "__",
+            "\n", "\t"])
           addPair(createHash("sha256")
             .update(a.hash + sep + b.hash).digest("hex"),
             a, b);
@@ -610,6 +679,61 @@ export function evaluatePromotion(manifest, options = {}) {
             .slice(k * 8, k * 8 + 8)).join(""), a, b);
         addPair(a.hash.slice(0, 32).split("")
           .map((c, i) => c + b.hash[i]).join(""), a, b);
+        // B75-A: other-algorithm/HMAC pair hashes,
+        // reversed and/or, ceil-average, weighted
+        // pair arithmetic, nibble add/sub and 4-hex
+        // chunk splices were eligible copies.
+        addPair(createHash("sha512-256")
+          .update(a.hash + b.hash).digest("hex"), a, b);
+        addPair(createHash("shake128",
+          { outputLength: 32 }).update(a.hash + b.hash)
+          .digest("hex"), a, b);
+        addPair(createHash("shake256",
+          { outputLength: 32 }).update(a.hash + b.hash)
+          .digest("hex"), a, b);
+        addPair(createHash("blake2b512")
+          .update(a.hash + b.hash).digest("hex")
+          .slice(0, 64), a, b);
+        addPair(createHash("sha3-384")
+          .update(a.hash + b.hash).digest("hex")
+          .slice(0, 64), a, b);
+        addPair(createHash("sha3-512")
+          .update(a.hash + b.hash).digest("hex")
+          .slice(0, 64), a, b);
+        addPair(createHmac("sha512", a.hash)
+          .update(b.hash).digest("hex").slice(0, 64),
+          a, b);
+        addPair(createHmac("sha384", a.hash)
+          .update(b.hash).digest("hex").slice(0, 64),
+          a, b);
+        {
+          const ab75 = Buffer.from(a.hash, "hex");
+          const bb75 = Buffer.from(b.hash, "hex");
+          addPair(ab75.map((x, i) => x & bb75[31 - i])
+            .toString("hex"), a, b);
+          addPair(ab75.map((x, i) => x | bb75[31 - i])
+            .toString("hex"), a, b);
+          addPair(ab75.map((x, i) =>
+            Math.ceil((x + bb75[i]) / 2))
+            .toString("hex"), a, b);
+          addPair(ab75.map((x, i) =>
+            (2 * x + bb75[i]) % 256).toString("hex"),
+            a, b);
+          addPair(ab75.map((x, i) =>
+            (x + 2 * bb75[i]) % 256).toString("hex"),
+            a, b);
+        }
+        addPair(a.hash.split("").map((c, i) =>
+          ((parseInt(c, 16) +
+            parseInt(b.hash[i], 16)) % 16)
+            .toString(16)).join(""), a, b);
+        addPair(a.hash.split("").map((c, i) =>
+          ((parseInt(c, 16) -
+            parseInt(b.hash[i], 16) + 16) % 16)
+            .toString(16)).join(""), a, b);
+        addPair(Array.from({ length: 16 }, (_, k) =>
+          (k % 2 ? b.hash : a.hash)
+            .slice(k * 4, k * 4 + 4)).join(""), a, b);
         // B73-B: pair arithmetic (and/or/add/sub),
         // byte interleave and hash-of-pair in other
         // separators/encodings were eligible copies.
@@ -681,6 +805,51 @@ export function evaluatePromotion(manifest, options = {}) {
           a, b);
         addPair(createHmac("sha256", a.hash)
           .update(b.hash).digest("hex"), a, b);
+        // B75-B: chunk-4 splice, byte abs-diff/
+        // multiply/ceil-average, reversed and/or/
+        // min/max, @/#/+//=/tab/newline/JSON-array
+        // pair hashes and sha384/sha512-second-half/
+        // HMAC-384/512 pair hashes were eligible.
+        addPair(Array.from({ length: 16 }, (_, k) =>
+          (k % 2 ? b.hash : a.hash)
+            .slice(k * 4, k * 4 + 4)).join(""), a, b);
+        addPair(ab.map((x, i) => Math.abs(x - bb[i]))
+          .toString("hex"), a, b);
+        addPair(ab.map((x, i) => (x * bb[i]) % 256)
+          .toString("hex"), a, b);
+        addPair(ab.map((x, i) =>
+          Math.ceil((x + bb[i]) / 2)).toString("hex"),
+          a, b);
+        addPair(ab.map((x, i) => x & bb[31 - i])
+          .toString("hex"), a, b);
+        addPair(ab.map((x, i) => x | bb[31 - i])
+          .toString("hex"), a, b);
+        addPair(ab.map((x, i) =>
+          Math.min(x, bb[31 - i])).toString("hex"),
+          a, b);
+        addPair(ab.map((x, i) =>
+          Math.max(x, bb[31 - i])).toString("hex"),
+          a, b);
+        for (const sep of ["@", "#", "+", "=", "\t",
+            "\n", "&", "!", "~"])
+          addPair(createHash("sha256")
+            .update(a.hash + sep + b.hash)
+            .digest("hex"), a, b);
+        addPair(createHash("sha256")
+          .update(JSON.stringify([a.hash, b.hash]))
+          .digest("hex"), a, b);
+        addPair(createHash("sha384")
+          .update(a.hash + b.hash).digest("hex")
+          .slice(0, 64), a, b);
+        addPair(createHash("sha512")
+          .update(a.hash + b.hash).digest("hex")
+          .slice(64), a, b);
+        addPair(createHmac("sha384", a.hash)
+          .update(b.hash).digest("hex").slice(0, 64),
+          a, b);
+        addPair(createHmac("sha512", a.hash)
+          .update(b.hash).digest("hex").slice(0, 64),
+          a, b);
       }
     }
     // B74-B: byte-add of three other kinds' hashes
@@ -729,6 +898,53 @@ export function evaluatePromotion(manifest, options = {}) {
                 spliceForm !== b.hash &&
                 spliceForm !== c.hash)
               pairForms.add(spliceForm);
+            // B75-A: triple min/max/average, equal-
+            // third splice and triple-hash forms.
+            const tripleForms = [
+              ab3.map((x, i) =>
+                Math.min(x, bb3[i], cb3[i]))
+                .toString("hex"),
+              ab3.map((x, i) =>
+                Math.max(x, bb3[i], cb3[i]))
+                .toString("hex"),
+              ab3.map((x, i) => Math.floor(
+                (x + bb3[i] + cb3[i]) / 3))
+                .toString("hex"),
+              a.hash.slice(0, 21) + b.hash.slice(21, 42) +
+                c.hash.slice(42),
+              createHash("sha256")
+                .update(a.hash + b.hash + c.hash)
+                .digest("hex"),
+              createHash("sha256").update(
+                `${a.hash}:${b.hash}:${c.hash}`)
+                .digest("hex"),
+            ];
+            // B75-B: triple min/max/median/average
+            // and triple-concat hashes of three
+            // other kinds were eligible copies.
+            const tripleFormsB = [
+                ab3.map((x, i) =>
+                  Math.min(x, bb3[i], cb3[i]))
+                  .toString("hex"),
+                ab3.map((x, i) =>
+                  Math.max(x, bb3[i], cb3[i]))
+                  .toString("hex"),
+                ab3.map((x, i) => [x, bb3[i], cb3[i]]
+                  .sort((p, q) => p - q)[1])
+                  .toString("hex"),
+                ab3.map((x, i) => Math.floor(
+                  (x + bb3[i] + cb3[i]) / 3))
+                  .toString("hex"),
+                createHash("sha256")
+                  .update(a.hash + b.hash + c.hash)
+                  .digest("hex"),
+                createHash("sha256")
+                  .update(`${a.hash}:${b.hash}:${c.hash}`)
+                  .digest("hex"),];
+            for (const form of [...tripleForms, ...tripleFormsB])
+              if (form !== a.hash && form !== b.hash &&
+                  form !== c.hash)
+                pairForms.add(form);
           }
     // B73-B: xor of three other kinds' hashes was
     // an eligible copy pair forms cannot see.
@@ -890,6 +1106,40 @@ export function evaluatePromotion(manifest, options = {}) {
         commit + "|pass", e.kind + "@" + e.feature,
         e.feature + "#" + e.kind, "commit:" + commit,
         commit.slice(0, 7), commit.slice(0, 12),
+        // B75-A: #-bound, version=, v1-kind, pass-
+        // bound, timestamp#kind, epoch-seconds:kind,
+        // JSON and =-bound derived combos.
+        e.kind + "#" + commit, "version=1:" + commit,
+        "v1:" + e.kind + ":" + commit,
+        e.kind + ":" + commit + ":pass",
+        "pass:" + e.kind + ":" + commit,
+        commit + ":" + e.kind + ":pass",
+        generatedAt + "#" + e.kind,
+        e.kind + "#" + generatedAt,
+        e.capturedAt + "#" + e.kind,
+        e.kind + "#" + e.capturedAt,
+        String(Math.floor(Date.parse(generatedAt)
+          / 1000)) + ":" + e.kind,
+        String(Math.floor(Date.parse(e.capturedAt)
+          / 1000)) + ":" + e.kind,
+        JSON.stringify({ commit, kind: e.kind }),
+        e.kind + "=" + commit,
+        e.feature + "@" + e.kind,
+        "evidence:" + e.feature + ":" + e.kind,
+        JSON.stringify({ feature: e.feature,
+          kind: e.kind, result: "pass" }),
+        // B75-B: @/#/+ feature/commit/evidence and
+        // version/JSON kind derivations likewise.
+        commit + "@evidence", e.kind + "#" + commit,
+        "evidence@" + e.kind, e.kind + "@evidence",
+        commit + "+" + e.kind, e.kind + "+" + commit,
+        "version:1:" + e.kind, "v1:" + e.kind,
+        JSON.stringify({ kind: e.kind, commit }),
+        JSON.stringify({ feature: e.feature,
+          kind: e.kind }),
+        commit + "@" + e.feature,
+        e.feature + "@" + commit,
+        commit + "#" + e.feature,
         ...Object.values(ENVIRONMENTS).flatMap(
           (env) => [env + ":" + commit,
             commit + ":" + env]),
@@ -905,7 +1155,16 @@ export function evaluatePromotion(manifest, options = {}) {
           strings.push(`${dd}/${mo}/${y}`,
             `${mo}/${dd}/${y}`, `${dd}-${mo}-${y}`,
             ts.replace(/Z$/, "+00:00"),
-            new Date(ts).toUTCString());
+            new Date(ts).toUTCString(),
+            // B75-B: dotted/reversed-dash dates,
+            // no-seconds/space timestamps, date:kind
+            // and epoch-hex derivations likewise.
+            `${dd}.${mo}.${y}`, `${mo}-${dd}-${y}`,
+            ts.slice(0, 16) + "Z",
+            ts.slice(0, 10) + " " + ts.slice(11, 19),
+            `${ts.slice(0, 10)}:${e.kind}`,
+            `${e.kind}:${ts.slice(0, 10)}`,
+            Date.parse(ts).toString(16));
         }
       const joinAll = (seps, combos) => {
         for (const sep of seps)
@@ -1494,6 +1753,52 @@ export function evaluatePromotion(manifest, options = {}) {
           .digest("hex") +
           createHash("ripemd160").update(hash + "1")
             .digest("hex").slice(0, 24),
+        // B75-A: braced/bang/artifact=/query
+        // hash-of-hash and md5/sha1/ripemd pair
+        // suffix forms.
+        createHash("sha256").update("{" + hash + "}")
+          .digest("hex"),
+        createHash("sha256").update(hash + "!")
+          .digest("hex"),
+        createHash("sha256")
+          .update("artifact=" + hash).digest("hex"),
+        ...PROMOTION_EVIDENCE_KINDS.map((kind) =>
+          createHash("sha256")
+            .update(hash + "?kind=" + kind)
+            .digest("hex")),
+        createHash("md5").update(hash).digest("hex") +
+          createHash("md5").update(hash + "5")
+            .digest("hex"),
+        createHash("md5").update(hash).digest("hex") +
+          createHash("md5").update(hash + "x3")
+            .digest("hex"),
+        createHash("sha1").update(hash).digest("hex") +
+          createHash("sha1").update(hash + "2")
+            .digest("hex").slice(0, 24),
+        createHash("ripemd160").update(hash)
+          .digest("hex") +
+          createHash("ripemd160").update(hash + "3")
+            .digest("hex").slice(0, 24),
+        // B75-B: @/#/+ kind-bound and =-labelled
+        // hash-of-hash forms were eligible copies.
+        ...PROMOTION_EVIDENCE_KINDS.flatMap((kind) => [
+          createHash("sha256")
+            .update(`${kind}@${hash}`).digest("hex"),
+          createHash("sha256")
+            .update(`${hash}@${kind}`).digest("hex"),
+          createHash("sha256")
+            .update(`${kind}#${hash}`).digest("hex"),
+          createHash("sha256")
+            .update(`${hash}#${kind}`).digest("hex"),
+          createHash("sha256")
+            .update(`${hash}+${kind}`).digest("hex"),
+          createHash("sha256")
+            .update(`${kind}+${hash}`).digest("hex"),
+        ]),
+        createHash("sha256").update("artifact=" + hash)
+          .digest("hex"),
+        createHash("sha256").update("evidence=" + hash)
+          .digest("hex"),
       ]);
       let selfDerived = null;
       const getSelfDerived = () =>
@@ -1717,6 +2022,47 @@ export function evaluatePromotion(manifest, options = {}) {
           byteIndex((b) => (b * 11) % 256),
           byteIndex((b, i) => b + i * i),
           byteIndex((b, i) => b ^ ((i * i) & 255)),
+          // B75-A: byte x13/x15/x17, xor-7i, +/-4i,
+          // nibble+3i and neighbour-sub-prev forms.
+          byteIndex((b) => (b * 13) % 256),
+          byteIndex((b) => (b * 15) % 256),
+          byteIndex((b) => (b * 17) % 256),
+          byteIndex((b, i) => b ^ ((7 * i) & 255)),
+          byteIndex((b, i) => b + 4 * i),
+          byteIndex((b, i) => b - 4 * i + 1024),
+          other.split("").map((c, i) =>
+            ((parseInt(c, 16) + 3 * i) % 16)
+              .toString(16)).join(""),
+          Buffer.from(other, "hex").map((b, i, arr) =>
+            (b - arr[(i + 31) % 32] + 256) % 256)
+            .toString("hex"),
+          // B75-B: byte x13/x15/x17, +4i/cube-index,
+          // nibble-2i/xor-2i and neighbour avg/min/
+          // max/mul transforms were eligible copies.
+          byteIndex((b) => (b * 13) % 256),
+          byteIndex((b) => (b * 15) % 256),
+          byteIndex((b) => (b * 17) % 256),
+          byteIndex((b, i) => b + 4 * i),
+          byteIndex((b, i) => b + i * i * i),
+          byteIndex((b, i) => b ^ ((i * i * i) & 255)),
+          other.split("").map((c, i) =>
+            ((((parseInt(c, 16) - 2 * i) % 16) + 16)
+              % 16).toString(16)).join(""),
+          other.split("").map((c, i) =>
+            (parseInt(c, 16) ^ ((2 * i) % 16))
+              .toString(16)).join(""),
+          Buffer.from(other, "hex").map((b, i, arr) =>
+            Math.floor((b + arr[(i + 1) % 32]) / 2))
+            .toString("hex"),
+          Buffer.from(other, "hex").map((b, i, arr) =>
+            Math.min(b, arr[(i + 1) % 32]))
+            .toString("hex"),
+          Buffer.from(other, "hex").map((b, i, arr) =>
+            Math.max(b, arr[(i + 1) % 32]))
+            .toString("hex"),
+          Buffer.from(other, "hex").map((b, i, arr) =>
+            (b * arr[(i + 1) % 32]) % 256)
+            .toString("hex"),
           revBits]
           .some(nearRotated);
       };

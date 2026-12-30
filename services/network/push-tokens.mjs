@@ -21,6 +21,21 @@
 // + FCM/APNs credentials are owner gates; server.mjs has no key
 // source and threads none, so enabling the flag there alone
 // still wires no dispatch and claims no delivery, 0/56).
+//
+// B87-B key rotation / lifecycle: options.vaultPreviousKey opens
+// a rolling-rotation window -- register() always seals under
+// the current key, resolveForDispatch() tries current then
+// previous, so instances can deploy the new key before every
+// seal is rewritten. rewrapVault(newKey) (internal, no RPC op)
+// re-seals every durable row to the new key in ONE transaction
+// (any row that opens under neither current nor previous aborts
+// the whole rotation, leaving seals and this instance's key
+// untouched), then swaps this instance to the new key with the
+// old current as previous. A malformed previous key is
+// unreadable wiring and fails register/resolve closed, exactly
+// like a missing current key. targets() also excludes tokens
+// past the 90-day cleanup horizon, so a stalled cleanup cannot
+// keep waking dead registrations.
 import { createHash } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
 import { sealPushToken, openPushToken, copyPushVaultKey }
@@ -34,7 +49,8 @@ export function pushTokens(database, resolve, options = {}) {
   // B46-C: unreadable wiring fails closed as enabled-without-key
   // (sessions B45-A parity), never a construction crash and
   // never silently hash-only.
-  let vaultEnabled = false, vaultKey = null, unreadable = false;
+  let vaultEnabled = false, vaultKey = null, vaultPreviousKey = null,
+    unreadable = false;
   try {
     // B49-C: non-object options ("vault", null, array)
     // silently meant hash-only -- fail-open if the integrator
@@ -42,7 +58,8 @@ export function pushTokens(database, resolve, options = {}) {
     // enabled-without-key, as a throwing getter already was.
     if (!options || typeof options !== "object" ||
         Array.isArray(options)) throw new Error("options");
-    ({ vaultEnabled = false, vaultKey = null } = options);
+    ({ vaultEnabled = false, vaultKey = null,
+      vaultPreviousKey = null } = options);
   } catch { unreadable = true; }
   // B49-C: shapeless database/resolve crashed the first op
   // raw and the transaction method was re-read per op (swap
@@ -110,7 +127,28 @@ export function pushTokens(database, resolve, options = {}) {
   // B46-C: intrinsic copy (copyPushVaultKey) -- Buffer.from on a
   // lying-length Uint8Array subclass copied padding/garbage as
   // key material and passed the copied-length check.
-  const key = vaultOn ? copyPushVaultKey(vaultKey) : null;
+  let key = vaultOn ? copyPushVaultKey(vaultKey) : null;
+  // B87-B: previous key retained only under exact-true
+  // enablement; provided-but-malformed is unreadable wiring
+  // (fail closed below), never silently dropped.
+  let previousKey = vaultOn && vaultPreviousKey !== null &&
+      vaultPreviousKey !== undefined
+    ? copyPushVaultKey(vaultPreviousKey) : null;
+  const previousBroken = vaultOn && vaultPreviousKey !== null &&
+    vaultPreviousKey !== undefined && previousKey === null;
+  if (previousBroken) key = null;
+  // Open under current, else previous (rotation window). The
+  // caller still hash-checks the opened token, so a seal that
+  // opens under either key but is stale still refuses.
+  const openAny = (accountId, deviceId, provider, sealed) => {
+    try {
+      return openPushToken(key, accountId, deviceId, provider, sealed);
+    } catch (error) {
+      if (!previousKey) throw error;
+      return openPushToken(previousKey, accountId, deviceId,
+        provider, sealed);
+    }
+  };
   async function register(access, data) {
     // B34-B BD2: snapshot provider/token once. data.provider was
     // re-read after await resolve() and data.token re-read for
@@ -211,6 +249,7 @@ export function pushTokens(database, resolve, options = {}) {
          JOIN orbit_devices d ON d.id=p.device_id AND d.revoked_at IS NULL
            AND d.account_id=p.account_id
          WHERE p.account_id=$1
+           AND p.updated_at > clock_timestamp() - interval '90 days'
          ORDER BY p.device_id, p.provider LIMIT 30`,
         [accountId],
       );
@@ -324,8 +363,7 @@ export function pushTokens(database, resolve, options = {}) {
       check(row && row.v === 1 && idOk(row.accountId) &&
         typeof row.tokenHash === "string" &&
         /^[A-Za-z0-9_-]{43}$/.test(row.tokenHash), "unavailable");
-      const token = openPushToken(key, row.accountId, deviceId,
-        provider, row);
+      const token = openAny(row.accountId, deviceId, provider, row);
       check(/^[!-~]{16,512}$/.test(token) &&
         createHash("sha256").update(token).digest("base64url") ===
           row.tokenHash, "unavailable");
@@ -333,6 +371,78 @@ export function pushTokens(database, resolve, options = {}) {
     });
   }
 
+  // B87-B internal key rotation (no RPC op): re-seal every
+  // durable vault row to newKey in one transaction. Rows are
+  // locked FOR UPDATE and each update is hash-guarded; a row
+  // that opens under neither current nor previous, a shapeless
+  // row, or a row count past the bound aborts the transaction
+  // (seals unchanged, instance key unchanged). Only after the
+  // commit does this instance swap: newKey becomes current,
+  // the old current becomes previous, so in-flight resolves
+  // under either key keep working through the window.
+  async function rewrapVault(newKey) {
+    check(vaultOn && key !== null, "unavailable");
+    const next = copyPushVaultKey(newKey);
+    check(next !== null, "unavailable");
+    const rewrapped = await transact(async (db) => {
+      const result = await db.query(
+        `SELECT device_id AS "deviceId", provider,
+           account_id AS "accountId", token_hash AS "tokenHash",
+           sealed_version AS v, sealed_iv AS iv,
+           sealed_tag AS tag, sealed_body AS body
+         FROM orbit_push_vault
+         ORDER BY device_id, provider LIMIT 10001 FOR UPDATE`);
+      let rows = null;
+      try {
+        const raw = result && typeof result === "object" &&
+            !Array.isArray(result) ? result.rows : null;
+        if (Array.isArray(raw)) rows = [...raw];
+      } catch { rows = null; }
+      check(rows !== null && rows.length <= 10000, "unavailable");
+      // Open + re-seal everything before writing anything, so
+      // a single bad row aborts with zero updates issued.
+      const plan = rows.map((raw) => {
+        let row = null;
+        try {
+          if (raw && typeof raw === "object" && !Array.isArray(raw))
+            row = { deviceId: raw.deviceId, provider: raw.provider,
+              accountId: raw.accountId, tokenHash: raw.tokenHash,
+              v: raw.v, iv: raw.iv, tag: raw.tag, body: raw.body };
+        } catch { row = null; }
+        check(row && row.v === 1 && idOk(row.accountId) &&
+          idOk(row.deviceId) &&
+          ["fcm", "apns", "webpush"].includes(row.provider) &&
+          typeof row.tokenHash === "string" &&
+          /^[A-Za-z0-9_-]{43}$/.test(row.tokenHash), "unavailable");
+        const token = openAny(row.accountId, row.deviceId,
+          row.provider, row);
+        check(/^[!-~]{16,512}$/.test(token) &&
+          createHash("sha256").update(token).digest("base64url") ===
+            row.tokenHash, "unavailable");
+        return { row, sealed: sealPushToken(next, row.accountId,
+          row.deviceId, row.provider, token) };
+      });
+      for (const { row, sealed } of plan) {
+        const updated = await db.query(
+          `UPDATE orbit_push_vault
+           SET sealed_iv=$4, sealed_tag=$5, sealed_body=$6,
+               updated_at=clock_timestamp()
+           WHERE device_id=$1 AND provider=$2 AND token_hash=$3`,
+          [row.deviceId, row.provider, row.tokenHash,
+           sealed.iv, sealed.tag, sealed.body]);
+        let rowCount;
+        try { rowCount = updated && typeof updated === "object" &&
+            !Array.isArray(updated)
+          ? updated.rowCount : null; } catch { rowCount = null; }
+        check(rowCount === 1, "unavailable");
+      }
+      return plan.length;
+    });
+    previousKey = key;
+    key = next;
+    return { rewrapped };
+  }
+
   return { register, unregister, targets, removeTarget,
-    resolveForDispatch };
+    resolveForDispatch, rewrapVault };
 }

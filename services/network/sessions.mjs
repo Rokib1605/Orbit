@@ -1017,7 +1017,9 @@ function sessionsImpl(database, clock = Date.now,
       ? injected.send : null;
     if (typeof send === "function")
       pushProvider = Object.freeze({
-        // B52-A BA52-4: intrinsic bind (own-.bind substitution).
+        // B88-C: pass declared single-provider kind through.
+        provider: ["fcm", "apns", "webpush"].includes(injected.provider)
+          ? injected.provider : undefined,
         synthetic: injected.synthetic === true,
         // B52-C: intrinsic bind (B51-C provider parity).
         send: Function.prototype.bind.call(send, injected) });  } catch {

@@ -156,7 +156,7 @@ test("BC6 migrate fails closed on a malformed applied-version row", async () => 
     /migration_state_invalid/);
   const applied = stub((v) => [{ version: v }]);
   await migrate(applied);
-  assert.equal(applied.queries(), 88); // +086 (B63-B) // +085 double-lock (B62-B) // +084 xg-gates (B61-B, pin missed in merge; B62-A) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055..058 (B53-B) // +053/+054 (B52-B) // +051/+052 (B51-B) // +050 (B50-B) // +048/+049 (B49-B) // lock + create + 47 checks (+046/+047 B48-B) (+044/+045 B47-B) (+042/+043 B46-B) (+041 claim-cover B45-B) (035 reactions B40-B, 036 branches B41-B, 037 push vault B41-C, 038 fair meet B42-B, 039 date keeper B43-B, 040 since-left B44-B)
+  assert.equal(applied.queries(), 89); // B97-B +1 ALTER checksum column // +086 (B63-B) // +085 double-lock (B62-B) // +084 xg-gates (B61-B, pin missed in merge; B62-A) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055..058 (B53-B) // +053/+054 (B52-B) // +051/+052 (B51-B) // +050 (B50-B) // +048/+049 (B49-B) // lock + create + 47 checks (+046/+047 B48-B) (+044/+045 B47-B) (+042/+043 B46-B) (+041 claim-cover B45-B) (035 reactions B40-B, 036 branches B41-B, 037 push vault B41-C, 038 fair meet B42-B, 039 date keeper B43-B, 040 since-left B44-B)
   const fresh = stub(() => []);
   await migrate(fresh);
   assert.ok(fresh.queries() > 52);

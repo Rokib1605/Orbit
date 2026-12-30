@@ -22,6 +22,7 @@ import { createReminderDispatcher, validateReminderJob,
   reminderWorker, planReminders, reminderStillValid }
   from "../reminders.mjs";
 import { workers } from "../workers.mjs";
+import { calculateJwkThumbprint } from "jose";
 import { copyPushVaultKey } from "../push-vault.mjs";
 
 const uuid = (n) =>
@@ -139,13 +140,18 @@ test("auth: enrollment/device-approval transaction pinned", async () => {
   db3.transaction = async () => {
     tx3 = "EVIL"; return { id: uuid(9) };
   };
+  // B80: B78-B binds key to its JWK thumbprint; a real pair
+  // reaches the pinned transaction (was {}/"thumb", which
+  // now fails before transact and never exercises the pin).
+  const thumb = await calculateJwkThumbprint(
+    publicKey.export({ format: "jwk" }));
   await assert.rejects(approvals.request(
-    { issuer: "i", subject: "s" }, {}, "thumb", NOW + 60_000),
+    { issuer: "i", subject: "s" }, publicKey, thumb, NOW + 60_000),
     code("sign_in"));
   assert.equal(tx3, "orig");
   const approvals2 = deviceApprovals(db2, () => NOW);
   await assert.rejects(approvals2.request(
-    { issuer: "i", subject: "s" }, {}, "thumb", NOW + 60_000),
+    { issuer: "i", subject: "s" }, publicKey, thumb, NOW + 60_000),
     code("sign_in"));
 });
 

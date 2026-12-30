@@ -437,19 +437,62 @@ export function presenceService(database, resolve, clock = Date.now,
           if (probeLive(r.account_id)) hiddenIds.add(r.account_id);
         }
       }
-      const deviceActive = async (accountId, deviceId) => Boolean(
-        await presenceOne(db,
-          `SELECT 1 FROM orbit_devices WHERE id=$1 AND account_id=$2
-           AND revoked_at IS NULL`, [deviceId, accountId]));
+      // B94-B: device-activity was one query per live typing
+      // entry AND again per online entry (the same device
+      // re-checked), so a 16-member room all typing+online
+      // cost 40 queries per room_state (measured, embedded).
+      // Collect exactly the (account,device) pairs the loops
+      // below would have checked -- live stamps only, typing
+      // for members, online only when not blocked/hidden --
+      // and resolve them in ONE batched query (PK lookup per
+      // id). Purge/hide semantics are unchanged: expired or
+      // revoked entries are deleted, blocked/hidden online
+      // entries are left untouched by this read, and a
+      // malformed adapter result fails closed (no pair is
+      // active) rather than exposing a revoked device.
+      const roomMap = typing.get(room) ?? new Map();
+      const candidates = new Map(); // "account:device" -> [account, device]
+      for (const [accountId, devices] of roomMap) {
+        if (!memberIds.has(accountId)) continue;
+        for (const [deviceId, expiresAt] of devices)
+          if (stampLive(expiresAt, now, typingTtlMs))
+            candidates.set(accountId + ":" + deviceId,
+              [accountId, deviceId]);
+      }
+      for (const accountId of memberIds) {
+        if (blockedIds.has(accountId) ||
+            hiddenIds.has(accountId)) continue;
+        const devices = online.get(accountId);
+        if (!devices) continue;
+        for (const [deviceId, entry] of devices)
+          if (stampLive(entry.expiresAt, now, presenceTtlMs))
+            candidates.set(accountId + ":" + deviceId,
+              [accountId, deviceId]);
+      }
+      const activeDevices = new Set();
+      if (candidates.size) {
+        const pairs = [...candidates.values()];
+        const { rows: deviceRows } = await db.query(
+          `SELECT id, account_id FROM orbit_devices
+           WHERE id=ANY($1::uuid[]) AND account_id=ANY($2::uuid[])
+             AND revoked_at IS NULL`,
+          [[...new Set(pairs.map((p) => p[1]))],
+           [...new Set(pairs.map((p) => p[0]))]]);
+        if (Array.isArray(deviceRows))
+          for (const r of deviceRows)
+            if (r && typeof r === "object")
+              activeDevices.add(r.account_id + ":" + r.id);
+      }
+      const deviceActive = (accountId, deviceId) =>
+        activeDevices.has(accountId + ":" + deviceId);
 
       const typingNow = [];
-      const roomMap = typing.get(room) ?? new Map();
       for (const [accountId, devices] of roomMap) {
         if (!memberIds.has(accountId)) { roomMap.delete(accountId); continue; }
         let live = false;
         for (const [deviceId, expiresAt] of devices) {
           if (!stampLive(expiresAt, now, typingTtlMs) ||
-              !(await deviceActive(accountId, deviceId))) {
+              !deviceActive(accountId, deviceId)) {
             devices.delete(deviceId);
           } else live = true;
         }
@@ -466,7 +509,7 @@ export function presenceService(database, resolve, clock = Date.now,
         let live = false;
         for (const [deviceId, entry] of devices) {
           if (!stampLive(entry.expiresAt, now, presenceTtlMs) ||
-              !(await deviceActive(accountId, deviceId))) {
+              !deviceActive(accountId, deviceId)) {
             devices.delete(deviceId);
           } else if (entry.visible) live = true;
         }
