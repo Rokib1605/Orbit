@@ -125,18 +125,20 @@ export function rpc(session, flags = featureFlags()) {
   // cannot reset limits. REV-03 review B3: unauthenticated garbage
   // must NOT get per-token buckets — 10k distinct junk tokens filled
   // the bucket map and locked out every fresh legitimate identity.
-  // Garbage shares ONE bucket per op (high ceiling, bounds DB scope
-  // lookups); it can never consume an authenticated identity's bucket
+  // Garbage shares ONE bucket per op (high ceiling, bounds rejected handler
+  // outcomes, not identity lookups); it can never consume an authenticated identity's bucket
   // or grow the map.
   const rateCheck = async (access, op) => {
     const limit = limits.get(op);
     if (!limit || typeof access !== "string") return;
     let identity = null;
     try {
-      const principal = await session.scope(access);
+      const principal = await (session.admissionIdentity ?? session.scope)(access);
       if (principal?.accountId && principal?.deviceId)
         identity = principal.accountId + ":" + principal.deviceId;
-    } catch { /* auth failure is reported by the handler */ }
+    } catch (error) {
+      if (!(error instanceof NetworkFailure) || error.code !== "sign_in") throw error;
+    }
     if (!identity) {
       const key = op + ":unauthenticated";
       const now = Date.now();
@@ -144,7 +146,7 @@ export function rpc(session, flags = featureFlags()) {
       if (now >= bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 60000; }
       buckets.set(key, bucket);
       if (++bucket.count > 6000) reject("rate_limited");
-      return;
+      reject("sign_in");
     }
     const key = op + ":" + identity;
     const now = Date.now();
