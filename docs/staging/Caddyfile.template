@@ -1,19 +1,75 @@
 # Reverse-proxy / HTTPS template for a future staging host.
 # Replace the hostname; certificates via ACME. Do not deploy publicly
 # until identity, CP02 and owner approval gates pass.
+#
+# B97-B hardening notes:
+# - TLS 1.2 floor (1.3 preferred by negotiation), HTTP/1.1+2 only
+#   (no HTTP/3/QUIC UDP surface for a JSON RPC API).
+# - The backend has no WebSocket/SSE routes; do not add streaming
+#   or upgrade handling here without a backend route + review.
+# - Do not enable Caddy access logs (`log`) without a redaction
+#   review: request URIs can carry query strings on error paths.
+# - The Caddy admin API stays on its loopback default; do not
+#   bind it publicly. (`admin off` also disables `caddy reload`.)
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
 staging.example.invalid {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+	# 64KiB == backend MAX_BODY (64 * 1024) in http.mjs. The old
+	# 64KB was 64,000 bytes in Caddy's size parsing, so the edge
+	# rejected bodies the backend would have accepted.
 	request_body {
-		max_size 64KB
+		max_size 64KiB
 	}
 	reverse_proxy 127.0.0.1:4184 {
 		# The backend intentionally rejects foreign Host headers.
 		# Keep the exact loopback authority at the trusted edge.
 		header_up Host 127.0.0.1:4184
+		# Source attribution contract (source-attribution.mjs):
+		# REPLACE any client-supplied X-Forwarded-For with the
+		# real peer address, never append to it, and strip every
+		# other forwarded-identity header so no second header can
+		# disagree about the source. The backend honours XFF only
+		# when ADDA_TRUSTED_PROXIES lists this edge (127.0.0.1);
+		# unset means trust-nobody. Caveat: trusting loopback
+		# lets any local process assert XFF -- acceptable only
+		# while local processes are trusted. If another trusted
+		# load balancer is ever placed in front of Caddy, revisit
+		# this block instead of appending the client chain.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		header_up -X-Forwarded-Host
+		header_up -X-Forwarded-Port
+		header_up -Forwarded
+		header_up -X-Real-IP
+		header_up -X-Client-IP
+		header_up -CF-Connecting-IP
+		header_up -True-Client-IP
+		# Align with backend timeouts (headers 10s, request 30s
+		# in http.mjs): a wedged backend must fail at the edge,
+		# not queue unboundedly behind it.
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+			read_timeout 30s
+			write_timeout 30s
+		}
 	}
 	header {
-		Strict-Transport-Security "max-age=31536000"
+		# includeSubDomains, deliberately no preload (preload is
+		# effectively irreversible and an owner/domain decision).
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
 		Cache-Control "no-store"
 		-Server
+		-Via
 	}
 }

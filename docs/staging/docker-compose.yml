@@ -1,50 +1,160 @@
 # Disposable local staging ONLY. Synthetic data, loopback ports.
-# App profile intentionally uses Linux host networking so a listener bound
-# to 127.0.0.1 stays reachable by the on-host TLS proxy, never a public bind.
 # Not a production deployment. See docs/ADDA_STAGING.md.
+# B96-A hardening: read-only root filesystems, all capabilities
+# dropped (db re-adds only its entrypoint set), no new
+# privileges, pids/cpu/memory+swap limits, log rotation, an
+# internal-only database network, and loopback-only published
+# ports. Secrets are never baked in or defaulted: every secret
+# value below is required operator interpolation (supply via
+# the shell environment or an untracked env file, e.g.
+# docker compose --env-file docs/staging/.env ... with that
+# file chmod 600 and never committed). Base images stay on
+# mutable tags (postgres:16-alpine, locally built adda-network
+# from node:24-alpine): no Docker was available to verify
+# digests offline and none are invented; pinning verified
+# digests is an owner step before any real deployment.
 services:
   db:
-    image: postgres:17-alpine
+    image: postgres:16-alpine
     environment:
       POSTGRES_DB: adda_staging
       POSTGRES_USER: adda
       POSTGRES_PASSWORD: ${ADDA_DB_PASSWORD:?set a disposable staging password}
     ports: ["127.0.0.1:54329:5432"]
-    volumes: ["adda-staging-pg17-db:/var/lib/postgresql/data"]
+    volumes: ["adda-staging-db:/var/lib/postgresql/data"]
+    # Internal network only: no egress, reachable from the app
+    # service and the loopback-published port above.
+    networks:
+      adda-internal:
+        ipv4_address: 172.28.0.2
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/var/run/postgresql:rw,noexec,nosuid,nodev,size=16m"
+    cap_drop: ["ALL"]
+    # Postgres entrypoint starts as root, fixes data-dir
+    # ownership, then drops to the postgres user; these are the
+    # capabilities that phase needs and no others.
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    cpus: "1.0"
     mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U adda -d adda_staging"]
       interval: 5s
       timeout: 3s
       retries: 10
-  # Linux-only opt-in app profile. Build from repo root first:
-  # docker build -f services/network/Dockerfile -t adda-network .
-  # Do not map the app port into a bridge; the app must bind loopback.
+      start_period: 10s
+  # App service is opt-in (profile) and loopback-published.
+  # Build first:
+  # docker build -t adda-network .   (repository root; B75-B)
+  # or: docker build -f services/network/Dockerfile -t adda-network .
+  # B96-A bridge bind: by default the app still binds container
+  # loopback (ADDA_BIND_HOST default below), which published
+  # port forwarding cannot reach. The validated opt-in is to
+  # export ADDA_BIND_HOST=172.28.1.10 (this service's static
+  # edge address), ADDA_BIND_PRIVATE_ACK=1 and
+  # ADDA_TRUSTED_PROXIES=172.28.1.1 (edge gateway) together;
+  # config.mjs refuses any private bind without all three and
+  # refuses wildcard/public binds unconditionally. Even then
+  # this profile remains BLOCKED until database TLS is
+  # provisioned: the bridge database address is not loopback,
+  # so config requires sslmode verify-full and this template
+  # deliberately sets no TLS acknowledgement bypass. Use the
+  # documented native loopback startup until then.
   app:
     profiles: ["app"]
     image: adda-network
-    network_mode: host
+    user: "node"
     environment:
       ADDA_MODE: staging
       ADDA_ALLOW_LOCAL_DB: "1"
-      ADDA_SYNTHETIC_DATA: "1"
-      ADDA_MIGRATE: ${ADDA_MIGRATE:-0}
-      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@127.0.0.1:54329/adda_staging
+      DATABASE_URL: postgres://adda:${ADDA_DB_PASSWORD:?set ADDA_DB_PASSWORD}@db:5432/adda_staging
       OIDC_ISSUER: https://id.example.invalid
       OIDC_CLIENT_ID: fixture
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET}
       OIDC_REDIRECT_URI: https://client.example.invalid/callback
       PORT: "4184"
+      ADDA_BIND_HOST: "${ADDA_BIND_HOST:-127.0.0.1}"
+      ADDA_BIND_PRIVATE_ACK: "${ADDA_BIND_PRIVATE_ACK:-}"
+      ADDA_TRUSTED_PROXIES: "${ADDA_TRUSTED_PROXIES:-}"
+    ports: ["127.0.0.1:4184:4184"]
+    networks:
+      adda-internal:
+        ipv4_address: 172.28.0.10
+      adda-edge:
+        ipv4_address: 172.28.1.10
     depends_on:
       db:
         condition: service_healthy
-    # Fail visibly instead of a restart loop with invalid config/schema.
-    restart: "no"
-    mem_limit: 512m
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: unless-stopped
+    # Server shutdown deadline is 30s; grace must exceed it.
     stop_grace_period: 35s
+    cpus: "1.0"
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 128
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const h=(process.env.ADDA_BIND_HOST||'127.0.0.1').replace(/^::ffff:/,'');const p=process.env.PORT||'4184';const a=h.includes(':')?'['+h+']':h;fetch('http://'+a+':'+p+'/healthz',{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+networks:
+  # Database + app only. Internal means no external egress and
+  # no route off this bridge; the db published port stays
+  # loopback-only on the host.
+  adda-internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
+  # App edge: published loopback port + outbound IdP access.
+  # Static addressing is what makes the validated private bind
+  # and trusted-gateway values above exact; if 172.28.0.0/23
+  # collides with a host/VPN network, change both subnets, the
+  # static addresses and the three bind variables together.
+  adda-edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.1.0/24
+          gateway: 172.28.1.1
 volumes:
-  adda-staging-pg17-db:
+  adda-staging-db:

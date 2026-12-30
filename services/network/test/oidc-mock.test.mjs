@@ -68,7 +68,7 @@ function mockIdp(t) {
         const claims = {
           iss: issuer, sub: "zitadel-user-123", aud: CLIENT_ID,
           exp: now + 600, iat: now, nonce: grant.nonce,
-          email: "friend@example.com", email_verified: true,
+          email: "friend@adda-sec02-synthetic.com", email_verified: true,
           given_name: "Friend", ...grant.claims,
         };
         const header = b64u(JSON.stringify({ alg: "RS256", kid: "mock-1", typ: "JWT" }));
@@ -116,7 +116,7 @@ const envFor = (issuer, extra = {}) => ({
   OIDC_CLIENT_SECRET: CLIENT_SECRET,
   ADDA_OIDC_ALLOW_HTTP_LOOPBACK: "1", ADDA_MODE: "lab", ...extra,
 });
-const REDIRECT = "https://app.example.com/auth/callback";
+const REDIRECT = "https://app.adda-sec02-synthetic.com/auth/callback";
 
 test("OIDC ceremony vs mock IdP: happy path binds (iss, sub)", async (t) => {
   const idp = await mockIdp(t);

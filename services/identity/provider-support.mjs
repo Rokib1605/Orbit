@@ -1,15 +1,11 @@
-// Small shared OIDC/identity utilities. Provider discovery and verification
-// must not import the legacy SQLite/browser delivery store into the network
-// process. Preserve the shared Rejected class and public store exports.
-import { createHash, randomBytes } from "node:crypto";
-export const secret = () => randomBytes(32).toString("base64url");
-export const digest = (x) => createHash("sha256").update(x).digest("base64url");
-export class Rejected extends Error {
-  constructor(status, code) {
-    super(code);
-    this.status = status;
-  }
-}
-export function check(ok, status = 403, code = "unavailable") {
-  if (!ok) throw new Rejected(status, code);
-}
+// B76 reconciliation shim. Foundation (REV14-17) extracted
+// secret/digest/Rejected/check from store.mjs into this module so
+// provider discovery/verification need not import the legacy
+// SQLite/browser delivery store; backend B75-B independently
+// extracted the same helpers into errors.mjs, with a hardened
+// digest() that rejects non-string/non-Uint8Array input instead
+// of throwing a raw createHash TypeError. Two definitions would
+// mean two Rejected classes and broken instanceof across the
+// boundary, so errors.mjs is the single canonical implementation
+// and this foundation import path re-exports it verbatim.
+export { secret, digest, Rejected, check } from "./errors.mjs";

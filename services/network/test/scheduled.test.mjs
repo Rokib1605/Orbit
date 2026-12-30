@@ -172,7 +172,7 @@ test("revoked device and other-device session never send", async (t) => {
 test("interruption before commit rolls back both delivery and status", async t => {
   const { db, group, s, tokens: [a,b], now, advance } = await setup(t);
   const job = await s.scheduled.schedule(a, { room: group, clientId: uuid(),
-    envelope: env("atomic"), sendAt: now() + 1000 });
+    envelope: env("atomic"), sendAt: new Date(now() + 1000).toISOString() });
   const interrupted = sessions({
     transaction: work => db.transaction(async c => {
       const result = await work(c);

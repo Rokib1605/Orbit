@@ -76,9 +76,13 @@ test("REV-05 cleanup completes retention minimization, keeps live state", async 
        VALUES($1,$2,$3,$4,10,'file','expired',$5)`,
       [id, a, room, "blob-" + id.slice(0, 8), ago(100)]);
     await att(attOld); await att(attGranted);
+    // B31-A pin fix: AZ6 reaps grants expiring beyond the 5-minute
+    // grant TTL (+60 s skew) as future-dated, so a live grant fixture
+    // must expire within that bound (was 1 day, now reaped, and its
+    // attachment row then counted in attachmentRows).
     await c.query(
       `INSERT INTO orbit_attachment_grants(grant_hash,attachment_id,account_id,device_id,expires_at)
-       VALUES('g-live',$1,$2,$3,now()+interval '1 day')`, [attGranted, a, d]);
+       VALUES('g-live',$1,$2,$3,now()+interval '4 minutes')`, [attGranted, a, d]);
   });
 
   const counts = await databaseCleanup(db).runOnce();
@@ -132,10 +136,10 @@ test("REV-05 worker tick parsing cannot produce NaN/1ms hammer", () => {
 
 test("REV-05 OIDC loopback seam refused in deployed modes", () => {
   const base = {
-    DATABASE_URL: "postgres://u:p@db.example.com:5432/adda?sslmode=verify-full",
-    OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "adda",
+    DATABASE_URL: "postgres://u:p@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
+    OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
     OIDC_CLIENT_SECRET: "x".repeat(20),
-    OIDC_REDIRECT_URI: "https://app.example.com/callback",
+    OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
     ADDA_OIDC_ALLOW_HTTP_LOOPBACK: "1",
   };
   assert.throws(() => loadConfig({ ...base, ADDA_MODE: "production" }),

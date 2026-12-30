@@ -46,16 +46,21 @@ test("logout_all ends every own session, other account untouched", async (t) => 
 });
 
 test("deployed config requires fixed https OIDC redirect URI", () => {
+  // REV-06 CFG-1: production refuses .invalid placeholder issuers, so
+  // this fixture uses synthetic non-placeholder hosts; the redirect
+  // assertions below are unchanged.
   const base = { ADDA_MODE: "production",
-    DATABASE_URL: "postgres://u:p@db.example.invalid/adda?sslmode=verify-full",
-    OIDC_ISSUER: "https://id.example.invalid", OIDC_CLIENT_ID: "x",
-    OIDC_CLIENT_SECRET: "x".repeat(32) };
+    DATABASE_URL: "postgres://u:p@db.synthetic.adda-sec02-synthetic.com/adda?sslmode=verify-full",
+    OIDC_ISSUER: "https://id.synthetic.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "x",
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
+    // SEC-02 G2 fixture repoint: production pins App Links host.
+    ADDA_APP_LINK_HOST: "app.synthetic.adda-sec02-synthetic.com" };
   assert.throws(() => loadConfig(base), /OIDC_REDIRECT_URI/);
   assert.throws(() => loadConfig({ ...base,
-    OIDC_REDIRECT_URI: "http://app.example.invalid/cb" }), /OIDC_REDIRECT_URI/);
+    OIDC_REDIRECT_URI: "http://app.synthetic.adda-sec02-synthetic.com/cb" }), /OIDC_REDIRECT_URI/);
   assert.throws(() => loadConfig({ ...base,
-    OIDC_REDIRECT_URI: "https://app.example.invalid/cb?x=1" }), /OIDC_REDIRECT_URI/);
+    OIDC_REDIRECT_URI: "https://app.synthetic.adda-sec02-synthetic.com/cb?x=1" }), /OIDC_REDIRECT_URI/);
   const ok = loadConfig({ ...base,
-    OIDC_REDIRECT_URI: "https://app.example.invalid/cb" });
+    OIDC_REDIRECT_URI: "https://app.synthetic.adda-sec02-synthetic.com/cb" });
   assert.equal(ok.mode, "production");
 });

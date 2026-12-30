@@ -84,11 +84,20 @@ test("REV-03 MLS last-resort claims are audited and drain-capped", async (t) => 
       await conn.query("INSERT INTO orbit_members(room_id,account_id) VALUES($1,$2)",
         [group, p.accountId]);
     // Only a last-resort package exists for b.
+    // B99-A: B83-C claim arms require the package's
+    // credential_thumbprint to match the enrolled device
+    // key; seed that binding (was NULL/unbound, so every
+    // claim read unavailable before the drain cap).
+    const thumb = "T".repeat(43);
+    await conn.query(
+      "INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",
+      [b.deviceId, thumb]);
     await conn.query(
       `INSERT INTO orbit_mls_key_packages
-         (id,account_id,device_id,package_hash,package,expires_at,last_resort)
-       VALUES($1,$2,$3,'lr-hash',$4,clock_timestamp()+interval '1 day',true)`,
-      [uuid(), b.accountId, b.deviceId, blob("last-resort")]);
+         (id,account_id,device_id,package_hash,package,expires_at,last_resort,
+          credential_thumbprint)
+       VALUES($1,$2,$3,'lr-hash',$4,clock_timestamp()+interval '1 day',true,$5)`,
+      [uuid(), b.accountId, b.deviceId, blob("last-resort"), thumb]);
   });
   const s = sessions(db);
   const ta = (await s.issue({ issuer: "test", subject: a.accountId, deviceId: a.deviceId })).access;
@@ -161,16 +170,16 @@ test("REV-03 relationships graph ops still work under scoped locks", async (t) =
 test("REV-03 Zitadel config validation fails closed", () => {
   const base = {
     ADDA_MODE: "staging",
-    DATABASE_URL: "postgres://adda:pw@db.example.com/adda?sslmode=verify-full",
-    OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "adda",
-    OIDC_CLIENT_SECRET: "x".repeat(32),
-    OIDC_REDIRECT_URI: "https://app.example.com/callback",
+    DATABASE_URL: "postgres://adda:pw@db.adda-sec02-synthetic.com/adda?sslmode=verify-full",
+    OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
+    OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
   };
   assert.equal(loadConfig({ ...base, ADDA_IDP: "zitadel",
-    ADDA_APP_LINK_HOST: "app.example.com" }).idp, "zitadel");
+    ADDA_APP_LINK_HOST: "app.adda-sec02-synthetic.com" }).idp, "zitadel");
   assert.throws(() => loadConfig({ ...base, ADDA_IDP: "okta" }), /ADDA_IDP/);
   assert.throws(() => loadConfig({ ...base, ADDA_IDP: "zitadel",
-    ADDA_APP_LINK_HOST: "https://app.example.com/path" }), /ADDA_APP_LINK_HOST/);
+    ADDA_APP_LINK_HOST: "https://app.adda-sec02-synthetic.com/path" }), /ADDA_APP_LINK_HOST/);
   // Production with a named IdP requires the App Links host so the
   // Android redirect cannot silently fall back to a custom scheme.
   assert.throws(() => loadConfig({ ...base, ADDA_MODE: "production",
@@ -178,7 +187,7 @@ test("REV-03 Zitadel config validation fails closed", () => {
   // Once a real IdP is named, placeholder issuer hosts are rejected
   // (the disposable staging template without ADDA_IDP keeps working).
   assert.throws(() => loadConfig({ ...base, ADDA_IDP: "zitadel",
-    ADDA_APP_LINK_HOST: "app.example.com",
+    ADDA_APP_LINK_HOST: "app.adda-sec02-synthetic.com",
     OIDC_ISSUER: "https://id.example.invalid" }), /OIDC_ISSUER/);
   assert.equal(loadConfig({ ...base,
     OIDC_ISSUER: "https://id.example.invalid" }).mode, "staging");
@@ -187,19 +196,25 @@ test("REV-03 Zitadel config validation fails closed", () => {
 test("REV-03 synthetic object store is digest-bound and production-refused", async () => {
   const store = syntheticObjectStore({ mode: "lab" });
   const bytes = Buffer.from("ciphertext-bytes");
-  const put = await store.put({ blobRef: "blob_ref_1", sha256: digest(bytes), bytes });
+  // B1-B: account-scoped key + declared-size binding.
+  const accountId = "11111111-1111-4111-8111-111111111111";
+  const put = await store.put({ accountId, blobRef: "blob_ref_1",
+    sha256: digest(bytes), sizeBytes: bytes.length, bytes });
   assert.equal(put.sizeBytes, bytes.length);
-  assert.deepEqual(await store.get({ blobRef: "blob_ref_1", sha256: digest(bytes) }), bytes);
+  assert.deepEqual(await store.get({ accountId, blobRef: "blob_ref_1", sha256: digest(bytes) }), bytes);
   // Digest mismatch on read and write both fail closed.
-  await assert.rejects(store.get({ blobRef: "blob_ref_1", sha256: digest(Buffer.from("x")) }),
+  await assert.rejects(store.get({ accountId, blobRef: "blob_ref_1", sha256: digest(Buffer.from("x")) }),
     (e) => e.code === "unavailable");
-  await assert.rejects(store.put({ blobRef: "blob_ref_2",
-    sha256: digest(Buffer.from("y")), bytes }), (e) => e.code === "id_conflict");
+  await assert.rejects(store.put({ accountId, blobRef: "blob_ref_2",
+    sha256: digest(Buffer.from("y")), sizeBytes: bytes.length, bytes }),
+    (e) => e.code === "id_conflict");
   // Idempotent re-put of identical bytes; conflicting overwrite refused.
-  await store.put({ blobRef: "blob_ref_1", sha256: digest(bytes), bytes });
+  await store.put({ accountId, blobRef: "blob_ref_1",
+    sha256: digest(bytes), sizeBytes: bytes.length, bytes });
   const other = Buffer.from("other-ciphertext");
-  await assert.rejects(store.put({ blobRef: "blob_ref_1",
-    sha256: digest(other), bytes: other }), (e) => e.code === "id_conflict");
+  await assert.rejects(store.put({ accountId, blobRef: "blob_ref_1",
+    sha256: digest(other), sizeBytes: other.length, bytes: other }),
+    (e) => e.code === "id_conflict");
   assert.throws(() => syntheticObjectStore({ mode: "production" }), /synthetic/);
   assert.throws(() => syntheticObjectStore({ mode: "staging" }), /synthetic/);
   assert.ok(syntheticObjectStore({ mode: "staging", syntheticAck: true }));

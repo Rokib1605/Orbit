@@ -61,7 +61,8 @@ test("owner isolation, immutable retries, quota release and mandatory digest", (
   assert.throws(() => b.complete(id, digest), {code:"unavailable"});
   assert.deepEqual(a.complete(id, digest), a.complete(id, digest));
   assert.throws(() => a.complete(id, "wrong"), {code:"id_conflict"});
-  assert.deepEqual(a.status(id), {complete:true, received:1, total:1, missing:[]});
+  assert.deepEqual(a.status(id), {complete:true, received:1, total:1, missing:[],
+    expiresAt: a.status(id).expiresAt}); // B1-B: retention expiry exposed
   for (const op of [() => b.status(id), () => b.range(id,0,2), () => b.cancel(id)])
     assert.throws(op, {code:"unavailable"});
   a.range(id,0,2).fill(0);
