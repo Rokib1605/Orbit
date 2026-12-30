@@ -35,7 +35,7 @@
 // at the integrator (validators themselves are pure functions).
 import { isIP } from "node:net";
 import { NetworkFailure } from "./delivery.mjs";
-import { turnCredentials } from "./turn.mjs";
+import { turnCredentials, iceServerUrlKey } from "./turn.mjs";
 
 const check = (c, code = "invalid_request") => {
   if (!c) throw new NetworkFailure(code);
@@ -190,7 +190,7 @@ export function validateIceCandidate(candidate, options) {
     check(/^[A-Za-z0-9+/]{4,256}$/.test(ext.ufrag));
   return { foundation, component: Number(component),
     protocol: proto.toLowerCase(), type, addressClass: cls,
-    port: Number(port) };
+    port: Number(port), ufrag: ext.ufrag ?? null };
 }
 
 export function validateSdp(args = {}, options) {
@@ -214,6 +214,90 @@ export function validateSdp(args = {}, options) {
   // free-form lines (header injection into a peer parser) refuse.
   check(lines.every((l) => /^[a-z]=[^\r\n]{0,1024}$/.test(l)));
   check(lines[0] === "v=0");
+  // B89-A: i=/u=/e=/p=/b=/k=/r=/z= lines relayed free-form
+  // identity (name/email/phone) verbatim; this protocol needs
+  // only v/o/s/t/c/m/a. Session lines must precede the first
+  // m-section (a t= inside a section parsed differently per
+  // stack), and c= must name a real IP (a hostname c= passed
+  // unexamined under allowPrivateHost).
+  check(lines.every((l) => "vostcma".includes(l[0])));
+  check(lines.filter((l) => l.startsWith("v=")).length === 1);
+  const firstMedia = lines.findIndex((l) => l.startsWith("m="));
+  check(firstMedia > 0);
+  check(lines.every((l, i) =>
+    !("ost".includes(l[0]) && i > firstMedia)));
+  for (const l of lines.filter((x) => x.startsWith("c="))) {
+    const c = /^c=IN IP([46]) (\S{1,64})$/.exec(l);
+    check(c !== null && isIP(c[2]) === Number(c[1]));
+  }
+  // B89-A: unknown a= attributes were an unbounded free-form
+  // channel to the peer, and ssrc cname/msid values could be
+  // hostname/email-shaped identifiers. Allowlist the WebRTC
+  // attribute set; identifier-bearing values are dotless
+  // bounded tokens only.
+  const ATTRS = new Set(["group", "msid-semantic", "mid",
+    "ice-ufrag", "ice-pwd", "ice-options", "fingerprint",
+    "setup", "rtcp-mux", "rtcp-rsize", "rtcp", "candidate",
+    "end-of-candidates", "extmap", "rtpmap", "fmtp", "rtcp-fb",
+    "ssrc", "ssrc-group", "msid", "sendrecv", "sendonly",
+    "recvonly", "inactive", "sctp-port", "max-message-size",
+    "bundle-only", "ptime", "maxptime", "rid", "simulcast"]);
+  const TOKEN = "[A-Za-z0-9+/=_-]{1,128}";
+  for (const l of lines.filter((x) => x.startsWith("a="))) {
+    const name = /^a=([a-z0-9-]+)(?::|$)/.exec(l)?.[1];
+    check(name !== undefined && ATTRS.has(name));
+    if (name === "ssrc")
+      check(new RegExp(`^a=ssrc:\\d{1,10} ` +
+        `(?:cname|msid|mslabel|label):${TOKEN}(?: ${TOKEN})?$`).test(l));
+    if (name === "ssrc-group")
+      check(/^a=ssrc-group:(?:FID|FEC|FEC-FR|SIM)(?: \d{1,10}){1,8}$/
+        .test(l));
+    if (name === "msid")
+      check(new RegExp(`^a=msid:${TOKEN}(?: ${TOKEN})?$`).test(l));
+    if (name === "msid-semantic")
+      check(new RegExp(`^a=msid-semantic: WMS(?: ${TOKEN}){0,8}$`)
+        .test(l));
+    if (name === "ice-options") {
+      const opts = l.slice("a=ice-options:".length).split(" ");
+      check(opts.length >= 1 && opts.length <= 4 &&
+        opts.every((o) => ["trickle", "renomination"].includes(o)) &&
+        new Set(opts).size === opts.length);
+    }
+    if (name === "extmap") {
+      const e = /^a=extmap:(\d{1,3})(?:\/(?:sendonly|recvonly|sendrecv|inactive))? (urn:[A-Za-z0-9:._-]{1,128})(?: [A-Za-z0-9 =._-]{1,64})?$/
+        .exec(l);
+      check(e !== null && Number(e[1]) >= 1 && Number(e[1]) <= 255);
+    }
+    if (name === "rtpmap") {
+      const r = /^a=rtpmap:(\d{1,3}) [A-Za-z0-9-]{1,32}\/(\d{1,6})(?:\/(\d{1,2}))?$/
+        .exec(l);
+      check(r !== null && Number(r[2]) >= 1 &&
+        (r[3] === undefined ||
+          (Number(r[3]) >= 1 && Number(r[3]) <= 8)));
+    }
+    if (name === "fmtp")
+      check(/^a=fmtp:\d{1,3} [A-Za-z0-9][A-Za-z0-9 ;=,._+\/-]{0,255}$/
+        .test(l));
+    if (name === "rtcp-fb")
+      check(/^a=rtcp-fb:(?:\d{1,3}|\*) [a-z0-9-]{1,32}(?: [A-Za-z0-9-]{1,32})?$/
+        .test(l));
+    if (name === "rtcp") {
+      const r = /^a=rtcp:(\d{1,5})(?: IN IP[46] \S{1,64})?$/.exec(l);
+      check(r !== null && Number(r[1]) >= 1 && Number(r[1]) <= 65535);
+    }
+    if (name === "ptime" || name === "maxptime")
+      check(/^a=(?:max)?ptime:\d{1,4}$/.test(l));
+    if (name === "rid")
+      check(/^a=rid:[A-Za-z0-9_-]{1,16} (?:send|recv)(?: [A-Za-z0-9=;,_-]{1,128})?$/
+        .test(l));
+    if (name === "simulcast")
+      check(/^a=simulcast:(?:send|recv) [A-Za-z0-9_,;~-]{1,128}$/
+        .test(l));
+    if (["sendrecv", "sendonly", "recvonly", "inactive",
+        "rtcp-mux", "rtcp-rsize", "bundle-only",
+        "end-of-candidates"].includes(name))
+      check(l === `a=${name}`);
+  }
   // B50-C: exactly one o=/s=/t= session line; duplicates made
   // the pinned origin/session ambiguous across parsers.
   check(lines.filter((l) => l.startsWith("o=")).length === 1 &&
@@ -274,36 +358,135 @@ export function validateSdp(args = {}, options) {
   check(!lines.some((l) =>
     /(?:https?|turns?|stuns?):|password|credential/i.test(l) &&
     !l.startsWith("a=ice-pwd:")));
-  const media = [];
-  for (const l of lines.filter((x) => x.startsWith("m="))) {
-    const m = /^m=(audio|video|application) (\d{1,5}) (\S{1,32})(?: .*)?$/
-      .exec(l);
-    check(m !== null);
-    // B50-C: port 0 is a disabled m-section; this protocol has
-    // no renegotiation, so it is ambiguous, never a live section.
-    check(Number(m[2]) >= 1 && Number(m[2]) <= 65535);
-    check(["UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF",
-      "UDP/DTLS/SCTP", "TCP/DTLS/SCTP"].includes(m[3]));
-    media.push(m[1]);
+  // B89-A: parse sections so attributes bind to their own
+  // m-section. Previously proto was not bound to media kind
+  // (application over RTP, audio over SCTP), formats were
+  // unexamined (none/bogus/duplicate payload types), rtpmap/
+  // fmtp could name PTs outside the section or redefine one,
+  // conflicting directions and duplicate extmap ids were
+  // ambiguous, sctp attributes sat on audio sections (or were
+  // missing/duplicated on application), bundle-only rode a
+  // live port, and embedded candidates could carry a ufrag
+  // disagreeing with the SDP or an RTCP component despite
+  // rtcp-mux. Media-scoped attributes at session level (and
+  // group/msid-semantic inside a section) refuse likewise.
+  const MEDIA_ATTRS = new Set(["mid", "rtcp-mux", "rtcp-rsize",
+    "rtcp", "candidate", "end-of-candidates", "extmap",
+    "rtpmap", "fmtp", "rtcp-fb", "ssrc", "ssrc-group", "msid",
+    "sendrecv", "sendonly", "recvonly", "inactive",
+    "sctp-port", "max-message-size", "bundle-only", "ptime",
+    "maxptime", "rid", "simulcast"]);
+  const sections = [];
+  let section = null;
+  for (const l of lines) {
+    if (l.startsWith("m=")) {
+      const m = /^m=(audio|video|application) (\d{1,5}) (\S{1,32})(?: (.*))?$/
+        .exec(l);
+      check(m !== null);
+      // B50-C: port 0 is a disabled m-section; this protocol has
+      // no renegotiation, so it is ambiguous, never a live section.
+      check(Number(m[2]) >= 1 && Number(m[2]) <= 65535);
+      const formats = m[4] === undefined ? [] : m[4].split(" ");
+      if (m[1] === "application") {
+        check(["UDP/DTLS/SCTP", "TCP/DTLS/SCTP"].includes(m[3]));
+        check(formats.length === 1 &&
+          formats[0] === "webrtc-datachannel");
+      } else {
+        check(["UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF"]
+          .includes(m[3]));
+        check(formats.length >= 1 && formats.length <= 32 &&
+          formats.every((f) => /^\d{1,3}$/.test(f) &&
+            Number(f) <= 127) &&
+          new Set(formats).size === formats.length);
+      }
+      section = { kind: m[1], formats, lines: [] };
+      sections.push(section);
+      continue;
+    }
+    if (section === null) {
+      check(!l.startsWith("a=") ||
+        !MEDIA_ATTRS.has(/^a=([a-z0-9-]+)/.exec(l)[1]));
+      continue;
+    }
+    check(!l.startsWith("a=group:") &&
+      !l.startsWith("a=msid-semantic:"));
+    section.lines.push(l);
   }
+  const media = sections.map((s) => s.kind);
   check(media.length >= 1 && media.length <= 8);
+  check(lines.slice(0, firstMedia)
+    .filter((l) => l.startsWith("c=")).length <= 1);
+  const sdpUfrag = ufrags[0].slice("a=ice-ufrag:".length);
+  let candidateCount = 0;
+  for (const s of sections) {
+    const has = (prefix) => s.lines.filter((l) => l.startsWith(prefix));
+    check(has("c=").length <= 1);
+    check(s.lines.filter((l) => ["a=sendrecv", "a=sendonly",
+      "a=recvonly", "a=inactive"].includes(l)).length <= 1);
+    check(has("a=rtcp-mux").length <= 1 &&
+      has("a=rtcp-rsize").length <= 1);
+    // bundle-only only has meaning on a port-0 section, which
+    // B50-C already refuses; on a live port it is ambiguous.
+    check(has("a=bundle-only").length === 0);
+    const extIds = has("a=extmap:")
+      .map((l) => /^a=extmap:(\d{1,3})/.exec(l)[1]);
+    check(new Set(extIds).size === extIds.length);
+    const rtpmapPts = has("a=rtpmap:")
+      .map((l) => /^a=rtpmap:(\d{1,3}) /.exec(l)[1]);
+    check(new Set(rtpmapPts).size === rtpmapPts.length &&
+      rtpmapPts.every((pt) => s.formats.includes(pt)));
+    for (const l of [...has("a=fmtp:")])
+      check(s.formats.includes(/^a=fmtp:(\d{1,3}) /.exec(l)[1]));
+    for (const l of has("a=rtcp-fb:")) {
+      const pt = /^a=rtcp-fb:(\d{1,3}|\*) /.exec(l)[1];
+      check(pt === "*" || s.formats.includes(pt));
+    }
+    const sctpPorts = has("a=sctp-port:");
+    const maxMsg = has("a=max-message-size:");
+    if (s.kind === "application") {
+      check(sctpPorts.length === 1 &&
+        /^a=sctp-port:\d{1,5}$/.test(sctpPorts[0]) &&
+        Number(sctpPorts[0].slice(12)) >= 1 &&
+        Number(sctpPorts[0].slice(12)) <= 65535);
+      check(maxMsg.length <= 1 &&
+        (maxMsg.length === 0 ||
+          (/^a=max-message-size:\d{1,7}$/.test(maxMsg[0]) &&
+            Number(maxMsg[0].slice(19)) <= 262144)));
+    } else check(sctpPorts.length === 0 && maxMsg.length === 0);
+    const eocAt = s.lines.indexOf("a=end-of-candidates");
+    check(has("a=end-of-candidates").length <= 1);
+    for (const [i, l] of s.lines.entries()) {
+      if (!l.startsWith("a=candidate:")) continue;
+      candidateCount++;
+      check(eocAt === -1 || i < eocAt);
+      const cand = validateIceCandidate(l, { allowPrivateHost });
+      check(cand.ufrag === null || cand.ufrag === sdpUfrag);
+      if (has("a=rtcp-mux").length === 1)
+        check(cand.component === 1);
+    }
+  }
+  check(candidateCount <= 64);
+  const candidates = lines.filter((l) => l.startsWith("a=candidate:"));
   // B50-C: exactly one unique bounded mid per m-section, and a
   // BUNDLE group may only name mids that exist; duplicates /
   // phantom mids made section identity ambiguous to the peer.
+  // B89-A: at most one group line, naming every mid exactly
+  // once (a subset left the other sections' transport
+  // ambiguous under the single pinned ufrag/fingerprint).
   const mids = lines.filter((l) => l.startsWith("a=mid:"))
     .map((l) => l.slice("a=mid:".length));
   check(mids.length === media.length &&
     mids.every((mid) => /^[A-Za-z0-9_-]{1,64}$/.test(mid)) &&
     new Set(mids).size === mids.length);
-  for (const l of lines.filter((x) => x.startsWith("a=group:"))) {
+  const groups = lines.filter((x) => x.startsWith("a=group:"));
+  check(groups.length <= 1);
+  for (const l of groups) {
     const g = /^a=group:BUNDLE((?: [A-Za-z0-9_-]{1,64}){1,8})$/.exec(l);
-    check(g !== null &&
-      g[1].trim().split(" ").every((mid) => mids.includes(mid)));
+    check(g !== null);
+    const named = g[1].trim().split(" ");
+    check(named.length === mids.length &&
+      named.every((mid) => mids.includes(mid)));
   }
-  const candidates = lines.filter((l) => l.startsWith("a=candidate:"));
-  check(candidates.length <= 64);
-  for (const c of candidates)
-    validateIceCandidate(c, { allowPrivateHost });
   return { type, media,
     fingerprint: FINGERPRINT.exec(fingerprints[0])[1].toUpperCase(),
     iceUfrag: ufrags[0].slice("a=ice-ufrag:".length),
@@ -330,8 +513,10 @@ export function validateSignalPayload(kind, payload, options = {}) {
     // B50-C: metadata validated on BOTH arms (end-of-candidates
     // previously bypassed it) and usernameFragment bounded to
     // the ICE ufrag shape; it was any JSON value of any size.
+    // B89-A: empty sdpMid named no section (mids are 1..64).
     check(decoded.sdpMid === undefined || decoded.sdpMid === null ||
-      (typeof decoded.sdpMid === "string" && decoded.sdpMid.length <= 64));
+      (typeof decoded.sdpMid === "string" &&
+        decoded.sdpMid.length >= 1 && decoded.sdpMid.length <= 64));
     check(decoded.sdpMLineIndex === undefined ||
       decoded.sdpMLineIndex === null ||
       (Number.isInteger(decoded.sdpMLineIndex) &&
@@ -341,9 +526,20 @@ export function validateSignalPayload(kind, payload, options = {}) {
       (typeof decoded.usernameFragment === "string" &&
         /^[A-Za-z0-9+/]{4,256}$/.test(decoded.usernameFragment)));
     if (decoded.candidate === null || decoded.candidate === "")
-      return { kind, endOfCandidates: true };
+      return { kind, endOfCandidates: true,
+        usernameFragment: decoded.usernameFragment ?? null };
+    // B89-A: the JSON transport carries the raw candidate; an
+    // "a=candidate:" SDP-line spelling is a different grammar
+    // for the peer's addIceCandidate, and a usernameFragment
+    // disagreeing with the candidate's own ufrag is ambiguous.
+    check(typeof decoded.candidate === "string" &&
+      decoded.candidate.startsWith("candidate:"));
     const summary = validateIceCandidate(decoded.candidate, options);
-    return { kind, endOfCandidates: false, candidate: summary };
+    check(decoded.usernameFragment === undefined ||
+      decoded.usernameFragment === null || summary.ufrag === null ||
+      decoded.usernameFragment === summary.ufrag);
+    return { kind, endOfCandidates: false, candidate: summary,
+      usernameFragment: decoded.usernameFragment ?? null };
   }
   check(decoded.type === kind &&
     Object.keys(decoded).every((k) => ["type", "sdp"].includes(k)));
@@ -414,21 +610,35 @@ export function validateIceServers(iceServers, options = {}) {
   } catch { check(false); }
   check(Array.isArray(entries) && entries.length >= 1 &&
     entries.length <= 8 && Number.isSafeInteger(now));
+  // B90-B: canonical url identity across the whole list --
+  // duplicates within or across entries (any spelling) refuse.
+  const seenUrlKeys = new Set();
   for (const entry of entries) {
     check(entry && typeof entry === "object" && !Array.isArray(entry));
     let urls, username, credential;
     try {
+      // B90-B: no smuggled entry fields (e.g. credentialType
+      // changing client credential semantics) ride to clients.
+      check(Object.keys(entry).every((k) =>
+        ["urls", "username", "credential"].includes(k)));
       // B56-C: entry urls read exactly once (turn parity).
       const urlsOpt = entry.urls;
       urls = Array.isArray(urlsOpt) ? [...urlsOpt] : [urlsOpt];
       username = entry.username; credential = entry.credential;
-    } catch { check(false); }
+    } catch (e) {
+      if (e instanceof NetworkFailure) throw e;
+      check(false);
+    }
+    // B90-B: the mint grammar, not just the scheme prefix --
+    // bare "turn:", garbage hosts, out-of-range ports and
+    // query-smuggled urls minting refuses were blessed here.
+    const urlKeys = urls.map(iceServerUrlKey);
     check(urls.length >= 1 && urls.length <= 4 &&
-      urls.every((u) => typeof u === "string" && u.length <= 256 &&
-        /^(?:turns?|stuns?):/.test(u) && !u.includes("@")) &&
-      // B50-C: duplicate URLs handed to clients verbatim.
-      new Set(urls).size === urls.length);
-    const isTurn = urls.some((u) => u.startsWith("turn"));
+      urlKeys.every((k) => k !== null && !seenUrlKeys.has(k)) &&
+      new Set(urlKeys).size === urls.length);
+    for (const k of urlKeys) seenUrlKeys.add(k);
+    const isTurn = urls.some((u) => u.startsWith("turn:") ||
+      u.startsWith("turns:"));
     if (isTurn) {
       // B50-C: credential bounded + token charset (turn.mjs
       // mints 28-char base64); CRLF/oversized values previously
@@ -436,7 +646,9 @@ export function validateIceServers(iceServers, options = {}) {
       check(typeof username === "string" &&
         typeof credential === "string" &&
         /^[A-Za-z0-9+/=_-]{16,256}$/.test(credential));
-      const m = /^(\d{1,12}):[A-Za-z0-9_-]{1,64}$/.exec(username);
+      // B90-B: canonical expiry, no leading zero (turn parity).
+      const m = /^([1-9][0-9]{0,11}):[A-Za-z0-9_-]{1,64}$/
+        .exec(username);
       check(m !== null, "unavailable"); // static username = long-lived cred
       const expiryMs = Number(m[1]) * 1000;
       check(expiryMs > now && expiryMs <= now + 3600_000, "unavailable");

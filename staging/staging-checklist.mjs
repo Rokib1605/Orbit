@@ -338,8 +338,9 @@ const tools = Object.fromEntries(
 const files = {
   "services/network/server.mjs":
     existsSync(join(ROOT, "services/network/server.mjs")),
-  "services/network/Dockerfile":
-    existsSync(join(ROOT, "services/network/Dockerfile")),
+  "Dockerfile": existsSync(join(ROOT, "Dockerfile")),
+  "services/network/package-lock.json":
+    existsSync(join(ROOT, "services/network/package-lock.json")),
   "scripts/staging-smoke.mjs":
     existsSync(join(ROOT, "scripts/staging-smoke.mjs")),
   "scripts/backup-drill.mjs":

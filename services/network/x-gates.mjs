@@ -189,18 +189,24 @@ export function xGateService(database, resolve,
         violations, observed });
     // No money movement: no money/payment/deposit/points
     // column may exist on the X01 social tables at all.
+    // B75-C: introspect current_schema(), never hardcoded
+    // 'public' -- postgres({schema}) + migrate() put the
+    // tables in the configured/disposable schema, so the
+    // public arm counted 0 on real PG (b62 BA62-5 failed
+    // there while embedded public passed). lower() so a
+    // quoted mixed-case column cannot evade the match.
     add("no_money_columns", "F45",
       await count(db,
         `SELECT count(*)::int AS n
          FROM information_schema.columns
-         WHERE table_schema='public' AND table_name IN
+         WHERE table_schema=current_schema() AND table_name IN
            ('orbit_favour_requests','orbit_split_ledgers',
             'orbit_split_shares','orbit_borrow_listings',
             'orbit_pact_sessions')
-           AND (column_name LIKE '%money%'
-             OR column_name LIKE '%payment%'
-             OR column_name LIKE '%deposit%'
-             OR column_name LIKE '%points%')`, []),
+           AND (lower(column_name) LIKE '%money%'
+             OR lower(column_name) LIKE '%payment%'
+             OR lower(column_name) LIKE '%deposit%'
+             OR lower(column_name) LIKE '%points%')`, []),
       X01_FEATURES.length);
     // F38 mystery: terminal consistency in this room.
     add("mystery_terminal_consistency", "F38",
@@ -445,10 +451,10 @@ export function xGateService(database, resolve,
         await count(db,
           `SELECT count(*)::int AS n
            FROM information_schema.columns
-           WHERE table_schema='public' AND table_name IN
+           WHERE table_schema=current_schema() AND table_name IN
              ('orbit_bluff_rounds','orbit_bluff_votes',
               'orbit_fusion_sessions','orbit_fusion_samples')
-             AND column_name ~ '(honest|biometric|lie_|_lie)'`, []),
+             AND lower(column_name) ~ '(honest|biometric|lie_|_lie)'`, []),
         X03_FEATURES.length);
       // F35 said: quotes/guesses deleted at terminal.
       add("said_quotes_deleted_at_terminal", "F35",
@@ -591,17 +597,17 @@ export function xGateService(database, resolve,
         await count(db,
           `SELECT count(*)::int AS n
            FROM information_schema.columns
-           WHERE table_schema='public' AND table_name IN
+           WHERE table_schema=current_schema() AND table_name IN
              ('orbit_fairmeets',
               'orbit_fairmeet_candidates',
               'orbit_fairmeet_reports')
-             AND (column_name LIKE '%lat%'
-               OR column_name LIKE '%lng%'
-               OR column_name LIKE '%longitude%'
-               OR column_name LIKE '%gps%'
-               OR column_name LIKE '%coord%'
-               OR column_name LIKE '%location%'
-               OR column_name LIKE '%geo%')`, []),
+             AND (lower(column_name) LIKE '%lat%'
+               OR lower(column_name) LIKE '%lng%'
+               OR lower(column_name) LIKE '%longitude%'
+               OR lower(column_name) LIKE '%gps%'
+               OR lower(column_name) LIKE '%coord%'
+               OR lower(column_name) LIKE '%location%'
+               OR lower(column_name) LIKE '%geo%')`, []),
         G01_FEATURES.length);
     } else if (gate === "G02") {
       // F29 sound tables: notes only by active table
@@ -707,17 +713,17 @@ export function xGateService(database, resolve,
                    AND m.state='active'))
             + (SELECT count(*)
                 FROM information_schema.columns
-                WHERE table_schema='public'
+                WHERE table_schema=current_schema()
                   AND table_name IN ('orbit_circles',
                     'orbit_circle_members',
                     'orbit_circle_checkins')
-                  AND (column_name LIKE '%lat%'
-                    OR column_name LIKE '%lng%'
-                    OR column_name LIKE '%longitude%'
-                    OR column_name LIKE '%gps%'
-                    OR column_name LIKE '%coord%'
-                    OR column_name LIKE '%location%'
-                    OR column_name LIKE '%geo%'))
+                  AND (lower(column_name) LIKE '%lat%'
+                    OR lower(column_name) LIKE '%lng%'
+                    OR lower(column_name) LIKE '%longitude%'
+                    OR lower(column_name) LIKE '%gps%'
+                    OR lower(column_name) LIKE '%coord%'
+                    OR lower(column_name) LIKE '%location%'
+                    OR lower(column_name) LIKE '%geo%'))
             AS n`, [accountId]),
         await count(db,
           `SELECT count(*)::int AS n

@@ -31,10 +31,16 @@ async function harness(t, seedRooms = true, legacy = false) {
       finally { await admin.end(); }
     };
   } else {
+    // B75-C: disk dir retained (restart() reopens it);
+    // only the 10s statement timeout is added, for parity
+    // with postgres() and the in-memory fixture.
     const dir = await mkdtemp(join(tmpdir(),"orbit-pg-"));
     open = () => {
       const db = new PGlite(dir);
-      return {transaction: work => db.transaction(work), close: () => db.close()};
+      return {transaction: work => db.transaction(async q => {
+        await q.query("SET LOCAL statement_timeout = '10s'");
+        return work(q);
+      }), close: () => db.close()};
     };
     cleanup = () => rm(dir,{recursive:true,force:true});
   }
