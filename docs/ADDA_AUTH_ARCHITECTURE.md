@@ -56,3 +56,23 @@ contract for when they exist.
 Real provider selection/credentials, verified App Links domain,
 physical-device Keystore proof, passkey implementation, recovery
 ceremony review. Independent backend work continues without them.
+
+## Identity-provider evaluation (MB11, 2026-12-22)
+
+Recommendation: self-host **Zitadel** (certified OIDC, passkeys,
+TOTP/email/SMS OTP, recovery codes, no per-user fee; Go +
+PostgreSQL) or **Logto** if phone/email-code-first signup wins
+(official Android SDK, Node/PostgreSQL, backup codes). Keycloak is
+most mature but heaviest and has no built-in SMS/email OTP.
+Authentik is workforce-SSO oriented. Hosted free tiers cover 500
+users on headline price but paywall passkeys/MFA (Clerk, Auth0
+MFA, Logto Cloud), are experimental (Supabase passkeys), absent
+(Firebase passkeys, and Firebase is not an OIDC provider), or
+force US-only residency (Clerk, Firebase Auth). Android must use
+Custom Tabs + PKCE, never embedded WebView (breaks passkeys).
+Account recovery must not restore MLS history keys. SMS OTP
+anywhere means per-message cost plus SIM-swap risk; no sourced
+Bangladesh aggregator rate was found, so do not assume US pricing.
+Provider selection and credentials remain an owner decision;
+external-provider verification is BLOCKED until then. Pricing
+checked Dec 2026; re-verify before committing.

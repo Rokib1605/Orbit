@@ -21,4 +21,10 @@ cat > android/app/src/debug/AndroidManifest.xml <<'XML'
 XML
 sed -i 's/android:label="Adda"/android:label="Adda Alpha"/' android/app/src/main/AndroidManifest.xml
 sed -i 's/applicationId = "dev.orbit.friends.orbit"/applicationId = "dev.orbit.friends.orbit.alpha"/' android/app/build.gradle.kts
-grep -q 'applicationId = "dev.orbit.friends.orbit.alpha"' android/app/build.gradle.kts
+# MA44 postconditions (prepare.sh normalized the base shell
+# first, so re-running this script is idempotent).
+fail() { echo "error: prepare_alpha.sh postcondition failed: $1" >&2; exit 1; }
+grep -q 'android:label="Adda Alpha"' android/app/src/main/AndroidManifest.xml || fail 'label is not "Adda Alpha"'
+grep -q 'android:allowBackup="false"' android/app/src/main/AndroidManifest.xml || fail 'allowBackup is not "false"'
+grep -q 'applicationId = "dev.orbit.friends.orbit.alpha"' android/app/build.gradle.kts || fail 'applicationId is not .alpha'
+grep -q '>localhost<' android/app/src/debug/res/xml/alpha_network.xml || fail 'debug network config missing localhost'

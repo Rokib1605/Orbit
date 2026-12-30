@@ -150,7 +150,7 @@ export function chatControls(database, resolve, clock = Date.now) {
          JOIN orbit_events e ON e.room_id=s.room_id AND e.id=s.event_id
          WHERE s.account_id=$1 AND e.seq > m.joined_after AND e.kind='message'
            AND NOT EXISTS (SELECT 1 FROM orbit_events d
-             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete') ORDER BY s.saved_at DESC`,
+             WHERE d.room_id=e.room_id AND d.target=e.id AND d.kind='delete') ORDER BY s.saved_at DESC LIMIT 200`,
         [principal.accountId],
       );
       return rows;

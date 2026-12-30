@@ -221,6 +221,8 @@ void main() {
       expect(c.participants.first.muted, isTrue);
       c.setRoute(AudioRoute.speaker);
       expect(c.route, AudioRoute.speaker);
+      // MA21: bluetooth only selectable when platform reports it.
+      c.availableRoutes.add(AudioRoute.bluetooth);
       c.setRoute(AudioRoute.bluetooth);
       expect(c.route, AudioRoute.bluetooth);
       c.interruptionBegan();

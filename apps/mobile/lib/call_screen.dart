@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'chrome_l10n.dart';
+import 'core/l10n.dart';
+import 'core/performance.dart';
 import 'network_ui.dart';
 
 /// B03/B04 call screens: signalling only.
@@ -11,8 +14,19 @@ import 'network_ui.dart';
 /// (default answer: No) before an invite is sent or accepted.
 ///
 /// Network Lab polls for incoming signals. The local Live demo is synthetic.
+// MA82: byte-identical to chrome_l10n callFullHonestyLabel —
+// signalling-only, no media, no TURN, encryption not active,
+// camera/microphone off by default, explicit camera consent.
 const callSignallingLabel =
-    'Signalling only — no audio/video media in this build. Camera is off.';
+    'Signalling only — no audio/video media and no TURN in '
+    'this build. Call encryption is not active. '
+    'Camera and microphone are off by default; '
+    'camera needs your explicit consent.';
+const callSignallingLabelBn =
+    'শুধু সিগন্যালিং — এই বিল্ডে অডিও/ভিডিও মিডিয়া ও TURN নেই। '
+    'কল এনক্রিপশন সক্রিয় নয়। '
+    'ক্যামেরা ও মাইক্রোফোন ডিফল্টভাবে বন্ধ; '
+    'ক্যামেরার জন্য আপনার স্পষ্ট সম্মতি লাগবে।';
 
 /// Start an outgoing call. Video first asks for explicit camera
 /// consent; declining (or dismissing) places no call at all.
@@ -29,20 +43,38 @@ Future<void> startOutgoingCall(
         await showDialog<bool>(
           context: context,
           builder: (d) => AlertDialog(
-            title: const Text('Start a video call?'),
-            content: const Text(
-              'Your camera stays off in this build — this only sends '
-              'a video-call signal. Allow video signalling?',
+            scrollable: true,
+            title: Text(
+              chrome(context, 'Start a video call?', 'ভিডিও কল শুরু করবেন?'),
+            ),
+            content: Text(
+              chrome(
+                context,
+                'Your camera and microphone stay off in this build — '
+                    'this only sends a video-call signal. No TURN or '
+                    'call encryption is active. Allow video signalling?',
+                'এই বিল্ডে আপনার ক্যামেরা ও মাইক্রোফোন বন্ধ থাকে — এটি '
+                    'শুধু ভিডিও-কল সংকেত পাঠায়। TURN বা কল এনক্রিপশন '
+                    'সক্রিয় নয়। ভিডিও সিগন্যালিং অনুমোদন করবেন?',
+              ),
             ),
             actions: [
               TextButton(
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                 autofocus: true,
                 onPressed: () => Navigator.pop(d, false),
-                child: const Text('No'),
+                child: Text(chrome(context, 'No', 'না')),
               ),
               FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
                 onPressed: () => Navigator.pop(d, true),
-                child: const Text('Yes, signal video'),
+                child: Text(
+                  chrome(
+                    context,
+                    'Yes, signal video',
+                    'হ্যাঁ, ভিডিও সংকেত পাঠান',
+                  ),
+                ),
               ),
             ],
           ),
@@ -90,25 +122,31 @@ class _CallLayout extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // MA75: decorative avatar/initial; the name below
+              // is the single announcement.
               Center(
-                child:
-                    avatar ??
-                    CircleAvatar(
-                      radius: 52,
-                      backgroundColor: colors.primaryContainer,
-                      child: Text(
-                        name.isEmpty ? '?' : name.characters.first,
-                        style: TextStyle(
-                          fontSize: 40,
-                          fontWeight: FontWeight.bold,
-                          color: colors.onPrimaryContainer,
+                child: ExcludeSemantics(
+                  child:
+                      avatar ??
+                      CircleAvatar(
+                        radius: 52,
+                        backgroundColor: colors.primaryContainer,
+                        child: Text(
+                          name.isEmpty ? '?' : name.characters.first,
+                          style: TextStyle(
+                            fontSize: 40,
+                            fontWeight: FontWeight.bold,
+                            color: colors.onPrimaryContainer,
+                          ),
                         ),
                       ),
-                    ),
+                ),
               ),
               const SizedBox(height: 20),
               Text(
-                name,
+                name.isEmpty
+                    ? chrome(context, 'Unknown caller', 'অজানা কলার')
+                    : name,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   fontSize: 28,
@@ -116,17 +154,40 @@ class _CallLayout extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 8),
-              Text(
-                status,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: colors.onSurfaceVariant),
+              // MA75: announce ringing -> accepted/ended/error
+              // transitions without moving TalkBack focus.
+              Semantics(
+                container: true,
+                liveRegion: true,
+                label: status,
+                child: ExcludeSemantics(
+                  child: Text(
+                    status,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: colors.onSurfaceVariant),
+                  ),
+                ),
               ),
               if (video) ...[
                 const SizedBox(height: 12),
-                const Center(
-                  child: Chip(
-                    avatar: Icon(Icons.videocam_off_outlined, size: 18),
-                    label: Text('Video call · camera off'),
+                Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: MediaQuery.sizeOf(context).width - 48,
+                    ),
+                    child: Chip(
+                      avatar: const Icon(Icons.videocam_off_outlined, size: 18),
+                      label: Text(
+                        chrome(
+                          context,
+                          'Video call · camera off',
+                          'ভিডিও কল · ক্যামেরা বন্ধ',
+                        ),
+                        // MA75: wrap at 2.5x instead of truncating
+                        // the honest camera-off copy.
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -139,8 +200,10 @@ class _CallLayout extends StatelessWidget {
                 children: actions,
               ),
               const SizedBox(height: 32),
-              const Text(
-                callSignallingLabel,
+              Text(
+                callFullHonestyLabel(
+                  bangla: context.appLanguage.usesBanglaChrome,
+                ),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13),
               ),
@@ -166,31 +229,61 @@ Widget _roundAction({
         foregroundColor: Colors.white,
         shape: const CircleBorder(),
         padding: const EdgeInsets.all(20),
+        minimumSize: const Size.square(68),
       ),
       onPressed: onPressed,
       child: Icon(icon, size: 28, semanticLabel: label),
     ),
     const SizedBox(height: 6),
-    ExcludeSemantics(child: Text(label)),
+    // MA53: long Bangla labels at large text scale must wrap
+    // inside the Wrap item, not overflow the screen.
+    ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 140),
+      child: ExcludeSemantics(child: Text(label, textAlign: TextAlign.center)),
+    ),
   ],
 );
 
-String _statusText(CallView? view, {required bool outgoing}) {
-  if (view == null) return outgoing ? 'Calling…' : 'Incoming call';
+String _statusText(
+  CallView? view, {
+  required bool outgoing,
+  bool bangla = false,
+}) {
+  String pick(String en, String bn) => chromeFor(bangla, en, bn);
+  if (view == null) {
+    return outgoing
+        ? pick('Calling…', 'কল করা হচ্ছে…')
+        : pick('Incoming call', 'আগত কল');
+  }
   return switch (view.state) {
-    'inviting' => 'Calling…',
-    'ringing' => outgoing ? 'Ringing…' : 'Incoming call',
-    'accepted' => 'Connected (signalling only — no audio or video is flowing)',
+    'inviting' => pick('Calling…', 'কল করা হচ্ছে…'),
+    'ringing' =>
+      outgoing
+          ? pick('Ringing…', 'রিং হচ্ছে…')
+          : pick('Incoming call', 'আগত কল'),
+    'accepted' => pick(
+      'Connected (signalling only — no audio or video is flowing)',
+      'সংযুক্ত (শুধু সিগন্যালিং — কোনো অডিও বা ভিডিও যাচ্ছে না)',
+    ),
     'ended' => switch (view.endReason) {
-      'declined' => 'Call declined',
-      'busy' => 'Busy — they are on another call',
-      'timeout' => 'No answer (timed out)',
-      'cancelled' => 'Call cancelled',
-      _ => 'Call ended',
+      'declined' => pick('Call declined', 'কল প্রত্যাখ্যান করা হয়েছে'),
+      'busy' => pick(
+        'Busy — they are on another call',
+        'ব্যস্ত — তিনি অন্য কলে আছেন',
+      ),
+      'timeout' => pick('No answer (timed out)', 'উত্তর নেই (সময় শেষ)'),
+      'cancelled' => pick('Call cancelled', 'কল বাতিল করা হয়েছে'),
+      _ => pick('Call ended', 'কল শেষ হয়েছে'),
     },
-    _ => view.state,
+    // MA53: never render a raw server state string.
+    _ => pick('Call update…', 'কলের অবস্থা হালনাগাদ হচ্ছে…'),
   };
 }
+
+/// MA52: whether a polled call view differs observably from
+/// the one already shown, so unchanged polls skip setState.
+bool _callChanged(CallView? a, CallView? b) =>
+    a?.id != b?.id || a?.state != b?.state || a?.endReason != b?.endReason;
 
 class OutgoingCallScreen extends StatefulWidget {
   final NetworkUiController controller;
@@ -214,6 +307,7 @@ class OutgoingCallScreen extends StatefulWidget {
 class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
   CallView? _view;
   Timer? _poll;
+  bool _polling = false;
   bool _endedLocally = false;
 
   @override
@@ -234,12 +328,19 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
     }
     setState(() => _view = view);
     if (view != null && !view.ended) {
-      _poll = Timer.periodic(const Duration(seconds: 2), (_) async {
-        final next = await widget.controller.fetchCallState(view.id);
-        if (!mounted || next == null || (_view?.ended ?? false)) return;
-        if (_view?.state == 'accepted' && next.state == 'ringing') return;
-        setState(() => _view = next);
-        if (next.ended) _poll?.cancel();
+      _poll = Timer.periodic(callStatePollInterval, (_) async {
+        // MA52: never overlap polls; skip unchanged rebuilds.
+        if (_polling) return;
+        _polling = true;
+        try {
+          final next = await widget.controller.fetchCallState(view.id);
+          if (!mounted || next == null || (_view?.ended ?? false)) return;
+          if (_view?.state == 'accepted' && next.state == 'ringing') return;
+          if (_callChanged(_view, next)) setState(() => _view = next);
+          if (next.ended) _poll?.cancel();
+        } finally {
+          _polling = false;
+        }
       });
     }
   }
@@ -268,6 +369,7 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final bangla = context.appLanguage.usesBanglaChrome;
     final local = widget.controller.isLocal;
     final ended = _endedLocally || (_view?.ended ?? false);
     final failed = !local && _view == null && widget.controller.error != null;
@@ -277,28 +379,65 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
       avatar: widget.avatar,
       status: local
           ? _endedLocally
-                ? 'Call ended (local preview)'
-                : 'Outgoing ${widget.video ? 'video ' : ''}call '
-                      '(local preview — no call was placed)'
+                ? chrome(
+                    context,
+                    'Call ended (local preview)',
+                    'কল শেষ হয়েছে (লোকাল প্রিভিউ)',
+                  )
+                : chrome(
+                    context,
+                    'Outgoing ${widget.video ? 'video ' : ''}call '
+                        '(local preview — no call was placed)',
+                    'বহির্গামী ${widget.video ? 'ভিডিও ' : ''}কল '
+                        '(লোকাল প্রিভিউ — কোনো কল করা হয়নি)',
+                  )
           : failed
-          ? widget.controller.error!
-          : _statusText(_view, outgoing: true),
+          ? widget.controller.displayError(bangla: bangla) ??
+                widget.controller.error!
+          : _statusText(_view, outgoing: true, bangla: bangla),
       actions: [
         if (!ended && !failed)
           _roundAction(
             icon: Icons.call_end,
-            label: _view?.state == 'accepted' ? 'End call' : 'Cancel call',
+            label: _view?.state == 'accepted'
+                ? chrome(context, 'End call', 'কল শেষ করুন')
+                : chrome(context, 'Cancel call', 'কল বাতিল করুন'),
             background: const Color(0xffc62828),
             onPressed: _hangup,
           )
         else
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
+            child: Text(chrome(context, 'Close', 'বন্ধ করুন')),
           ),
       ],
     );
   }
+}
+
+enum _LocalCallStatus {
+  accepted,
+  declined,
+  ended;
+
+  String labelFor({required bool bangla}) => switch (this) {
+    _LocalCallStatus.accepted => chromeFor(
+      bangla,
+      'Accepted (synthetic demo — no media is flowing)',
+      'গৃহীত (কৃত্রিম ডেমো — কোনো মিডিয়া যাচ্ছে না)',
+    ),
+    _LocalCallStatus.declined => chromeFor(
+      bangla,
+      'Declined (synthetic demo)',
+      'প্রত্যাখ্যাত (কৃত্রিম ডেমো)',
+    ),
+    _LocalCallStatus.ended => chromeFor(
+      bangla,
+      'Call ended (synthetic demo)',
+      'কল শেষ হয়েছে (কৃত্রিম ডেমো)',
+    ),
+  };
 }
 
 class IncomingCallScreen extends StatefulWidget {
@@ -328,7 +467,13 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   bool _cameraConsent = false;
   CallView? _view;
   Timer? _poll;
-  String? _localStatus;
+  bool _polling = false;
+  // MA82: retain the local outcome, not a finished sentence,
+  // so a language switch re-renders it at display time
+  // (MA61 pattern; was capture-time chrome()).
+  _LocalCallStatus? _localStatus;
+
+  bool _acceptedLocally = false;
 
   bool get _synthetic => widget.synthetic || widget.controller.isLocal;
 
@@ -337,21 +482,26 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
     super.initState();
     final id = widget.callId;
     if (!_synthetic && id != null) {
-      _poll = Timer.periodic(const Duration(seconds: 2), (_) async {
-        final next = await widget.controller.fetchCallState(id);
-        if (!mounted || next == null || (_view?.ended ?? false)) return;
-        if (_view?.state == 'accepted' && next.state == 'ringing') return;
-        setState(() => _view = next);
-        if (next.ended) _poll?.cancel();
+      _poll = Timer.periodic(callStatePollInterval, (_) async {
+        if (_polling) return;
+        _polling = true;
+        try {
+          final next = await widget.controller.fetchCallState(id);
+          if (!mounted || next == null || (_view?.ended ?? false)) return;
+          if (_view?.state == 'accepted' && next.state == 'ringing') return;
+          if (_callChanged(_view, next)) setState(() => _view = next);
+          if (next.ended) _poll?.cancel();
+        } finally {
+          _polling = false;
+        }
       });
     }
   }
 
   Future<void> _accept() async {
     if (_synthetic || widget.callId == null) {
-      setState(
-        () => _localStatus = 'Accepted (synthetic demo — no media is flowing)',
-      );
+      _acceptedLocally = true;
+      setState(() => _localStatus = _LocalCallStatus.accepted);
       return;
     }
     final view = await widget.controller.acceptCall(
@@ -365,9 +515,10 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   }
 
   Future<void> _decline() async {
+    _acceptedLocally = false;
     _poll?.cancel();
     if (_synthetic || widget.callId == null) {
-      setState(() => _localStatus = 'Declined (synthetic demo)');
+      setState(() => _localStatus = _LocalCallStatus.declined);
       return;
     }
     final view = await widget.controller.declineCall(widget.callId!);
@@ -376,9 +527,10 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   }
 
   Future<void> _hangup() async {
+    _acceptedLocally = false;
     _poll?.cancel();
     if (_synthetic || widget.callId == null) {
-      setState(() => _localStatus = 'Call ended (synthetic demo)');
+      setState(() => _localStatus = _LocalCallStatus.ended);
       return;
     }
     final view = await widget.controller.hangupCall(widget.callId!);
@@ -398,9 +550,8 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final accepted =
-        _view?.state == 'accepted' ||
-        (_localStatus?.startsWith('Accepted') ?? false);
+    final bangla = context.appLanguage.usesBanglaChrome;
+    final accepted = _view?.state == 'accepted' || _acceptedLocally;
     final ended =
         (_view?.ended ?? false) || (_localStatus != null && !accepted);
     final canAccept = !widget.video || _cameraConsent;
@@ -409,19 +560,35 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
       video: widget.video,
       avatar: widget.avatar,
       status:
-          _localStatus ??
+          _localStatus?.labelFor(bangla: bangla) ??
           (_view != null
-              ? _statusText(_view, outgoing: false)
-              : 'Incoming ${widget.video ? 'video ' : ''}call'
-                    '${widget.synthetic ? ' (synthetic demo)' : ''}'),
+              ? _statusText(_view, outgoing: false, bangla: bangla)
+              : chrome(
+                  context,
+                  'Incoming ${widget.video ? 'video ' : ''}call'
+                      '${widget.synthetic ? ' (synthetic demo)' : ''}',
+                  'আগত ${widget.video ? 'ভিডিও ' : ''}কল'
+                      '${widget.synthetic ? ' (কৃত্রিম ডেমো)' : ''}',
+                )),
       extra: widget.video && !accepted && !ended
           ? CheckboxListTile(
               value: _cameraConsent,
               onChanged: (v) => setState(() => _cameraConsent = v ?? false),
-              title: const Text('Allow my camera for this video call'),
-              subtitle: const Text(
-                'Required to accept a video call. Your camera still '
-                'stays off in this build.',
+              title: Text(
+                chrome(
+                  context,
+                  'Allow my camera for this video call',
+                  'এই ভিডিও কলের জন্য আমার ক্যামেরা অনুমোদন করুন',
+                ),
+              ),
+              subtitle: Text(
+                chrome(
+                  context,
+                  'Required to accept a video call. Your camera and '
+                      'microphone still stay off in this build.',
+                  'ভিডিও কল গ্রহণ করতে প্রয়োজন। এই বিল্ডে আপনার ক্যামেরা '
+                      'ও মাইক্রোফোন তবু বন্ধ থাকে।',
+                ),
               ),
               controlAffinity: ListTileControlAffinity.leading,
             )
@@ -430,25 +597,26 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
         if (accepted)
           _roundAction(
             icon: Icons.call_end,
-            label: 'End call',
+            label: chrome(context, 'End call', 'কল শেষ করুন'),
             background: const Color(0xffc62828),
             onPressed: _hangup,
           )
         else if (ended)
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
+            child: Text(chrome(context, 'Close', 'বন্ধ করুন')),
           )
         else ...[
           _roundAction(
             icon: Icons.call_end,
-            label: 'Decline',
+            label: chrome(context, 'Decline', 'প্রত্যাখ্যান করুন'),
             background: const Color(0xffc62828),
             onPressed: _decline,
           ),
           _roundAction(
             icon: widget.video ? Icons.videocam_outlined : Icons.call,
-            label: 'Accept',
+            label: chrome(context, 'Accept', 'গ্রহণ করুন'),
             background: const Color(0xff2e7d32),
             onPressed: canAccept ? _accept : null,
           ),

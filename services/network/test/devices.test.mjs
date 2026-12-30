@@ -50,7 +50,10 @@ test("account device list, rename and revoke isolate accounts and invalidate eve
   await assert.rejects(issue(a,second),e=>e.code==="sign_in");
   assert.equal((await invoke(A.access,"device_rename",{id:second,label:"again"})).status,403);
   assert.equal((await invoke(B.access,"devices")).body.result.length,1);
-  assert.equal((await invoke(A.access,"device_revoke",{id:first})).status,200);
-  assert.equal((await invoke(A.access,"devices")).status,401);
-  await assert.rejects(s.rotate(A.refresh),e=>e.code==="sign_in");
+  // A3: revoking the last active device is refused (409
+  // last_device); the account/session survive.
+  const last=await invoke(A.access,"device_revoke",{id:first});
+  assert.equal(last.status,409);
+  assert.equal(last.body.error.code,"last_device");
+  assert.equal((await invoke(A.access,"devices")).status,200);
 });

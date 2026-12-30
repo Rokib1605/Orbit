@@ -1,7 +1,7 @@
 name: Android Alpha M03 Preview
 on:
   push:
-    branches: [codex/alpha1-android-integration]
+    branches: [codex/alpha1-android-integration, codex/adda-mb11-ma32-review]
     paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/lib/**', 'packages/alpha_dart/pubspec.yaml', '.github/workflows/alpha-preview.yml']
 permissions:
   contents: read

@@ -10,17 +10,18 @@ test("lab defaults pass; deployed mode fails closed", () => {
     (e) => e.code === "invalid_config" && e.errors.length >= 3);
   const ok = loadConfig({
     ADDA_MODE: "staging",
-    DATABASE_URL: "postgres://u:p@db.internal:5432/adda",
+    DATABASE_URL: "postgres://u:p@db.internal:5432/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.example.com",
     OIDC_CLIENT_ID: "adda", OIDC_CLIENT_SECRET: "x".repeat(32),
+    OIDC_REDIRECT_URI: "https://app.example.com/callback",
   });
   assert.equal(ok.deployed, true);
   assert.equal(ok.oidc.hasSecret, true);
   assert.throws(() => loadConfig({
     ADDA_MODE: "production",
-    DATABASE_URL: "postgres://u:p@db.internal/adda",
+    DATABASE_URL: "postgres://u:p@db.internal/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.example.com", OIDC_CLIENT_ID: "a",
-    OIDC_CLIENT_SECRET: "s", ADDA_FLAGS: "a05:on",
+    OIDC_CLIENT_SECRET: "x".repeat(32), ADDA_FLAGS: "a05:on",
   }), /a05/);
 });
 
@@ -53,7 +54,8 @@ test("staging smoke is restricted to the disposable compose database", () => {
   const env = { ADDA_MODE: "staging", ADDA_ALLOW_LOCAL_DB: "1",
     DATABASE_URL: "postgres://adda:password@127.0.0.1:54329/adda_staging",
     OIDC_ISSUER: "https://id.example.invalid", OIDC_CLIENT_ID: "fixture",
-    OIDC_CLIENT_SECRET: "fake-only" };
+    OIDC_CLIENT_SECRET: "x".repeat(32),
+    OIDC_REDIRECT_URI: "https://client.example.invalid/callback" };
   assert.equal(disposableStagingUrl(env), env.DATABASE_URL);
   assert.ok(!JSON.stringify(loadConfig(env)).includes("password"));
   for (const change of [{ ADDA_MODE: "production" }, { ADDA_MODE: "lab" },

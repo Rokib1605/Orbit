@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m02/message_bubble.dart' show GroupPosition, groupPosition;
 import 'attachments.dart';
 import 'voice.dart';
@@ -45,10 +47,28 @@ class _ConnectedConversationScreenState
     text: widget.controller.draftFor(widget.room),
   );
   final ScrollController _scroll = ScrollController();
+
+  // MA11: account-scoped media state owned by this screen.
+  // Previously the connected screen shared the preview globals
+  // (queue accountId 'preview'), so synthetic transfers and
+  // voice state could leak across accounts and modes.
+  // MA71: not final — a reused state for another account must
+  // not keep the previous account's queue/recorder/player.
+  late AttachmentQueue _queue = AttachmentQueue(
+    accountId: widget.controller.accountId,
+  );
+  VoiceRecorderController _recorder = VoiceRecorderController();
+  VoicePlayerController _player = VoicePlayerController();
   ConnectedMessage? _replyTo;
   ConnectedMessage? _editing;
-  String? _notice;
+  // MA61: retain the failure code, render copy at display time
+  // so Bangla/English switches re-render (MA53 #10 partial).
+  String? _noticeCode;
+  bool _noticeFailed = false;
+  // MA71: send captured into the offline outbox (not delivered).
+  bool _noticeQueued = false;
   bool _busy = false;
+  int _sendGeneration = 0;
 
   MultiRoomController get c => widget.controller;
   String get room => widget.room;
@@ -68,33 +88,95 @@ class _ConnectedConversationScreenState
   }
 
   @override
+  void didUpdateWidget(ConnectedConversationScreen old) {
+    super.didUpdateWidget(old);
+    if (old.room == widget.room &&
+        identical(old.controller, widget.controller)) {
+      return;
+    }
+    // MA71: reused state for another room/account must not
+    // leak the old room's draft, reply/edit target, notice or
+    // in-flight send completion into the new conversation.
+    _sendGeneration++;
+    _busy = false;
+    _replyTo = null;
+    _editing = null;
+    _noticeCode = null;
+    _noticeFailed = false;
+    _noticeQueued = false;
+    _composer.text = widget.controller.draftFor(widget.room);
+    _recorder.cancel();
+    if (old.controller.accountId != widget.controller.accountId) {
+      _queue.dispose();
+      _recorder.dispose();
+      _player.dispose();
+      _queue = AttachmentQueue(accountId: widget.controller.accountId);
+      _recorder = VoiceRecorderController();
+      _player = VoicePlayerController();
+    }
+    c.setHistoryWindow(room, 20);
+  }
+
+  @override
   void dispose() {
     _composer.dispose();
     _scroll.dispose();
+    _queue.dispose();
+    _recorder.dispose();
+    _player.dispose();
     super.dispose();
   }
 
   Future<void> _send() async {
     final text = _composer.text.trim();
     if (text.isEmpty || _busy) return;
+    final sendRoom = room;
+    final editing = _editing;
+    final replyTo = _replyTo;
+    final generation = ++_sendGeneration;
     setState(() => _busy = true);
     bool ok;
-    if (_editing != null) {
-      ok = await c.editMessage(room, _editing!.id, text);
-    } else {
-      ok = await c.sendMessage(room, text, replyTo: _replyTo?.id);
+    try {
+      if (editing != null) {
+        ok = await c.editMessage(sendRoom, editing.id, text);
+      } else {
+        ok = await c.sendMessage(sendRoom, text, replyTo: replyTo?.id);
+      }
+    } catch (_) {
+      // MA71: a throwing write (session failure) must not
+      // leave the composer busy/disabled forever; text kept.
+      ok = false;
     }
-    if (!mounted) return;
+    if (!mounted || generation != _sendGeneration || room != sendRoom) {
+      return;
+    }
+    // MA71: offline capture — the pending bubble/outbox owns
+    // the text now, so clear the composer (no duplicate
+    // resend) but label it queued, never delivered.
+    final queued = !ok && editing == null && c.lastQueuedClientId != null;
     setState(() {
       _busy = false;
-      if (ok) {
-        _composer.clear();
-        c.setDraft(room, '');
+      if (ok || queued) {
+        // Only clear when nothing new was typed in flight;
+        // newer text stays and becomes the room draft.
+        if (_composer.text.trim() == text) {
+          _composer.clear();
+          c.setDraft(sendRoom, '');
+        } else {
+          c.setDraft(sendRoom, _composer.text);
+        }
         _replyTo = null;
         _editing = null;
-        _notice = null;
+        _noticeCode = null;
+        _noticeFailed = false;
+        _noticeQueued = queued;
       } else {
-        _notice = 'Send failed — tap Retry on the message.';
+        // MA36: surface the raw failure code; composer text and
+        // editing state are kept so nothing typed is lost.
+        // MA61: code retained; copy chosen in build.
+        _noticeCode = c.lastWriteErrorCode;
+        _noticeFailed = true;
+        _noticeQueued = false;
       }
     });
   }
@@ -160,16 +242,21 @@ class _ConnectedConversationScreenState
     );
   }
 
-  void _entryPoint(String label, String detail) {
+  // MA91: [key] is the stable menu key, never the label —
+  // title/detail/OK are picked at display time so Bangla
+  // chrome does not announce the English prototype name.
+  void _entryPoint(String key) {
+    final bangla = context.appLanguage.usesBanglaChrome;
     showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: Text(label),
-        content: Text(detail),
+        title: Text(connectedMenuLabel(key, bangla: bangla)),
+        content: Text(connectedMenuPrototypeDetail(bangla: bangla)),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(d),
-            child: const Text('OK'),
+            child: Text(chrome(d, 'OK', 'ঠিক আছে')),
           ),
         ],
       ),
@@ -183,6 +270,100 @@ class _ConnectedConversationScreenState
       builder: (context, _) {
         final messages = c.messagesFor(room).reversed.toList();
         final summary = c.room(room);
+        // MA99: at large text the composer stacks (field full
+        // width, actions below) instead of squeezing the hint
+        // into a narrow column — that hint alone overflowed
+        // the body by 577px at 360x720/2x (MA91 gap).
+        final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.3;
+        final attachButton = IconButton(
+          // MA99: >=48dp touch target (was 40dp default).
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          tooltip: chrome(
+            context,
+            'Attach (synthetic)',
+            'সংযুক্ত করুন (কৃত্রিম)',
+          ),
+          onPressed: () =>
+              showAttachmentFlow(context, room: room, queue: _queue),
+          icon: const Icon(Icons.attach_file),
+        );
+        final voiceButton = VoiceComposerButton(
+          room: room,
+          controller: _recorder,
+          player: _player,
+          queue: _queue,
+        );
+        final composerField = TextField(
+          controller: _composer,
+          minLines: 1,
+          maxLines: 4,
+          // MA71: no maxLength — it counts
+          // UTF-16 units and silently truncates
+          // emoji/Bangla paste under the
+          // 4000-rune cap. DraftStore rejects
+          // oversize keeping the prior draft,
+          // and draftNotice is shown above.
+          decoration: InputDecoration(
+            hintText: chrome(
+              context,
+              'Message (fictional test text)',
+              'বার্তা (কাল্পনিক পরীক্ষার লেখা)',
+            ),
+            // MA99: bound the hint's height at
+            // large text (full text remains the
+            // field's semantics/hint).
+            hintMaxLines: 2,
+            border: const OutlineInputBorder(),
+          ),
+          onChanged: (v) {
+            // Editing must not overwrite the
+            // room draft with edit text.
+            if (_editing == null) c.setDraft(room, v);
+            if (_noticeQueued) {
+              setState(() => _noticeQueued = false);
+            }
+          },
+        );
+        final sendButton = // MA71: send shows disabled (style +
+            // semantics) while empty/whitespace or
+            // busy — it was always enabled with a
+            // no-op tap. Touch stays wired with the
+            // empty guard in _send so a tap in the
+            // same frame as typing still sends
+            // (OrbitComposer pattern).
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _composer,
+              builder: (context, value, _) {
+                final hasText = value.text.trim().isNotEmpty;
+                final label = _editing != null
+                    ? chrome(context, 'Save', 'সংরক্ষণ করুন')
+                    : chrome(context, 'Send', 'পাঠান');
+                return Semantics(
+                  container: true,
+                  button: true,
+                  enabled: hasText && !_busy,
+                  label: label,
+                  onTap: hasText && !_busy ? _send : null,
+                  child: ExcludeSemantics(
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(64, AddaSpace.touchTarget),
+                        backgroundColor: hasText && !_busy
+                            ? null
+                            : Theme.of(
+                                context,
+                              ).colorScheme.surfaceContainerHighest,
+                        foregroundColor: hasText && !_busy
+                            ? null
+                            : Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                      onPressed: _busy ? null : _send,
+                      child: Text(label),
+                    ),
+                  ),
+                );
+              },
+            );
         if (summary == null) {
           return Scaffold(
             appBar: AppBar(title: const Text('Conversation')),
@@ -218,7 +399,10 @@ class _ConnectedConversationScreenState
             actions: [
               if (summary.isGroup)
                 IconButton(
-                  tooltip: 'Group members',
+                  tooltip: groupMembersLabel(
+                    'title',
+                    bangla: context.appLanguage.usesBanglaChrome,
+                  ),
                   icon: const Icon(Icons.groups_outlined),
                   onPressed: () => Navigator.push(
                     context,
@@ -231,78 +415,163 @@ class _ConnectedConversationScreenState
                     ),
                   ),
                 ),
+              // MA91: stable dispatch keys, labels picked at
+              // display time (EN byte-identical). The old
+              // English-label values leaked into Bangla chrome
+              // and into the prototype dialog title.
               PopupMenuButton<String>(
-                tooltip: 'More features (prototypes)',
-                onSelected: (v) => v.startsWith('Attachment')
-                    ? showAttachmentFlow(context, room: room)
-                    : v.startsWith('Voice note')
+                tooltip: chrome(
+                  context,
+                  'More features (prototypes)',
+                  'আরও সুবিধা (প্রোটোটাইপ)',
+                ),
+                onSelected: (v) => v == 'attachment'
+                    ? showAttachmentFlow(context, room: room, queue: _queue)
+                    : v == 'voice'
                     ? showVoiceNoteSheet(context, room: room)
-                    : _entryPoint(
-                        v,
-                        'Prototype entry point. This capability is not '
-                        'simulated as real here; see the marathon report '
-                        'for its checkpoint.',
+                    : _entryPoint(v),
+                itemBuilder: (menuContext) {
+                  final bangla = menuContext.appLanguage.usesBanglaChrome;
+                  return [
+                    for (final key in const [
+                      'scheduled',
+                      'saved',
+                      'availability',
+                      'voice',
+                      'attachment',
+                      'call',
+                    ])
+                      PopupMenuItem(
+                        value: key,
+                        child: Text(connectedMenuLabel(key, bangla: bangla)),
                       ),
-                itemBuilder: (_) => const [
-                  PopupMenuItem(
-                    value: 'Scheduled messages (Experimental)',
-                    child: Text('Scheduled messages (Experimental)'),
-                  ),
-                  PopupMenuItem(
-                    value: 'Saved messages & Moments',
-                    child: Text('Saved messages & Moments'),
-                  ),
-                  PopupMenuItem(
-                    value: 'Availability & quiet hours',
-                    child: Text('Availability & quiet hours'),
-                  ),
-                  PopupMenuItem(
-                    value: 'Voice note (synthetic)',
-                    child: Text('Voice note (synthetic)'),
-                  ),
-                  PopupMenuItem(
-                    value: 'Attachment (synthetic, no upload)',
-                    child: Text('Attachment (synthetic, no upload)'),
-                  ),
-                  PopupMenuItem(
-                    value: 'Call signalling (no media)',
-                    child: Text('Call signalling (no media)'),
-                  ),
-                ],
+                  ];
+                },
               ),
             ],
           ),
           body: SafeArea(
             child: Column(
               children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                  child: Text(
-                    widget.preview
-                        ? 'Local preview · fictional messages only'
-                        : 'Network Lab · connected (synthetic, '
-                              'base64 is not encryption)',
-                    style: const TextStyle(fontSize: 12),
+                // MA99: honesty/notice labels stay fully
+                // readable (scrollable) but can never push the
+                // composer off screen at large text.
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.35,
                   ),
-                ),
-                if (_notice != null)
-                  Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: Text(
-                      _notice!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                          child: Text(
+                            widget.preview
+                                ? 'Local preview · fictional messages only'
+                                : 'Network Lab · connected (synthetic, '
+                                      'base64 is not encryption)',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                        // A-UI-02: honest older-history mode label
+                        // (local synced window vs backend paging,
+                        // failure/retry, start of history).
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+                          child: Text(
+                            c.historyStatusLabel(room),
+                            key: const Key('a-ui-02-status'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.historyError(room) != null
+                                  ? Theme.of(context).colorScheme.error
+                                  : null,
+                            ),
+                          ),
+                        ),
+                        if (c.coreGated)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                            child: Text(
+                              c.coreGateLabel,
+                              key: const Key('ma38-core-gate'),
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        if (c.isSendingPaused(room))
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Text(
+                              sendingPausedMessage(
+                                bangla: context.appLanguage.usesBanglaChrome,
+                              ),
+                              key: const Key('ma37-sending-paused'),
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          )
+                        else if (_noticeFailed)
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Text(
+                              sendFailureMessage(
+                                _noticeCode,
+                                bangla: context.appLanguage.usesBanglaChrome,
+                              ),
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          )
+                        else if (_noticeQueued)
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Text(
+                              chrome(
+                                context,
+                                'Queued — will retry. Not delivered yet.',
+                                'সারিতে আছে — আবার চেষ্টা হবে। এখনো পৌঁছায়নি।',
+                              ),
+                              key: const Key('ma71-queued-notice'),
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                        // MA71: draftNotice was set but never shown.
+                        if (c.draftNotice != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                            child: Text(
+                              chrome(
+                                context,
+                                MultiRoomController.draftTooLongLabel,
+                                'খসড়া বেশি লম্বা (সর্বোচ্চ ৪,০০০ অক্ষর) — '
+                                'আগের খসড়া রাখা হয়েছে, কিছু ছোট করা হয়নি।',
+                              ),
+                              key: const Key('ma71-draft-notice'),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
+                ),
                 Expanded(
                   child: messages.isEmpty
-                      ? const AddaStatePanel(
+                      ? AddaStatePanel(
                           icon: Icons.waving_hand_outlined,
-                          title: 'No messages yet',
-                          body:
-                              'Say আসসালামু আলাইকুম 👋\n'
-                              'Fictional test messages only.',
+                          title: emptyStateCopy(
+                            EmptyKind.noMessages,
+                            bangla: context.appLanguage.usesBanglaChrome,
+                          ).title,
+                          body: emptyStateCopy(
+                            EmptyKind.noMessages,
+                            bangla: context.appLanguage.usesBanglaChrome,
+                          ).hint,
                         )
                       : ListView.builder(
                           controller: _scroll,
@@ -324,7 +593,19 @@ class _ConnectedConversationScreenState
                                       _scroll.jumpTo(offset);
                                     }
                                   },
-                                  child: const Text('Load older messages'),
+                                  child: Text(
+                                    c.historyError(room) != null
+                                        ? chrome(
+                                            context,
+                                            'Retry loading older messages',
+                                            'পুরনো বার্তা আবার লোড করুন',
+                                          )
+                                        : chrome(
+                                            context,
+                                            'Load older messages',
+                                            'পুরনো বার্তা লোড করুন',
+                                          ),
+                                  ),
                                 ),
                               );
                             }
@@ -530,6 +811,14 @@ class _ConnectedConversationScreenState
                                                 ),
                                               ),
                                             ),
+                                          if (m.pending && m.queued && m.failed)
+                                            Text(
+                                              'Queued — will retry',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: tokens.bubbleMeta,
+                                              ),
+                                            ),
                                           if (m.pending && !m.failed)
                                             Text(
                                               'Sending…',
@@ -605,19 +894,25 @@ class _ConnectedConversationScreenState
                       overflow: TextOverflow.ellipsis,
                     ),
                     trailing: IconButton(
-                      tooltip: 'Cancel',
+                      tooltip: chrome(context, 'Cancel', 'বাতিল করুন'),
                       icon: const Icon(Icons.close),
                       onPressed: () => setState(() {
+                        // MA71: cancelling a reply keeps the
+                        // typed text; cancelling an edit
+                        // restores the pre-edit room draft
+                        // instead of clearing both.
+                        if (_editing != null) {
+                          _composer.text = c.draftFor(room);
+                        }
                         _replyTo = null;
                         _editing = null;
-                        _composer.clear();
                       }),
                     ),
                   ),
                 AnimatedBuilder(
-                  animation: previewAttachmentQueue,
+                  animation: _queue,
                   builder: (context, _) {
-                    final transfers = previewAttachmentQueue.forRoom(room);
+                    final transfers = _queue.forRoom(room);
                     if (transfers.isEmpty) {
                       return const SizedBox.shrink();
                     }
@@ -628,10 +923,7 @@ class _ConnectedConversationScreenState
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         children: [
                           for (final tr in transfers)
-                            AttachmentCard(
-                              transfer: tr,
-                              queue: previewAttachmentQueue,
-                            ),
+                            AttachmentCard(transfer: tr, queue: _queue),
                         ],
                       ),
                     );
@@ -649,42 +941,34 @@ class _ConnectedConversationScreenState
                       ),
                     ),
                   ),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Attach (synthetic)',
-                        onPressed: () =>
-                            showAttachmentFlow(context, room: room),
-                        icon: const Icon(Icons.attach_file),
-                      ),
-                      VoiceComposerButton(
-                        room: room,
-                        controller: previewVoiceRecorder,
-                        player: previewVoicePlayer,
-                        queue: previewAttachmentQueue,
-                      ),
-                      Expanded(
-                        child: TextField(
-                          controller: _composer,
-                          minLines: 1,
-                          maxLines: 4,
-                          decoration: const InputDecoration(
-                            hintText: 'Message (fictional test text)',
-                            border: OutlineInputBorder(),
-                          ),
-                          onChanged: (v) => c.setDraft(room, v),
+                  // MA99: stacked at large text so the field
+                  // (and its hint) gets the full width and the
+                  // actions keep >=48dp targets below it.
+                  child: largeText
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            composerField,
+                            const SizedBox(height: 4),
+                            Row(
+                              children: [
+                                attachButton,
+                                voiceButton,
+                                const Spacer(),
+                                sendButton,
+                              ],
+                            ),
+                          ],
+                        )
+                      : Row(
+                          children: [
+                            attachButton,
+                            voiceButton,
+                            Expanded(child: composerField),
+                            const SizedBox(width: 8),
+                            sendButton,
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(64, AddaSpace.touchTarget),
-                        ),
-                        onPressed: _busy ? null : _send,
-                        child: Text(_editing != null ? 'Save' : 'Send'),
-                      ),
-                    ],
-                  ),
                 ),
               ],
             ),
@@ -712,7 +996,9 @@ class GroupMembersScreen extends StatefulWidget {
 
 class _GroupMembersScreenState extends State<GroupMembersScreen> {
   final _add = TextEditingController();
-  String? _notice;
+  // MA103: retained outcome key, rendered at display time;
+  // the raw room error code is never echoed.
+  String? _noticeKey;
   MultiRoomController get c => widget.controller;
 
   @override
@@ -721,93 +1007,119 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
     super.dispose();
   }
 
-  Future<void> _act(Future<bool> action, String ok) async {
+  Future<void> _act(Future<bool> action, String okKey) async {
     final success = await action;
     if (!mounted) return;
-    setState(
-      () => _notice = success
-          ? ok
-          : 'Action failed (${c.roomError(widget.room) ?? 'unavailable'}). '
-                'State unchanged.',
-    );
+    setState(() => _noticeKey = success ? okKey : 'failed');
   }
 
   @override
   Widget build(BuildContext context) {
+    final bangla = context.appLanguage.usesBanglaChrome;
     return AnimatedBuilder(
       animation: c,
       builder: (context, _) {
         final summary = c.room(widget.room);
         if (summary == null && !widget.preview) {
           return Scaffold(
-            appBar: AppBar(title: const Text('Group members')),
-            body: const Center(child: Text('This group is unavailable.')),
+            appBar: AppBar(
+              title: Text(groupMembersLabel('title', bangla: bangla)),
+            ),
+            body: Center(
+              child: Text(
+                chrome(
+                  context,
+                  'This group is unavailable.',
+                  'এই গ্রুপটি পাওয়া যাচ্ছে না।',
+                ),
+              ),
+            ),
           );
         }
         final members = summary?.members ?? const <String>[];
         final canManage = c.canManageGroup(widget.room);
         return Scaffold(
-          appBar: AppBar(title: const Text('Group members')),
+          appBar: AppBar(
+            title: Text(groupMembersLabel('title', bangla: bangla)),
+          ),
           body: SafeArea(
             child: ListView(
               padding: const EdgeInsets.all(16),
               children: [
                 Text(
-                  widget.preview
-                      ? 'Local preview · fictional members'
-                      : 'Network Lab · connected (synthetic)',
+                  groupMembersLabel(
+                    widget.preview ? 'previewFictional' : 'labSynthetic',
+                    bangla: bangla,
+                  ),
                   style: const TextStyle(fontSize: 12),
                 ),
-                if (_notice != null)
+                if (_noticeKey != null)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(_notice!),
+                    child: Text(groupMembersNotice(_noticeKey, bangla: bangla)),
                   ),
                 if (!canManage)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 8),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
                     child: Text(
-                      'Only the group owner can add, remove or '
-                      'transfer ownership.',
+                      groupMembersLabel('onlyOwnerManage', bangla: bangla),
                     ),
                   ),
                 for (final m in members)
                   ListTile(
                     leading: AddaAvatar(
-                      name: m == c.accountId ? 'You' : c.aliasFor(m),
+                      name: m == c.accountId
+                          ? groupMembersLabel('you', bangla: bangla)
+                          : c.aliasFor(m),
                       size: 36,
                     ),
-                    title: Text(m == c.accountId ? 'You' : c.aliasFor(m)),
+                    title: Text(
+                      m == c.accountId
+                          ? groupMembersLabel('you', bangla: bangla)
+                          : c.aliasFor(m),
+                    ),
                     subtitle: Text(
                       [
-                        if (m == c.accountId) 'You',
-                        if (c.isOwner(widget.room, m)) 'Owner',
+                        if (m == c.accountId)
+                          groupMembersLabel('you', bangla: bangla),
+                        if (c.isOwner(widget.room, m))
+                          groupMembersLabel('owner', bangla: bangla),
                       ].join(' · '),
                     ),
                     trailing: canManage && m != c.accountId
                         ? PopupMenuButton<String>(
-                            tooltip: 'Member actions',
+                            tooltip: groupMembersLabel(
+                              'memberActions',
+                              bangla: bangla,
+                            ),
                             onSelected: (v) {
                               if (v == 'remove') {
-                                _act(
-                                  c.removeMember(widget.room, m),
-                                  'Member removed.',
-                                );
+                                _act(c.removeMember(widget.room, m), 'removed');
                               } else {
                                 _act(
                                   c.transferOwner(widget.room, m),
-                                  'Ownership transferred.',
+                                  'transferred',
                                 );
                               }
                             },
-                            itemBuilder: (_) => const [
+                            itemBuilder: (_) => [
                               PopupMenuItem(
                                 value: 'transfer',
-                                child: Text('Make owner'),
+                                child: Text(
+                                  groupMembersLabel(
+                                    'makeOwner',
+                                    bangla: bangla,
+                                  ),
+                                ),
                               ),
                               PopupMenuItem(
                                 value: 'remove',
-                                child: Text('Remove member'),
+                                child: Text(
+                                  groupMembersLabel(
+                                    'removeMember',
+                                    bangla: bangla,
+                                  ),
+                                ),
                               ),
                             ],
                           )
@@ -817,9 +1129,9 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
                   const SizedBox(height: 12),
                   TextField(
                     controller: _add,
-                    decoration: const InputDecoration(
-                      labelText: 'Add member by account ID',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: groupMembersLabel('addById', bangla: bangla),
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -828,16 +1140,15 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
                       final id = _add.text.trim();
                       if (id.isEmpty) return;
                       _add.clear();
-                      _act(c.addMember(widget.room, id), 'Member added.');
+                      _act(c.addMember(widget.room, id), 'added');
                     },
-                    child: const Text('Add member'),
+                    child: Text(groupMembersLabel('addMember', bangla: bangla)),
                   ),
                 ],
                 const SizedBox(height: 16),
                 OutlinedButton(
-                  onPressed: () =>
-                      _act(c.leaveRoom(widget.room), 'You left the group.'),
-                  child: const Text('Leave group'),
+                  onPressed: () => _act(c.leaveRoom(widget.room), 'left'),
+                  child: Text(groupMembersLabel('leaveGroup', bangla: bangla)),
                 ),
               ],
             ),
@@ -864,7 +1175,8 @@ class ConnectedFriendsScreen extends StatefulWidget {
 class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
   final _code = TextEditingController();
   String? _invite;
-  String? _notice;
+  // MA103: retained outcome key, rendered at display time.
+  String? _noticeKey;
   MultiRoomController get c => widget.controller;
 
   @override
@@ -881,27 +1193,30 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final bangla = context.appLanguage.usesBanglaChrome;
     return AnimatedBuilder(
       animation: c,
       builder: (context, _) => Scaffold(
-        appBar: AppBar(title: const Text('Friends')),
+        appBar: AppBar(
+          title: Text(connectedFriendsLabel('title', bangla: bangla)),
+        ),
         body: SafeArea(
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
               Text(
-                widget.preview
-                    ? 'Local preview · fictional friends only'
-                    : 'Network Lab · connected (synthetic). '
-                          'Blocking closes the direct chat; shared '
-                          'groups remain. Unblocking allows a new '
-                          'invite, it does not restore the old chat.',
+                connectedFriendsLabel(
+                  widget.preview ? 'previewFictional' : 'labSynthetic',
+                  bangla: bangla,
+                ),
                 style: const TextStyle(fontSize: 12.5),
               ),
-              if (_notice != null)
+              if (_noticeKey != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Text(_notice!),
+                  child: Text(
+                    connectedFriendsLabel(_noticeKey!, bangla: bangla),
+                  ),
                 ),
               const SizedBox(height: 12),
               FilledButton.icon(
@@ -910,21 +1225,26 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                   if (!mounted) return;
                   setState(() {
                     _invite = code;
-                    _notice = code == null
-                        ? 'Could not create an invite.'
-                        : 'Invite created (single use).';
+                    _noticeKey = code == null
+                        ? 'inviteFailed'
+                        : 'inviteCreated';
                   });
                 },
                 icon: const Icon(Icons.person_add_alt),
-                label: const Text('Create friend invite'),
+                label: Text(
+                  connectedFriendsLabel('createInvite', bangla: bangla),
+                ),
               ),
               if (_invite != null) SelectableText(_invite!),
               const SizedBox(height: 12),
               TextField(
                 controller: _code,
-                decoration: const InputDecoration(
-                  labelText: 'Friend invitation code',
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  labelText: connectedFriendsLabel(
+                    'inviteCode',
+                    bangla: bangla,
+                  ),
+                  border: const OutlineInputBorder(),
                 ),
               ),
               OutlinedButton(
@@ -933,17 +1253,33 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                   if (!mounted) return;
                   setState(() {
                     if (ok) _code.clear();
-                    _notice = ok
-                        ? 'Friend added.'
-                        : 'Invite expired, used or unavailable.';
+                    _noticeKey = ok ? 'friendAdded' : 'inviteUnavailable';
                   });
                 },
-                child: const Text('Accept invite'),
+                child: Text(
+                  connectedFriendsLabel('acceptInvite', bangla: bangla),
+                ),
               ),
               const SizedBox(height: 16),
-              Text('Friends', style: Theme.of(context).textTheme.titleLarge),
+              Text(
+                connectedFriendsLabel('title', bangla: bangla),
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
               if (c.friendIds.isEmpty)
-                const ListTile(title: Text('No friends yet')),
+                ListTile(
+                  title: Text(
+                    emptyStateCopy(
+                      EmptyKind.friends,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).title,
+                  ),
+                  subtitle: Text(
+                    emptyStateCopy(
+                      EmptyKind.friends,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).hint,
+                  ),
+                ),
               for (final id in c.friendIds)
                 ListTile(
                   leading: AddaAvatar(name: c.aliasFor(id), size: 36),
@@ -953,19 +1289,32 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                       final ok = await c.blockFriend(id);
                       if (!mounted) return;
                       setState(
-                        () => _notice = ok
-                            ? 'Blocked. Direct chat closed; shared '
-                                  'groups remain.'
-                            : 'Block failed.',
+                        () => _noticeKey = ok ? 'blockedNotice' : 'blockFailed',
                       );
                     },
-                    child: const Text('Block'),
+                    child: Text(connectedFriendsLabel('block', bangla: bangla)),
                   ),
                 ),
               const SizedBox(height: 16),
-              Text('Blocked', style: Theme.of(context).textTheme.titleLarge),
+              Text(
+                connectedFriendsLabel('blockedTitle', bangla: bangla),
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
               if (c.blockedIds.isEmpty)
-                const ListTile(title: Text('No blocked friends')),
+                ListTile(
+                  title: Text(
+                    emptyStateCopy(
+                      EmptyKind.blocked,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).title,
+                  ),
+                  subtitle: Text(
+                    emptyStateCopy(
+                      EmptyKind.blocked,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ).hint,
+                  ),
+                ),
               for (final id in c.blockedIds)
                 ListTile(
                   leading: AddaAvatar(name: c.aliasFor(id), size: 36),
@@ -975,12 +1324,14 @@ class _ConnectedFriendsScreenState extends State<ConnectedFriendsScreen> {
                       final ok = await c.unblockFriend(id);
                       if (!mounted) return;
                       setState(
-                        () => _notice = ok
-                            ? 'Unblocked. A new invite is needed.'
-                            : 'Unblock failed.',
+                        () => _noticeKey = ok
+                            ? 'unblockedNotice'
+                            : 'unblockFailed',
                       );
                     },
-                    child: const Text('Unblock'),
+                    child: Text(
+                      connectedFriendsLabel('unblock', bangla: bangla),
+                    ),
                   ),
                 ),
             ],

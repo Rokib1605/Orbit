@@ -1,0 +1,14 @@
+# Only transport/runtime source and pinned manifests enter this build context.
+**
+!services/
+!services/network/
+!services/network/Dockerfile
+!services/network/package.json
+!services/network/package-lock.json
+!services/network/*.mjs
+services/network/enrollment-lab.mjs
+!services/network/migrations/
+!services/network/migrations/*.sql
+!services/identity/
+!services/identity/provider.mjs
+!services/identity/provider-support.mjs

@@ -60,10 +60,15 @@ void main() {
       };
       return {'version': 1, 'result': result};
     });
+    // Match the compact Android CI emulator's approximate logical size.
+    tester.view.physicalSize = const Size(720, 1500);
+    tester.view.devicePixelRatio = 1.75;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final room = NetworkRoom(chat: LabChat(client));
     await tester.pumpWidget(MaterialApp(home: room));
     await tester.pumpAndSettle();
-    expect(find.text('Hello'), findsOneWidget);
+    expect(find.text('Hello').hitTestable(), findsOneWidget);
     expect(find.byTooltip('Edit sample'), findsNothing);
     expect(find.textContaining('connected multi-room'), findsOneWidget);
     revoked = true;

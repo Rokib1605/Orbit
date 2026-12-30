@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
 import '../m04/design_tokens.dart';
 import 'theme.dart';
 
@@ -83,6 +84,10 @@ class MessageBubble extends StatefulWidget {
   /// honest local-preview label), shown in the footer.
   final Widget? receipt;
 
+  /// MA67: plain-text receipt state for the bubble's single
+  /// semantics announcement (the [receipt] widget is visual).
+  final String? receiptLabel;
+
   /// M04 CP2 selection mode: highlighted with a check badge, tap
   /// toggles via [onTap] instead of the usual gestures.
   final bool selected;
@@ -108,6 +113,7 @@ class MessageBubble extends StatefulWidget {
     this.onActions,
     this.onHeart,
     this.receipt,
+    this.receiptLabel,
     this.selected = false,
     this.onTap,
   });
@@ -281,45 +287,89 @@ class _MessageBubbleState extends State<MessageBubble> {
       ),
     );
 
-    final label = '${w.senderName != null ? "${w.senderName}: " : ""}${w.text}';
+    // MA67: one container announcement per message. The
+    // visual subtree is excluded: previously sender + text
+    // (and the receipt) merged in after the label and were
+    // read twice, and a media image flag leaked onto the
+    // whole bubble. Quote/media/hearts/saved/edited/time/
+    // receipt are folded into the label instead.
+    final label = [
+      if (w.senderName != null) w.senderName!,
+      if (w.quote != null)
+        chrome(
+          context,
+          'Replying to ${w.quote!.senderName}: ${w.quote!.text}',
+          '${w.quote!.senderName}-কে উত্তর: ${w.quote!.text}',
+        ),
+      if (w.mediaLabel != null) w.mediaLabel!,
+      w.text,
+      if (w.edited) chrome(context, 'Edited', 'সম্পাদিত'),
+      if (w.heartCount > 0)
+        chrome(
+          context,
+          '${w.heartCount} ${w.heartCount == 1 ? 'heart' : 'hearts'}'
+              '${w.heartedByMe ? ', including yours' : ''}',
+          '${localizedDigits(context, w.heartCount)}টি হার্ট'
+              '${w.heartedByMe ? ', আপনারসহ' : ''}',
+        ),
+      if (w.saved) chrome(context, 'Saved', 'সংরক্ষিত'),
+      w.timeLabel,
+      if (w.receiptLabel != null)
+        chrome(
+          context,
+          'Message status: ${w.receiptLabel}',
+          'বার্তার অবস্থা: ${w.receiptLabel}',
+        ),
+    ].join(', ');
     final interactive = Semantics(
+      container: true,
       label: label,
       selected: w.selected,
+      // Selection mode: tapping toggles, so it is a button.
+      button: w.onTap != null,
+      onTap: w.onTap,
       customSemanticsActions: {
         if (w.onReply != null)
-          const CustomSemanticsAction(label: 'Reply'): w.onReply!,
+          CustomSemanticsAction(label: chrome(context, 'Reply', 'উত্তর দিন')):
+              w.onReply!,
         if (w.onActions != null)
-          const CustomSemanticsAction(label: 'Message actions'): w.onActions!,
+          CustomSemanticsAction(
+            label: chrome(context, 'Message actions', 'বার্তার অপশন'),
+          ): w.onActions!,
         if (w.onHeart != null)
           CustomSemanticsAction(
-            label: w.heartedByMe ? 'Remove heart' : 'Heart',
+            label: w.heartedByMe
+                ? chrome(context, 'Remove heart', 'হার্ট তুলুন')
+                : chrome(context, 'Heart', 'হার্ট দিন'),
           ): w.onHeart!,
       },
-      child: FocusableActionDetector(
-        actions: {
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              w.onActions?.call();
-              return null;
-            },
-          ),
-        },
-        child: GestureDetector(
-          onTap: w.onTap,
-          onLongPress: () {
-            HapticFeedback.selectionClick();
-            w.onActions?.call();
+      child: ExcludeSemantics(
+        child: FocusableActionDetector(
+          actions: {
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                w.onActions?.call();
+                return null;
+              },
+            ),
           },
-          onDoubleTap: w.onHeart == null
-              ? null
-              : () {
-                  HapticFeedback.selectionClick();
-                  w.onHeart?.call();
-                },
-          onHorizontalDragUpdate: w.onReply == null ? null : _onDragUpdate,
-          onHorizontalDragCancel: _resetDrag,
-          onHorizontalDragEnd: _onDragEnd,
-          child: bubble,
+          child: GestureDetector(
+            onTap: w.onTap,
+            onLongPress: () {
+              HapticFeedback.selectionClick();
+              w.onActions?.call();
+            },
+            onDoubleTap: w.onHeart == null
+                ? null
+                : () {
+                    HapticFeedback.selectionClick();
+                    w.onHeart?.call();
+                  },
+            onHorizontalDragUpdate: w.onReply == null ? null : _onDragUpdate,
+            onHorizontalDragCancel: _resetDrag,
+            onHorizontalDragEnd: _onDragEnd,
+            child: bubble,
+          ),
         ),
       ),
     );
@@ -380,7 +430,11 @@ class _MessageBubbleState extends State<MessageBubble> {
               if (w.avatar != null) ...[
                 SizedBox(
                   width: 30,
-                  child: _showAvatar ? w.avatar : const SizedBox.shrink(),
+                  // MA67: sender is in the bubble announcement;
+                  // the avatar is decorative here.
+                  child: _showAvatar
+                      ? ExcludeSemantics(child: w.avatar)
+                      : const SizedBox.shrink(),
                 ),
                 const SizedBox(width: 7),
               ],

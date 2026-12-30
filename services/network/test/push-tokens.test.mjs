@@ -22,6 +22,10 @@ test("push token register/unregister, revoked excluded", async (t) => {
   assert.deepEqual(await s.pushTokens.targets(accountId), []);
   const next = (await s.issue({ issuer: "test", subject: accountId, deviceId })).access;
   await s.pushTokens.register(next, { provider: "fcm", token: "synthetic-token-123456" });
+  await db.transaction(async (c) => { // A3: not last device
+    await c.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",
+      [uuid(), accountId]);
+  });
   await s.revokeDevice(next, deviceId);
   assert.deepEqual(await s.pushTokens.targets(accountId), []);
 });

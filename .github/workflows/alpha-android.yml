@@ -1,7 +1,7 @@
 name: Android Alpha USB
 on:
   push:
-    branches: [codex/alpha1-android-integration]
+    branches: [codex/alpha1-android-integration, codex/adda-mb11-ma32-review]
     paths: ['apps/mobile/**', 'packages/contracts/pilot.json', 'packages/alpha_dart/lib/**', 'packages/alpha_dart/pubspec.yaml', 'services/alpha/**', 'services/identity/**', 'tests/alpha-avd.sh', 'tests/alpha-emulator.mjs', '.github/workflows/alpha-android.yml']
 permissions:
   contents: read

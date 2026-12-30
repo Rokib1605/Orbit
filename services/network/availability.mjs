@@ -37,6 +37,7 @@ export function availabilityService(database, resolve, clock = Date.now) {
       check(data[key] === undefined ||
         (Number.isInteger(data[key]) && data[key] >= 0 && data[key] < 1440));
     }
+    check((data.quietStart === undefined) === (data.quietEnd === undefined));
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
       const entry = {

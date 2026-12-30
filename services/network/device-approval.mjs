@@ -6,12 +6,24 @@ import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { calculateJwkThumbprint } from "jose";
 import { NetworkFailure } from "./delivery.mjs";
 import { sessions } from "./sessions.mjs";
+import { audit } from "./audit.mjs";
 
 const random = () => randomBytes(32).toString("base64url");
 const check = ok => { if (!ok) throw new NetworkFailure("sign_in"); };
 const one = async (db, sql, args=[]) => (await db.query(sql,args)).rows[0];
 const token = value => typeof value==="string" && /^[A-Za-z0-9_-]{43}$/.test(value);
-const lockDevices = db => db.query("SELECT pg_advisory_xact_lock(246187103)");
+// REV-03 scoped locks (docs/ADDA_LOCK_ORDERING.md), replacing the
+// global device lock. Fixed order everywhere: identity (246187104)
+// -> thumbprint (246187105) -> account-device (246187103,hashtext
+// (accountId), shared with sessions.deviceMutation so approval and
+// revocation of one account serialize; other accounts parallel).
+const lockIdentity = (db,issuer,subject) =>
+  db.query("SELECT pg_advisory_xact_lock(246187104, hashtext($1))",
+    [issuer.length + ":" + issuer + subject]);
+const lockThumbprint = (db,thumbprint) =>
+  db.query("SELECT pg_advisory_xact_lock(246187105, hashtext($1))",[thumbprint]);
+const lockAccountDevices = (db,accountId) =>
+  db.query("SELECT pg_advisory_xact_lock(246187103, hashtext($1))",[accountId]);
 const within = (db,clock) => sessions({transaction:work=>work(db)},clock);
 const signed = (key,message,signature) => {
   if (typeof signature!=="string" || signature.length>96) return false;
@@ -34,6 +46,7 @@ async function publicKey(spki) {
 export function deviceApprovals(database,clock=Date.now) {
   const pending=new Map();
   let starting=0;
+  const startingByAccount=new Map();
   const sweep=()=>{
     for (const [id,item] of pending) if (!item.busy && clock()>=item.deadline) pending.delete(id);
   };
@@ -54,15 +67,28 @@ export function deviceApprovals(database,clock=Date.now) {
   async function request({issuer,subject},key,thumbprint,deadline) {
     sweep();
     check(clock()<deadline && pending.size+starting<256);
+    // A2: per-account pending cap so one account cannot fill all
+    // approval slots. Reserve capacity while the SQL transaction is
+    // active, and retain the reservation until the result is published
+    // in pending. The SQL lock alone cannot cover that JS scheduling gap.
     starting++;
+    let reservedAccount=null;
     try {
       const account=await database.transaction(async db=>{
-        await lockDevices(db);
+        await lockIdentity(db,issuer,subject);
+        await lockThumbprint(db,thumbprint);
         const account=await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",[issuer,subject]);
         check(account && await one(db,`SELECT 1 FROM orbit_device_keys k
           JOIN orbit_devices d ON d.id=k.device_id
           WHERE d.account_id=$1 AND d.revoked_at IS NULL LIMIT 1`,[account.id]));
         check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[thumbprint]));
+        sweep();
+        check(clock()<deadline);
+        const reserved=startingByAccount.get(account.id)??0;
+        check([...pending.values()].filter(i=>i.account===account.id).length+reserved<5);
+        startingByAccount.set(account.id,reserved+1);
+        reservedAccount=account.id;
+        await audit(db,"device_approval_requested",account.id,null);
         return account.id;
       });
       check(clock()<deadline);
@@ -71,7 +97,14 @@ export function deviceApprovals(database,clock=Date.now) {
       pending.set(id,{account,issuer,subject,key,thumbprint,deadline,claimChallenge,status:"pending"});
       // The public QR may contain id only. Keep claimChallenge on the new device.
       return {id,claimChallenge,expiresAt:new Date(deadline)};
-    } finally { starting--; }
+    } finally {
+      if (reservedAccount!==null) {
+        const remaining=(startingByAccount.get(reservedAccount)??1)-1;
+        if (remaining>0) startingByAccount.set(reservedAccount,remaining);
+        else startingByAccount.delete(reservedAccount);
+      }
+      starting--;
+    }
   }
 
   async function actingDevice(db,access,item,thumbprint) {
@@ -89,7 +122,7 @@ export function deviceApprovals(database,clock=Date.now) {
       check(item.status==="pending");
       const {key,thumbprint}=await publicKey(spki);
       const principal=await database.transaction(async db=>{
-        await lockDevices(db);
+        await lockAccountDevices(db,item.account);
         return actingDevice(db,access,item,thumbprint);
       });
       live(item);
@@ -109,13 +142,15 @@ export function deviceApprovals(database,clock=Date.now) {
       check(item.status==="pending" && review && token(handle) && handle===review.handle &&
         typeof approve==="boolean" && signed(review.key,approve?review.approveChallenge:review.denyChallenge,signature));
       const principal=await database.transaction(async db=>{
-        await lockDevices(db);
+        await lockAccountDevices(db,item.account);
         const principal=await actingDevice(db,access,item,review.thumbprint);
         check(principal.deviceId===review.principal.deviceId && principal.sessionId===review.principal.sessionId);
         return principal;
       });
       live(item);
       delete item.review;
+      await database.transaction(db=>
+        audit(db,"device_approval_decided",principal.accountId,principal.deviceId));
       if (!approve) {
         pending.delete(id);
         return {status:"denied"};
@@ -133,7 +168,9 @@ export function deviceApprovals(database,clock=Date.now) {
       // half-registered device is avoided by issuing in the same transaction.
       pending.delete(id);
       return database.transaction(async db=>{
-        await lockDevices(db);
+        await lockIdentity(db,item.issuer,item.subject);
+        await lockThumbprint(db,item.thumbprint);
+        await lockAccountDevices(db,item.account);
         live(item);
         const approver=item.approver;
         const source=await one(db,`SELECT s.access_until,s.expires_at,d.revoked_at
@@ -148,11 +185,17 @@ export function deviceApprovals(database,clock=Date.now) {
         check(await one(db,"SELECT 1 FROM orbit_accounts WHERE id=$1 AND issuer=$2 AND subject=$3",
           [item.account,item.issuer,item.subject]));
         check(!await one(db,"SELECT 1 FROM orbit_device_keys WHERE thumbprint=$1",[item.thumbprint]));
+        // A10: bound devices per account.
+        const {n:deviceCount}=await one(db,
+          `SELECT count(*)::int AS n FROM orbit_devices
+           WHERE account_id=$1 AND revoked_at IS NULL`,[item.account]);
+        check(deviceCount<10);
         live(item);
         const deviceId=randomUUID();
         await db.query("INSERT INTO orbit_devices(id,account_id) VALUES($1,$2)",[deviceId,item.account]);
         await db.query("INSERT INTO orbit_device_keys(device_id,thumbprint) VALUES($1,$2)",[deviceId,item.thumbprint]);
         live(item);
+        await audit(db,"device_added",item.account,deviceId);
         const result=await within(db,clock).issue({issuer:item.issuer,subject:item.subject,deviceId});
         live(item);
         check(+source.access_until>clock() && +source.expires_at>clock());

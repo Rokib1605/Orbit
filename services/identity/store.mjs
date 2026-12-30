@@ -1,20 +1,11 @@
 import { installPhone } from "../alpha/phone.mjs";
 import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-export const secret = () => randomBytes(32).toString("base64url");
-export const digest = (x) => createHash("sha256").update(x).digest("base64url");
+import { randomInt, randomUUID } from "node:crypto";
+import { check, Rejected, secret, digest } from "./provider-support.mjs";
+export { check, Rejected, secret, digest } from "./provider-support.mjs";
 const minute = 60_000,
   ttl = 10 * minute;
-export class Rejected extends Error {
-  constructor(status, code) {
-    super(code);
-    this.status = status;
-  }
-}
-export function check(ok, status = 403, code = "unavailable") {
-  if (!ok) throw new Rejected(status, code);
-}
 export function store(path = ":memory:", now = Date.now, { alpha1 = false } = {}) {
   const db = new DatabaseSync(path);
   db.exec(`

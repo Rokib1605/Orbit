@@ -16,11 +16,19 @@ export function pushTokens(database, resolve) {
     const tokenHash = createHash("sha256").update(data.token).digest("base64url");
     return database.transaction(async (db) => {
       const principal = await resolve(db, access);
+      // C-F9: a token hash belongs to one device row (migration
+      // 028 unique index). Re-registering the same token elsewhere
+      // moves it, and the account binding always follows the
+      // authenticated principal, never a stale row.
+      await db.query(
+        `DELETE FROM orbit_push_tokens
+         WHERE token_hash=$1 AND NOT (device_id=$2 AND provider=$3)`,
+        [tokenHash, principal.deviceId, data.provider]);
       await db.query(
         `INSERT INTO orbit_push_tokens(device_id,account_id,provider,token_hash)
          VALUES($1,$2,$3,$4)
          ON CONFLICT(device_id,provider) DO UPDATE
-           SET token_hash=$4, updated_at=clock_timestamp()`,
+           SET token_hash=$4, account_id=$2, updated_at=clock_timestamp()`,
         [principal.deviceId, principal.accountId, data.provider, tokenHash],
       );
       return { provider: data.provider, registered: true };
@@ -46,6 +54,7 @@ export function pushTokens(database, resolve) {
         `SELECT p.device_id AS "deviceId", p.provider
          FROM orbit_push_tokens p
          JOIN orbit_devices d ON d.id=p.device_id AND d.revoked_at IS NULL
+           AND d.account_id=p.account_id
          WHERE p.account_id=$1`,
         [accountId],
       );

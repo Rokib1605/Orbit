@@ -23,7 +23,12 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m03/auth/auth.dart';
+import '../core/auth_session.dart';
+import '../core/network.dart'
+    show AddaEnvironment, EnvironmentConfig, prototypeEnabled;
 import 'connected.dart' show DraftVault;
 
 /// Feature flags for unfinished identity features. Defaults keep
@@ -33,22 +38,68 @@ class AccountFlags {
   final bool verifiedProvider;
   final bool passkeys;
   final bool recovery;
+
+  /// MA36: default OFF (was true) and production-forced-off via
+  /// the central prototype resolver; lab/staging opt-in only.
   final bool deviceApprovalLab;
+  final AddaEnvironment environment;
   const AccountFlags({
     this.verifiedProvider = false,
     this.passkeys = false,
     this.recovery = false,
-    this.deviceApprovalLab = true,
+    this.deviceApprovalLab = false,
+    this.environment = AddaEnvironment.lab,
   });
+
+  factory AccountFlags.forEnvironment(
+    EnvironmentConfig config, {
+    bool verifiedProvider = false,
+    bool passkeys = false,
+    bool recovery = false,
+    bool deviceApprovalLab = false,
+  }) => AccountFlags(
+    verifiedProvider: verifiedProvider,
+    passkeys: passkeys,
+    recovery: recovery,
+    deviceApprovalLab: deviceApprovalLab,
+    environment: config.environment,
+  );
+
+  /// MA63: every identity flag resolves through the central
+  /// gate — production forces all of them off, not just
+  /// [deviceApprovalLab]. UI must read these, never the raw
+  /// constructor bools.
+  bool get effectiveVerifiedProvider =>
+      prototypeEnabled(environment, verifiedProvider);
+  bool get effectivePasskeys => prototypeEnabled(environment, passkeys);
+  bool get effectiveRecovery => prototypeEnabled(environment, recovery);
+  bool get effectiveDeviceApprovalLab =>
+      prototypeEnabled(environment, deviceApprovalLab);
 }
 
 enum IdentityKind { mockPreview, localPreview, verifiedProvider }
 
-String identityLabel(IdentityKind kind) => switch (kind) {
-  IdentityKind.mockPreview => 'Preview sign-in — not verified identity',
-  IdentityKind.localPreview => 'Local preview — no account, not verified',
-  IdentityKind.verifiedProvider => 'Verified provider sign-in',
-};
+/// MA84: identity honesty label in the chrome language.
+/// English is byte-identical to the previous copy; the
+/// preview kinds never read as verified in either language.
+String identityLabel(IdentityKind kind, {bool bangla = false}) =>
+    switch (kind) {
+      IdentityKind.mockPreview => chromeFor(
+        bangla,
+        'Preview sign-in — not verified identity',
+        'প্রিভিউ সাইন ইন — যাচাইকৃত পরিচয় নয়',
+      ),
+      IdentityKind.localPreview => chromeFor(
+        bangla,
+        'Local preview — no account, not verified',
+        'লোকাল প্রিভিউ — কোনো অ্যাকাউন্ট নেই, যাচাইকৃত নয়',
+      ),
+      IdentityKind.verifiedProvider => chromeFor(
+        bangla,
+        'Verified provider sign-in',
+        'যাচাইকৃত প্রদানকারী সাইন ইন',
+      ),
+    };
 
 /// Verified (OIDC) provider integration point. A real adapter is
 /// injected only after provider credentials, App Links and device
@@ -68,7 +119,7 @@ class UnconfiguredVerifiedProvider implements VerifiedProviderGateway {
   String get providerName => 'Verified provider';
   @override
   Future<AuthResult> signIn() async => const AuthResult.fail(
-    AuthError.cancelled,
+    AuthError.providerNotConfigured,
     'Verified provider is not configured in this build. '
     'No verified sign-in was performed.',
   );
@@ -87,7 +138,7 @@ class UnavailablePasskeyGateway implements PasskeyGateway {
   bool get isAvailable => false;
   @override
   Future<AuthResult> signIn() async => const AuthResult.fail(
-    AuthError.cancelled,
+    AuthError.passkeyUnavailable,
     'Passkey prototype — not verified. No credential was used.',
   );
 }
@@ -98,9 +149,17 @@ abstract final class RecoveryCodeValidation {
   static final _pattern = RegExp(
     r'^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$',
   );
-  static String? validate(String v) => _pattern.hasMatch(v.trim())
+  static bool isWellFormed(String v) => _pattern.hasMatch(v.trim());
+
+  /// MA84: format hint in the chrome language (Bengali digits
+  /// for the length; the XXXX groups stay Latin placeholders).
+  static String? validate(String v, {bool bangla = false}) => isWellFormed(v)
       ? null
-      : 'Enter the 16-character recovery code as XXXX-XXXX-XXXX-XXXX';
+      : chromeFor(
+          bangla,
+          'Enter the 16-character recovery code as XXXX-XXXX-XXXX-XXXX',
+          '১৬ অক্ষরের রিকভারি কোডটি XXXX-XXXX-XXXX-XXXX আকারে দিন',
+        );
 }
 
 // ---------------------------------------------------------------------------
@@ -133,20 +192,29 @@ class AddaDeepLink {
         : DeepLinkDestination.enrollmentReview;
   }
 
-  static const _sensitiveKeys = {
-    'token',
-    'access',
-    'claimchallenge',
-    'claim_challenge',
-    'challenge',
-    'spki',
-    'handle',
-    'callback',
-    'signature',
-    'secret',
-    'password',
-  };
-  static final _codePattern = RegExp(r'^[A-Za-z0-9_-]{6,64}$');
+  /// MA64: the code, only while the link is valid and
+  /// unexpired at [now]. Callers must use this (or check
+  /// [destinationAt] first) instead of reading [code]
+  /// directly, so an expired link's code is never acted on.
+  /// Note `exp` is unauthenticated client-side metadata: it
+  /// only fails closed early; the server remains the expiry
+  /// authority for both invite and enrollment codes.
+  String? usableCodeAt(DateTime now) =>
+      destinationAt(now) == DeepLinkDestination.invite ||
+          destinationAt(now) == DeepLinkDestination.enrollmentReview
+      ? code
+      : null;
+
+  /// MA64: never interpolate the code into logs, diagnostics
+  /// or UI strings via toString.
+  @override
+  String toString() =>
+      'AddaDeepLink($kind, code: ${code == null ? 'none' : '[redacted]'}, '
+      'expiresAt: $expiresAt, error: $error)';
+
+  static final _codePattern = RegExp(r'^(?=.*[A-Za-z0-9])[A-Za-z0-9_-]{6,64}$');
+  static final _expPattern = RegExp(r'^(0|[1-9][0-9]{0,9})$');
+  static final _rawReject = RegExp(r'[\s\x00-\x1f\x7f%\\]');
 
   /// Parse `https://adda.app/invite/<code>`,
   /// `https://adda.app/enroll/<opaque-id>` (optional `?exp=<epoch
@@ -156,34 +224,70 @@ class AddaDeepLink {
   static AddaDeepLink parse(String raw) {
     AddaDeepLink bad(String e) =>
         AddaDeepLink._(DeepLinkKind.unknown, null, null, e);
-    final uri = Uri.tryParse(raw.trim());
+    final trimmed = raw.trim();
+    // MA64: bound length like notifications.parseDeepLink,
+    // and reject percent-encoding/backslash/whitespace/
+    // control characters outright. Legitimate codes are
+    // unreserved characters, so encoding is only ever a
+    // parser-differential risk between the Android intent
+    // layer and Dart.
+    if (trimmed.length > 512) return bad('Link too long');
+    if (_rawReject.hasMatch(trimmed)) return bad('Malformed link');
+    final uri = Uri.tryParse(trimmed);
     if (uri == null || uri.scheme.isEmpty) return bad('Malformed link');
     final isHttps = uri.scheme == 'https' && uri.host == 'adda.app';
     final isScheme = uri.scheme == 'adda';
     if (!isHttps && !isScheme) return bad('Unrecognised link host');
-    for (final k in uri.queryParameters.keys) {
-      if (_sensitiveKeys.contains(k.toLowerCase())) {
-        return bad('Link carries sensitive data and was rejected');
-      }
+    // MA64: userinfo, non-default ports and fragments are
+    // never part of a legitimate link; a fragment or
+    // userinfo can smuggle credentials past a host check
+    // and into logs if the raw link is recorded.
+    if (uri.userInfo.isNotEmpty || uri.hasPort || uri.hasFragment) {
+      return bad('Malformed link');
     }
-    final segments = [
-      if (isScheme && uri.host.isNotEmpty) uri.host,
-      ...uri.pathSegments.where((s) => s.isNotEmpty),
-    ];
-    if (segments.length != 2) return bad('Malformed link path');
-    final kind = switch (segments[0]) {
+    // MA64: query allowlist — only a single `exp`. The old
+    // sensitive-key denylist missed access_token,
+    // refresh_token, auth, otp, code, claim-challenge and
+    // every other spelling; unknown keys (including a
+    // second, conflicting `exp` or `code`) now reject.
+    final query = uri.queryParametersAll;
+    if (query.keys.any((k) => k != 'exp') || (query['exp']?.length ?? 0) > 1) {
+      return bad('Link carries unexpected data and was rejected');
+    }
+    // MA64: exact authority + path shape. `adda:invite/<c>`,
+    // `adda:///invite/<c>`, doubled slashes and trailing
+    // slashes were previously normalised into acceptance.
+    final String kindName;
+    final String code;
+    if (isScheme) {
+      if (uri.host != 'invite' && uri.host != 'enroll') {
+        return bad('Unknown link type');
+      }
+      if (uri.pathSegments.length != 1) return bad('Malformed link path');
+      kindName = uri.host;
+      code = uri.pathSegments.single;
+    } else {
+      if (uri.pathSegments.length != 2) return bad('Malformed link path');
+      kindName = uri.pathSegments[0];
+      code = uri.pathSegments[1];
+    }
+    final kind = switch (kindName) {
       'invite' => DeepLinkKind.invite,
       'enroll' => DeepLinkKind.enrollment,
       _ => DeepLinkKind.unknown,
     };
     if (kind == DeepLinkKind.unknown) return bad('Unknown link type');
-    final code = segments[1];
     if (!_codePattern.hasMatch(code)) return bad('Malformed code in link');
     DateTime? expires;
-    final exp = uri.queryParameters['exp'];
+    final exp = query['exp']?.single;
     if (exp != null) {
-      final secs = int.tryParse(exp);
-      if (secs == null) return bad('Malformed expiry in link');
+      // MA53: bound before multiplying — a huge exp overflowed
+      // int64 / DateTime range and threw out of parse().
+      // MA64: digits only, so `+…`/space-padded forms that
+      // int.tryParse tolerated are rejected too.
+      if (!_expPattern.hasMatch(exp)) return bad('Malformed expiry in link');
+      final secs = int.parse(exp);
+      if (secs > 4102444800) return bad('Malformed expiry in link');
       expires = DateTime.fromMillisecondsSinceEpoch(secs * 1000, isUtc: true);
     }
     return AddaDeepLink._(kind, code, expires, null);
@@ -223,14 +327,47 @@ String _hex(List<int> bytes) =>
 /// derives a stable synthetic one from an SPKI string.
 String formatFingerprint(String value) {
   final cleaned = value.replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
-  final hex = cleaned.length >= 32
-      ? cleaned.substring(0, 32).toUpperCase()
+  // MA53: only an exact 32-hex server fingerprint is shown
+  // as-is. Extracting the first 32 hex chars from a base64
+  // SPKI made different keys collide on a shared prefix.
+  final hex =
+      cleaned.length == 32 &&
+          value.replaceAll(RegExp(r'[0-9a-fA-F\s:-]'), '').isEmpty
+      ? cleaned.toUpperCase()
       : _hex(_expand(value, 16)).toUpperCase();
   return [for (var i = 0; i < 32; i += 4) hex.substring(i, i + 4)].join(' ');
 }
 
 bool fingerprintsMatch(String a, String b) =>
     formatFingerprint(a) == formatFingerprint(b);
+
+/// REV-03: `keyThumbprint` is the RFC 7638 JWK thumbprint
+/// (SHA-256, base64url, 43 chars) of the P-256 key, computed
+/// by the server. The client must NOT derive or compare a
+/// SHA-256-of-SPKI hash. This only validates and groups the
+/// server-supplied value for display; malformed values are
+/// shown as unavailable, never "fixed" locally.
+String? formatKeyThumbprint(String? thumbprint) {
+  if (thumbprint == null ||
+      !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(thumbprint)) {
+    return null;
+  }
+  // MA106: 43 base64url chars carry 258 bits for a 32-byte
+  // hash, so the last char's low 2 bits must be zero
+  // (index multiple of 4). A non-canonical tail is a second
+  // encoding of the same thumbprint — shown unavailable,
+  // never grouped as if it were the server value.
+  const alphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  if (alphabet.indexOf(thumbprint[42]) % 4 != 0) return null;
+  return [
+    for (var i = 0; i < thumbprint.length; i += 4)
+      thumbprint.substring(
+        i,
+        i + 4 > thumbprint.length ? thumbprint.length : i + 4,
+      ),
+  ].join(' ');
+}
 
 // ---------------------------------------------------------------------------
 // Device proof (Keystore abstraction)
@@ -269,9 +406,14 @@ class FakeDeviceProofProvider implements DeviceProofProvider {
   Future<String> publicKeySpki() async =>
       base64Url.encode(_expand('spki:$seed', 91)).replaceAll('=', '');
   @override
-  Future<String> signChallenge(String challengeUtf8) async => base64Url
-      .encode(_expand('sign:$seed:$challengeUtf8', 64))
-      .replaceAll('=', '');
+  Future<String> signChallenge(String challengeUtf8) async {
+    if (challengeUtf8.isEmpty || challengeUtf8.length > 8192) {
+      throw const DeviceProofUnavailable('invalid challenge shape');
+    }
+    return base64Url
+        .encode(_expand('sign:$seed:$challengeUtf8', 64))
+        .replaceAll('=', '');
+  }
 
   /// Verifier matching this fake, for the fake enrollment
   /// transport in tests/preview.
@@ -291,46 +433,217 @@ class FakeDeviceProofProvider implements DeviceProofProvider {
 class PlatformChannelDeviceProofProvider implements DeviceProofProvider {
   final MethodChannel _channel;
   bool _hardwareBacked = false;
+
+  /// MA94: native presence is claimed only after a well-formed
+  /// native response; until then the label says pending.
+  bool _nativeConfirmed = false;
   PlatformChannelDeviceProofProvider([
     this._channel = const MethodChannel('adda/device_proof'),
   ]);
   @override
-  String get label => 'Android Keystore device proof';
+  String get label => _nativeConfirmed
+      ? 'Android Keystore device proof'
+      : 'Android Keystore device proof (native side pending)';
   @override
   bool get isHardwareBacked => _hardwareBacked;
-  @override
-  Future<String> publicKeySpki() async {
+
+  static String _safeCode(String code) =>
+      RegExp(r'^[a-z0-9_.-]{1,64}$').hasMatch(code) ? code : 'platform_error';
+
+  /// Canonical base64url (padding optional on input, never
+  /// non-canonical trailing bits), bounded decoded length.
+  static List<int>? _decodeCanonical(String value, int maxBytes) {
+    if (value.isEmpty || value.length > maxBytes * 2) return null;
+    // MA106: padding, when present, must be exactly the
+    // 1-2 trailing '=' completing a multiple of 4 — excess
+    // or misplaced padding is a second encoding of the same
+    // bytes and is rejected, not normalised away.
+    final padding = value.endsWith('==')
+        ? 2
+        : value.endsWith('=')
+        ? 1
+        : 0;
+    if (padding > 0 && value.length % 4 != 0) return null;
+    final unpadded = value.substring(0, value.length - padding);
+    if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(unpadded) ||
+        unpadded.length % 4 == 1) {
+      return null;
+    }
     try {
-      final r = await _channel.invokeMapMethod<String, dynamic>('generateKey');
-      final spki = r?['spki'];
-      if (spki is! String || spki.isEmpty) {
-        throw const DeviceProofUnavailable('No SPKI returned by platform');
+      final bytes = base64Url.decode(base64Url.normalize(unpadded));
+      if (bytes.length > maxBytes) return null;
+      if (base64Url.encode(bytes).replaceAll('=', '') != unpadded) {
+        return null;
       }
-      _hardwareBacked = r?['hardwareBacked'] == true;
-      return spki;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// P-256 SPKI is exactly 91 DER bytes with a fixed prefix
+  /// (SEQUENCE / id-ecPublicKey / prime256v1 / BIT STRING /
+  /// uncompressed point). Anything else is not the contracted
+  /// key, however base64-shaped it looks.
+  static bool isValidP256Spki(String spki) {
+    final bytes = _decodeCanonical(spki, 91);
+    if (bytes == null || bytes.length != 91) return false;
+    const prefix = [
+      0x30,
+      0x59,
+      0x30,
+      0x13,
+      0x06,
+      0x07,
+      0x2a,
+      0x86,
+      0x48,
+      0xce,
+      0x3d,
+      0x02,
+      0x01,
+      0x06,
+      0x08,
+      0x2a,
+      0x86,
+      0x48,
+      0xce,
+      0x3d,
+      0x03,
+      0x01,
+      0x07,
+      0x03,
+      0x42,
+      0x00,
+      0x04,
+    ];
+    for (var i = 0; i < prefix.length; i++) {
+      if (bytes[i] != prefix[i]) return false;
+    }
+    // MA106: uncompressed point coordinates must lie in
+    // [1, p-1] for P-256 (p = 2^256 - 2^224 + 2^192 +
+    // 2^96 - 1). Zero or >= p is not a field element, so
+    // the shape cannot be a real P-256 public key. This is
+    // a bounds check only: point-on-curve and key validity
+    // are NOT claimed (native/server verification owns that).
+    final p = BigInt.parse(
+      'ffffffff00000001000000000000000000000000ffffffffffffffffffffffff',
+      radix: 16,
+    );
+    BigInt coordinate(int start) {
+      var v = BigInt.zero;
+      for (var i = start; i < start + 32; i++) {
+        v = (v << 8) | BigInt.from(bytes[i]);
+      }
+      return v;
+    }
+
+    final x = coordinate(prefix.length);
+    final y = coordinate(prefix.length + 32);
+    return x > BigInt.zero && x < p && y > BigInt.zero && y < p;
+  }
+
+  /// ECDSA P-256 signature: DER SEQUENCE of two INTEGERs,
+  /// consuming the whole input, each integer 1-33 bytes with
+  /// no negative / non-minimal leading-zero padding.
+  static bool isValidEcdsaDerSignature(String signature) {
+    final bytes = _decodeCanonical(signature, 72);
+    if (bytes == null || bytes.length < 8) return false;
+    if (bytes[0] != 0x30 || bytes[1] != bytes.length - 2) return false;
+    var offset = 2;
+    for (var part = 0; part < 2; part++) {
+      if (offset + 2 > bytes.length || bytes[offset] != 0x02) return false;
+      final len = bytes[offset + 1];
+      if (len < 1 || len > 33 || offset + 2 + len > bytes.length) {
+        return false;
+      }
+      final first = bytes[offset + 2];
+      if (first & 0x80 != 0) return false; // negative integer
+      if (len > 1 && first == 0 && bytes[offset + 3] & 0x80 == 0) {
+        return false; // non-minimal padding
+      }
+      // MA106: r and s must lie in [1, n-1] for P-256
+      // (n = group order). Zero or >= n is not a possible
+      // ECDSA signature value. Shape/bounds only — the
+      // signature is NOT verified here.
+      var v = BigInt.zero;
+      for (var i = offset + 2; i < offset + 2 + len; i++) {
+        v = (v << 8) | BigInt.from(bytes[i]);
+      }
+      final n = BigInt.parse(
+        'ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551',
+        radix: 16,
+      );
+      if (v <= BigInt.zero || v >= n) return false;
+      offset += 2 + len;
+    }
+    return offset == bytes.length;
+  }
+
+  Future<Map<String, dynamic>> _call(
+    String method, [
+    Map<String, String>? args,
+  ]) async {
+    try {
+      final r = await _channel.invokeMapMethod<String, dynamic>(method, args);
+      if (r == null) {
+        throw const DeviceProofUnavailable('No response returned by platform');
+      }
+      return r;
     } on MissingPluginException {
       throw const DeviceProofUnavailable(
         'Android Keystore proof is not implemented in this build',
+      );
+    } on PlatformException catch (e) {
+      // MA94: never echo the platform message.
+      throw DeviceProofUnavailable(
+        'Android Keystore proof failed (${_safeCode(e.code)})',
+      );
+    } on DeviceProofUnavailable {
+      rethrow;
+    } catch (_) {
+      throw const DeviceProofUnavailable(
+        'Malformed response returned by platform',
       );
     }
   }
 
   @override
-  Future<String> signChallenge(String challengeUtf8) async {
-    try {
-      final r = await _channel.invokeMapMethod<String, dynamic>('sign', {
-        'challenge': challengeUtf8,
-      });
-      final sig = r?['signature'];
-      if (sig is! String || sig.isEmpty) {
-        throw const DeviceProofUnavailable('No signature returned');
-      }
-      return sig;
-    } on MissingPluginException {
+  Future<String> publicKeySpki() async {
+    _hardwareBacked = false;
+    final r = await _call('generateKey');
+    final spki = r['spki'];
+    final hardware = r['hardwareBacked'];
+    if (spki is! String ||
+        !isValidP256Spki(spki) ||
+        (hardware != null && hardware is! bool)) {
       throw const DeviceProofUnavailable(
-        'Android Keystore proof is not implemented in this build',
+        'Platform returned a malformed device key',
       );
     }
+    _nativeConfirmed = true;
+    _hardwareBacked = hardware == true;
+    return spki;
+  }
+
+  @override
+  Future<String> signChallenge(String challengeUtf8) async {
+    if (challengeUtf8.isEmpty ||
+        challengeUtf8.length > 8192 ||
+        challengeUtf8.runes.any(
+          (r) => r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f),
+        )) {
+      throw const DeviceProofUnavailable('invalid challenge shape');
+    }
+    final r = await _call('sign', {'challenge': challengeUtf8});
+    final sig = r['signature'];
+    if (sig is! String || !isValidEcdsaDerSignature(sig)) {
+      throw const DeviceProofUnavailable(
+        'Platform returned a malformed signature',
+      );
+    }
+    _nativeConfirmed = true;
+    return sig;
   }
 }
 
@@ -341,16 +654,54 @@ class PlatformChannelDeviceProofProvider implements DeviceProofProvider {
 class EnrollmentException implements Exception {
   final String code;
   const EnrollmentException(this.code);
-  String get display => switch (code) {
-    'expired' => 'This enrollment request expired. Start again.',
-    'denied' => 'The trusted device denied this request.',
-    'replayed' => 'This request was already used. Start a new ceremony.',
-    'wrong_account' => 'That request belongs to a different account.',
-    'bad_signature' => 'Signature check failed. Request rejected.',
-    'spki_mismatch' => 'Device key does not match the request.',
-    'not_approved' => 'Not approved yet by a trusted device.',
-    'unknown_request' => 'Unknown or already-finished request.',
-    _ => 'Enrollment failed ($code).',
+  String get display => displayFor();
+
+  /// MA84: display-time copy from the retained [code], so a
+  /// language switch retranslates a shown failure. Unknown
+  /// codes render generic copy — the raw code/server text is
+  /// never echoed. English is byte-identical to before.
+  String displayFor({bool bangla = false}) => switch (code) {
+    'expired' => chromeFor(
+      bangla,
+      'This enrollment request expired. Start again.',
+      'এই এনরোলমেন্ট অনুরোধের মেয়াদ শেষ। আবার শুরু করুন।',
+    ),
+    'denied' => chromeFor(
+      bangla,
+      'The trusted device denied this request.',
+      'বিশ্বস্ত ডিভাইসটি এই অনুরোধ প্রত্যাখ্যান করেছে।',
+    ),
+    'replayed' => chromeFor(
+      bangla,
+      'This request was already used. Start a new ceremony.',
+      'এই অনুরোধটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন করে শুরু করুন।',
+    ),
+    'wrong_account' => chromeFor(
+      bangla,
+      'That request belongs to a different account.',
+      'ওই অনুরোধটি অন্য একটি অ্যাকাউন্টের।',
+    ),
+    'bad_signature' => chromeFor(
+      bangla,
+      'Signature check failed. Request rejected.',
+      'স্বাক্ষর যাচাই ব্যর্থ হয়েছে। অনুরোধ প্রত্যাখ্যান করা হয়েছে।',
+    ),
+    'spki_mismatch' => chromeFor(
+      bangla,
+      'Device key does not match the request.',
+      'ডিভাইসের চাবি অনুরোধের সঙ্গে মেলে না।',
+    ),
+    'not_approved' => chromeFor(
+      bangla,
+      'Not approved yet by a trusted device.',
+      'বিশ্বস্ত ডিভাইস এখনো অনুমোদন করেনি।',
+    ),
+    'unknown_request' => chromeFor(
+      bangla,
+      'Unknown or already-finished request.',
+      'অজানা বা ইতিমধ্যে শেষ হওয়া অনুরোধ।',
+    ),
+    _ => chromeFor(bangla, 'Enrollment failed.', 'এনরোলমেন্ট ব্যর্থ হয়েছে।'),
   };
   @override
   String toString() => 'EnrollmentException($code)';
@@ -565,10 +916,13 @@ class FakeEnrollmentTransport implements EnrollmentTransport {
       throw const EnrollmentException('wrong_account');
     }
     final challenge = approve ? r.approveChallenge! : r.denyChallenge!;
+    // MA53: consume the handle synchronously before the
+    // async verify — concurrent decides both passed the
+    // handle check and the later one silently won.
+    r.reviewHandle = null; // single-use
     if (!await verify(approverSpki, challenge, signature)) {
       throw const EnrollmentException('bad_signature');
     }
-    r.reviewHandle = null; // single-use
     r.status = approve ? 'approved' : 'denied';
   }
 
@@ -580,10 +934,13 @@ class FakeEnrollmentTransport implements EnrollmentTransport {
     if (r.status != 'approved') {
       throw const EnrollmentException('not_approved');
     }
+    // MA53: reserve synchronously before async verify —
+    // concurrent claims both passed the status check.
+    r.status = 'claimed'; // exactly once
     if (!await verify(r.spki, r.claimChallenge, signature)) {
+      r.status = 'approved'; // a bad signature does not burn it
       throw const EnrollmentException('bad_signature');
     }
-    r.status = 'claimed'; // exactly once
     return {
       'access': 'synthetic-access-${_hex(_expand(id, 6))}',
       'accountId': r.accountId,
@@ -609,9 +966,15 @@ class EnrollmentController extends ChangeNotifier {
   EnrollmentRequest? request;
   EnrollmentReview? reviewState;
   String? candidateSpki;
-  String? error;
+
+  /// MA84: retained failure *code* only; copy is rendered at
+  /// display time via [errorFor] so a language switch
+  /// retranslates it and raw exception text is never stored
+  /// or echoed.
+  String? errorCode;
   String status = 'idle'; // idle|pending|approved|denied|claimed|error
   Map<String, String>? claimedSession;
+  int _generation = 0;
 
   EnrollmentController({
     required this.transport,
@@ -621,40 +984,102 @@ class EnrollmentController extends ChangeNotifier {
   });
 
   String? get requestId => request?.id;
+
+  /// English failure copy (compat); UI uses [errorFor].
+  String? get error =>
+      errorCode == null ? null : EnrollmentException(errorCode!).display;
+
+  String? errorFor({bool bangla = false}) => errorCode == null
+      ? null
+      : EnrollmentException(errorCode!).displayFor(bangla: bangla);
+
+  /// MA84: ceremony status in the chrome language; the raw
+  /// status token is never shown. Unknown states render a
+  /// generic label rather than the token.
+  String statusLabelFor({bool bangla = false}) => switch (status) {
+    'idle' => chromeFor(bangla, 'Not started', 'শুরু হয়নি'),
+    'pending' => chromeFor(
+      bangla,
+      'Waiting for approval',
+      'অনুমোদনের অপেক্ষায়',
+    ),
+    'approved' => chromeFor(bangla, 'Approved', 'অনুমোদিত'),
+    'denied' => chromeFor(bangla, 'Denied', 'প্রত্যাখ্যাত'),
+    'claimed' => chromeFor(bangla, 'Claimed', 'দাবি সম্পন্ন'),
+    'error' => chromeFor(bangla, 'Failed', 'ব্যর্থ'),
+    _ => chromeFor(bangla, 'Unknown', 'অজানা'),
+  };
   String get newDeviceFingerprint =>
       candidateSpki == null ? '' : formatFingerprint(candidateSpki!);
 
+  /// MA45: drop all enrollment ceremony state (request,
+  /// review, candidate key, claimed session). Called on
+  /// logout / account switch / revocation so no enrollment
+  /// material for the previous account is retained.
+  void clear() {
+    _generation++;
+    request = null;
+    reviewState = null;
+    candidateSpki = null;
+    errorCode = null;
+    status = 'idle';
+    claimedSession = null;
+    notifyListeners();
+  }
+
   Future<void> startNewDevice({String? sample}) async {
-    error = null;
+    final generation = _generation;
+    errorCode = null;
     try {
       final spki = await newDeviceProof.publicKeySpki();
+      if (generation != _generation) return;
       candidateSpki = spki;
       final begin = await transport.begin(spki, sample: sample);
+      if (generation != _generation) return;
       // Simulated verified-OIDC redirect returns the callback;
       // the real flow opens begin.url in the external browser.
       final callback = Uri.parse(begin.url).queryParameters['callback']!;
       final signature = await newDeviceProof.signChallenge(begin.challenge);
-      request = await transport.requestApproval(
+      final req = await transport.requestApproval(
         begin.handle,
         callback,
         signature,
       );
+      if (generation != _generation) return;
+      request = req;
       status = 'pending';
     } on EnrollmentException catch (e) {
-      error = e.display;
+      if (generation != _generation) return;
+      errorCode = e.code;
+      status = 'error';
+    } catch (_) {
+      // MA84: device-proof/platform failures carry raw text;
+      // render generic copy from a code, never echo it.
+      if (generation != _generation) return;
+      errorCode = 'unknown';
       status = 'error';
     }
     notifyListeners();
   }
 
   Future<void> reviewRequest(String id, String spki) async {
-    error = null;
+    final generation = _generation;
+    errorCode = null;
     try {
-      reviewState = await transport.review(trustedAccess, id, spki);
+      final review = await transport.review(trustedAccess, id, spki);
+      if (generation != _generation) return;
+      reviewState = review;
       candidateSpki = spki;
       status = 'pending';
     } on EnrollmentException catch (e) {
-      error = e.display;
+      if (generation != _generation) return;
+      errorCode = e.code;
+      status = 'error';
+    } catch (_) {
+      // MA84: device-proof/platform failures carry raw text;
+      // render generic copy from a code, never echo it.
+      if (generation != _generation) return;
+      errorCode = 'unknown';
       status = 'error';
     }
     notifyListeners();
@@ -664,7 +1089,8 @@ class EnrollmentController extends ChangeNotifier {
     final review = reviewState;
     final id = requestId;
     if (review == null || id == null) return;
-    error = null;
+    final generation = _generation;
+    errorCode = null;
     try {
       final challenge = approve
           ? review.approveChallenge
@@ -677,10 +1103,18 @@ class EnrollmentController extends ChangeNotifier {
         approve,
         signature,
       );
+      if (generation != _generation) return;
       status = approve ? 'approved' : 'denied';
       reviewState = null;
     } on EnrollmentException catch (e) {
-      error = e.display;
+      if (generation != _generation) return;
+      errorCode = e.code;
+      status = 'error';
+    } catch (_) {
+      // MA84: device-proof/platform failures carry raw text;
+      // render generic copy from a code, never echo it.
+      if (generation != _generation) return;
+      errorCode = 'unknown';
       status = 'error';
     }
     notifyListeners();
@@ -689,13 +1123,23 @@ class EnrollmentController extends ChangeNotifier {
   Future<void> claim() async {
     final req = request;
     if (req == null) return;
-    error = null;
+    final generation = _generation;
+    errorCode = null;
     try {
       final signature = await newDeviceProof.signChallenge(req.claimChallenge);
-      claimedSession = await transport.claim(req.id, signature);
+      final session = await transport.claim(req.id, signature);
+      if (generation != _generation) return;
+      claimedSession = session;
       status = 'claimed';
     } on EnrollmentException catch (e) {
-      error = e.display;
+      if (generation != _generation) return;
+      errorCode = e.code;
+      status = 'error';
+    } catch (_) {
+      // MA84: device-proof/platform failures carry raw text;
+      // render generic copy from a code, never echo it.
+      if (generation != _generation) return;
+      errorCode = 'unknown';
       status = 'error';
     }
     notifyListeners();
@@ -727,15 +1171,46 @@ class DeviceSession {
 
 enum AccountSessionState { signedIn, signedOut, revoked }
 
-/// Session/device management with per-account isolation.
-/// Revoking the current session (or receiving a revocation)
-/// clears sensitive in-memory state for that account, mirroring
-/// MultiRoomController.handleRevoked.
+/// REV-04 session cap: at most 5 live session families per
+/// device; issuing a sixth ends the oldest family on that
+/// device. Copy only — the server enforces the cap and
+/// `sessions_list` is the source of truth for what is live.
+const sessionFamilyCap = 5;
+const sessionCapCopy =
+    'Up to 5 live sign-in sessions per device. Signing in '
+    'again on a device that already has 5 ends its oldest '
+    'session — that older sign-in will need to sign in again.';
+
+/// MA84: [sessionCapCopy] in the chrome language (Bengali
+/// digits in Bangla); English is the const above.
+String sessionCapCopyFor({bool bangla = false}) => chromeFor(
+  bangla,
+  sessionCapCopy,
+  'প্রতি ডিভাইসে সর্বোচ্চ ৫টি সক্রিয় সাইন-ইন সেশন। যে ডিভাইসে '
+  'ইতিমধ্যে ৫টি আছে সেখানে আবার সাইন ইন করলে সবচেয়ে পুরনো '
+  'সেশনটি শেষ হয়ে যাবে — ওই পুরনো সাইন ইনটি আবার করতে হবে।',
+);
+
+/// Session/device management, MA45 purge-by-default:
+/// switching accounts always purges the previous account's
+/// sessions/devices/drafts/durable data; logout and revocation
+/// purge ALL accounts. No account's session/device list is
+/// retained in isolation for a later switch-back (it starts
+/// empty and re-fetches). Mirrors MultiRoomController.
 class SessionController extends ChangeNotifier {
   final Map<String, List<DeviceSession>> _byAccount;
   String _accountId;
   AccountSessionState state = AccountSessionState.signedIn;
   final void Function(String accountId)? onSensitiveStateCleared;
+
+  /// MA105: clears held pending deep links/routes
+  /// (PendingDeepLinkRegistry.clearAll). Fired first on
+  /// account switch, logout and revocation — including
+  /// revoking the current session — so a held item cannot
+  /// survive a switch away-and-back. Revoking another
+  /// session/device does not clear it. A throwing callback
+  /// never blocks the purge (fail-closed).
+  final void Function()? onClearPendingDeepLinks;
 
   /// MA04: durable local-data wipe for this account (logout /
   /// revocation). Wired to AccountLocalStore.wipeAccount so the
@@ -747,6 +1222,7 @@ class SessionController extends ChangeNotifier {
     required String accountId,
     this.onSensitiveStateCleared,
     this.onWipeLocalData,
+    this.onClearPendingDeepLinks,
   }) : _byAccount = {
          for (final e in seed.entries) e.key: [...e.value],
        },
@@ -811,6 +1287,14 @@ class SessionController extends ChangeNotifier {
       ? List.unmodifiable(_byAccount[_accountId] ?? const [])
       : const [];
 
+  void _clearPendingDeepLinks() {
+    try {
+      onClearPendingDeepLinks?.call();
+    } catch (_) {
+      // Clearing must not abort switch/logout/purge.
+    }
+  }
+
   void _clearSensitive(String accountId) {
     DraftVault.clearAccount(accountId);
     onSensitiveStateCleared?.call(accountId);
@@ -818,6 +1302,32 @@ class SessionController extends ChangeNotifier {
     if (wipe != null) {
       // Fire-and-forget: sign-out UI must not block on storage.
       wipe(accountId).catchError((Object _) {});
+    }
+  }
+
+  /// MA45: purge one account completely (sessions/devices,
+  /// drafts, sensitive callback, durable wipe hook).
+  void _purgeAccount(String accountId) {
+    _byAccount.remove(accountId);
+    _clearSensitive(accountId);
+  }
+
+  /// MA45: purge every account (logout / revocation).
+  void _purgeAllAccounts() {
+    final ids = _byAccount.keys.toList();
+    _byAccount.clear();
+    DraftVault.clearAll();
+    for (final id in ids) {
+      onSensitiveStateCleared?.call(id);
+      final wipe = onWipeLocalData;
+      if (wipe != null) wipe(id).catchError((Object _) {});
+    }
+    if (ids.isEmpty) {
+      // Still fire for the current account: app-layer state
+      // (rooms/drafts/outbox) must purge even with no seed.
+      onSensitiveStateCleared?.call(_accountId);
+      final wipe = onWipeLocalData;
+      if (wipe != null) wipe(_accountId).catchError((Object _) {});
     }
   }
 
@@ -845,29 +1355,50 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Server-side revocation arrived for this device/session.
+  /// MA45: purges all accounts, not just the current one.
   void handleRevoked() {
-    _clearSensitive(_accountId);
-    _byAccount[_accountId] = [];
+    _clearPendingDeepLinks();
+    _purgeAllAccounts();
     state = AccountSessionState.revoked;
     notifyListeners();
   }
 
+  /// MA45: logout purges ALL accounts' sessions/devices,
+  /// drafts and durable data. Nothing is retained for a
+  /// later switch-back.
   void logout() {
-    _clearSensitive(_accountId);
-    _byAccount[_accountId]?.removeWhere((s) => s.current);
+    _clearPendingDeepLinks();
+    _purgeAllAccounts();
     state = AccountSessionState.signedOut;
     notifyListeners();
   }
 
-  /// Switch account. The previous account's sessions/devices are
-  /// not visible under the new account (isolation), and its
-  /// sensitive in-memory state is cleared on switch-away logout
-  /// semantics only when [clearPrevious] is set.
-  void switchAccount(String accountId, {bool clearPrevious = false}) {
+  /// Switch account. MA45 purge-by-default: the previous
+  /// account is ALWAYS purged (sessions/devices/drafts/
+  /// durable). [clearPrevious] is accepted for compatibility
+  /// but ignored — passing false no longer retains anything.
+  /// The incoming account starts with whatever the server
+  /// re-fetches; a previously purged account starts empty.
+  void switchAccount(String accountId, {bool clearPrevious = true}) {
     if (accountId == _accountId && state == AccountSessionState.signedIn) {
       return;
     }
-    if (clearPrevious) _clearSensitive(_accountId);
+    // MA105: any real switch (including re-sign-in as the
+    // same account after logout/revocation) drops held
+    // pending links before the account changes.
+    _clearPendingDeepLinks();
+    if (accountId != _accountId) {
+      // Purge every non-target account, not just the previous.
+      for (final id
+          in _byAccount.keys.where((id) => id != accountId).toList()) {
+        _purgeAccount(id);
+      }
+      if (!_byAccount.containsKey(_accountId)) {
+        // Current account had no seed entry; still purge its
+        // drafts/durable state via the sensitive path.
+        _clearSensitive(_accountId);
+      }
+    }
     _accountId = accountId;
     _byAccount.putIfAbsent(accountId, () => []);
     state = AccountSessionState.signedIn;
@@ -901,7 +1432,7 @@ class IdentityBanner extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              identityLabel(kind),
+              identityLabel(kind, bangla: context.appLanguage.usesBanglaChrome),
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
           ),
@@ -920,9 +1451,15 @@ class QrPlaceholder extends StatelessWidget {
   const QrPlaceholder({super.key, required this.code, this.size = 132});
   @override
   Widget build(BuildContext context) => Semantics(
-    label:
-        'QR placeholder for enrollment code $code. '
-        'Scanner pending; enter the code manually.',
+    // MA84: semantics in the chrome language; the code
+    // itself is the opaque request id, shown as-is.
+    label: chrome(
+      context,
+      'QR placeholder for enrollment code $code. '
+          'Scanner pending; enter the code manually.',
+      'এনরোলমেন্ট কোড $code-এর QR প্লেসহোল্ডার। '
+          'স্ক্যানার এখনো আসেনি; কোডটি হাতে লিখুন।',
+    ),
     child: Container(
       width: size,
       height: size,
@@ -981,6 +1518,10 @@ class AccountScreen extends StatefulWidget {
   final VerifiedProviderGateway verifiedProvider;
   final PasskeyGateway passkey;
   final VoidCallback? onSignedOut;
+
+  /// MA14: when a real backend repository is injected, the
+  /// contract sessions/devices panel is shown. Null in preview.
+  final AuthSessionController? backendAuth;
   const AccountScreen({
     super.key,
     this.flags = const AccountFlags(),
@@ -990,6 +1531,7 @@ class AccountScreen extends StatefulWidget {
     this.verifiedProvider = const UnconfiguredVerifiedProvider(),
     this.passkey = const UnavailablePasskeyGateway(),
     this.onSignedOut,
+    this.backendAuth,
   });
 
   @override
@@ -1004,7 +1546,42 @@ class _AccountScreenState extends State<AccountScreen> {
   final _reviewCode = TextEditingController();
   final _recoveryCode = TextEditingController();
   bool _fingerprintsCompared = false;
-  String? _recoveryMessage;
+  // MA84: outcome key only; copy renders at display time.
+  String? _recoveryOutcome;
+  String? _seenAccountId;
+  AccountSessionState? _seenSessionState;
+
+  @override
+  void initState() {
+    super.initState();
+    _seenAccountId = _sessions.accountId;
+    _seenSessionState = _sessions.state;
+    _sessions.addListener(_onSessionsChanged);
+  }
+
+  /// MA64: purge residue must not depend on which button
+  /// caused it. Previously only the switch-chip and logout
+  /// handlers cleared enrollment/recovery/review-code state,
+  /// so revoking the current session (or an external
+  /// switch/revocation while this screen was mounted) left
+  /// the previous account's enrollment ceremony and typed
+  /// codes on screen — and "Sign in again" resurrected
+  /// them. Any account or session-state change now clears.
+  void _onSessionsChanged() {
+    final accountChanged = _sessions.accountId != _seenAccountId;
+    final stateChanged = _sessions.state != _seenSessionState;
+    _seenAccountId = _sessions.accountId;
+    _seenSessionState = _sessions.state;
+    if (accountChanged || stateChanged) _clearSensitiveUi();
+  }
+
+  void _clearSensitiveUi() {
+    _enrollment.clear();
+    _reviewCode.clear();
+    _recoveryCode.clear();
+    _recoveryOutcome = null;
+    _fingerprintsCompared = false;
+  }
 
   static EnrollmentController _syntheticEnrollment() {
     final newDevice = FakeDeviceProofProvider('synthetic-new-device');
@@ -1036,6 +1613,7 @@ class _AccountScreenState extends State<AccountScreen> {
 
   @override
   void dispose() {
+    _sessions.removeListener(_onSessionsChanged);
     _reviewCode.dispose();
     _recoveryCode.dispose();
     super.dispose();
@@ -1062,16 +1640,24 @@ class _AccountScreenState extends State<AccountScreen> {
     builder: (context, _) {
       final revoked = _sessions.state == AccountSessionState.revoked;
       final signedOut = _sessions.state == AccountSessionState.signedOut;
+      // MA84: all copy below is picked at display time.
+      final bangla = context.appLanguage.usesBanglaChrome;
+      String t(String en, String bn) => chromeFor(bangla, en, bn);
       return ListView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
         children: [
           IdentityBanner(kind: widget.identity),
           const SizedBox(height: 8),
-          const Text(
-            'Synthetic account data in this build. Device approval '
-            'runs against the labelled enrollment lab contract; '
-            'no real identity provider is configured.',
-            style: TextStyle(fontSize: 12.5),
+          Text(
+            t(
+              'Synthetic account data in this build. Device approval '
+                  'runs against the labelled enrollment lab contract; '
+                  'no real identity provider is configured.',
+              'এই বিল্ডে কৃত্রিম অ্যাকাউন্ট ডেটা। ডিভাইস অনুমোদন '
+                  'চিহ্নিত এনরোলমেন্ট ল্যাব চুক্তিতে চলে; আসল পরিচয় '
+                  'প্রদানকারী কনফিগার করা নেই।',
+            ),
+            style: const TextStyle(fontSize: 12.5),
           ),
           if (revoked || signedOut) ...[
             const SizedBox(height: 14),
@@ -1083,72 +1669,173 @@ class _AccountScreenState extends State<AccountScreen> {
               ),
               child: Text(
                 revoked
-                    ? 'Session revoked — you are signed out on this '
-                          'device. Sensitive in-memory state cleared.'
-                    : 'Signed out. Sensitive in-memory state cleared.',
+                    ? t(
+                        'Session revoked — you are signed out on this '
+                            'device. Local data for all accounts was purged.',
+                        'সেশন বাতিল করা হয়েছে — এই ডিভাইসে আপনি সাইন আউট। '
+                            'সব অ্যাকাউন্টের লোকাল ডেটা মুছে ফেলা হয়েছে।',
+                      )
+                    : t(
+                        'Signed out. Local data for all accounts was purged.',
+                        'সাইন আউট হয়েছে। সব অ্যাকাউন্টের লোকাল ডেটা '
+                            'মুছে ফেলা হয়েছে।',
+                      ),
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
             const SizedBox(height: 10),
             FilledButton(
               onPressed: () => _sessions.switchAccount(_sessions.accountId),
-              child: const Text('Sign in again (preview)'),
+              child: Text(
+                t('Sign in again (preview)', 'আবার সাইন ইন করুন (প্রিভিউ)'),
+              ),
             ),
           ],
           const SizedBox(height: 20),
-          _section('Verified sign-in', [
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.verified_user_outlined),
-              title: Text(widget.verifiedProvider.providerName),
-              subtitle: Text(
-                widget.flags.verifiedProvider &&
-                        widget.verifiedProvider.isConfigured
-                    ? 'Configured'
-                    : 'Not configured in this build — '
-                          'no verified sign-in yet',
-              ),
-              trailing: FilledButton(
-                onPressed:
-                    widget.flags.verifiedProvider &&
-                        widget.verifiedProvider.isConfigured
-                    ? () async {
-                        final r = await widget.verifiedProvider.signIn();
-                        if (context.mounted && !r.ok) {
-                          ScaffoldMessenger.of(
-                            context,
-                          ).showSnackBar(SnackBar(content: Text(r.display)));
+          _section(
+            t(
+              'Verified sign-in (not active yet)',
+              'যাচাইকৃত সাইন ইন (এখনো চালু নয়)',
+            ),
+            [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.verified_user_outlined),
+                // Known placeholder name translates; a real
+                // provider name is a proper noun and passes.
+                title: Text(
+                  widget.verifiedProvider.providerName == 'Verified provider'
+                      ? t(
+                          'Verified provider (not configured)',
+                          'যাচাইকৃত প্রদানকারী (কনফিগার করা নেই)',
+                        )
+                      : widget.verifiedProvider.providerName,
+                ),
+                subtitle: Text(
+                  widget.flags.effectiveVerifiedProvider &&
+                          widget.verifiedProvider.isConfigured
+                      ? t('Configured', 'কনফিগার করা আছে')
+                      : t(
+                          'Not configured in this build — '
+                              'no verified sign-in yet',
+                          'এই বিল্ডে কনফিগার করা নেই — এখনো যাচাইকৃত '
+                              'সাইন ইন হয়নি',
+                        ),
+                ),
+                trailing: FilledButton(
+                  onPressed:
+                      widget.flags.effectiveVerifiedProvider &&
+                          widget.verifiedProvider.isConfigured
+                      ? () async {
+                          final AuthResult r;
+                          try {
+                            r = await widget.verifiedProvider.signIn();
+                          } catch (_) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    t(
+                                      'Sign-in could not be completed. '
+                                          'Nothing was verified.',
+                                      'সাইন ইন সম্পন্ন করা যায়নি। '
+                                          'কিছু যাচাই হয়নি।',
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }
+                            return;
+                          }
+                          if (context.mounted && !r.ok) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  r.displayFor(
+                                    bangla:
+                                        context.appLanguage.usesBanglaChrome,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
                         }
+                      : null,
+                  child: Text(t('Continue', 'চালিয়ে যান')),
+                ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.fingerprint),
+                title: Text(t('Passkey', 'পাসকি')),
+                subtitle: Text(
+                  widget.flags.effectivePasskeys
+                      ? t(
+                          'Prototype — not verified, no credential is used',
+                          'প্রোটোটাইপ — যাচাইকৃত নয়, কোনো পরিচয়পত্র '
+                              'ব্যবহার হয় না',
+                        )
+                      : t(
+                          'Prototype (feature-flagged off) — not verified',
+                          'প্রোটোটাইপ (ফিচার-ফ্ল্যাগ বন্ধ) — যাচাইকৃত নয়',
+                        ),
+                ),
+                trailing: OutlinedButton(
+                  onPressed: () async {
+                    final AuthResult r;
+                    try {
+                      r = await widget.passkey.signIn();
+                    } catch (_) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              t(
+                                'Passkey could not be completed. '
+                                    'No credential was used.',
+                                'পাসকি সম্পন্ন করা যায়নি। কোনো '
+                                    'পরিচয়পত্র ব্যবহার হয়নি।',
+                              ),
+                            ),
+                          ),
+                        );
                       }
-                    : null,
-                child: const Text('Continue'),
+                      return;
+                    }
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            r.displayFor(
+                              bangla: context.appLanguage.usesBanglaChrome,
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                  child: Text(t('Try', 'চেষ্টা করুন')),
+                ),
               ),
+            ],
+          ),
+          if (widget.backendAuth != null)
+            _section(
+              t('Server sessions and devices', 'সার্ভার সেশন ও ডিভাইস'),
+              [BackendSessionsPanel(controller: widget.backendAuth!)],
             ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.fingerprint),
-              title: const Text('Passkey'),
-              subtitle: Text(
-                widget.flags.passkeys
-                    ? 'Prototype — not verified, no credential is used'
-                    : 'Prototype (feature-flagged off) — not verified',
-              ),
-              trailing: OutlinedButton(
-                onPressed: () async {
-                  final r = await widget.passkey.signIn();
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(
-                      context,
-                    ).showSnackBar(SnackBar(content: Text(r.display)));
-                  }
-                },
-                child: const Text('Try'),
-              ),
+          _section(t('Sessions and devices', 'সেশন ও ডিভাইস'), [
+            Text(
+              sessionCapCopyFor(bangla: bangla),
+              style: const TextStyle(fontSize: 12.5),
             ),
-          ]),
-          _section('Sessions and devices', [
             if (_sessions.sessions.isEmpty)
-              const Text('No active sessions on this account.'),
+              Text(
+                t(
+                  'No active sessions on this account.',
+                  'এই অ্যাকাউন্টে সক্রিয় সেশন নেই।',
+                ),
+              ),
             for (final s in _sessions.sessions)
               ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -1157,184 +1844,280 @@ class _AccountScreenState extends State<AccountScreen> {
                 ),
                 title: Text(s.deviceName),
                 subtitle: Text(
-                  '${s.platform} · since ${_when(s.createdAt)} · '
-                  'last active ${_when(s.lastActiveAt)}'
-                  '${s.current ? ' · This device' : ''}'
-                  '${s.trusted ? ' · Trusted' : ''}',
+                  bangla
+                      ? '${s.platform} · ${bnDigits(_when(s.createdAt))} থেকে · '
+                            'শেষ সক্রিয় ${bnDigits(_when(s.lastActiveAt))}'
+                            '${s.current ? ' · এই ডিভাইস' : ''}'
+                            '${s.trusted ? ' · বিশ্বস্ত' : ''}'
+                      : '${s.platform} · since ${_when(s.createdAt)} · '
+                            'last active ${_when(s.lastActiveAt)}'
+                            '${s.current ? ' · This device' : ''}'
+                            '${s.trusted ? ' · Trusted' : ''}',
                 ),
                 trailing: TextButton(
                   onPressed: () => _sessions.revokeSession(s.id),
-                  child: const Text('Revoke'),
+                  child: Text(t('Revoke', 'বাতিল করুন')),
                 ),
               ),
             if (_sessions.sessions.length > 1)
               OutlinedButton(
                 onPressed: _sessions.revokeOtherSessions,
-                child: const Text('Revoke all other sessions'),
+                child: Text(
+                  t('Revoke all other sessions', 'অন্য সব সেশন বাতিল করুন'),
+                ),
               ),
           ]),
-          _section('Add a device (signed approval)', [
-            const Text(
-              'Enrollment lab (synthetic). The new device shows only '
-              'an opaque request code; a trusted device must compare '
-              'fingerprints and explicitly approve within 5 minutes.',
-              style: TextStyle(fontSize: 12.5),
+          _section(
+            t(
+              'Add a device (signed approval)',
+              'ডিভাইস যোগ করুন (স্বাক্ষরিত অনুমোদন)',
             ),
-            const SizedBox(height: 10),
-            FilledButton.icon(
-              onPressed: widget.flags.deviceApprovalLab
-                  ? () async {
-                      await _enrollment.startNewDevice(sample: 'rahim');
-                      _reviewCode.text = _enrollment.requestId ?? '';
-                    }
-                  : null,
-              icon: const Icon(Icons.add_to_home_screen_outlined),
-              label: const Text('Start enrollment (synthetic lab)'),
-            ),
-            if (_enrollment.requestId != null) ...[
-              const SizedBox(height: 14),
-              Center(child: QrPlaceholder(code: _enrollment.requestId!)),
-              const SizedBox(height: 8),
-              const Center(
-                child: Text(
-                  'QR placeholder — scanner pending. '
-                  'Manual code (opaque id only):',
-                  style: TextStyle(fontSize: 12),
-                ),
-              ),
-              Center(
-                child: SelectableText(
-                  _enrollment.requestId!,
-                  style: const TextStyle(fontWeight: FontWeight.w800),
-                ),
-              ),
-              const SizedBox(height: 8),
+            [
               Text(
-                'New-device fingerprint: '
-                '${_enrollment.newDeviceFingerprint}',
+                t(
+                  'Enrollment lab (synthetic). The new device shows only '
+                      'an opaque request code; a trusted device must compare '
+                      'fingerprints and explicitly approve within 5 minutes.',
+                  'এনরোলমেন্ট ল্যাব (কৃত্রিম)। নতুন ডিভাইস শুধু একটি '
+                      'অস্বচ্ছ অনুরোধ কোড দেখায়; বিশ্বস্ত ডিভাইসকে '
+                      'ফিঙ্গারপ্রিন্ট মিলিয়ে ৫ মিনিটের মধ্যে স্পষ্টভাবে '
+                      'অনুমোদন করতে হবে।',
+                ),
+                style: const TextStyle(fontSize: 12.5),
               ),
-              Text('Status: ${_enrollment.status}'),
+              const SizedBox(height: 10),
+              FilledButton.icon(
+                onPressed: widget.flags.effectiveDeviceApprovalLab
+                    ? () async {
+                        await _enrollment.startNewDevice(sample: 'rahim');
+                        _reviewCode.text = _enrollment.requestId ?? '';
+                      }
+                    : null,
+                icon: const Icon(Icons.add_to_home_screen_outlined),
+                label: Text(
+                  t(
+                    'Start enrollment (synthetic lab)',
+                    'এনরোলমেন্ট শুরু করুন (কৃত্রিম ল্যাব)',
+                  ),
+                ),
+              ),
+              if (!widget.flags.effectiveDeviceApprovalLab) ...[
+                const SizedBox(height: 6),
+                Text(
+                  t(
+                    'Device approval lab is feature-flagged off in '
+                        'this build — enrollment cannot start here.',
+                    'এই বিল্ডে ডিভাইস অনুমোদন ল্যাব ফিচার-ফ্ল্যাগে বন্ধ — '
+                        'এখানে এনরোলমেন্ট শুরু করা যাবে না।',
+                  ),
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ],
+              if (_enrollment.requestId != null) ...[
+                const SizedBox(height: 14),
+                Center(child: QrPlaceholder(code: _enrollment.requestId!)),
+                const SizedBox(height: 8),
+                Center(
+                  child: Text(
+                    t(
+                      'QR placeholder — scanner pending. '
+                          'Manual code (opaque id only):',
+                      'QR প্লেসহোল্ডার — স্ক্যানার এখনো আসেনি। '
+                          'হাতে লেখার কোড (শুধু অস্বচ্ছ আইডি):',
+                    ),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                Center(
+                  child: SelectableText(
+                    _enrollment.requestId!,
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  t(
+                    'New-device fingerprint: '
+                        '${_enrollment.newDeviceFingerprint}',
+                    'নতুন ডিভাইসের ফিঙ্গারপ্রিন্ট: '
+                        '${_enrollment.newDeviceFingerprint}',
+                  ),
+                ),
+                Text(
+                  t(
+                    'Status: ${_enrollment.statusLabelFor()}',
+                    'অবস্থা: ${_enrollment.statusLabelFor(bangla: true)}',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: _enrollment.claim,
+                  child: Text(
+                    t(
+                      'Claim approved enrollment',
+                      'অনুমোদিত এনরোলমেন্ট দাবি করুন',
+                    ),
+                  ),
+                ),
+              ],
+              const Divider(height: 28),
+              Text(
+                t(
+                  'Review a device request (trusted device)',
+                  'ডিভাইসের অনুরোধ পর্যালোচনা করুন (বিশ্বস্ত ডিভাইস)',
+                ),
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _reviewCode,
+                decoration: InputDecoration(
+                  labelText: t('Enrollment code', 'এনরোলমেন্ট কোড'),
+                  hintText: 'enr_…',
+                ),
+              ),
               const SizedBox(height: 8),
               OutlinedButton(
-                onPressed: _enrollment.claim,
-                child: const Text('Claim approved enrollment'),
-              ),
-            ],
-            const Divider(height: 28),
-            const Text(
-              'Review a device request (trusted device)',
-              style: TextStyle(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _reviewCode,
-              decoration: const InputDecoration(
-                labelText: 'Enrollment code',
-                hintText: 'enr_…',
-              ),
-            ),
-            const SizedBox(height: 8),
-            OutlinedButton(
-              onPressed: () {
-                final transport = _enrollment.transport;
-                final spki = transport is FakeEnrollmentTransport
-                    ? transport.candidateSpkiFor(_reviewCode.text.trim())
-                    : _enrollment.candidateSpki;
-                if (spki == null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'Unknown code in this synthetic lab. '
-                        'Start enrollment first.',
+                onPressed: () {
+                  final transport = _enrollment.transport;
+                  final spki = transport is FakeEnrollmentTransport
+                      ? transport.candidateSpkiFor(_reviewCode.text.trim())
+                      : _enrollment.candidateSpki;
+                  if (spki == null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          t(
+                            'Unknown code in this synthetic lab. '
+                                'Start enrollment first.',
+                            'এই কৃত্রিম ল্যাবে অজানা কোড। '
+                                'আগে এনরোলমেন্ট শুরু করুন।',
+                          ),
+                        ),
                       ),
-                    ),
-                  );
-                  return;
-                }
-                _fingerprintsCompared = false;
-                _enrollment.reviewRequest(_reviewCode.text.trim(), spki);
-              },
-              child: const Text('Review request'),
-            ),
-            if (_enrollment.reviewState != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                'Candidate fingerprint: '
-                '${_enrollment.reviewState!.fingerprint}',
-                style: const TextStyle(fontWeight: FontWeight.w800),
+                    );
+                    return;
+                  }
+                  _fingerprintsCompared = false;
+                  _enrollment.reviewRequest(_reviewCode.text.trim(), spki);
+                },
+                child: Text(t('Review request', 'অনুরোধ পর্যালোচনা করুন')),
               ),
-              const Text(
-                'Compare this with the fingerprint shown on the new '
-                'device. If they differ, deny — do not approve.',
-              ),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                value: _fingerprintsCompared,
-                onChanged: (v) =>
-                    setState(() => _fingerprintsCompared = v ?? false),
-                title: const Text('Fingerprints match on both devices'),
-              ),
-              Row(
-                children: [
-                  FilledButton(
-                    onPressed: _fingerprintsCompared
-                        ? () => _enrollment.decide(true)
-                        : null,
-                    child: const Text('Approve device'),
+              if (_enrollment.reviewState != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  t(
+                    'Candidate fingerprint: '
+                        '${_enrollment.reviewState!.fingerprint}',
+                    'প্রার্থী ফিঙ্গারপ্রিন্ট: '
+                        '${_enrollment.reviewState!.fingerprint}',
                   ),
-                  const SizedBox(width: 10),
-                  OutlinedButton(
-                    onPressed: () => _enrollment.decide(false),
-                    child: const Text('Deny'),
-                  ),
-                ],
-              ),
-            ],
-            if (_enrollment.error != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _enrollment.error!,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.error,
-                  fontWeight: FontWeight.w700,
+                  style: const TextStyle(fontWeight: FontWeight.w800),
                 ),
-              ),
+                Text(
+                  t(
+                    'Compare this with the fingerprint shown on the new '
+                        'device. If they differ, deny — do not approve.',
+                    'নতুন ডিভাইসে দেখানো ফিঙ্গারপ্রিন্টের সঙ্গে এটি মেলান। '
+                        'আলাদা হলে প্রত্যাখ্যান করুন — অনুমোদন করবেন না।',
+                  ),
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _fingerprintsCompared,
+                  onChanged: (v) =>
+                      setState(() => _fingerprintsCompared = v ?? false),
+                  title: Text(
+                    t(
+                      'Fingerprints match on both devices',
+                      'দুই ডিভাইসেই ফিঙ্গারপ্রিন্ট মিলেছে',
+                    ),
+                  ),
+                ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton(
+                      onPressed: _fingerprintsCompared
+                          ? () => _enrollment.decide(true)
+                          : null,
+                      child: Text(t('Approve device', 'ডিভাইস অনুমোদন করুন')),
+                    ),
+                    OutlinedButton(
+                      onPressed: () => _enrollment.decide(false),
+                      child: Text(t('Deny', 'প্রত্যাখ্যান করুন')),
+                    ),
+                  ],
+                ),
+              ],
+              if (_enrollment.errorCode != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _enrollment.errorFor(bangla: bangla)!,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
             ],
-          ]),
-          _section('Recovery', [
+          ),
+          _section(t('Recovery', 'রিকভারি'), [
             Text(
-              widget.flags.recovery
-                  ? 'Recovery prototype — a well-formed code alone '
-                        'never restores an account.'
-                  : 'Recovery is feature-flagged off pending a '
-                        'reviewed recovery policy. It must not bypass '
-                        'device approval.',
+              widget.flags.effectiveRecovery
+                  ? t(
+                      'Recovery prototype — a well-formed code alone '
+                          'never restores an account.',
+                      'রিকভারি প্রোটোটাইপ — শুধু সঠিক আকারের কোডেই '
+                          'অ্যাকাউন্ট ফেরত আসে না।',
+                    )
+                  : t(
+                      'Recovery is feature-flagged off pending a '
+                          'reviewed recovery policy. It must not bypass '
+                          'device approval.',
+                      'পর্যালোচিত রিকভারি নীতির অপেক্ষায় রিকভারি '
+                          'ফিচার-ফ্ল্যাগে বন্ধ। এটি ডিভাইস অনুমোদন '
+                          'এড়াতে পারবে না।',
+                    ),
               style: const TextStyle(fontSize: 12.5),
             ),
             const SizedBox(height: 8),
             TextField(
               controller: _recoveryCode,
-              decoration: const InputDecoration(
-                labelText: 'Recovery code',
+              decoration: InputDecoration(
+                labelText: t('Recovery code', 'রিকভারি কোড'),
                 hintText: 'XXXX-XXXX-XXXX-XXXX',
               ),
             ),
             const SizedBox(height: 8),
             OutlinedButton(
               onPressed: () => setState(() {
-                _recoveryMessage =
-                    RecoveryCodeValidation.validate(_recoveryCode.text) ??
-                    'Code format is valid. Recovery is not enabled '
-                        'in this build — no account was restored.';
+                _recoveryOutcome =
+                    RecoveryCodeValidation.isWellFormed(_recoveryCode.text)
+                    ? 'valid_disabled'
+                    : 'invalid_format';
               }),
-              child: const Text('Check recovery code'),
+              child: Text(t('Check recovery code', 'রিকভারি কোড যাচাই করুন')),
             ),
-            if (_recoveryMessage != null) ...[
+            if (_recoveryOutcome != null) ...[
               const SizedBox(height: 8),
-              Text(_recoveryMessage!),
+              Text(
+                _recoveryOutcome == 'valid_disabled'
+                    ? t(
+                        'Code format is valid. Recovery is not enabled '
+                            'in this build — no account was restored.',
+                        'কোডের আকার ঠিক আছে। এই বিল্ডে রিকভারি চালু '
+                            'নেই — কোনো অ্যাকাউন্ট ফেরত আনা হয়নি।',
+                      )
+                    : RecoveryCodeValidation.validate(
+                        _recoveryCode.text,
+                        bangla: bangla,
+                      )!,
+              ),
             ],
           ]),
-          _section('Accounts', [
+          _section(t('Accounts', 'অ্যাকাউন্ট'), [
             Wrap(
               spacing: 8,
               children: [
@@ -1343,26 +2126,47 @@ class _AccountScreenState extends State<AccountScreen> {
                     label: Text(id),
                     selected:
                         _sessions.accountId == id && !revoked && !signedOut,
-                    onSelected: (_) => _sessions.switchAccount(id),
+                    onSelected: (_) {
+                      // MA45: enrollment/recovery state for the
+                      // outgoing account is not retained.
+                      _enrollment.clear();
+                      _recoveryCode.clear();
+                      _recoveryOutcome = null;
+                      _reviewCode.clear();
+                      _fingerprintsCompared = false;
+                      _sessions.switchAccount(id);
+                    },
                   ),
               ],
             ),
             const SizedBox(height: 6),
-            const Text(
-              'Switching accounts never shows the previous '
-              "account's sessions or devices.",
-              style: TextStyle(fontSize: 12.5),
+            Text(
+              t(
+                'Switching accounts purges the previous account\'s '
+                    'local sessions, devices, drafts and stored data '
+                    'from this device. Signing out purges all accounts.',
+                'অ্যাকাউন্ট বদলালে আগের অ্যাকাউন্টের লোকাল সেশন, '
+                    'ডিভাইস, খসড়া ও সংরক্ষিত ডেটা এই ডিভাইস থেকে মুছে '
+                    'যায়। সাইন আউট করলে সব অ্যাকাউন্ট মুছে যায়।',
+              ),
+              style: const TextStyle(fontSize: 12.5),
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
               onPressed: () async {
                 if (await confirmLogout(context)) {
+                  // MA45: clear enrollment/recovery state too.
+                  _enrollment.clear();
+                  _recoveryCode.clear();
+                  _recoveryOutcome = null;
+                  _reviewCode.clear();
+                  _fingerprintsCompared = false;
                   _sessions.logout();
                   widget.onSignedOut?.call();
                 }
               },
               icon: const Icon(Icons.logout),
-              label: const Text('Log out'),
+              label: Text(t('Log out', 'লগ আউট')),
             ),
           ]),
         ],

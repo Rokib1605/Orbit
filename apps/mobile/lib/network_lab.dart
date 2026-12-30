@@ -2,12 +2,17 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:orbit_network_contract/client.dart';
 import 'package:orbit_network_contract/http_transport.dart';
 import 'package:orbit_network_contract/lab_chat.dart';
 
 import 'm03/components/design.dart';
 import 'call_screen.dart';
+import 'chrome_l10n.dart';
+import 'core/l10n.dart';
+import 'core/network.dart';
+import 'core/secure_storage.dart';
 import 'm04/connected.dart';
 import 'm04/connected_panel.dart';
 import 'm04/inbox_state.dart';
@@ -33,17 +38,38 @@ Future<void> main() async {
         chat = LabChat(NetworkClient(token, transport));
       }
     }
-  } on FileSystemException {
+  } catch (_) {
+    // MA68: invalid UTF-8 / truncated token file must not
+    // crash before runApp; the file is deleted below either
+    // way so corrupt residue cannot resurrect next launch.
     chat = null;
   } finally {
-    if (await file.exists()) await file.delete();
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
+  // MA52: the lab follows the device locale — a Bangla
+  // device gets Bangla chrome (scope + material delegates),
+  // anything else stays English exactly as before.
+  final bangla =
+      WidgetsBinding.instance.platformDispatcher.locale.languageCode == 'bn';
   runApp(
     MaterialApp(
       title: 'Adda Network Lab',
       theme: orbitTheme(Brightness.light),
       darkTheme: orbitTheme(Brightness.dark),
       debugShowCheckedModeBanner: false,
+      locale: Locale(bangla ? 'bn' : 'en'),
+      supportedLocales: const [Locale('en'), Locale('bn')],
+      localizationsDelegates: const [
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+      ],
+      builder: (context, child) => AddaStringsScope(
+        language: bangla ? AppLanguage.bangla : AppLanguage.english,
+        child: child!,
+      ),
       home: NetworkRoom(chat: chat),
     ),
   );
@@ -78,7 +104,9 @@ class _NetworkRoomState extends State<NetworkRoom> {
           (a, r) async => throw const NetworkFailure('sign_in'),
         ),
     accountId: 'lab-pending',
-    localStore: AccountLocalStore(SharedPreferencesStorageBackend()),
+    localStore: AccountLocalStore(
+      SecretGuardBackend(SharedPreferencesStorageBackend()),
+    ),
   );
   final InboxController labInboxState = InboxController();
 
@@ -161,6 +189,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
 
   @override
   Widget build(BuildContext context) {
+    ui.configure(bangla: context.appLanguage.usesBanglaChrome);
     final chat = widget.chat;
     final locked = chat == null || chat.closed;
     final messages = chat?.messages ?? [];
@@ -168,11 +197,15 @@ class _NetworkRoomState extends State<NetworkRoom> {
     return Scaffold(
       appBar: AppBar(
         leading: const Center(child: OrbitLogo(size: 40)),
-        title: const Text('Adda · Network lab'),
+        title: Text(
+          chrome(context, 'Adda · Network lab', 'আড্ডা · নেটওয়ার্ক ল্যাব'),
+        ),
         actions: [
           if (!locked)
             IconButton(
-              tooltip: offline ? 'Retry' : 'Refresh',
+              tooltip: offline
+                  ? chrome(context, 'Retry', 'আবার চেষ্টা করুন')
+                  : chrome(context, 'Refresh', 'রিফ্রেশ করুন'),
               onPressed: busy ? null : () => _run(),
               icon: const Icon(Icons.refresh),
             ),
@@ -181,11 +214,23 @@ class _NetworkRoomState extends State<NetworkRoom> {
       body: SafeArea(
         child: Column(
           children: [
-            const Text('USB test · Fictional messages only'),
+            Text(
+              chrome(
+                context,
+                'USB test · Fictional messages only',
+                'USB পরীক্ষা · শুধু কাল্পনিক বার্তা',
+              ),
+            ),
+            EnvironmentBadge(config: EnvironmentConfig.fromDefines()),
             if (!locked && multiRoom.accountId != 'lab-pending')
               // Bounded + scrollable so the panel can never push
-              // the Lab controls off small screens (MA02 themes).
-              Flexible(
+              // the conversation or Lab controls off small screens.
+              // A flex share is not enough on compact heights: the
+              // presence strip below is tall, so the remaining flex
+              // space can shrink the message list until the newest
+              // message is clipped and not hit-testable.
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 140),
                 child: SingleChildScrollView(
                   child: ConnectedInboxPanel(
                     controller: multiRoom,
@@ -193,14 +238,24 @@ class _NetworkRoomState extends State<NetworkRoom> {
                   ),
                 ),
               ),
-            if (!locked) _presenceStrip(),
+            if (!locked)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 168),
+                child: SingleChildScrollView(child: _presenceStrip()),
+              ),
             if (!locked && ui.incoming != null) _ring(ui.incoming!),
             if (busy) const LinearProgressIndicator(),
             if (chat == null || chat.closed)
               Expanded(
                 child: Center(
                   child: Text(
-                    chat == null ? 'Test session required' : 'Session ended',
+                    chat == null
+                        ? chrome(
+                            context,
+                            'Test session required',
+                            'পরীক্ষার সেশন প্রয়োজন',
+                          )
+                        : chrome(context, 'Session ended', 'সেশন শেষ হয়েছে'),
                   ),
                 ),
               )
@@ -208,10 +263,20 @@ class _NetworkRoomState extends State<NetworkRoom> {
               if (offline)
                 Text(
                   chat.pending
-                      ? 'Send unconfirmed. Tap Retry to check.'
-                      : 'Connection lost. Tap Retry.',
+                      ? chrome(
+                          context,
+                          'Send unconfirmed. Tap Retry to check.',
+                          'পাঠানো নিশ্চিত নয়। দেখতে আবার চেষ্টা করুন চাপুন।',
+                        )
+                      : chrome(
+                          context,
+                          'Connection lost. Tap Retry.',
+                          'সংযোগ বিচ্ছিন্ন। আবার চেষ্টা করুন চাপুন।',
+                        ),
                 ),
               Expanded(
+                // The conversation gets all remaining height; the
+                // inbox and presence panels above are height-bounded.
                 child: ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(16),
@@ -219,68 +284,99 @@ class _NetworkRoomState extends State<NetworkRoom> {
                   itemBuilder: (_, i) => _bubble(chat, messages[i], active),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Wrap(
-                  spacing: 8,
-                  children: [
-                    TextButton(
-                      onPressed: active ? () => _run('read') : null,
-                      child: const Text('Mark read'),
-                    ),
-                    GestureDetector(
-                      onLongPress: active ? _scheduleSample : null,
-                      child: FilledButton.icon(
-                        onPressed: active ? () => _run('send') : null,
-                        icon: const Icon(Icons.send_rounded),
-                        label: const Text('Send sample'),
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: active && ui.peerId != null
-                          ? () => startOutgoingCall(
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 96),
+                child: SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Wrap(
+                      spacing: 8,
+                      children: [
+                        TextButton(
+                          onPressed: active ? () => _run('read') : null,
+                          child: Text(
+                            chrome(
                               context,
-                              controller: ui,
-                              calleeId: ui.peerId!,
-                              calleeName: 'Nila',
-                              video: false,
-                            )
-                          : null,
-                      icon: const Icon(Icons.call_outlined),
-                      label: const Text('Voice call'),
-                    ),
-                    TextButton.icon(
-                      onPressed: active && ui.peerId != null
-                          ? () => startOutgoingCall(
+                              'Mark read',
+                              'পড়া হিসেবে চিহ্নিত করুন',
+                            ),
+                          ),
+                        ),
+                        GestureDetector(
+                          onLongPress: active ? _scheduleSample : null,
+                          child: FilledButton.icon(
+                            onPressed: active ? () => _run('send') : null,
+                            icon: const Icon(Icons.send_rounded),
+                            label: Text(
+                              chrome(context, 'Send sample', 'নমুনা পাঠান'),
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: active && ui.peerId != null
+                              ? () => startOutgoingCall(
+                                  context,
+                                  controller: ui,
+                                  calleeId: ui.peerId!,
+                                  calleeName: 'Nila',
+                                  video: false,
+                                )
+                              : null,
+                          icon: const Icon(Icons.call_outlined),
+                          label: Text(
+                            chrome(
                               context,
-                              controller: ui,
-                              calleeId: ui.peerId!,
-                              calleeName: 'Nila',
-                              video: true,
-                            )
-                          : null,
-                      icon: const Icon(Icons.videocam_outlined),
-                      label: const Text('Video call'),
+                              'Voice call (signalling only)',
+                              'ভয়েস কল (শুধু সিগন্যালিং)',
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: active && ui.peerId != null
+                              ? () => startOutgoingCall(
+                                  context,
+                                  controller: ui,
+                                  calleeId: ui.peerId!,
+                                  calleeName: 'Nila',
+                                  video: true,
+                                )
+                              : null,
+                          icon: const Icon(Icons.videocam_outlined),
+                          label: Text(
+                            chrome(
+                              context,
+                              'Video call (signalling only)',
+                              'ভিডিও কল (শুধু সিগন্যালিং)',
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: active
+                              ? () {
+                                  ui.refreshScheduled();
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => ScheduledListScreen(
+                                        controller: ui,
+                                        roomNames: {ui.room ?? '': 'Nila'},
+                                      ),
+                                    ),
+                                  );
+                                }
+                              : null,
+                          icon: const Icon(Icons.schedule_send_outlined),
+                          label: Text(
+                            chrome(
+                              context,
+                              'Scheduled (Experimental)',
+                              'নির্ধারিত (পরীক্ষামূলক)',
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    TextButton.icon(
-                      onPressed: active
-                          ? () {
-                              ui.refreshScheduled();
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute<void>(
-                                  builder: (_) => ScheduledListScreen(
-                                    controller: ui,
-                                    roomNames: {ui.room ?? '': 'Nila'},
-                                  ),
-                                ),
-                              );
-                            }
-                          : null,
-                      icon: const Icon(Icons.schedule_send_outlined),
-                      label: const Text('Scheduled (Experimental)'),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ],
@@ -293,7 +389,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
   Widget _ring(CallView call) {
     return TextButton.icon(
       icon: const Icon(Icons.phone_in_talk),
-      label: const Text('Incoming call from Nila'),
+      label: Text(chrome(context, 'Incoming call from Nila', 'নীলার আগত কল')),
       onPressed: () async {
         await Navigator.push(
           context,
@@ -329,8 +425,19 @@ class _NetworkRoomState extends State<NetworkRoom> {
       SnackBar(
         content: Text(
           ok
-              ? 'Sample scheduled (Experimental) for ${formatWhen(when)}'
-              : ui.error ?? 'Could not schedule the sample.',
+              ? chrome(
+                  context,
+                  'Sample scheduled (Experimental) for ${formatWhen(when)}'
+                      ' — not sent yet',
+                  '${formatWhen(when, bangla: true)}-এর জন্য নমুনা নির্ধারিত '
+                      '(পরীক্ষামূলক) — এখনো পাঠানো হয়নি',
+                )
+              : ui.error ??
+                    chrome(
+                      context,
+                      'Could not schedule the sample.',
+                      'নমুনাটি নির্ধারণ করা যায়নি।',
+                    ),
         ),
       ),
     );
@@ -338,7 +445,11 @@ class _NetworkRoomState extends State<NetworkRoom> {
 
   Widget _presenceStrip() {
     final typing = ui.typingLabel;
-    final peerOnline = ui.online.any((id) => id != ui.me);
+    // MA92: Online only from a fresh snapshot; a missing,
+    // stale, or future-stamped snapshot proves neither online
+    // nor hidden/offline, so it reads unknown.
+    final peerOnline = ui.online.any((id) => id != ui.me && ui.isOnline(id));
+    final presenceUnknown = !ui.hasFreshOnlineSnapshot;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Column(
@@ -348,6 +459,7 @@ class _NetworkRoomState extends State<NetworkRoom> {
             children: [
               AvatarWithOnline(
                 online: peerOnline,
+                onlineLabel: chrome(context, 'Online', 'অনলাইন'),
                 child: const CircleAvatar(
                   radius: 14,
                   child: Icon(Icons.person_outline, size: 16),
@@ -358,8 +470,18 @@ class _NetworkRoomState extends State<NetworkRoom> {
                 child: Text(
                   typing ??
                       (peerOnline
-                          ? 'Nila · Online'
-                          : 'Nila · Online status hidden or offline'),
+                          ? chrome(context, 'Nila · Online', 'নীলা · অনলাইন')
+                          : presenceUnknown
+                          ? chrome(
+                              context,
+                              'Nila · Online status unknown',
+                              'নীলা · অনলাইন অবস্থা অজানা',
+                            )
+                          : chrome(
+                              context,
+                              'Nila · Online status hidden or offline',
+                              'নীলা · অনলাইন অবস্থা লুকানো বা অফলাইন',
+                            )),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -387,12 +509,20 @@ class _NetworkRoomState extends State<NetworkRoom> {
         TextButton.icon(
           onPressed: () => ui.syncChatPref(room, pinned: !pref.pinned),
           icon: Icon(pref.pinned ? Icons.push_pin : Icons.push_pin_outlined),
-          label: Text(pref.pinned ? 'Unpin chat' : 'Pin chat'),
+          label: Text(
+            pref.pinned
+                ? chrome(context, 'Unpin chat', 'চ্যাটের পিন তুলুন')
+                : chrome(context, 'Pin chat', 'চ্যাট পিন করুন'),
+          ),
         ),
         TextButton.icon(
           onPressed: () => ui.syncChatPref(room, archived: !pref.archived),
           icon: const Icon(Icons.archive_outlined),
-          label: Text(pref.archived ? 'Unarchive chat' : 'Archive chat'),
+          label: Text(
+            pref.archived
+                ? chrome(context, 'Unarchive chat', 'চ্যাট আর্কাইভ থেকে তুলুন')
+                : chrome(context, 'Archive chat', 'চ্যাট আর্কাইভ করুন'),
+          ),
         ),
         TextButton.icon(
           onPressed: () => pref.muted
@@ -404,7 +534,11 @@ class _NetworkRoomState extends State<NetworkRoom> {
           icon: Icon(
             pref.muted ? Icons.volume_up_outlined : Icons.volume_off_outlined,
           ),
-          label: Text(pref.muted ? 'Unmute chat' : 'Mute chat 1h'),
+          label: Text(
+            pref.muted
+                ? chrome(context, 'Unmute chat', 'চ্যাটের নীরবতা তুলুন')
+                : chrome(context, 'Mute chat 1h', 'চ্যাট ১ ঘণ্টা নীরব করুন'),
+          ),
         ),
       ],
     );
@@ -426,32 +560,39 @@ class _NetworkRoomState extends State<NetworkRoom> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              mine ? 'You' : 'Nila',
+              mine ? chrome(context, 'You', 'আপনি') : 'Nila',
               style: TextStyle(color: colors.primary),
             ),
             Text(m.text, style: Theme.of(context).textTheme.bodyLarge),
-            if (m.edited) const Text('Edited'),
-            if (chat.seen(m)) const Text('Seen'),
+            if (m.edited) Text(chrome(context, 'Edited', 'সম্পাদিত')),
+            if (chat.seen(m)) Text(chrome(context, 'Seen', 'দেখা হয়েছে')),
             if (!m.deleted)
               Wrap(
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   IconButton(
-                    tooltip: chat.liked(m) ? 'Remove heart' : 'Add heart',
+                    tooltip: chat.liked(m)
+                        ? chrome(context, 'Remove heart', 'হার্ট তুলুন')
+                        : chrome(context, 'Add heart', 'হার্ট দিন'),
                     onPressed: active ? () => _run('heart', m) : null,
                     icon: Icon(
                       chat.liked(m) ? Icons.favorite : Icons.favorite_border,
                     ),
                   ),
-                  if (m.hearts.isNotEmpty) Text('${m.hearts.length}'),
+                  if (m.hearts.isNotEmpty)
+                    Text(localizedDigits(context, m.hearts.length)),
                   if (mine) ...[
                     IconButton(
-                      tooltip: 'Edit sample',
+                      tooltip: chrome(
+                        context,
+                        'Edit sample',
+                        'নমুনা সম্পাদনা করুন',
+                      ),
                       onPressed: active ? () => _run('edit', m) : null,
                       icon: const Icon(Icons.edit_outlined),
                     ),
                     IconButton(
-                      tooltip: 'Delete sample',
+                      tooltip: chrome(context, 'Delete sample', 'নমুনা মুছুন'),
                       onPressed: active ? () => _run('delete', m) : null,
                       icon: const Icon(Icons.delete_outline),
                     ),

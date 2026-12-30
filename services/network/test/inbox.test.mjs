@@ -103,6 +103,10 @@ test("inbox across direct+groups: unread, last message, cursor pages", async (t)
   assert.equal((await s.inbox.summary(secondSession,{})).rooms.find(r=>r.room===group).unread,0);
   assert(!(await s.delivery.sync(tb,{room:group})).receipts.some(r=>r.accountId===a.accountId));
   await s.chatControls.set(ta,{room:group,readReceipts:true});
+  // B-F3: a blocked pair's receipts stay hidden in the shared
+  // group even after receipts are re-enabled.
+  assert(!(await s.delivery.sync(tb,{room:group})).receipts.some(r=>r.accountId===a.accountId));
+  await s.relationships.unblock(ta,b.accountId);
   assert.equal((await s.delivery.sync(tb,{room:group})).receipts.find(r=>r.accountId===a.accountId).through,1);
   assert.equal((await s.inbox.summary(secondSession,{})).rooms.find(r=>r.room===group).unread,0);
 });

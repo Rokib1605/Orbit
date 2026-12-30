@@ -89,3 +89,25 @@ node load-soak.mjs --clients 64 --duration 60 --interval-ms 250
 - Synthetic accounts, synthetic envelope, temp DB deleted on exit.
 - Do not add a remote-target mode. If staging load testing is ever
   wanted, it needs its own reviewed plan after auth/encryption gates.
+
+## Measured results (MB20, 2026-12-22, embedded PGlite, loopback)
+
+Synthetic only. Embedded single-process PGlite serializes
+transactions, so these numbers bound the test fixture, not a
+PostgreSQL deployment. No 500-user capacity claim follows.
+
+| Clients | Duration | send p50/p95/p99 ms | sync p50/p95/p99 ms | Errors | Rate-limited | RSS |
+|---|---|---|---|---|---|---|
+| 25 | 20 s | 14.1 / 56.4 / 82.4 | 15.3 / 63.3 / 87.5 | 0 | 0 | 475→563 MB |
+| 50 | 20 s | 418.9 / 525.9 / 572.1 | 416.1 / 525.8 / 562.9 | 0 | 0 | 490→591 MB |
+
+The 25→50 client latency jump is the embedded-database
+serialization bottleneck (all ops degrade together, including
+in-memory typing_set, because each RPC resolves the session in a
+database transaction). Before any capacity statement, rerun
+25/50/100/250 (and 500 if the host permits) against real
+PostgreSQL in disposable staging with the same script shape,
+recording CPU, DB connections (pool max 8 default), queue depth
+(`workers.health()`) and reconnection behaviour. Registered
+users, daily actives and simultaneous connections are different
+numbers; 500 registered does not imply 500 concurrent.

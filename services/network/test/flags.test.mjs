@@ -4,7 +4,10 @@ import { featureFlags } from "../flags.mjs";
 
 test("flags default on, env disables per feature", () => {
   assert.equal(featureFlags("").opEnabled("typing_set"), true);
-  const flags = featureFlags("b01:off,b06:off,unknown:off");
+  // A5/A6: unknown/malformed flag tokens fail closed at startup.
+  assert.throws(() => featureFlags("unknown:off"), /ADDA_FLAGS/);
+  assert.throws(() => featureFlags("b05:on:extra"), /ADDA_FLAGS/);
+  const flags = featureFlags("b01:off,b06:off");
   assert.equal(flags.opEnabled("typing_set"), false);
   assert.equal(flags.opEnabled("schedule"), false);
   assert.equal(flags.opEnabled("send"), true);

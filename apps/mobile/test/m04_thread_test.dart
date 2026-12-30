@@ -275,9 +275,9 @@ void main() {
 
       await t.longPress(find.textContaining('Gate at five'));
       await t.pumpAndSettle();
-      await t.tap(find.text('Delete'));
+      await t.tap(find.text('Delete for everyone'));
       await t.pumpAndSettle();
-      expect(find.text('Delete message?'), findsOneWidget);
+      expect(find.text('Delete for everyone?'), findsOneWidget);
       await t.tap(find.widgetWithText(FilledButton, 'Delete'));
       await t.pumpAndSettle();
       expect(find.textContaining('Gate at five'), findsNothing);

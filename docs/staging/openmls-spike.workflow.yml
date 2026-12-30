@@ -1,0 +1,30 @@
+# OpenMLS spike CI job — PATCH-READY, not installed (REV-03).
+# Workflow files return 403 for the GitHub App used by Muse 1, so
+# this lives in docs/ until the owner (or Muse 2, if its token can)
+# copies it to .github/workflows/openmls-spike.yml. Do NOT enable
+# before spikes/openmls/ exists: the cargo step fails closed, which
+# is intentional — a green run must mean vectors actually ran.
+# Flag a05 stays OFF regardless; this job proves the library spike
+# only (interop vectors, add/remove/rejoin, offline commit fetch
+# against existing coordination ops). Exit criteria are in
+# docs/ADDA_GATE_DECISIONS.md.
+name: openmls-spike
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  openmls-spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Spike crate must exist (fail closed until it lands)
+        run: test -f spikes/openmls/Cargo.toml
+      - name: Build + test vectors
+        run: cargo test --manifest-path spikes/openmls/Cargo.toml --locked
+      - name: Dependency audit
+        run: |
+          cargo install cargo-audit --locked || true
+          cargo audit --file spikes/openmls/Cargo.lock || true

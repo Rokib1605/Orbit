@@ -5,29 +5,40 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
   if (room == null || !r.group) return;
   final owner = room['owner'];
   final rev = room['rev'] as int;
+  // MA103: sheet + confirmation copy is picked at display
+  // time; a member with no known name is generic, never the
+  // raw account id.
+  final bangla = context.appLanguage.usesBanglaChrome;
   Future<void> remove(String uid) async {
     final leaving = uid == s.me;
-    final name = s.names[uid] ?? 'this person';
+    final name =
+        s.names[uid] ?? groupMembersLabel('thisPerson', bangla: bangla);
     final closes = r.members.length == 3;
-    final warning = closes
-        ? 'This closes the group for everyone because fewer than three people will remain.'
-        : 'This ends the current meetup and pauses pending messages for review.';
+    final warning = groupMembersLabel(
+      closes ? 'closesGroup' : 'endsMeetup',
+      bangla: bangla,
+    );
     if (!await confirm(
       context,
-      leaving ? 'Leave group?' : 'Remove $name?',
+      leaving
+          ? groupMembersLabel('leaveGroupTitle', bangla: bangla)
+          : groupRemoveTitle(name, bangla: bangla),
       warning,
-      leaving ? 'Leave group' : 'Remove',
+      groupMembersLabel(leaving ? 'leaveGroup' : 'remove', bangla: bangla),
     ))
       return;
     if (!context.mounted) return;
     try {
       await s.phone!.removeMember(r.id, rev, uid);
-    } catch (_) {
+    } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Could not confirm the change. Check the group again.',
+              groupAuthzMessage(
+                e is DeliveryFailure ? e.code : null,
+                bangla: context.appLanguage.usesBanglaChrome,
+              ),
             ),
           ),
         );
@@ -43,23 +54,52 @@ void groupMembers(BuildContext context, OrbitStore s, Room r) {
       child: ListView(
         shrinkWrap: true,
         children: [
-          const ListTile(title: Text('Group members', style: bold)),
+          ListTile(
+            minTileHeight: 48,
+            title: Text(
+              groupMembersLabel('title', bangla: bangla),
+              style: bold,
+            ),
+          ),
+          ListTile(
+            minTileHeight: 48,
+            subtitle: Text(
+              groupMembersLabel(
+                owner == s.me ? 'youAreOwner' : 'onlyOwnerRemove',
+                bangla: bangla,
+              ),
+            ),
+          ),
           for (final uid in r.members)
             ListTile(
+              minTileHeight: 48,
               leading: portrait(s.avatar(uid)),
-              title: Text(s.names[uid] ?? 'Member'),
+              title: Text(
+                s.names[uid] ?? groupMembersLabel('member', bangla: bangla),
+              ),
               subtitle: Text(
-                uid == owner
-                    ? (uid == s.me ? 'Owner · You' : 'Owner')
-                    : (uid == s.me ? 'You' : 'Member'),
+                groupMembersLabel(
+                  uid == owner
+                      ? (uid == s.me ? 'ownerYou' : 'owner')
+                      : (uid == s.me ? 'you' : 'member'),
+                  bangla: bangla,
+                ),
               ),
               trailing: uid != owner && (uid == s.me || owner == s.me)
                   ? TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
                       onPressed: () {
                         Navigator.pop(panel);
                         remove(uid);
                       },
-                      child: Text(uid == s.me ? 'Leave' : 'Remove'),
+                      child: Text(
+                        groupMembersLabel(
+                          uid == s.me ? 'leave' : 'remove',
+                          bangla: bangla,
+                        ),
+                      ),
                     )
                   : null,
             ),
@@ -74,51 +114,99 @@ List<Widget> linkedProfile(
   OrbitStore s,
   VoidCallback? disconnect,
   VoidCallback? start,
-) => [
-  ListTile(
-    contentPadding: EdgeInsets.zero,
-    leading: portrait(s.avatar(s.me)),
-    title: Text(s.names[s.me]!),
-    subtitle: Text('USB · ${s.phone!.status}'),
-  ),
-  const Text(
-    'Manage friends here. Your browser still controls the phone link and trusted devices.',
-    style: small,
-  ),
-  const SizedBox(height: 12),
-  FilledButton.icon(
-    onPressed: start,
-    icon: const Icon(Icons.person_outline),
-    label: const Text('Chat with friends'),
-  ),
-  const SizedBox(height: 10),
-  OutlinedButton.icon(
-    onPressed: () => Navigator.of(
-      context,
-    ).push(MaterialPageRoute(builder: (_) => FriendsScreen(inbox: s.phone!))),
-    icon: const Icon(Icons.group_outlined),
-    label: const Text('Manage friends'),
-  ),
-  const SizedBox(height: 20),
-  const Text(
-    'Fictional data only. Messages and the saved queue are unencrypted. Pins, mutes and saved moments stay in this app session.',
-    style: small,
-  ),
-  TextButton.icon(
-    onPressed: disconnect,
-    icon: const Icon(Icons.link_off),
-    label: const Text('Disconnect phone'),
-  ),
-];
+) {
+  // MA76: paired test profile, not verified identity. Only
+  // the display name renders (never the account id), and the
+  // phone status is mapped from its known values — unknown
+  // internal status text is never echoed to the UI.
+  final name =
+      s.names[s.me] ?? chrome(context, 'Your profile', 'আপনার প্রোফাইল');
+  final status = phoneLinkStatusLabel(
+    s.phone!.status,
+    bangla: context.appLanguage.usesBanglaChrome,
+  );
+  const min48 = Size(48, 48);
+  return [
+    Semantics(
+      container: true,
+      header: true,
+      label: '$name, USB · $status',
+      child: ExcludeSemantics(
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          minTileHeight: 48,
+          leading: portrait(s.avatar(s.me)),
+          title: Text(name),
+          subtitle: Text('USB · $status'),
+        ),
+      ),
+    ),
+    Text(
+      chrome(
+        context,
+        'Manage friends here. This paired test profile is '
+            'not verified identity; your browser still '
+            'controls the phone link.',
+        'এখানে বন্ধুদের পরিচালনা করুন। এই যুক্ত পরীক্ষামূলক '
+            'প্রোফাইল যাচাই করা পরিচয় নয়; আপনার ব্রাউজারই '
+            'ফোনের সংযোগ নিয়ন্ত্রণ করে।',
+      ),
+      style: small,
+    ),
+    const SizedBox(height: 12),
+    FilledButton.icon(
+      style: FilledButton.styleFrom(minimumSize: min48),
+      onPressed: start,
+      icon: const Icon(Icons.person_outline),
+      label: Text(
+        chrome(context, 'Chat with friends', 'বন্ধুদের সঙ্গে চ্যাট করুন'),
+      ),
+    ),
+    const SizedBox(height: 10),
+    OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(minimumSize: min48),
+      onPressed: () => Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (_) => FriendsScreen(inbox: s.phone!))),
+      icon: const Icon(Icons.group_outlined),
+      label: Text(chrome(context, 'Manage friends', 'বন্ধুদের পরিচালনা করুন')),
+    ),
+    const SizedBox(height: 20),
+    Text(
+      chrome(
+        context,
+        'Fictional data only. Messages and the saved queue '
+            'are unencrypted. Pins, mutes and saved moments '
+            'stay in this app session.',
+        'শুধু কাল্পনিক তথ্য। বার্তা ও সংরক্ষিত সারি '
+            'এনক্রিপ্ট করা নয়। পিন, মিউট ও সংরক্ষিত মুহূর্ত '
+            'এই অ্যাপ সেশনেই থাকে।',
+      ),
+      style: small,
+    ),
+    TextButton.icon(
+      style: TextButton.styleFrom(minimumSize: min48),
+      onPressed: disconnect,
+      icon: const Icon(Icons.link_off),
+      label: Text(
+        chrome(context, 'Disconnect phone', 'ফোনের সংযোগ বিচ্ছিন্ন করুন'),
+      ),
+    ),
+  ];
+}
 
 List<Widget> linkedSpaces(BuildContext context, OrbitStore s) => [
   if (s.plans.isEmpty)
-    const Text(
-      'No upcoming meetups. Open a group to suggest a time.',
+    Text(
+      linkedSpacesLabel(
+        'noMeetups',
+        bangla: context.appLanguage.usesBanglaChrome,
+      ),
       style: small,
     ),
   for (final plan in s.plans.values) ...[
     ListTile(
+      minTileHeight: 48,
       contentPadding: EdgeInsets.zero,
       title: line(s.title(s.room(plan.room)!), bold),
       trailing: const Icon(Icons.chevron_right),
@@ -127,8 +215,11 @@ List<Widget> linkedSpaces(BuildContext context, OrbitStore s) => [
     linkedPlan(context, s, plan),
   ],
   const SizedBox(height: 14),
-  const Text(
-    'Times use Dhaka local time. Reminders appear in the app only.',
+  Text(
+    linkedSpacesLabel(
+      'dhakaReminders',
+      bangla: context.appLanguage.usesBanglaChrome,
+    ),
     style: small,
   ),
 ];
@@ -145,9 +236,12 @@ Future<void> activity(
   } catch (_) {
     if (context.mounted)
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
-            'Could not queue this change. Check group membership and storage.',
+            linkedSpacesLabel(
+              'queueFailed',
+              bangla: context.appLanguage.usesBanglaChrome,
+            ),
           ),
         ),
       );
@@ -155,19 +249,20 @@ Future<void> activity(
 }
 
 Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
+  final bangla = context.appLanguage.usesBanglaChrome;
   final int rev = s.serverRooms[id]!['rev'];
   final now = DateTime.now().toUtc().add(const Duration(hours: 6));
   final day = await showDatePicker(
     context: context,
     firstDate: DateTime(now.year, now.month, now.day),
-    lastDate: DateTime(now.year, now.month, now.day + 365),
-    helpText: 'Meetup date · Dhaka',
+    lastDate: DateTime(now.year, now.month, now.day + 366),
+    helpText: linkedSpacesLabel('dateHelp', bangla: bangla),
   );
   if (day == null || !context.mounted) return;
   final time = await showTimePicker(
     context: context,
     initialTime: const TimeOfDay(hour: 17, minute: 0),
-    helpText: 'Meetup time · Dhaka',
+    helpText: linkedSpacesLabel('timeHelp', bangla: bangla),
   );
   if (time == null || !context.mounted) return;
   final when = DateTime.utc(
@@ -179,7 +274,7 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
   ).subtract(const Duration(hours: 6)).millisecondsSinceEpoch;
   if (when <= DateTime.now().millisecondsSinceEpoch) {
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Choose a future time in Dhaka.')),
+      SnackBar(content: Text(linkedSpacesLabel('futureTime', bangla: bangla))),
     );
     return;
   }
@@ -189,29 +284,38 @@ Future<void> proposePlan(BuildContext context, OrbitStore s, String id) async {
     builder: (c) => StatefulBuilder(
       builder: (ctx, update) => AlertDialog(
         scrollable: true,
-        title: const Text('Plan a meetup'),
+        title: Text(linkedSpacesLabel('planTitle', bangla: bangla)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(dhakaTime(when), style: small),
+            // MA116: same BN Dhaka-time label as the plan card.
+            Text(
+              linkedPlanDhakaTimeLabel(dhakaTime(when), bangla: bangla),
+              style: small,
+            ),
             TextField(
               autofocus: true,
               maxLength: 80,
-              decoration: const InputDecoration(labelText: 'Meetup name'),
+              decoration: InputDecoration(
+                labelText: linkedSpacesLabel('meetupName', bangla: bangla),
+                constraints: const BoxConstraints(minHeight: 48),
+              ),
               onChanged: (v) => update(() => name = v),
             ),
           ],
         ),
         actions: [
           TextButton(
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: () => Navigator.pop(c),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
             onPressed: validTitle(name)
                 ? () => Navigator.pop(c, name.trim())
                 : null,
-            child: const Text('Suggest plan'),
+            child: Text(linkedSpacesLabel('suggestPlan', bangla: bangla)),
           ),
         ],
       ),
@@ -241,45 +345,60 @@ Widget linkedPlan(BuildContext context, OrbitStore s, Meetup p) {
     });
   }
 
+  // MA91: card + RSVP sheet labels picked at display time
+  // (EN byte-identical); wire choice keys unchanged, and a
+  // proposed plan is never rendered as confirmed.
+  final bangla = context.appLanguage.usesBanglaChrome;
   void details() => sheet(context, p.title, [
     for (final e in choices.entries)
       (
         vote == e.key ? Icons.check_circle : Icons.circle_outlined,
-        e.value,
+        linkedPlanChoiceLabel(e.key, bangla: bangla),
         () => send('vote', e.key),
       ),
     if (s.me == p.owner && !p.confirmed && p.attending >= 2)
-      (Icons.event_available, 'Confirm plan', () => send('confirm')),
+      (
+        Icons.event_available,
+        linkedPlanSheetLabel('confirm', bangla: bangla),
+        () => send('confirm'),
+      ),
     if (s.me == p.owner)
-      (Icons.event_busy, 'Cancel plan', () => send('cancel')),
+      (
+        Icons.event_busy,
+        linkedPlanSheetLabel('cancel', bangla: bangla),
+        () => send('cancel'),
+      ),
     (
       Icons.notifications_off_outlined,
-      s.muted(p.room) ? 'Unmute reminders' : 'Mute reminders',
+      linkedPlanSheetLabel(s.muted(p.room) ? 'unmute' : 'mute', bangla: bangla),
       () => s.mute(p.room),
     ),
   ]);
-  final state = due.isNotEmpty
-      ? due
-      : p.confirmed
-      ? 'Confirmed'
-      : 'Proposed';
+  final state = linkedPlanStateLabel(
+    confirmed: p.confirmed,
+    reminder: due,
+    bangla: bangla,
+  );
   return Padding(
     padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
     child: MeetupCard(
       key: ValueKey(p.id),
       title: p.title,
-      timeLabel: '${dhakaTime(p.when)} · $state',
+      timeLabel:
+          '${linkedPlanDhakaTimeLabel(dhakaTime(p.when), bangla: bangla)}'
+          ' · $state',
       attendees: [
         for (final e in p.votes.entries)
           if (e.value == 'yes')
             Attendee(
               avatar: portrait(s.avatar(e.key), 28),
-              name: s.names[e.key] ?? 'Former member',
+              name:
+                  s.names[e.key] ?? linkedPlanFormerMemberLabel(bangla: bangla),
               isMe: e.key == s.me,
             ),
       ],
       joined: vote == 'yes',
-      actionLabel: vote == 'yes' ? 'Going ✓' : 'RSVP',
+      actionLabel: linkedPlanActionLabel(going: vote == 'yes', bangla: bangla),
       onToggleRsvp: details,
     ),
   );

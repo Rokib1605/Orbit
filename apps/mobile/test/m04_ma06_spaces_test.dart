@@ -213,7 +213,13 @@ void main() {
         expiresAtUtc: now.subtract(const Duration(minutes: 1)),
       );
       c.availability['maya'] = Availability('maya', AvailabilityStatus.hidden);
-      c.availability['arif'] = Availability('arif', AvailabilityStatus.busy);
+      // MA98: bounded expiry required — a no-expiry status
+      // previously read Busy forever and is now hidden.
+      c.availability['arif'] = Availability(
+        'arif',
+        AvailabilityStatus.busy,
+        expiresAtUtc: now.add(const Duration(hours: 1)),
+      );
       final summary = c.availabilitySummary();
       expect(summary.keys, [AvailabilityStatus.busy]);
       await c.setMyAvailability(AvailabilityStatus.quiet, ttlMinutes: 30);
@@ -386,6 +392,13 @@ void main() {
       );
       await tester.pump();
       expect(find.text('Quiet hours'), findsWidgets);
+      // MA73: honest copy + >=48dp chips lengthen the screen;
+      // scroll to the reminder honesty lines.
+      await tester.scrollUntilVisible(
+        find.textContaining('not guaranteed'),
+        120,
+      );
+      await tester.pump();
       expect(find.textContaining('not guaranteed'), findsOneWidget);
       expect(find.text('Exact alarm permission'), findsOneWidget);
     });

@@ -1,7 +1,7 @@
 name: PostgreSQL network core
 on:
   push:
-    branches: [codex/alpha1-android-integration]
+    branches: [codex/alpha1-android-integration, codex/adda-mb11-ma32-review]
     paths: ['services/network/**', 'services/identity/**', 'services/alpha/**', 'package*.json', 'packages/network_dart/**', '.github/workflows/network-core.yml']
   pull_request:
     paths: ['services/network/**', 'services/identity/**', 'services/alpha/**', 'package*.json', 'packages/network_dart/**', '.github/workflows/network-core.yml']
@@ -30,6 +30,7 @@ jobs:
       - run: dart analyze ../../packages/network_dart
       - run: dart ../../packages/network_dart/test/voice_note.dart
       - run: dart ../../packages/network_dart/test/local_search.dart
+      - run: dart ../../packages/network_dart/test/attachment_contract.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test
@@ -71,6 +72,7 @@ jobs:
       - run: dart analyze ../../packages/network_dart
       - run: dart ../../packages/network_dart/test/voice_note.dart
       - run: dart ../../packages/network_dart/test/local_search.dart
+      - run: dart ../../packages/network_dart/test/attachment_contract.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
       - run: npm test

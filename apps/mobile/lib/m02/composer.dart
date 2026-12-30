@@ -1,7 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m04/design_tokens.dart';
 import 'theme.dart';
 
@@ -9,7 +12,16 @@ import 'theme.dart';
 class ReplyBar extends StatelessWidget {
   final String label;
   final VoidCallback onCancel;
-  const ReplyBar({super.key, required this.label, required this.onCancel});
+
+  /// MA67: cancel tooltip; editing must not announce
+  /// "Cancel reply". Defaults to the reply wording.
+  final String? cancelLabel;
+  const ReplyBar({
+    super.key,
+    required this.label,
+    required this.onCancel,
+    this.cancelLabel,
+  });
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -23,18 +35,24 @@ class ReplyBar extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Expanded(
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: AddaTokens.of(context).bubbleMeta,
-              fontSize: 13,
+          // MA67: announce reply/edit context when it appears.
+          child: Semantics(
+            liveRegion: true,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: AddaTokens.of(context).bubbleMeta,
+                fontSize: 13,
+              ),
             ),
           ),
         ),
         IconButton(
-          tooltip: 'Cancel reply',
+          tooltip:
+              cancelLabel ??
+              chrome(context, 'Cancel reply', 'উত্তর বাতিল করুন'),
           onPressed: onCancel,
           icon: const Icon(Icons.close),
         ),
@@ -53,20 +71,38 @@ class SendErrorBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(12, 4, 8, 0),
-    child: Row(
+    // MA61: retry stacks below so large-text Bangla cannot
+    // overflow the row at 360dp.
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Icon(Icons.error_outline, color: Color(0xffe5484d), size: 19),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            message,
-            style: TextStyle(
-              color: AddaTokens.of(context).bubbleMeta,
-              fontSize: 13,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(Icons.error_outline, color: Color(0xffe5484d), size: 19),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  message,
+                  style: TextStyle(
+                    color: AddaTokens.of(context).bubbleMeta,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
             ),
+          ],
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: onRetry,
+            style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(chrome(context, 'Retry', 'আবার চেষ্টা করুন')),
           ),
         ),
-        TextButton(onPressed: onRetry, child: const Text('Retry')),
       ],
     ),
   );
@@ -172,9 +208,9 @@ class _OrbitComposerState extends State<OrbitComposer> {
                   keyboardType: TextInputType.multiline,
                   textInputAction: TextInputAction.newline,
                   onChanged: widget.onChanged,
-                  decoration: const InputDecoration(
-                    hintText: 'Message',
-                    contentPadding: EdgeInsets.symmetric(
+                  decoration: InputDecoration(
+                    hintText: context.tr('messageHint'),
+                    contentPadding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 12,
                     ),
@@ -183,19 +219,35 @@ class _OrbitComposerState extends State<OrbitComposer> {
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: controller,
                   builder: (_, value, _) {
-                    final runes = value.text.trim().runes.length;
+                    // MA71: count raw runes, matching the draft
+                    // cap — trimmed counting hid that padding
+                    // pushed the draft over 4000 and it was
+                    // silently not persisted/restored.
+                    final runes = value.text.runes.length;
                     if (runes <= maxRunes - 500) {
                       return const SizedBox.shrink();
                     }
                     return Padding(
                       padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        '$runes / $maxRunes',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: runes > maxRunes
-                              ? const Color(0xffe5484d)
-                              : AddaTokens.of(context).bubbleMeta,
+                      // MA67: bare "3900 / 4000" is cryptic;
+                      // announce what is being counted.
+                      child: Semantics(
+                        container: true,
+                        label: chrome(
+                          context,
+                          '$runes of $maxRunes characters',
+                          '${localizedDigits(context, runes)} / ${localizedDigits(context, maxRunes)} অক্ষর',
+                        ),
+                        child: ExcludeSemantics(
+                          child: Text(
+                            '${localizedDigits(context, runes)} / ${localizedDigits(context, maxRunes)}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: runes > maxRunes
+                                  ? const Color(0xffe5484d)
+                                  : AddaTokens.of(context).bubbleMeta,
+                            ),
+                          ),
                         ),
                       ),
                     );
@@ -206,11 +258,15 @@ class _OrbitComposerState extends State<OrbitComposer> {
           ),
           const SizedBox(width: 6),
           // Send shows a disabled state until there is
-          // non-whitespace text (M04 CP2 send-button state). The
-          // Listener stays outside so long-press-to-schedule still
-          // fires its hint on an empty composer. onPressed stays
-          // wired (with an empty-text guard in _pressed) so a tap
-          // in the same frame as typing still sends.
+          // non-whitespace text (M04 CP2 send-button state).
+          // MA67: the disabled state is real semantics now —
+          // previously a Semantics(enabled: false) wrapper sat
+          // around an enabled button node, so TalkBack
+          // announced an enabled Send whose tap did nothing.
+          // The long-press schedule action is also exposed as
+          // a custom action (it was gesture-only). The
+          // Listener stays outside so long-press-to-schedule
+          // still fires its hint on an empty composer.
           ValueListenableBuilder<TextEditingValue>(
             valueListenable: controller,
             builder: (_, value, _) {
@@ -219,22 +275,54 @@ class _OrbitComposerState extends State<OrbitComposer> {
                 onPointerDown: _pointerDown,
                 onPointerUp: _pointerEnd,
                 onPointerCancel: _pointerEnd,
+                // Container node so the schedule custom action
+                // survives the disabled state (a merging wrapper
+                // drops it when the button is disabled).
                 child: Semantics(
-                  enabled: hasText,
-                  child: IconButton.filled(
-                    constraints: const BoxConstraints.tightFor(
-                      width: AddaSpace.touchTarget,
-                      height: AddaSpace.touchTarget,
+                  container: true,
+                  button: true,
+                  enabled: hasText && widget.onSubmit != null,
+                  label: editing
+                      ? chrome(context, 'Apply edit', 'সম্পাদনা প্রয়োগ করুন')
+                      : context.tr('send'),
+                  onTap: hasText && widget.onSubmit != null ? _pressed : null,
+                  customSemanticsActions: {
+                    if (widget.onLongPressSubmit != null && !editing)
+                      CustomSemanticsAction(
+                        label: chrome(
+                          context,
+                          'Schedule message (Experimental)',
+                          'বার্তা নির্ধারণ করুন (পরীক্ষামূলক)',
+                        ),
+                      ): widget.onLongPressSubmit!,
+                  },
+                  child: ExcludeSemantics(
+                    child: IconButton.filled(
+                      constraints: const BoxConstraints.tightFor(
+                        width: AddaSpace.touchTarget,
+                        height: AddaSpace.touchTarget,
+                      ),
+                      tooltip: editing
+                          ? chrome(
+                              context,
+                              'Apply edit',
+                              'সম্পাদনা প্রয়োগ করুন',
+                            )
+                          : context.tr('send'),
+                      style: hasText
+                          ? null
+                          : IconButton.styleFrom(
+                              backgroundColor: M02Colors.panel,
+                              foregroundColor: M02Colors.muted,
+                            ),
+                      // Touch handler stays wired (with the
+                      // empty-text guard in _pressed) so a tap
+                      // in the same frame as typing still sends;
+                      // the semantics node above carries the
+                      // honest disabled state for TalkBack.
+                      onPressed: widget.onSubmit == null ? null : _pressed,
+                      icon: Icon(editing ? Icons.check : Icons.arrow_upward),
                     ),
-                    tooltip: editing ? 'Apply edit' : 'Send',
-                    style: hasText
-                        ? null
-                        : IconButton.styleFrom(
-                            backgroundColor: M02Colors.panel,
-                            foregroundColor: M02Colors.muted,
-                          ),
-                    onPressed: widget.onSubmit == null ? null : _pressed,
-                    icon: Icon(editing ? Icons.check : Icons.arrow_upward),
                   ),
                 ),
               );

@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../chrome_l10n.dart';
+
 import '../../m04/design_tokens.dart';
 
 export '../../m04/design_tokens.dart'
@@ -373,21 +375,46 @@ class OrbitButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: double.infinity,
-    height: 54,
-    child: FilledButton(
-      onPressed: loading ? null : onPressed,
-      style: FilledButton.styleFrom(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+  // MA78: minimum height, not fixed — a long EN/BN label at
+  // 2.5x text wraps and the button grows instead of clipping
+  // the label inside a 54dp box on the onboarding/auth entry.
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 54),
+    child: SizedBox(
+      width: double.infinity,
+      // MA67: while loading the spinner replaces the label text,
+      // which left a disabled button with no announcement at all.
+      // Keep the label (plus a loading note) on the button node.
+      child: Semantics(
+        container: true,
+        button: true,
+        enabled: !loading && onPressed != null,
+        label: loading
+            ? '$label, ${chrome(context, 'loading', 'লোড হচ্ছে')}'
+            : label,
+        onTap: loading ? null : onPressed,
+        child: ExcludeSemantics(
+          child: FilledButton(
+            onPressed: loading ? null : onPressed,
+            style: FilledButton.styleFrom(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              textStyle: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            child: loading
+                ? const SizedBox.square(
+                    dimension: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.5),
+                  )
+                : Text(label, textAlign: TextAlign.center),
+          ),
+        ),
       ),
-      child: loading
-          ? const SizedBox.square(
-              dimension: 22,
-              child: CircularProgressIndicator(strokeWidth: 2.5),
-            )
-          : Text(label),
     ),
   );
 }
@@ -412,9 +439,20 @@ class OrbitEmptyState extends StatelessWidget {
     padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
     child: Column(
       children: [
-        OrbitIllustration(scene, height: 170),
+        // MA74: decorative — title/hint/action carry meaning.
+        ExcludeSemantics(child: OrbitIllustration(scene, height: 170)),
         const SizedBox(height: 14),
-        Text(title, style: Theme.of(context).textTheme.titleLarge),
+        // MA74: own header node — without container the title
+        // merged into the surrounding list announcement.
+        Semantics(
+          container: true,
+          header: true,
+          child: Text(
+            title,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+        ),
         const SizedBox(height: 6),
         Text(
           hint,
@@ -426,7 +464,11 @@ class OrbitEmptyState extends StatelessWidget {
         ),
         if (actionLabel != null && onAction != null) ...[
           const SizedBox(height: 16),
-          FilledButton(onPressed: onAction, child: Text(actionLabel!)),
+          FilledButton(
+            onPressed: onAction,
+            style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+            child: Text(actionLabel!),
+          ),
         ],
       ],
     ),
@@ -448,8 +490,10 @@ class OrbitSkeletonRow extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
       ),
     );
-    return Semantics(
-      label: 'Loading conversations',
+    // MA67: decorative skeleton — the loading list owns the
+    // single "Loading conversations" live-region announcement;
+    // five labelled rows were five duplicate TalkBack stops.
+    return ExcludeSemantics(
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 12),
         child: Row(

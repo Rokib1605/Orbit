@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
+import '../core/l10n.dart';
 import '../m03/inbox/inbox.dart' show InboxSectionHeader;
 import 'connected.dart';
 import 'design_tokens.dart';
@@ -14,7 +16,7 @@ import 'storage.dart' show formatLastSynced;
 /// via [MultiRoomController]; Retry is verified (a real round-trip
 /// must succeed) — a refresh that merely completes never clears
 /// the offline state as live.
-class ConnectedInboxPanel extends StatelessWidget {
+class ConnectedInboxPanel extends StatefulWidget {
   final MultiRoomController controller;
   final InboxController inboxState;
   const ConnectedInboxPanel({
@@ -23,16 +25,44 @@ class ConnectedInboxPanel extends StatelessWidget {
     required this.inboxState,
   });
 
-  String get _modeLabel => switch (controller.state) {
-    ConnectedState.live => 'Network Lab · connected multi-room (synthetic)',
-    ConnectedState.revoked =>
+  @override
+  State<ConnectedInboxPanel> createState() => _ConnectedInboxPanelState();
+}
+
+class _ConnectedInboxPanelState extends State<ConnectedInboxPanel> {
+  /// MA17: cap rendered rows; grow on demand so a large connected
+  /// inbox does not build every row inside the Lab card.
+  int _visible = 50;
+
+  MultiRoomController get controller => widget.controller;
+  InboxController get inboxState => widget.inboxState;
+
+  String _modeLabel(BuildContext context) => switch (controller.state) {
+    ConnectedState.live => chrome(
+      context,
+      'Network Lab · connected multi-room (synthetic)',
+      'নেটওয়ার্ক ল্যাব · সংযুক্ত মাল্টি-রুম (সিন্থেটিক)',
+    ),
+    ConnectedState.revoked => chrome(
+      context,
       'Network Lab · session ended — sign in again (synthetic)',
-    ConnectedState.offline =>
+      'নেটওয়ার্ক ল্যাব · সেশন শেষ — আবার সাইন ইন করুন (সিন্থেটিক)',
+    ),
+    ConnectedState.offline => chrome(
+      context,
       'Network Lab · offline, showing last synced rooms (synthetic)',
-    ConnectedState.error =>
+      'নেটওয়ার্ক ল্যাব · অফলাইন, সর্বশেষ সিঙ্ক করা রুম দেখানো হচ্ছে (সিন্থেটিক)',
+    ),
+    ConnectedState.error => chrome(
+      context,
       'Network Lab · sync error, showing last synced rooms (synthetic)',
-    ConnectedState.unknown =>
+      'নেটওয়ার্ক ল্যাব · সিঙ্ক ত্রুটি, সর্বশেষ সিঙ্ক করা রুম দেখানো হচ্ছে (সিন্থেটিক)',
+    ),
+    ConnectedState.unknown => chrome(
+      context,
       'Network Lab · multi-room not synced yet (synthetic)',
+      'নেটওয়ার্ক ল্যাব · মাল্টি-রুম এখনো সিঙ্ক হয়নি (সিন্থেটিক)',
+    ),
   };
 
   Future<RetryOutcome> _recover() async {
@@ -66,9 +96,9 @@ class ConnectedInboxPanel extends StatelessWidget {
             children: [
               Semantics(
                 liveRegion: true,
-                label: _modeLabel,
+                label: _modeLabel(context),
                 child: Text(
-                  _modeLabel,
+                  _modeLabel(context),
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
@@ -92,15 +122,24 @@ class ConnectedInboxPanel extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(
-                    'Offline · last synced '
-                    '${formatLastSynced(controller.lastSyncedAt, now)}'
-                    '${controller.restoredFromLocal ? ' · restored from this device (stale)' : ''}'
-                    '${controller.storageRecoveredFromCorruption ? ' · local data was corrupt and quarantined' : ''}',
+                    chrome(
+                      context,
+                      'Offline · last synced (synthetic) '
+                          '${formatLastSynced(controller.lastSyncedAt, now)}'
+                          '${controller.restoredFromLocal ? ' · restored from this device (stale)' : ''}'
+                          '${controller.storageRecoveredFromCorruption ? ' · local data was corrupt and quarantined' : ''}',
+                      'অফলাইন · সর্বশেষ সিঙ্ক (কৃত্রিম) '
+                          '${localizedDigits(context, formatLastSynced(controller.lastSyncedAt, now))}'
+                          '${controller.restoredFromLocal ? ' · এই ডিভাইস থেকে পুনরুদ্ধার (পুরনো)' : ''}'
+                          '${controller.storageRecoveredFromCorruption ? ' · লোকাল ডেটা নষ্ট ছিল, আলাদা রাখা হয়েছে' : ''}',
+                    ),
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
               if (controller.queuedCount > 0 ||
-                  controller.failedOutboxCount > 0)
+                  controller.failedOutboxCount > 0 ||
+                  controller.persistFailed ||
+                  controller.cursorResetRooms.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Row(
@@ -116,9 +155,35 @@ class ConnectedInboxPanel extends StatelessWidget {
                         child: Text(
                           [
                             if (controller.queuedCount > 0)
-                              '${controller.queuedCount} queued to send',
+                              chrome(
+                                context,
+                                '${controller.queuedCount} queued to send',
+                                '${localizedDigits(context, controller.queuedCount)}টি পাঠানোর সারিতে',
+                              ),
                             if (controller.failedOutboxCount > 0)
-                              '${controller.failedOutboxCount} failed — open the chat to retry',
+                              chrome(
+                                context,
+                                '${controller.failedOutboxCount} failed — open the chat to retry',
+                                '${localizedDigits(context, controller.failedOutboxCount)}টি ব্যর্থ — আবার চেষ্টা করতে চ্যাট খুলুন',
+                              ),
+                            if (controller.outboxFull)
+                              chrome(
+                                context,
+                                'send queue full — new messages cannot queue until these send',
+                                'পাঠানোর সারি পূর্ণ — এগুলো না গেলে নতুন বার্তা সারিতে যাবে না',
+                              ),
+                            if (controller.persistFailed)
+                              chrome(
+                                context,
+                                'could not save offline state on this device',
+                                'এই ডিভাইসে অফলাইন অবস্থা সংরক্ষণ করা যায়নি',
+                              ),
+                            if (controller.cursorResetRooms.isNotEmpty)
+                              chrome(
+                                context,
+                                'a chat was resynced from the server after a sync conflict (synthetic/lab)',
+                                'সিঙ্ক দ্বন্দ্বের পর একটি চ্যাট সার্ভার থেকে আবার সিঙ্ক হয়েছে (কৃত্রিম/ল্যাব)',
+                              ),
                           ].join(' · '),
                           style: const TextStyle(fontSize: 12),
                         ),
@@ -139,33 +204,84 @@ class ConnectedInboxPanel extends StatelessWidget {
                         color: Theme.of(context).colorScheme.primary,
                       ),
                       const SizedBox(height: 8),
-                      Text(
-                        'No connected rooms loaded yet.',
-                        textAlign: TextAlign.center,
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Semantics(
+                        header: true,
+                        child: Text(
+                          emptyStateCopy(
+                            EmptyKind.connectedRooms,
+                            bangla: context.appLanguage.usesBanglaChrome,
+                          ).title,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Load the inbox to sync synthetic rooms.',
+                        emptyStateCopy(
+                          EmptyKind.connectedRooms,
+                          bangla: context.appLanguage.usesBanglaChrome,
+                        ).hint,
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                           height: 1.4,
                         ),
                       ),
+                      const SizedBox(height: 8),
+                      FilledButton(
+                        onPressed: () => inboxState.retryVerified(_recover),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
+                        child: Text(
+                          emptyStateCopy(
+                            EmptyKind.connectedRooms,
+                            bangla: context.appLanguage.usesBanglaChrome,
+                          ).action!,
+                        ),
+                      ),
                     ],
                   ),
                 )
               else ...[
-                if (rooms.any((r) => r.pinned)) ...[
-                  const InboxSectionHeader('Pinned'),
-                  for (final r in rooms.where((r) => r.pinned))
-                    _roomRow(context, r, now),
-                  const InboxSectionHeader('All chats'),
-                  for (final r in rooms.where((r) => !r.pinned))
-                    _roomRow(context, r, now),
-                ] else
-                  for (final r in rooms) _roomRow(context, r, now),
+                // MA17: pinned / active / archived sections over a
+                // capped window (Show more grows it).
+                Builder(
+                  builder: (context) {
+                    final window = rooms.take(_visible).toList();
+                    final pinned = window
+                        .where((r) => r.pinned && !r.archived)
+                        .toList();
+                    final active = window
+                        .where((r) => !r.pinned && !r.archived)
+                        .toList();
+                    final archived = window.where((r) => r.archived).toList();
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (pinned.isNotEmpty) ...[
+                          const InboxSectionHeader('Pinned'),
+                          for (final r in pinned) _roomRow(context, r, now),
+                          const InboxSectionHeader('All chats'),
+                        ],
+                        for (final r in active) _roomRow(context, r, now),
+                        if (archived.isNotEmpty) ...[
+                          const InboxSectionHeader('Archived'),
+                          for (final r in archived) _roomRow(context, r, now),
+                        ],
+                        if (rooms.length > _visible)
+                          TextButton.icon(
+                            onPressed: () => setState(() => _visible += 50),
+                            icon: const Icon(Icons.expand_more, size: 17),
+                            label: Text(
+                              'Show more rooms '
+                              '(${rooms.length - _visible} more)',
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
               ],
               Wrap(
                 spacing: 8,
@@ -251,7 +367,8 @@ class ConnectedInboxPanel extends StatelessWidget {
       label:
           '${r.isGroup ? 'Group' : 'Direct'}, ${r.unread} unread'
           '${r.pinned ? ', pinned' : ''}${r.archived ? ', archived' : ''}'
-          '${r.mutedAt(now) ? ', muted' : ''}',
+          '${r.mutedAt(now) ? ', muted' : ''}'
+          '${controller.draftFor(r.room).isNotEmpty ? ', draft' : ''}',
       child: InkWell(
         onTap: () => Navigator.push(
           context,
@@ -279,6 +396,9 @@ class ConnectedInboxPanel extends StatelessWidget {
                 child: Text(
                   [
                     r.isGroup ? 'Group' : 'Direct',
+                    // Draft state only — draft text is not shown
+                    // in the list (privacy).
+                    if (controller.draftFor(r.room).isNotEmpty) 'Draft',
                     if (r.previewText != null) r.previewText!,
                     if (r.previewStale) 'Preview refreshing…',
                   ].join(' · '),
@@ -287,6 +407,18 @@ class ConnectedInboxPanel extends StatelessWidget {
                   style: const TextStyle(fontSize: 13),
                 ),
               ),
+              if (r.lastMessageAt != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: Text(
+                    formatInboxTime(
+                      r.lastMessageAt!,
+                      now,
+                      bangla: context.appLanguage.usesBanglaChrome,
+                    ),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
               if (r.pinned) const Icon(Icons.push_pin, size: 15),
               if (r.archived) const Icon(Icons.archive_outlined, size: 15),
               if (r.mutedAt(now))
@@ -295,11 +427,13 @@ class ConnectedInboxPanel extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(left: 6),
                   child: Semantics(
-                    label: '${r.unread} unread',
+                    label: context.appLanguage.usesBanglaChrome
+                        ? '${localizedDigits(context, r.unread)}টি অপঠিত'
+                        : '${r.unread} unread',
                     child: CircleAvatar(
                       radius: 10,
                       child: Text(
-                        '${r.unread}',
+                        localizedDigits(context, r.unread),
                         style: const TextStyle(fontSize: 11),
                       ),
                     ),

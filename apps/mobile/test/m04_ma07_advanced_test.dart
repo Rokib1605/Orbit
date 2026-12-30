@@ -110,7 +110,9 @@ void main() {
       online: online,
       audience: audience,
       expiresAt: expiresAt,
-      lastSeen: lastSeen,
+      // MA92: Online needs bounded freshness evidence; the
+      // audience cases below corroborate it at t0.
+      lastSeen: lastSeen ?? t0,
     );
 
     test('hidden presence is never shown', () {
@@ -416,9 +418,10 @@ void main() {
       final receipts = ReceiptPrivacy();
       await pump360(tester, AdvancedPrivacyScreen(receipts: receipts));
       expect(find.text('Privacy & chat'), findsOneWidget);
-      expect(find.textContaining('Off — you appear offline'), findsOneWidget);
+      expect(find.textContaining('Off — hidden in preview'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Read receipts'), 100);
       expect(
-        find.textContaining('never publishes reads from while it was off'),
+        find.textContaining('never publish reads from while it was off'),
         findsOneWidget,
       );
       await tester.tap(find.text('Read receipts'));

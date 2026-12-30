@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../chrome_l10n.dart';
 import '../m02/theme.dart';
 import '../store.dart' show Message;
 
@@ -92,21 +93,26 @@ class ReceiptChip extends StatelessWidget {
   };
 
   @override
+  // MA67: excluded visual subtree — the status text merged
+  // in after the label and was read twice.
   Widget build(BuildContext context) => Semantics(
-    label: 'Message status: $label',
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(_icon, size: 13, color: _color),
-        const SizedBox(width: 3),
-        Flexible(
-          child: Text(
-            label,
-            style: TextStyle(fontSize: 11, color: _color),
-            overflow: TextOverflow.ellipsis,
+    container: true,
+    label: chrome(context, 'Message status: $label', 'বার্তার অবস্থা: $label'),
+    child: ExcludeSemantics(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(_icon, size: 13, color: _color),
+          const SizedBox(width: 3),
+          Flexible(
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 11, color: _color),
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     ),
   );
 }
@@ -172,20 +178,28 @@ class SelectionBar extends StatelessWidget {
       child: Row(
         children: [
           IconButton(
-            tooltip: 'Exit selection',
+            tooltip: chrome(context, 'Exit selection', 'বাছাই থেকে বের হন'),
             onPressed: onClose,
             icon: const Icon(Icons.close),
           ),
           Expanded(
-            child: Text(
-              '$count selected',
-              style: const TextStyle(fontWeight: FontWeight.w600),
+            // MA67: count changes are announced; Bangla chrome.
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                chrome(
+                  context,
+                  '$count selected',
+                  '${localizedDigits(context, count)}টি বাছাই করা',
+                ),
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
           ),
           TextButton.icon(
             onPressed: count == 0 ? null : onCopy,
             icon: const Icon(Icons.copy, size: 18),
-            label: const Text('Copy'),
+            label: Text(chrome(context, 'Copy', 'কপি করুন')),
           ),
         ],
       ),
@@ -206,18 +220,38 @@ class JumpToLatestButton extends StatelessWidget {
   });
 
   @override
+  // MA67: one button node — previously the Semantics label
+  // wrapped a second, nested FilledButton stop whose text
+  // duplicated the announcement.
   Widget build(BuildContext context) => Semantics(
+    container: true,
     button: true,
     label: newCount > 0
-        ? 'Jump to latest message, $newCount new'
-        : 'Jump to latest message',
-    child: FilledButton.tonalIcon(
-      onPressed: onPressed,
-      icon: const Icon(Icons.arrow_downward, size: 18),
-      label: Text(newCount > 0 ? '$newCount new' : 'Latest'),
-      style: FilledButton.styleFrom(
-        visualDensity: VisualDensity.compact,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        ? chrome(
+            context,
+            'Jump to latest message, $newCount new',
+            'সর্বশেষ বার্তায় যান, ${localizedDigits(context, newCount)}টি নতুন',
+          )
+        : chrome(context, 'Jump to latest message', 'সর্বশেষ বার্তায় যান'),
+    onTap: onPressed,
+    child: ExcludeSemantics(
+      child: FilledButton.tonalIcon(
+        onPressed: onPressed,
+        icon: const Icon(Icons.arrow_downward, size: 18),
+        label: Text(
+          newCount > 0
+              ? chrome(
+                  context,
+                  '$newCount new',
+                  '${localizedDigits(context, newCount)}টি নতুন',
+                )
+              : chrome(context, 'Latest', 'সর্বশেষ'),
+        ),
+        style: FilledButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          minimumSize: const Size(48, 48),
+        ),
       ),
     ),
   );
