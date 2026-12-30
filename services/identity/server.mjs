@@ -16,6 +16,32 @@ const sessionCookies = (t) => [
   cookie("access", t?.access || "", t ? 600 : 0),
   cookie("refresh", t?.refresh || "", t ? 86400 : 0),
 ];
+// B75-A: valid isolated fixture adapters for transport tests
+// that use pre-enrolled credentials in a disposable store and
+// never call OAuth/WebAuthn (tests/alpha-dart.mjs,
+// tests/alpha1.test.mjs, alpha-emulator wire listenLab with
+// empty {} adapters). Each call returns a fresh frozen adapter
+// whose ceremony entry points fail closed: no flow, account or
+// session is ever minted through them. They are lab wiring
+// only -- identity() below never substitutes them for a real
+// provider, and provider() validation is unchanged.
+export function fixtureAuthAdapter() {
+  const unavailable = async () => {
+    throw new Rejected(503, "auth_unavailable");
+  };
+  return Object.freeze({
+    synthetic: true, begin: unavailable, finish: unavailable });
+}
+export function fixtureWebauthnAdapter() {
+  const unavailable = async () => {
+    throw new Rejected(503, "unavailable");
+  };
+  return Object.freeze({ synthetic: true,
+    generateRegistrationOptions: unavailable,
+    verifyRegistrationResponse: unavailable,
+    generateAuthenticationOptions: unavailable,
+    verifyAuthenticationResponse: unavailable });
+}
 export async function identity(options = {}) {
   const { provider } = await import("./provider.mjs");
   const webauthn = await import("@simplewebauthn/server");
@@ -35,7 +61,18 @@ export async function identity(options = {}) {
       watchTimeout: options.watchTimeout };
   } catch { check(false, 400, "invalid_request"); }
   const auth = await provider(snapshot.fixture ?? false);
-  return listenLab(snapshot, auth, webauthn);
+  // B75-A: production/fixture entry always wires the provider's
+  // real begin/finish, pinned here. listenLab's empty-adapter
+  // fixture substitution is for direct transport-test wiring
+  // only; a provider result without both functions is missing
+  // config, never a silently unavailable login.
+  let begin, finish;
+  try { begin = auth?.begin; finish = auth?.finish; }
+  catch { check(false, 500, "missing_config"); }
+  check(auth && typeof auth === "object" && !Array.isArray(auth) &&
+    typeof begin === "function" && typeof finish === "function",
+    500, "missing_config");
+  return listenLab(snapshot, { begin, finish }, webauthn);
 }
 
 // Transport tests use pre-enrolled fixture credentials in a disposable store.
@@ -63,9 +100,20 @@ export async function listenLab(options, auth, webauthn) {
   // B61-C: array/function auth carrying begin/finish and
   // array/function webauthn wired the lab server; shapeless
   // wiring is the pinned refusal, before any bind.
+  // B75-A: a plain-object auth with BOTH begin/finish absent is
+  // the empty synthetic adapter transport tests wire on
+  // purpose (pre-enrolled credentials, loopback-only bind, no
+  // OAuth calls); the B48/B61 strict shape check rejected it
+  // and broke the browser/Dart suites. It is pinned to the
+  // fail-closed fixture adapter below, so /login and /callback
+  // can never mint a flow/account/session. Mixed wiring (one
+  // present, one absent) and non-function values stay refused,
+  // as does every shapeless auth/webauthn shape above.
+  const emptyAuth = authBegin === undefined &&
+    authFinish === undefined;
   check(auth && typeof auth === "object" && !Array.isArray(auth) &&
-    typeof authBegin === "function" &&
-    typeof authFinish === "function" &&
+    (emptyAuth || (typeof authBegin === "function" &&
+      typeof authFinish === "function")) &&
     webauthn && typeof webauthn === "object" &&
     !Array.isArray(webauthn) &&
     [generateRegistrationOptions, verifyRegistrationResponse,
@@ -75,6 +123,24 @@ export async function listenLab(options, auth, webauthn) {
     path.length <= 4096 &&
     Number.isInteger(watchTimeout) && watchTimeout >= 1 &&
     watchTimeout <= 120_000, 400, "invalid_request");
+  if (emptyAuth) {
+    const fixtureAuth = fixtureAuthAdapter();
+    authBegin = fixtureAuth.begin;
+    authFinish = fixtureAuth.finish;
+  }
+  // Absent WebAuthn entry points likewise pin to the
+  // fail-closed fixture adapter instead of a raw TypeError at
+  // /options or /verify (request_failed); present functions
+  // are pinned as wired.
+  const fixtureWebauthn = fixtureWebauthnAdapter();
+  generateRegistrationOptions ??=
+    fixtureWebauthn.generateRegistrationOptions;
+  verifyRegistrationResponse ??=
+    fixtureWebauthn.verifyRegistrationResponse;
+  generateAuthenticationOptions ??=
+    fixtureWebauthn.generateAuthenticationOptions;
+  verifyAuthenticationResponse ??=
+    fixtureWebauthn.verifyAuthenticationResponse;
   // REV-16 adversarial: REV-15 made store() alpha1 exact-true,
   // but this server still treated alpha1:"false" as truthy and
   // enabled the /alpha pages, phone/delivery routes and
@@ -382,7 +448,8 @@ export async function listenLab(options, auth, webauthn) {
       if (data.op === "approve") rate("approve:" + a.uid, 5);
       const result = db.mutate(access, data);
       live?.notify();
-      if (data.op === "logout") set(...sessionCookies(null));
+      if (data.op === "logout" || data.op === "logout_all")
+        set(...sessionCookies(null));
       return json(result);
     } catch (e) {
       if (res.destroyed) return;

@@ -1,26 +1,23 @@
 import { installPhone } from "../alpha/phone.mjs";
 import { installDelivery } from "../alpha/delivery.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-export const secret = () => randomBytes(32).toString("base64url");
-// B48-C: digest() of a missing/non-string value (fixture token
-// body without code_verifier) threw a raw createHash TypeError.
-export const digest = (x) => {
-  if (typeof x !== "string" && !(x instanceof Uint8Array))
-    throw new Rejected(400, "invalid_request");
-  return createHash("sha256").update(x).digest("base64url");
-};
+import { randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+// B75-B/B76: Rejected/check/secret/digest live in errors.mjs
+// (shared IdP helpers, no SQLite/alpha in the production
+// graph); foundation provider-support.mjs re-exports them, so
+// there is exactly one Rejected class. Re-exported here so
+// lab/test imports are unchanged.
+import { secret, digest, Rejected, check } from "./provider-support.mjs";
+export { secret, digest, Rejected, check };
 const minute = 60_000,
-  ttl = 10 * minute;
-export class Rejected extends Error {
-  constructor(status, code) {
-    super(code);
-    this.status = status;
-  }
-}
-export function check(ok, status = 403, code = "unavailable") {
-  if (!ok) throw new Rejected(status, code);
-}
+  ttl = 10 * minute,
+  // B79-C: network parity bound (sessions.mjs AB1/A10).
+  // B80 merge: B78-B and B79-C both fixed future-dated
+  // sessions; B78-B's bound (remaining life <= minted
+  // lifetime, no skew -- mint and check share this clock)
+  // is stricter than B79-C's +60 s skew, so the union
+  // keeps B78-B's everywhere, incl. the reap below.
+  familyMs = 24 * 60 * minute;
 export function store(path = ":memory:", clock = Date.now, options = {}) {
   // B48-C: constructor parity with the B47-C seams -- a null/
   // string options or a throwing alpha1 getter crashed raw or
@@ -58,6 +55,11 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
  CREATE INDEX IF NOT EXISTS owner ON devices(uid,status);
  CREATE INDEX IF NOT EXISTS session_device ON sessions(device);
  `);
+  // B78-B: approval-code attempt counter (existing lab DBs
+  // gain it in place; fresh DBs get the default).
+  if (!db.prepare("PRAGMA table_info(devices)").all()
+      .some((c) => c.name === "attempts"))
+    db.exec("ALTER TABLE devices ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
   const get = (s, ...v) => db.prepare(s).get(...v),
     run = (s, ...v) => db.prepare(s).run(...v),
     all = (s, ...v) => db.prepare(s).all(...v);
@@ -134,13 +136,28 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
     // on the just-issued access token). B55-A BB55-5: the
     // caller may pass its own single per-op reading.
     const t = at === undefined ? now() : at;
+    // B79-C BC79-2/4: reap future-dated families for this
+    // device (B80: at B78-B's strict bound, so a family
+    // actor/rotate would refuse cannot hold a cap slot),
+    // then cap live families at 5 with silent eviction of
+    // the oldest (pinned network policy) instead of
+    // accumulating unbounded bearer tokens per device.
+    // Refresh rows cascade with the deleted sessions.
+    run("DELETE FROM sessions WHERE device=? AND expires>?",
+      device, t + familyMs);
+    run(
+      `DELETE FROM sessions WHERE id IN (
+         SELECT id FROM sessions
+         WHERE device=? AND expires>?
+         ORDER BY expires DESC, rowid DESC LIMIT -1 OFFSET 4)`,
+      device, t);
     run(
       "INSERT INTO sessions VALUES(?,?,?,?,?)",
       sid,
       device,
       digest(access),
       t + ttl,
-      t + 24 * 60 * minute,
+      t + familyMs,
     );
     run("INSERT INTO refresh(hash,sid) VALUES(?,?)", digest(refresh), sid);
     return { access, refresh };
@@ -164,7 +181,12 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
         cred = { id: credential.id, publicKey: credential.publicKey,
           counter: credential.counter };
     } catch { cred = null; }
-    check(typeof uid === "string" && uid.length >= 1 && cred &&
+    // B78-B: uid was unbounded and a nonexistent uid surfaced
+    // as a raw FOREIGN KEY error; the label accepted control/
+    // bidi-format characters (approval-UI spoofing, sessions
+    // renameDevice parity) and unpaired surrogates.
+    check(typeof uid === "string" && uid.length >= 1 &&
+      uid.length <= 128 && cred &&
       typeof cred.id === "string" &&
       cred.id.length >= 1 && cred.id.length <= 1024 &&
       cred.publicKey instanceof Uint8Array &&
@@ -173,7 +195,9 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       Number.isSafeInteger(cred.counter) &&
       cred.counter >= 0 && cred.counter <= 4294967295 &&
       typeof label === "string" && label.length >= 1 &&
-      label.length <= 64, 400);
+      label.length <= 64 && label.isWellFormed() &&
+      !/[\u0000-\u001f\u007f\p{Cf}]/u.test(label), 400,
+      "invalid_request");
     cred = { ...cred, publicKey: Uint8Array.from(cred.publicKey) };
     return tx(() => {
       // B55-A BB55-5: one clock reading per op (B54-C
@@ -182,6 +206,8 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       // hours ahead and extended its approval-code window.
       const t = now();
       prune(t);
+      check(get("SELECT id FROM users WHERE id=?", uid),
+        400, "invalid_request");
       const count = get(
         "SELECT COUNT(*) n FROM devices WHERE uid=? AND status='trusted'",
         uid,
@@ -203,7 +229,7 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       const id = randomUUID(),
         code = count ? String(randomInt(100000, 1000000)) : null;
       run(
-        "INSERT INTO devices VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO devices(id,uid,credential,key,counter,label,status,seen,code,deadline) VALUES(?,?,?,?,?,?,?,?,?,?)",
         id,
         uid,
         cred.id,
@@ -224,11 +250,15 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
     // layer if the caller/library check is bypassed. Counters
     // are uint32 and must increase, except the always-zero
     // authenticators WebAuthn allows (0 -> 0).
-    check(typeof uid === "string" && typeof credential === "string" &&
+    // B78-B: uid/credential were unbounded at this seam.
+    check(typeof uid === "string" && uid.length >= 1 &&
+      uid.length <= 128 && typeof credential === "string" &&
+      credential.length >= 1 && credential.length <= 1024 &&
       Number.isSafeInteger(previous) && previous >= 0 &&
       previous <= 4294967295 && Number.isSafeInteger(counter) &&
       counter >= 0 && counter <= 4294967295 &&
-      (counter > previous || (counter === 0 && previous === 0)), 400);
+      (counter > previous || (counter === 0 && previous === 0)),
+      400, "invalid_request");
     return tx(() => {
       const d = get(
         "SELECT * FROM devices WHERE credential=? AND uid=? AND status='trusted' AND counter=?",
@@ -263,12 +293,25 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
     const t = now();
     prune(t);
     const a = get(
-      "SELECT s.id sid,d.id device,d.uid,d.status,d.deadline,u.alias FROM sessions s JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid WHERE s.access=? AND s.until>? AND d.status IN ('trusted','pending')",
+      "SELECT s.id sid,s.until,s.expires,d.id device,d.uid,d.status,d.deadline,u.alias FROM sessions s JOIN devices d ON d.id=s.device JOIN users u ON u.id=d.uid WHERE s.access=? AND s.until>? AND d.status IN ('trusted','pending')",
       digest(access || ""),
       t,
     );
     check(a, 401, "sign_in");
+    // B78-B: a session minted under a future-stepped clock
+    // stayed valid for years after correction (until/expires
+    // far ahead, prune never reaped it; verified). Remaining
+    // life beyond the minted ttl/24h is a broken clock, not a
+    // session -- same futureDated discipline as sessions.mjs.
+    // A pending device likewise only lives inside its 5-minute
+    // approval window.
+    check(a.expires > t && a.until - t <= ttl &&
+      a.expires - t <= familyMs &&
+      (a.status !== "pending" ||
+        (a.deadline > t && a.deadline - t <= 5 * minute)),
+      401, "sign_in");
     check(pending || a.status === "trusted", 403, "awaiting_approval");
+    delete a.until; delete a.expires; // B79-C: bound only
     run(
       "UPDATE devices SET seen=? WHERE id=? AND seen<?",
       t,
@@ -285,11 +328,18 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       prune(t);
       const hash = digest(token || "");
       const r = get(
-        "SELECT r.sid,r.used,d.status FROM refresh r JOIN sessions s ON s.id=r.sid JOIN devices d ON d.id=s.device WHERE hash=?",
+        "SELECT r.sid,r.used,s.until,s.expires,d.status FROM refresh r JOIN sessions s ON s.id=r.sid JOIN devices d ON d.id=s.device WHERE hash=?",
         hash,
       );
       if (!r) return;
-      if (r.used || r.status !== "trusted") {
+      // B78-B: future-dated family (see actor) must not rotate
+      // forever after clock correction; end it like reuse.
+      // B79-C BC79-4: a family at the 1000-row refresh cap
+      // likewise ends instead of growing storage unbounded.
+      if (r.used || r.status !== "trusted" ||
+          r.until - t > ttl || r.expires - t > familyMs ||
+          get("SELECT COUNT(*) n FROM refresh WHERE sid=?",
+            r.sid).n >= 1000) {
         run("DELETE FROM sessions WHERE id=?", r.sid);
         return;
       }
@@ -300,7 +350,8 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       run(
         "UPDATE sessions SET access=?,until=? WHERE id=?",
         digest(access),
-        t + ttl,
+        // B79-C: access never outlives the family deadline.
+        Math.min(t + ttl, r.expires),
         r.sid,
       );
       return { access, refresh };
@@ -453,7 +504,12 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       if (data && typeof data === "object" && !Array.isArray(data))
         ({ op, id, code } = data);
     } catch { readable = false; op = id = code = undefined; }
-    return tx(() => {
+    // B78-B: a wrong approval code must commit its attempt
+    // increment (a thrown check would roll it back), so the
+    // approve failure returns this sentinel and throws after
+    // the transaction commits.
+    const approveFailed = {};
+    const result = tx(() => {
       const a = actor(access, op === "logout");
       check(readable && data && typeof data === "object" &&
         !Array.isArray(data), 400, "invalid_request");
@@ -464,16 +520,55 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
         run("DELETE FROM sessions WHERE id=?", a.sid);
         return {};
       }
+      if (op === "logout_all") {
+        // B79-C BC79-3: account-wide revocation (network
+        // logout_all parity). Actor is trusted-only here
+        // (pending is allowed only for single logout above)
+        // and uid comes from the token, never the caller:
+        // every session/refresh family on every device of
+        // this account dies; devices stay trusted for a
+        // fresh authentication. Other accounts untouched.
+        run(
+          `DELETE FROM sessions WHERE device IN
+             (SELECT id FROM devices WHERE uid=?)`, uid);
+        return {};
+      }
+      if (op === "approve" || op === "revoke")
+        // B78-B: a non-string id reached the SQLite binder as
+        // a raw TypeError (verified object/array).
+        check(typeof id === "string" && id.length >= 1 &&
+          id.length <= 128, 400, "invalid_request");
       if (op === "approve") {
-        const d = device();
-        check(
-          d?.status === "pending" &&
-            d.deadline > now() &&
-            typeof code === "string" && code.length <= 64 &&
-            d.code === digest(d.id + code),
-          409,
-          "check_code",
-        );
+        const d = device(), t = now();
+        // Cross-account/nonexistent/not-pending: one generic
+        // error, no attempt counted against another account.
+        check(d?.status === "pending", 409, "check_code");
+        const presented = typeof code === "string" &&
+          code.length <= 64 ? digest(d.id + code) : "";
+        const codeOk = typeof d.code === "string" &&
+          presented.length === d.code.length &&
+          timingSafeEqual(Buffer.from(presented), Buffer.from(d.code));
+        if (!codeOk) {
+          // B78-B: the 6-digit code had no store-level attempt
+          // limit (20 wrong guesses then the correct code still
+          // approved; only the server's per-minute bucket stood
+          // in the way). Five wrong attempts burn the pending
+          // device and its session, permanently.
+          const attempts = (d.attempts ?? 0) + 1;
+          if (attempts >= 5) {
+            run("UPDATE devices SET status='expired',code=NULL,attempts=? WHERE id=?",
+              attempts, id);
+            run("DELETE FROM sessions WHERE device=?", id);
+          } else {
+            run("UPDATE devices SET attempts=? WHERE id=?", attempts, id);
+          }
+          return approveFailed;
+        }
+        // Correct code outside the real 5-minute window (a
+        // future-stepped clock stamped the deadline years out;
+        // verified) fails closed without burning the code.
+        check(d.deadline > t && d.deadline - t <= 5 * minute,
+          409, "check_code");
         check(
           get(
             "SELECT COUNT(*) n FROM devices WHERE uid=? AND status='trusted'",
@@ -482,7 +577,7 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
           429,
           "device_limit",
         );
-        run("UPDATE devices SET status='trusted',code=NULL WHERE id=?", id);
+        run("UPDATE devices SET status='trusted',code=NULL,attempts=0 WHERE id=?", id);
       } else if (op === "revoke") {
         const d = device();
         check(
@@ -495,6 +590,8 @@ export function store(path = ":memory:", clock = Date.now, options = {}) {
       }
       return {};
     });
+    if (result === approveFailed) check(false, 409, "check_code");
+    return result;
   }
   const lab = {};
   if (alpha1) {

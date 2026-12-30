@@ -3,6 +3,9 @@
 // blob refs. No content transfer or encryption in this module.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { NetworkFailure } from "./delivery.mjs";
+import { ATTACHMENT_MAX_BYTES, MEDIA_CHUNK_MAX_BYTES }
+  from "./object-store.mjs";
+export { ATTACHMENT_MAX_BYTES };
 
 const uuid = (v) =>
   typeof v === "string" &&
@@ -142,7 +145,7 @@ export function attachments(database, resolve, clock = Date.now,
   // verification without byte deletion would strand ciphertext.
   // B43-A: a throwing store getter crashed construction;
   // an unreadable store is no store (complete fails closed).
-  let storeGet = null, storeRemove = null;
+  let storeGet = null, storeRemove = null, storeGetStream = null;
   try {
     // B61-C: array media store carrying get/remove wired
     // byte verification/deletion (function was already out).
@@ -154,7 +157,13 @@ export function attachments(database, resolve, clock = Date.now,
       typeof mediaObjectStore === "object" &&
       !Array.isArray(mediaObjectStore)
       ? mediaObjectStore.remove : null;
-  } catch { storeGet = storeRemove = null; }
+    // B85-A: optional streaming read for byte verification;
+    // absent falls back to the whole-buffer get below.
+    storeGetStream = mediaOn && mediaObjectStore &&
+      typeof mediaObjectStore === "object" &&
+      !Array.isArray(mediaObjectStore)
+      ? mediaObjectStore.getStream : null;
+  } catch { storeGet = storeRemove = storeGetStream = null; }
   // B51-C: bind was outside the guard -- a throwing/evil bind
   // crashed construction or substituted unverified get/remove.
   // Intrinsic bind, validated results; unreadable is no store
@@ -166,7 +175,10 @@ export function attachments(database, resolve, clock = Date.now,
       const bound = Object.freeze({
         get: Function.prototype.bind.call(storeGet, mediaObjectStore),
         remove: Function.prototype.bind.call(
-          storeRemove, mediaObjectStore) });
+          storeRemove, mediaObjectStore),
+        getStream: typeof storeGetStream === "function"
+          ? Function.prototype.bind.call(
+              storeGetStream, mediaObjectStore) : null });
       if (typeof bound.get === "function" &&
           typeof bound.remove === "function")
         mediaStore = bound;
@@ -236,7 +248,7 @@ export function attachments(database, resolve, clock = Date.now,
       typeof data.blobRef === "string" &&
       /^[A-Za-z0-9_-]{8,128}$/.test(data.blobRef) &&
       Number.isSafeInteger(data.sizeBytes) &&
-      data.sizeBytes > 0 && data.sizeBytes <= 25 * 1024 * 1024 &&
+      data.sizeBytes > 0 && data.sizeBytes <= ATTACHMENT_MAX_BYTES &&
       ["image", "voice", "file", "video", "audio", "document"].includes(data.kind) &&
       // C3 (REV-03 review): digest is required and immutable at
       // reserve, so complete() verifies against a pre-committed
@@ -332,6 +344,48 @@ export function attachments(database, resolve, clock = Date.now,
   // accessors (object-store.mjs BC1): a Uint8Array subclass with a
   // lying length getter must not pass a short buffer as full-size.
   async function verifyStoredBytes(snapshot) {
+    // B85-A: prefer streaming verification -- incremental
+    // digest, exact-size cap enforced as chunks arrive, no
+    // whole-blob copy retained. A lying/throwing stream is
+    // the same fail-closed unavailable as a lying get().
+    if (mediaStore.getStream) {
+      let stream;
+      try {
+        stream = await mediaStore.getStream({
+          accountId: snapshot.accountId, blobRef: snapshot.blobRef,
+          sha256: snapshot.sha256 });
+      } catch { check(false, "unavailable"); }
+      check(stream && typeof stream[Symbol.asyncIterator] ===
+        "function", "unavailable");
+      const digest = createHash("sha256");
+      let seen = 0;
+      try {
+        for await (const chunk of stream) {
+          check(chunk instanceof Uint8Array, "unavailable");
+          const typedArray =
+            Object.getPrototypeOf(Uint8Array).prototype;
+          const intrinsic = (name) =>
+            Function.prototype.call.call(
+              Object.getOwnPropertyDescriptor(typedArray, name).get,
+              chunk);
+          const byteLength = intrinsic("byteLength");
+          check(byteLength > 0 &&
+            byteLength <= MEDIA_CHUNK_MAX_BYTES, "unavailable");
+          seen += byteLength;
+          check(seen <= snapshot.sizeBytes, "unavailable");
+          digest.update(Buffer.from(new Uint8Array(
+            intrinsic("buffer"), intrinsic("byteOffset"),
+            byteLength)));
+        }
+      } catch (e) {
+        if (e?.code) throw e;
+        check(false, "unavailable");
+      }
+      check(seen === snapshot.sizeBytes &&
+        digest.digest("base64url") === snapshot.sha256,
+        "unavailable");
+      return;
+    }
     let bytes;
     try {
       bytes = await mediaStore.get({ accountId: snapshot.accountId,
@@ -483,7 +537,7 @@ export function attachments(database, resolve, clock = Date.now,
         typeof blobRef !== "string" ||
         !/^[A-Za-z0-9_-]{8,128}$/.test(blobRef) ||
         !digestOk(sha256) || !Number.isSafeInteger(sizeBytes) ||
-        sizeBytes <= 0 || sizeBytes > 25 * 1024 * 1024 ||
+        sizeBytes <= 0 || sizeBytes > ATTACHMENT_MAX_BYTES ||
         !["image", "voice", "file", "video", "audio", "document"]
           .includes(mediaKind))
       return false;
@@ -610,10 +664,15 @@ export function attachments(database, resolve, clock = Date.now,
     // `unavailable` with the manifest already deleted; the
     // desired-state retry above re-attempts the byte deletion.
     // Flag on without a store, or flag off, never blocks deletion.
-    // Residual: an upload session authorized before this delete
-    // can still put bytes afterwards (orphan ciphertext);
-    // authorizeMedia refuses downloads for deleted manifests, and
-    // reaping orphans is provider-lifecycle work (owner gate).
+    // B85-A: an upload authorized before this delete is now
+    // denied at its next chunk / post-put re-authorization
+    // (media-grants), staged bytes for this blob are killed
+    // by store.remove, and authorizeMedia refuses downloads
+    // for deleted manifests. Residual: this module cannot
+    // revoke live media sessions directly (no wiring here;
+    // sessions() integrator may call media.revokeBlob), and
+    // a store without remove cannot clean a post-put orphan
+    // -- provider lifecycle reaping stays an owner gate.
     if (mediaStore) {
       try {
         await mediaStore.remove({ accountId: removed.accountId,

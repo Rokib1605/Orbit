@@ -148,6 +148,18 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
       subject.length>=1 && subject.length<=512 &&
       typeof thumbprint==="string" && thumbprint.length>=1 &&
       thumbprint.length<=128);
+    // B78-B: key and thumbprint were trusted as a pair, so a
+    // request proving possession of key B could register key
+    // C's thumbprint at claim -- C then signed in as the
+    // account without ever being approved (verified). Bind
+    // them here: public EC P-256 key only, thumbprint must be
+    // exactly that key's JWK thumbprint.
+    try {
+      check(key && key.type==="public" &&
+        key.asymmetricKeyType==="ec" &&
+        key.asymmetricKeyDetails?.namedCurve==="prime256v1" &&
+        await calculateJwkThumbprint(key.export({format:"jwk"}))===thumbprint);
+    } catch { check(false); }
     check(inWindow(readClock(),deadline) && pending.size+starting<256);
     // A2: per-account pending cap so one account cannot fill all
     // approval slots. Account id is known only after the lookup

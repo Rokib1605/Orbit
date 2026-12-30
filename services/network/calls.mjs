@@ -205,6 +205,11 @@ export function expireIfStale(call, now = Date.now()) {
 // Authenticated invite/accept/decline/cancel/end with block, busy,
 // revocation and ring-timeout rules. No media, SDP, ICE or relay
 // credentials pass through here; WebRTC waits for infrastructure.
+// B91-C restart honesty: call state (calls/signals/inviteLog/
+// turnMints below) is in-memory only. A process restart loses
+// every live call: state reads unavailable, nothing rings, busy
+// clears, and clients must simply re-call. No durability or
+// recovery is faked; durable call state is future work.
 import { randomUUID as callUuid } from "node:crypto";
 import { NetworkFailure as CallFailure } from "./delivery.mjs";
 import { validateSignalPayload, turnConfigContract,
@@ -426,8 +431,42 @@ export function callService(database, resolve, clock = Date.now,
     return transact(async (db) => {
       const principal = await resolvePrincipal(db, access);
       callCheck(callee !== principal.accountId);
+      // B91-C: block/friendship loss mid-call was only enforced
+      // when a party next acted on THAT call (act/incoming via
+      // currentCall). A party who blocked (or was blocked) and
+      // simply tried to call someone else stayed busy until
+      // ring/stale expiry -- up to the 4 h connected ceiling.
+      // Revalidate live calls involving the caller first (own
+      // calls, before the new-pair check), then, once the new
+      // pair is permitted, live calls involving the callee.
+      // currentCall ends any no-longer-permitted or stale call.
+      const revalidate = async (accountId) => {
+        for (const c of [...calls.values()])
+          if (c.state !== "ended" &&
+              (c.caller === accountId || c.callee === accountId))
+            await currentCall(db, c.id);
+      };
+      await revalidate(principal.accountId);
       callCheck(await permitted(db, principal.accountId, callee), "unavailable");
+      await revalidate(callee);
       sweep();
+      // B91-C: invite was the one non-idempotent lifecycle op
+      // (accept/hangup/signal-offer already replay). A lost
+      // invite response left the caller with no call id --
+      // incoming() is callee-only -- and every retry failed
+      // busy/unavailable. An exact retry (same caller device,
+      // same callee, same video) returns the live call and
+      // burns no rate allowance; the caller's other device or
+      // a different video intent stays busy/unavailable. The
+      // revalidation above already ended a blocked/stale call,
+      // so a returned call is permitted and live. Synchronous
+      // with the busy check + calls.set below.
+      const existing = [...calls.values()].find(c =>
+        c.state !== "ended" && c.caller === principal.accountId &&
+        c.callee === callee &&
+        c.callerDevice === principal.deviceId &&
+        (video ?? false) === c.video);
+      if (existing) return view(existing);
       // C-F6: per-account invite rate (10/min) so invite/cancel
       // loops cannot fill the global table or harass callees;
       // ended-retained calls no longer count toward the global cap.
@@ -468,7 +507,10 @@ export function callService(database, resolve, clock = Date.now,
     });
   }
 
-  async function act(access, data, work) {
+  // B91-C: stateRead lets the callee's non-accepting devices
+  // read state only (answered-elsewhere arbitration below);
+  // every action op keeps full device binding.
+  async function act(access, data, work, stateRead = false) {
     // B44-A: data.id was re-read for the party/device check,
     // the currentCall reload and the identity re-check, so a
     // getter flipping it mid-act ran work (hangup, signal,
@@ -485,7 +527,8 @@ export function callService(database, resolve, clock = Date.now,
       snap = { id: plainData?.id,
         cameraConsent: plainData?.cameraConsent,
         kind: plainData?.kind, payload: plainData?.payload,
-        after: plainData?.after };
+        after: plainData?.after,
+        reconnecting: plainData?.reconnecting };
     } catch { callCheck(false); }
     callCheck(callUuidOk(snap.id));
     return transact(async (db) => {
@@ -516,7 +559,7 @@ export function callService(database, resolve, clock = Date.now,
         // SDP/ICE therefore never reach the account's other devices.
         if (principal.accountId === call.caller)
           callCheck(principal.deviceId === call.callerDevice, "unavailable");
-        else if (call.calleeDevice)
+        else if (call.calleeDevice && !stateRead)
           callCheck(principal.deviceId === call.calleeDevice, "unavailable");
         call = await currentCall(db, snap.id);
         callCheck(call, "unavailable");
@@ -566,8 +609,25 @@ export function callService(database, resolve, clock = Date.now,
     return view(next);
   });
 
-  const state = (access, data) => act(access, data, (principal, call) =>
-    view(call));
+  // B91-C multi-device arbitration: first-accept wins, and the
+  // callee devices that rang but lost must be able to learn
+  // that -- previously state() from them failed unavailable,
+  // indistinguishable from cancel/decline/timeout/block, even
+  // after the call later ended. Read-only: a losing device
+  // sees a synthetic ended/answered_elsewhere while the call
+  // is live (no live-state leak) and the real ended view once
+  // it ends. Accept/decline/hangup/signal/poll/reconnect/TURN
+  // from that device stay unavailable (device binding intact),
+  // and the caller's other devices never rang, so they keep
+  // no visibility at all.
+  const state = (access, data) => act(access, data, (principal, call) => {
+    if (principal.accountId === call.callee && call.calleeDevice &&
+        principal.deviceId !== call.calleeDevice &&
+        call.state !== "ended")
+      return { ...view(call), state: "ended",
+        endReason: "answered_elsewhere" };
+    return view(call);
+  }, true);
 
   // Device revocation/logout ends that device's live calls.
   function disconnect(accountId, deviceId) {
@@ -600,7 +660,8 @@ export function callService(database, resolve, clock = Date.now,
     // payload burns no quota, advances no state and never
     // reaches the peer's poll. Role/state checks above run
     // first, so a non-party learns nothing from validation.
-    if (hardening) validateSignalPayload(data.kind, data.payload);
+    const validated = hardening
+      ? validateSignalPayload(data.kind, data.payload) : null;
     const queue = signals.get(call.id) ?? [];
     // B16-B AL5: offer/answer are one-shot (REV-03 below), but
     // an exact lost-response retry appended a second copy --
@@ -614,6 +675,60 @@ export function callService(database, resolve, clock = Date.now,
       const prior = queue.find(s2 => s2.from === principal.accountId &&
         s2.kind === data.kind && s2.payload === data.payload);
       if (prior) return { seq: prior.seq, state: call.state };
+    }
+    // B89-A (hardening only; opaque relay above/below is
+    // byte-identical off-flag): cross-message signalling
+    // binding. Previously an answer could precede any offer,
+    // distinct second offer/answer SDPs (renegotiation / ICE
+    // restart shapes) were enqueued while server state tracked
+    // no renegotiation, ICE could carry a ufrag that is not
+    // the sender's SDP ufrag, and trickle continued after
+    // end-of-candidates.
+    // Prior payloads were validated at enqueue under the same
+    // construction-fixed flag, so revalidating them to derive
+    // the binding is exact; refused payloads burn no quota.
+    if (hardening) {
+      const priorSdp = (kind) => {
+        const e = queue.find((s2) => s2.kind === kind);
+        return e ? validateSignalPayload(kind, e.payload).sdp : null;
+      };
+      const iceUfragOf = (summary) => summary.endOfCandidates
+        ? summary.usernameFragment
+        : summary.candidate.ufrag ?? summary.usernameFragment;
+      if (data.kind === "offer") {
+        // Exact retry already deduped above; any other second
+        // offer is renegotiation this protocol does not track.
+        callCheck(priorSdp("offer") === null);
+        for (const e of queue.filter((s2) => s2.kind === "ice" &&
+            s2.from === principal.accountId)) {
+          const u = iceUfragOf(validateSignalPayload("ice", e.payload));
+          callCheck(u === null || u === validated.sdp.iceUfrag);
+        }
+      } else if (data.kind === "answer") {
+        const offerSdp = priorSdp("offer");
+        callCheck(offerSdp !== null && priorSdp("answer") === null);
+        // Note: answer fingerprint/ufrag equality with the
+        // offer is NOT refused: the pinned B40-C fixture (and
+        // loopback clients) use one synthetic identity both
+        // sides; DTLS itself fails a real same-cert handshake.
+        for (const e of queue.filter((s2) => s2.kind === "ice" &&
+            s2.from === principal.accountId)) {
+          const u = iceUfragOf(validateSignalPayload("ice", e.payload));
+          callCheck(u === null || u === validated.sdp.iceUfrag);
+        }
+      } else {
+        const ownSdp = priorSdp(principal.accountId === call.caller
+          ? "offer" : "answer");
+        const u = iceUfragOf(validated);
+        callCheck(ownSdp === null || u === null ||
+          u === ownSdp.iceUfrag);
+        // Nothing trickles after this sender's end-of-candidates
+        // (a duplicate EOC included).
+        for (const e of queue.filter((s2) => s2.kind === "ice" &&
+            s2.from === principal.accountId))
+          callCheck(!validateSignalPayload("ice", e.payload)
+            .endOfCandidates);
+      }
     }
     // REV-02 per-sender quota: neither party can fill the whole
     // queue (200 x 16 KiB) and starve the other's ICE candidates.
@@ -662,11 +777,22 @@ export function callService(database, resolve, clock = Date.now,
       state: call.state };
   });
 
-  const reconnect = (access, data) => act(access, data, (principal, call) => {
+  // B91-C: reconnect was a bare toggle, so a lost-response
+  // retry of "enter reconnecting" declared the call connected
+  // again (and vice versa). Optional desired state
+  // {reconnecting: boolean} is idempotent: already in the
+  // desired state returns the live view unchanged. Absent
+  // field keeps the legacy toggle; shapeless refuses.
+  const reconnect = (access, data) => act(access, data,
+    (principal, call, snap) => {
+    callCheck(snap.reconnecting === undefined ||
+      typeof snap.reconnecting === "boolean");
     callCheck(["connected","reconnecting"].includes(call.state), "unavailable");
-    const next = transition(call,
-      call.state === "connected" ? "reconnecting" : "connected",
-      { now: tick() });
+    const target = snap.reconnecting === undefined
+      ? (call.state === "connected" ? "reconnecting" : "connected")
+      : (snap.reconnecting ? "reconnecting" : "connected");
+    if (target === call.state) return view(call);
+    const next = transition(call, target, { now: tick() });
     calls.set(call.id, next);
     return view(next);
   });
@@ -715,9 +841,13 @@ export function callService(database, resolve, clock = Date.now,
   // inCall drives invisible-call presence hiding;
   // teleportBinding/moveDevice drive the F08 handover.
   // moveDevice swaps the party's bound device, clears the
-  // signal queue + TURN mints (renegotiation on the new
-  // device; SDP/ICE for the old device never carries over)
-  // and drops connected -> reconnecting. Returns false
+  // signal queue (renegotiation on the new device; SDP/ICE
+  // for the old device never carries over) and drops
+  // connected -> reconnecting. B90-B: the TURN mint ledger
+  // is NOT cleared -- the cap is 30 mints per party per
+  // call, and resetting it per handover let repeated moves
+  // farm relay credentials past the cap in one call.
+  // Returns false
   // (no change) unless the call is live and bound exactly
   // to fromDevice for this account.
   const inCall = (accountId) => {
@@ -756,7 +886,7 @@ export function callService(database, resolve, clock = Date.now,
     if (next.state === "connected")
       next = transition(next, "reconnecting", { now: tick() });
     calls.set(callId, next);
-    signals.delete(callId); turnMints.delete(callId);
+    signals.delete(callId); // turnMints kept: B90-B cap ledger
     return true;
   };
 

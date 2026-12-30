@@ -46,10 +46,45 @@ export function timedFetch(fetchImpl, timeoutMs = IDP_FETCH_DEFAULT_TIMEOUT_MS) 
     const caller = snap.signal;
     if (caller !== undefined && !(caller instanceof AbortSignal))
       throw new TypeError("idp_fetch_options_invalid");
+    // B77-A: IdP token/JWKS endpoints must answer directly.
+    // A followed redirect would re-POST the code/verifier
+    // (and client authentication) to a foreign origin and
+    // fetch verification keys from there; openid-client
+    // sets redirect:"manual" today, but timedFetch is the
+    // boundary and must not depend on that. Only
+    // error/manual may pass; absent means error. Methods
+    // are GET (JWKS) / POST (token) only.
+    if (snap.redirect !== undefined &&
+        !["error", "manual"].includes(snap.redirect))
+      throw new TypeError("idp_fetch_options_invalid");
+    if (snap.method !== undefined &&
+        (typeof snap.method !== "string" ||
+          !["GET", "POST"].includes(snap.method.toUpperCase())))
+      throw new TypeError("idp_fetch_options_invalid");
     const deadline = AbortSignal.timeout(timeoutMs);
-    return fetchImpl(url, {
+    const response = await fetchImpl(url, {
       ...snap,
+      redirect: snap.redirect ?? "error",
       signal: caller ? AbortSignal.any([caller, deadline]) : deadline,
     });
+    // B77-A: discovery/JWKS/token documents are small JSON;
+    // a declared multi-megabyte body is a broken or hostile
+    // endpoint, refused before the library buffers it.
+    // (Chunked bodies without content-length remain bounded
+    // by the deadline above; no streaming cap is claimed.)
+    try {
+      const declared = response?.headers?.get?.(
+        "content-length");
+      if (declared !== null && declared !== undefined &&
+          (!/^\d+$/.test(declared) ||
+            Number(declared) > 1_048_576))
+        throw new TypeError("idp_fetch_response_too_large");
+    } catch (e) {
+      if (e instanceof TypeError &&
+          e.message === "idp_fetch_response_too_large")
+        throw e;
+      throw new TypeError("idp_fetch_response_too_large");
+    }
+    return response;
   };
 }

@@ -1,5 +1,8 @@
 import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import pg from "pg";
+import { pinMetrics, instrumentClientQueries } from "./metrics.mjs";
 
 // Internal database boundary, never take configuration from a request.
 export function postgres(connectionString, options = {}) {
@@ -14,7 +17,7 @@ export function postgres(connectionString, options = {}) {
   // throwing schema/poolMax getter crash construction raw
   // (verified) instead of the pinned options refusal.
   // Snapshot each field exactly once.
-  let schema, poolMax;
+  let schema, poolMax, metricsOpt;
   try {
     const schemaOpt = options.schema, poolOpt = options.poolMax;
     schema = schemaOpt === undefined ? "public" : schemaOpt;
@@ -84,6 +87,11 @@ export function postgres(connectionString, options = {}) {
       paramKeys.some((k) => !["sslmode", "application_name",
         "fallback_application_name", "sslnegotiation"].includes(k)))
     throw new Error("Invalid connection string: expected a postgres:// URL");
+  // B93-A: optional instrumentation, read exactly once but
+  // fail-open separately from the pinned options refusal above:
+  // a throwing metrics getter / unusable metrics pin to null
+  // (no-op) and must never block database wiring.
+  try { metricsOpt = options.metrics; } catch { metricsOpt = null; }
   if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 32)
     throw new Error("Invalid poolMax");
   if (typeof schema !== "string" ||
@@ -101,25 +109,118 @@ export function postgres(connectionString, options = {}) {
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
   });
+  // B93-A instrumentation (optional, fail-open): pool-wait and
+  // transaction-duration histograms, transaction/query counters
+  // with fixed enum labels only (never SQL/params), pool client
+  // gauges. Pinned once; a throwing metrics implementation is
+  // swallowed by pinMetrics and cannot break the DB path. With
+  // no metrics the behaviour below is byte-for-byte the old path
+  // apart from the timing reads being skipped.
+  const m = pinMetrics(metricsOpt);
+  const poolGauges = () => {
+    if (!m) return;
+    try {
+      m.gauge("db_pool_clients", { state: "total" }, pool.totalCount);
+      m.gauge("db_pool_clients", { state: "idle" }, pool.idleCount);
+      m.gauge("db_pool_clients", { state: "waiting" },
+        pool.waitingCount);
+    } catch { /* fail-open */ }
+  };
   return {
     // REV13: source-controlled, parameterized single-statement
     // snapshot reads only. Not an authorization or general-purpose
     // SQL API; mutations/lock sequences still require transaction().
-    snapshot: (sql, params = []) => pool.query(sql, params),
-    async transaction(work) {
-      const client = await pool.connect();
-      let discard = false;
+    // B93-A: snapshot latency includes internal pool wait (pg
+    // pool.query checks out a client itself); pool wait is
+    // measured separately on the transaction path.
+    snapshot: async (sql, params = []) => {
+      if (!m) return pool.query(sql, params);
+      const start = performance.now();
       try {
-        await client.query("BEGIN");
-        await client.query("SET LOCAL statement_timeout = '10s'");
-        const result = await work(client);
-        await client.query("COMMIT");
+        const result = await pool.query(sql, params);
+        m.inc("db_queries_total", { kind: "snapshot", outcome: "ok" });
+        m.observe("db_query_ms", { kind: "snapshot", outcome: "ok" },
+          performance.now() - start);
+        poolGauges();
         return result;
       } catch (error) {
-        try { await client.query("ROLLBACK"); } catch { discard = true; }
+        m.inc("db_queries_total",
+          { kind: "snapshot", outcome: "error" });
+        m.observe("db_query_ms", { kind: "snapshot", outcome: "error" },
+          performance.now() - start);
+        poolGauges();
+        throw error;
+      }
+    },
+    async transaction(work) {
+      const txStart = m ? performance.now() : 0;
+      let client;
+      try {
+        client = await pool.connect();
+      } catch (error) {
+        if (m) {
+          m.observe("db_pool_wait_ms", { outcome: "error" },
+            performance.now() - txStart);
+          m.inc("db_transactions_total", { outcome: "connect_error" });
+          m.observe("db_transaction_ms", { outcome: "connect_error" },
+            performance.now() - txStart);
+          poolGauges();
+        }
+        throw error;
+      }
+      if (m) {
+        m.observe("db_pool_wait_ms", { outcome: "ok" },
+          performance.now() - txStart);
+        poolGauges();
+      }
+      let discard = false;
+      // Control statements run on the unwrapped query and are
+      // counted kind=control; work() queries are wrapped
+      // kind=transaction and restored before release.
+      const rawQuery = m
+        ? Function.prototype.bind.call(client.query, client) : null;
+      const control = async (sql) => {
+        if (!m) return client.query(sql);
+        const start = performance.now();
+        try {
+          const result = await rawQuery(sql);
+          m.inc("db_queries_total", { kind: "control", outcome: "ok" });
+          m.observe("db_query_ms", { kind: "control", outcome: "ok" },
+            performance.now() - start);
+          return result;
+        } catch (error) {
+          m.inc("db_queries_total",
+            { kind: "control", outcome: "error" });
+          m.observe("db_query_ms", { kind: "control", outcome: "error" },
+            performance.now() - start);
+          throw error;
+        }
+      };
+      const restore = m
+        ? instrumentClientQueries(client, m, "transaction") : null;
+      try {
+        await control("BEGIN");
+        await control("SET LOCAL statement_timeout = '10s'");
+        const result = await work(client);
+        await control("COMMIT");
+        if (m) {
+          m.inc("db_transactions_total", { outcome: "commit" });
+          m.observe("db_transaction_ms", { outcome: "commit" },
+            performance.now() - txStart);
+        }
+        return result;
+      } catch (error) {
+        try { await control("ROLLBACK"); } catch { discard = true; }
+        if (m) {
+          m.inc("db_transactions_total", { outcome: "rollback" });
+          m.observe("db_transaction_ms", { outcome: "rollback" },
+            performance.now() - txStart);
+        }
         throw error;
       } finally {
+        restore?.();
         client.release(discard);
+        poolGauges();
       }
     },
     close: () => pool.end(),
@@ -149,31 +250,107 @@ export async function migrate(database) {
     throw new Error("migration database unavailable");
   const migrations = await Promise.all(files.map(file =>
     readFile(new URL("./migrations/" + file, import.meta.url), "utf8")));
+  // B97-B migration drift detection: sha256 of each file's
+  // exact bytes, recorded in the ledger at apply time and
+  // re-verified on every migrate(). Before this, editing an
+  // already-applied migration (or applying a later version
+  // over a gap) was invisible: migrate() skipped applied
+  // versions by number alone and resolved as if the schema
+  // matched the shipped files.
+  const checksums = migrations.map(sql =>
+    createHash("sha256").update(sql, "utf8").digest("hex"));
   await pinnedTx(async (db) => {
     // Serialize migration invocations.
     await db.query("SELECT pg_advisory_xact_lock(246187101)");
+    // Fresh ledgers get the checksum column; pre-B97 ledgers
+    // gain it via ALTER (existing rows read back NULL =
+    // legacy, backfilled below on first B97 migrate). Two
+    // statements, not one multi-statement string: the
+    // embedded PGlite adapter speaks extended protocol and
+    // rejects multi-statement queries (verified).
     await db.query(`CREATE TABLE IF NOT EXISTS orbit_migrations (
-      version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+      version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(),
+      checksum text
     )`);
-    for (const [i, sql] of migrations.entries()) {
+    await db.query(`ALTER TABLE orbit_migrations
+      ADD COLUMN IF NOT EXISTS checksum text`);
+    // Pass 1: read and validate the whole applied set before
+    // applying or backfilling anything, so drift/gap refusal
+    // leaves the ledger untouched (the transaction would roll
+    // back anyway; explicit ordering keeps fake adapters and
+    // partial-failure reasoning honest).
+    const UNSHAPED = Symbol("unshaped");
+    const applied = [];
+    for (const [i] of migrations.entries()) {
       const version = i + 1;
-      const prior = await db.query("SELECT version FROM orbit_migrations WHERE version=$1", [version]);
+      const prior = await db.query(
+        "SELECT version, checksum FROM orbit_migrations WHERE version=$1",
+        [version]);
       // B33-B BC6: prior.rows was trusted by length, so a
       // malformed adapter result (rows:"x", a row for another
       // version, duplicates) skipped every migration and
       // migrate() resolved as if the schema were applied.
       // Exactly zero rows, or one row for this version.
+      // B97-B: the checksum, when present, must be exactly a
+      // sha256 hex digest; null/undefined is the legacy
+      // pre-checksum row shape.
       const rows = prior?.rows;
       if (!Array.isArray(rows) || rows.length > 1 ||
           (rows.length === 1 &&
             (!rows[0] || typeof rows[0] !== "object" ||
-             rows[0].version !== version)))
+             Array.isArray(rows[0]) ||
+             rows[0].version !== version ||
+             !(rows[0].checksum === null ||
+               rows[0].checksum === undefined ||
+               (typeof rows[0].checksum === "string" &&
+                /^[0-9a-f]{64}$/.test(rows[0].checksum))))))
         throw new Error("migration_state_invalid");
-      if (rows.length) continue;
+      // null = real pre-B97 ledger row (backfill below);
+      // undefined checksum = result shape without the column
+      // (stub adapters), nothing to backfill through it.
+      applied.push(!rows.length ? undefined
+        : rows[0].checksum === undefined ? UNSHAPED
+        : rows[0].checksum);
+    }
+    // The applied set must be a prefix 1..k: a gap with later
+    // versions applied means out-of-order history (a version
+    // was skipped, deleted from the ledger, or applied by a
+    // different build), and filling the gap now would run it
+    // against a schema it was never written for. Refuse;
+    // readiness() likewise reports not-ready. (A ledger from
+    // a NEWER build, max version > files.length, is refused
+    // by readiness; migrate() cannot see versions it does not
+    // know to ask about and must not downgrade them.)
+    const firstMissing = applied.indexOf(undefined);
+    if (firstMissing !== -1 &&
+        applied.slice(firstMissing).some(c => c !== undefined))
+      throw new Error("migration_state_invalid");
+    const appliedCount = firstMissing === -1
+      ? applied.length : firstMissing;
+    for (let i = 0; i < appliedCount; i++)
+      if (typeof applied[i] === "string" &&
+          applied[i] !== checksums[i])
+        throw new Error("migration_checksum_mismatch");
+    // Legacy rows (checksum NULL from a real pre-B97 ledger):
+    // trust-on-first-use backfill with the shipped file's
+    // digest, establishing the baseline drift detection then
+    // enforces. Refusing instead would brick every existing
+    // database on upgrade; the residual is that drift which
+    // predates B97 is undetectable, recorded in the report.
+    for (let i = 0; i < appliedCount; i++)
+      if (applied[i] === null)
+        await db.query(
+          "UPDATE orbit_migrations SET checksum=$1 " +
+          "WHERE version=$2 AND checksum IS NULL",
+          [checksums[i], i + 1]);
+    // Pass 2: apply the missing suffix in order.
+    for (let i = appliedCount; i < migrations.length; i++) {
       // Source-controlled SQL, no user interpolation. Apply migration atomically.
-      for (const statement of sql.split(";").filter(v => v.trim()))
+      for (const statement of migrations[i].split(";").filter(v => v.trim()))
         await db.query(statement);
-      await db.query("INSERT INTO orbit_migrations(version) VALUES ($1)", [version]);
+      await db.query(
+        "INSERT INTO orbit_migrations(version, checksum) VALUES ($1, $2)",
+        [i + 1, checksums[i]]);
     }
   });
 }

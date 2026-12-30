@@ -1,18 +1,36 @@
-# OpenMLS spike CI job — PATCH-READY, not installed (REV-03).
+# OpenMLS spike CI job — PATCH-READY, not installed (B81 slice A).
 # Workflow files return 403 for the GitHub App used by Muse 1, so
 # this lives in docs/ until the owner (or Muse 2, if its token can)
 # copies it to .github/workflows/openmls-spike.yml. Do NOT enable
-# before spikes/openmls/ exists: the cargo step fails closed, which
-# is intentional — a green run must mean vectors actually ran.
+# before spikes/openmls/ exists: the checks below fail closed,
+# which is intentional — a green run must mean vectors actually
+# ran and the dependency audit actually passed.
 # Flag a05 stays OFF regardless; this job proves the library spike
 # only (interop vectors, add/remove/rejoin, offline commit fetch
 # against existing coordination ops). Exit criteria are in
-# docs/ADDA_GATE_DECISIONS.md.
+# docs/ADDA_GATE_DECISIONS.md and docs/ADDA_OPENMLS_EVALUATION_B81.md.
+#
+# B81 hardening vs REV-03 version:
+# - REMOVED error-silencing from cargo-audit install and run. Audit
+#   install failure fails the job; audit findings fail the job.
+#   Waivers live only in spikes/openmls/.cargo/audit.toml (CI must
+#   verify cargo-audit actually reads it from the spike dir), each with a
+#   written reason + expiry (see evaluation doc section 7).
+# - Cargo.lock must exist and be committed; builds are --locked.
+# - content-debug / crypto-debug features must be absent from
+#   the resolved graph (they print content / key material).
+# - Vector step must produce its count report; silence = fail.
+# Still to pin at install time (do not invent here): full-length
+# SHAs for the two actions below and the cargo-audit version.
+# Until pinned, this workflow is lab-grade, not promotion-grade.
 name: openmls-spike
 on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: openmls-spike
+  cancel-in-progress: false
 jobs:
   openmls-spike:
     runs-on: ubuntu-latest
@@ -20,11 +38,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Spike crate must exist (fail closed until it lands)
-        run: test -f spikes/openmls/Cargo.toml
-      - name: Build + test vectors
-        run: cargo test --manifest-path spikes/openmls/Cargo.toml --locked
-      - name: Dependency audit
+      - name: Record toolchain
         run: |
-          cargo install cargo-audit --locked || true
-          cargo audit --file spikes/openmls/Cargo.lock || true
+          rustc -V
+          cargo -V
+      - name: Spike crate and lockfile must exist (fail closed)
+        run: |
+          test -f spikes/openmls/Cargo.toml
+          test -f spikes/openmls/Cargo.lock
+          test -f spikes/openmls/vectors.lock.json
+      - name: Debug features must be absent
+        run: |
+          if cargo tree --manifest-path spikes/openmls/Cargo.toml \
+               --locked -e features --prefix none \
+             | grep -E 'content-debug|crypto-debug'; then
+            echo "FAIL: content-debug/crypto-debug in feature graph"
+            exit 1
+          fi
+      - name: Build + test vectors
+        run: |
+          set -o pipefail
+          cargo test --manifest-path spikes/openmls/Cargo.toml \
+            --locked -- --nocapture 2>&1 | tee spike-test.log
+          grep -q 'VECTORS_RAN' spike-test.log
+      - name: Dependency audit (fail closed, never silenced)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file spikes/openmls/Cargo.lock \
+            --deny warnings

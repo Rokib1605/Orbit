@@ -1,6 +1,6 @@
 // Single-process, bounded long polling for the local lab. No open DB
 // transaction across an await. Reauthorize on each wake, including timeout.
-import { check } from "../identity/store.mjs";
+import { check } from "../identity/errors.mjs";
 
 export function watchers(timeout = 20000) {
   // REV-16 adversarial: NaN/Infinity/negative timeouts are
