@@ -6,7 +6,7 @@
 import { validReply, checkEcho, stream, converged } from "./load-soak-checks.mjs";
 import { randomUUID as uuid } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { performance } from "node:perf_hooks";
+import { performance, monitorEventLoopDelay } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { testDatabase } from "../services/network/test/database-fixture.mjs";
 import { sessions } from "../services/network/sessions.mjs";
@@ -92,6 +92,13 @@ async function run() {
     const base=`http://127.0.0.1:${port}`;
     const samples={send:[],sync:[],typing_set:[],room_state:[]},errors={},refreshSamples=[];
     let limited=0,attempted=0,refreshAttempted=0;
+    const limitResponses = {};
+    const workerDurations = [];
+    function recordLimit(operation, status) {
+      limited++;
+      const key = operation + ":" + status;
+      limitResponses[key] = (limitResponses[key] ?? 0) + 1;
+    }
     const rotations=Array(clients).fill(0);
     const error=(key)=>errors[key]=(errors[key]??0)+1;
     async function request(access,op,data) {
@@ -100,7 +107,7 @@ async function run() {
       try {
         const response=await fetch(base+"/v1/rpc",{method:"POST",signal:AbortSignal.timeout(15000),headers:{"content-type":"application/json",authorization:`Bearer ${access}`},body:JSON.stringify({version:1,op,data})});
         const body=await response.json();
-        if (body?.error?.code==="rate_limited") {limited++;return null;}
+        if (body?.error?.code==="rate_limited") {recordLimit(op,response.status);return null;}
         if (!response.ok || body?.error) {error(op+":"+(body?.error?.code??response.status));return null;}
         if (response.status!==200 || !validReply(op,data,body)) {
           error(op+":invalid_reply");return null;
@@ -115,7 +122,7 @@ async function run() {
       try {
         const response=await fetch(base+"/v1/session/refresh",{method:"POST",signal:AbortSignal.timeout(15000),headers:{"content-type":"application/json"},body:JSON.stringify({refresh:pair.refresh})});
         const body=await response.json();
-        if (body?.error?.code==="rate_limited") {limited++;error("refresh:rate_limited");return null;}
+        if (body?.error?.code==="rate_limited") {recordLimit("refresh",response.status);error("refresh:rate_limited");return null;}
         const next=body.result;
         if (response.status!==200 || !validReply("refresh",pair,body)) {error("refresh:"+(body?.error?.code??response.status));return null;}
         refreshSamples.push(performance.now()-started);
@@ -123,11 +130,21 @@ async function run() {
       } catch {error("refresh:network");return null;}
     }
     const envelope=Buffer.from("synthetic load packet").toString("base64url");
+    const lag = monitorEventLoopDelay({resolution:10});
+    lag.enable();
     const start=performance.now(),deadline=start+durationS*1000,cpu0=process.cpuUsage();
     let peakRss=process.memoryUsage().rss;
     const observe=()=>{peakRss=Math.max(peakRss,process.memoryUsage().rss);};
     timer=setInterval(observe,1000);
-    if (workerMs) worker=startWorkerLoop({intervalMs:workerMs,run:async()=>{await s.workers.runOnce({});workerTicks++;},onError:()=>{workerErrors++;error("worker:tick");}});
+    if (workerMs) worker=startWorkerLoop({intervalMs:workerMs,run:async()=>{
+      const tick = performance.now();
+      try {
+        await s.workers.runOnce({});
+        workerTicks++;
+      } finally {
+        workerDurations.push(performance.now()-tick);
+      }
+    },onError:()=>{workerErrors++;error("worker:tick");}});
     let verifiedEchoes=0;
     const readers=person.map(()=>({cursor:0,history:stream()}));
     const counts=new Map(rooms.map(room=>[room.id,workerMs?1:0]));
@@ -181,6 +198,13 @@ async function run() {
     }
     if (refreshEvery && rotations.some(n=>n===0)) error("refresh:client_not_exercised");
     clearInterval(timer);timer=null;observe();
+    lag.disable();
+    const eventLoopDelayMs = {
+      resolutionMs:10,
+      p95:lag.percentile(95)/1e6,
+      p99:lag.percentile(99)/1e6,
+      max:lag.max/1e6
+    };
     const elapsedMs=Math.round(performance.now()-start),cpu=process.cpuUsage(cpu0);
     const successful=Object.values(samples).reduce((n,v)=>n+v.length,0);
     // Drain the final tail after all writers and workers stop. Keep these
@@ -214,7 +238,7 @@ async function run() {
       else error("drain:divergence");
     }
     const convergence={verifiedRooms,verifiedReaders,probes,elapsedMs:Math.round(performance.now()-drainStart)};
-    const report={convergence,synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,verifiedEchoes,successfulRpc:successful,rateLimited:limited,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
+    const report={convergence,synthetic:true,loopbackOnly:true,database:"real disposable PostgreSQL",clients,rooms:rooms.length,durationS,intervalMs,elapsedMs,attemptedRpc:attempted,verifiedEchoes,successfulRpc:successful,rateLimited:limited,limitResponses,eventLoopDelayMs,errors,clientsExercised:cycles.filter(n=>n>0).length,minCycles:Math.min(...cycles),rpcPerSecond:Math.round(successful*10000/elapsedMs)/10,latencyMs:Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,stats(v)])),applicationPeakRssMb:Math.round(peakRss/1048576),applicationCpuMs:Math.round((cpu.user+cpu.system)/1000),refresh:{everyCycles:refreshEvery,attempted:refreshAttempted,successful:refreshSamples.length,clientsRotated:rotations.filter(n=>n>0).length,minRotations:Math.min(...rotations),latencyMs:stats(refreshSamples)},worker:{intervalMs:workerMs,durationMs:stats(workerDurations),ticks:workerTicks,errors:workerErrors,scheduledSeeded,scheduledSent,scheduledFailed}};
     console.log(JSON.stringify(report,null,2));
     if (json) await writeFile(json,JSON.stringify(report,null,2)+"\n");
     if (Object.keys(errors).length || limited || successful!==attempted || refreshAttempted!==refreshSamples.length || report.clientsExercised!==clients) process.exitCode=1;
