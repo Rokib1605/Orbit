@@ -52,6 +52,20 @@ def network_checks(root, domain):
     require((target.text or "").strip() == domain, "Wrong local endpoint")
 
 
+def compiled_network_checks(root, tree, domain):
+    # Some apkanalyzer builds omit text nodes in binary XML. Require aapt
+    # to show exactly one literal under domain and compare both when present.
+    values = [line.strip() for line in tree.splitlines() if line.strip().startswith("C:")]
+    require(values == ['C: "' + domain + '"'], "Wrong compiled endpoint")
+    require(re.search(r"(?m)^    E: domain .*?\n(?:      A: [^\n]*\n)*      C: ", tree),
+            "Endpoint must belong to the domain element")
+    target = root.find("domain-config/domain")
+    require(target is not None, "Missing domain")
+    if target.text is None:
+        target.text = domain
+    network_checks(root, domain)
+
+
 def run(*args):
     return subprocess.check_output(args, text=True, timeout=90)
 
@@ -85,9 +99,8 @@ def audit(apk):
             require(re.search(r"resource 0x%08x .*:xml/alpha_network\b" % ident, resources),
                     "Manifest points to another resource")
         xml = run(analyzer, "resources", "xml", "--file", configs[0], apk)
-        print("Compiled lab rule", repr(xml[:700]), flush=True)
-        print("SDK resource tree", run(build / "aapt", "dump", "xmltree", apk, configs[0])[:700], flush=True)
-        network_checks(ET.fromstring(xml), domain)
+        tree = run(build / "aapt", "dump", "xmltree", apk, configs[0])
+        compiled_network_checks(ET.fromstring(xml), tree, domain)
     print("PASS", package, label, digest.hexdigest(), "local exception", domain or "none")
 
 

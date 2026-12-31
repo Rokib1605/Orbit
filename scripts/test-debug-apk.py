@@ -75,6 +75,15 @@ class DebugArtifactTests(unittest.TestCase):
                 root.find(key).set(attr, value)
                 self.assertRaises(ValueError, check.network_checks, root, "127.0.0.1")
 
+    def test_missing_sdk_text_requires_exact_literal_in_tree(self):
+        root = network()
+        root.find("domain-config/domain").text = None
+        tree = '    E: domain (line=4)\n      A: includeSubdomains=false\n      C: "127.0.0.1"\n'
+        check.compiled_network_checks(root, tree, "127.0.0.1")
+        for bad in ["", tree * 2, tree.replace("127.0.0.1", "example.invalid"),
+                    tree.replace("E: domain", "E: base-config")]:
+            self.assertRaises(ValueError, check.compiled_network_checks, network(), bad, "127.0.0.1")
+
     def test_extra_exception(self):
         root = network()
         ET.SubElement(root.find("domain-config"), "domain").text = "example.invalid"
