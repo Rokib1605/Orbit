@@ -1,0 +1,82 @@
+name: ADDA isolated image verification
+on:
+  push:
+    branches: [codex/adda-rev20-image-check]
+  pull_request:
+    paths:
+      - 'Dockerfile*'
+      - '.dockerignore'
+      - 'services/network/**'
+      - 'services/identity/**'
+      - '.github/workflows/adda-image-check.yml'
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe: [Dockerfile, services/network/Dockerfile]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build isolated runtime
+        run: docker build -f "${{ matrix.recipe }}" -t adda-ci .
+      - name: Check runtime contents and production lab refusal
+        run: |
+          set -euo pipefail
+          docker run --rm --network none adda-ci node --input-type=module -e '
+            import { existsSync } from "node:fs";
+            import assert from "node:assert/strict";
+            assert.notEqual(process.getuid(), 0);
+            assert.equal(process.env.NODE_ENV, "production");
+            for (const path of ["services/identity/fixture.mjs", "services/network/enrollment-lab.mjs", ".env", ".git"])
+              assert.equal(existsSync(path), false, path);
+            await import("./services/identity/provider.mjs");
+          '
+          code=0
+          output=$(timeout 20 docker run --rm --network none -e ADDA_ALLOW_LAB_SERVER=1 adda-ci 2>&1) || code=$?
+          test "$code" = 2
+          grep -q refusing_lab_server_in_production <<< "$output"
+      - name: Migrate, verify health, restart without migration and stop cleanly
+        run: |
+          set -euo pipefail
+          trap 'docker rm -fv api db >/dev/null 2>&1 || true' EXIT
+          export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          export OIDC_CLIENT_SECRET=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$OIDC_CLIENT_SECRET"
+          export DATABASE_URL="postgresql://adda:$POSTGRES_PASSWORD@127.0.0.1:5432/adda_staging"
+          docker run -d --name db --network none -e POSTGRES_USER=adda -e POSTGRES_DB=adda_staging \
+            -e POSTGRES_PASSWORD postgres:17-alpine
+          for i in {1..45}; do
+            if docker exec db pg_isready -h 127.0.0.1 -U adda -d adda_staging; then break; fi
+            sleep 1
+          done
+          docker exec db pg_isready -h 127.0.0.1 -U adda -d adda_staging
+          for migrate in 1 0; do
+            docker run -d --name api --network container:db --health-interval=3s \
+              -e DATABASE_URL -e ADDA_MODE=staging -e ADDA_ALLOW_LOCAL_DB=1 \
+              -e ADDA_SYNTHETIC_DATA=1 -e ADDA_MIGRATE="$migrate" \
+              -e OIDC_ISSUER=https://id.example.invalid -e OIDC_CLIENT_ID=ci-client \
+              -e OIDC_CLIENT_SECRET -e OIDC_REDIRECT_URI=https://client.example.invalid/callback adda-ci
+            for i in {1..45}; do
+              if [ "$(docker inspect -f '{{.State.Running}}' api)" != true ]; then docker logs --tail 20 api; exit 1; fi
+              if [ "$(docker inspect -f '{{.State.Health.Status}}' api)" = healthy ]; then break; fi
+              sleep 1
+            done
+            test "$(docker inspect -f '{{.State.Health.Status}}' api)" = healthy
+            docker exec api node --input-type=module -e '
+              for (const path of ["/healthz", "/readyz"]) {
+                const r = await fetch("http://127.0.0.1:4184"+path, {signal: AbortSignal.timeout(5000), redirect:"error"});
+                console.log(path, r.status);
+                if (r.status !== 200) process.exit(1);
+              }
+            '
+            docker stop -t 20 api
+            test "$(docker inspect -f '{{.State.ExitCode}}' api)" = 0
+            docker rm -v api
+          done
