@@ -79,7 +79,9 @@ def audit(apk):
     if domain:
         if ref != "@xml/alpha_network":
             resources = run(build / "aapt", "dump", "resources", apk)
-            ident = int(ref.lstrip("@"), 0)
+            match = re.fullmatch(r"@(?:ref/)?(0x[0-9a-fA-F]{8}|[0-9]+)", ref)
+            require(match, "Unknown compiled resource reference")
+            ident = int(match.group(1), 0)
             require(re.search(r"resource 0x%08x .*:xml/alpha_network\b" % ident, resources),
                     "Manifest points to another resource")
         network_checks(ET.fromstring(run(analyzer, "resources", "xml", "--file", configs[0], apk)), domain)
