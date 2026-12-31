@@ -1,0 +1,54 @@
+name: Verify PR 28 Android artifact gates
+on:
+  push:
+    branches: [codex/adda-rev30-check-integration]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: ORBIT-Alpha-USB
+            source: 53034014492
+          - artifact: ORBIT-Alpha-M03-Preview
+            source: 53034014482
+          - artifact: ORBIT-Network-Lab
+            source: 53034442901
+            expected: 056cccab01000eb8ab6fed50d084d105752c703f
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check source run identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/${{ matrix.source }} --jq '.head_sha')" = '${{ matrix.expected || 'ff804b1747b3f33b93f77686e923004f81ee85d2' }}'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source }}
+      - name: Run the exact artifact gate from the candidate
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.artifact }}" = ORBIT-Alpha-M03-Preview ]]; then
+            cp artifacts/* apps/mobile/
+            cd apps/mobile
+            python3 ../../scripts/check-debug-apk.py ORBIT-Alpha-M03-Preview.apk
+          else
+            cp artifacts/* .
+            if [[ "${{ matrix.artifact }}" = ORBIT-Network-Lab ]]; then
+              export ORBIT_AVD_NETWORK=1
+            fi
+            # Stop after verification and before the emulator environment is initialized.
+            sed '/^export PATH=/,$d' tests/alpha-avd.sh > "$RUNNER_TEMP/readback.sh"
+            grep -q 'python3 scripts/check-debug-apk.py' "$RUNNER_TEMP/readback.sh"
+            bash "$RUNNER_TEMP/readback.sh"
+          fi
