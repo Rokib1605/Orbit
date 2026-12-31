@@ -120,10 +120,17 @@ const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g
 const OPAQUE = /[A-Za-z0-9_-]{32,}/g;
 
 export function scrubString(text, secrets = []) {
-  let out = String(text);
+  // B59-C: a throwing toString / secret-element getter
+  // crashed the logger raw (verified); unreadable text is
+  // [redacted] and unreadable secrets degrade to pattern
+  // scrubbing only, never a raw throw.
+  let out;
+  try { out = String(text); } catch { return REDACTED; }
   // B4-B Z2: a non-array secrets argument (string/object) used
   // to iterate characters or throw; the logger must not throw.
-  if (!Array.isArray(secrets)) secrets = [];
+  try {
+    secrets = Array.isArray(secrets) ? [...secrets] : [];
+  } catch { secrets = []; }
   for (const secret of secrets)
     if (typeof secret === "string" && secret.length >= 4)
       out = out.split(secret).join(REDACTED);
@@ -160,7 +167,18 @@ export function redactForLog(value, options = {}, depth = 0, seen = new WeakSet(
   //   secret in its own error message; every property read is
   //   guarded and degrades to [redacted];
   // - null/non-object options destructured-threw.
-  const secrets = Array.isArray(options?.secrets) ? options.secrets : [];
+  // B59-C: options.secrets was read twice (Array.isArray +
+  // value) outside the guard, so a flipping/throwing getter
+  // crashed the logger raw (verified). Read exactly once,
+  // guarded; array/shapeless options carry no secrets.
+  let secrets = [];
+  try {
+    // Secrets are honoured from any object shape: scrubbing
+    // more is the fail-closed direction for a logger.
+    const opt = options && typeof options === "object"
+      ? options.secrets : undefined;
+    if (Array.isArray(opt)) secrets = [...opt];
+  } catch { secrets = []; }
   try {
     if (typeof value === "string")
       return scrubString(value.slice(0, 8192), secrets).slice(0, MAX_STRING);
@@ -227,7 +245,20 @@ export function redactForLog(value, options = {}, depth = 0, seen = new WeakSet(
 // shapes (anything else becomes "invalid"), fields pass through
 // redactForLog. ts is caller-supplied in tests for determinism.
 export function safeLogLine(level, event, fields = {}, options = {}) {
-  const { secrets = [], ts } = options ?? {};
+  // B59-C: options were destructured unguarded (throwing
+  // getter crashed raw, verified) and an array carrying
+  // secrets/ts was honoured like plain options. Snapshot
+  // once, guarded; shapeless options carry neither.
+  let secrets = [], ts;
+  try {
+    if (options && typeof options === "object") {
+      const s = options.secrets;
+      if (Array.isArray(s)) secrets = [...s];
+      // ts is honoured only from plain options (array
+      // options carrying ts are shapeless wiring).
+      if (!Array.isArray(options)) ts = options.ts;
+    }
+  } catch { secrets = []; ts = undefined; }
   const safeLevel = ["debug", "info", "warn", "error"].includes(level) ? level : "info";
   const safeEvent = typeof event === "string" && /^[a-z0-9_]{1,64}$/.test(event)
     ? event : "invalid_event";
@@ -250,8 +281,23 @@ export function safeLogLine(level, event, fields = {}, options = {}) {
 // Labels only in the result, so a failing scan does not itself
 // print the secret into CI logs.
 export function scanForSecrets(text, labelled) {
-  const haystack = String(text);
-  return Object.entries(labelled ?? {})
-    .filter(([, v]) => typeof v === "string" && v.length >= 4 && haystack.includes(v))
-    .map(([label]) => label);
+  // B59-C: unreadable text/labelled values threw raw out of
+  // the scanner (verified). A scanner that cannot read its
+  // input cannot prove it clean: report the label(s).
+  let haystack = null;
+  try { haystack = String(text); } catch { haystack = null; }
+  let keys = [];
+  try {
+    keys = labelled && typeof labelled === "object"
+      ? Object.keys(labelled) : [];
+  } catch { keys = []; }
+  const leaked = [];
+  for (const label of keys) {
+    let v;
+    try { v = labelled[label]; } catch { leaked.push(label); continue; }
+    if (typeof v !== "string" || v.length < 4) continue;
+    if (haystack === null || haystack.includes(v))
+      leaked.push(label);
+  }
+  return leaked;
 }

@@ -94,7 +94,10 @@ test("AG2 future-dated MLS commits burn no commit rate", async (t) => {
         [uuid(), room, 2000 + i, dA, new Date(T)]);
   });
   await assert.rejects(mls.commit("A",
-    { room, commitId: uuid(), epoch: 1, commit: "abc", add: [], remove: [] }),
+    // B99-A: distinct blob -- reusing "abc" now trips the
+    // B83-C replay-hash id_conflict before the rate check
+    // this arm exists to prove.
+    { room, commitId: uuid(), epoch: 1, commit: "abd", add: [], remove: [] }),
     (e) => e.code === "rate_limited");
 });
 

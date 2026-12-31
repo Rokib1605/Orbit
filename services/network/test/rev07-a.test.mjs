@@ -229,6 +229,6 @@ test("REV-07A cleanup: sections, skip note, failure isolation", async (t) => {
     }),
   };
   const skipped = await databaseCleanup(lockedOut).runOnce();
-  assert.equal(skipped.skipped.length, 23);  // +focus (B47-B) +circles (B46-B)
+  assert.equal(skipped.skipped.length, 60); // +messageLayers/vault (B63-B) // +doubleLock (B62-B) // +bluff/shield (B57-B) // +minute/table (B56-B) // +switch/said/joke/mic (B55-B) // +memory/search/glossary/drafts (B54-B) // +teleport (B52-B)  // +blind (B51-B) // +thoughts (B50-B) // +echo (B49-B)  // +pulse (B48-B) +focus (B47-B) +circles (B46-B)
   assert.equal(skipped.sessions + skipped.invites, 0);
 });

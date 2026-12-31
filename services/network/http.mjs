@@ -1,11 +1,14 @@
 // Synthetic authenticated HTTP adapter. Never expose this listener publicly;
 // managed identity, verified devices, HTTPS and CP02 are separate gates.
 import { createServer } from "node:http";
+import { performance } from "node:perf_hooks";
 import { rpc } from "./rpc.mjs";
 import { NetworkFailure } from "./delivery.mjs";
-import { attributeSource, parseTrustedProxies } from "./source-attribution.mjs";
+import { attributeSource, bindAddressClass, normalizeIp,
+  parseTrustedProxies } from "./source-attribution.mjs";
 import { safeLogLine } from "./log-redaction.mjs";
 import { createRefreshLimiter } from "./refresh-limiter.mjs";
+import { pinMetrics } from "./metrics.mjs";
 
 const MAX_BODY = 64 * 1024;
 // AUTONOMOUS-B adversarial: throttle buckets keyed by rotating
@@ -17,8 +20,25 @@ const MAX_BODY = 64 * 1024;
 // until entries expire; existing keys keep their allowance.
 // Pruning is itself rate-limited so a flood of new keys cannot
 // force repeated full scans. Exported for unit tests.
-export function createBucketLimiter({maxKeys = 10000, windowMs = 60000,
-  now = Date.now} = {}) {
+export function createBucketLimiter(options = {}) {
+  // B56-C: options were destructured in the signature, so a
+  // throwing getter / null / array crashed raw instead of
+  // the pinned options refusal below (refresh-limiter
+  // parity). Snapshot each option exactly once; unreadable
+  // or shapeless wiring is the same refusal as bad values.
+  let maxKeys, windowMs, now;
+  try {
+    if (!options || typeof options !== "object" ||
+        Array.isArray(options))
+      throw new Error("invalid bucket limiter options");
+    const maxOpt = options.maxKeys, windowOpt = options.windowMs,
+      nowOpt = options.now;
+    maxKeys = maxOpt === undefined ? 10000 : maxOpt;
+    windowMs = windowOpt === undefined ? 60000 : windowOpt;
+    now = nowOpt === undefined ? Date.now : nowOpt;
+  } catch {
+    throw new Error("invalid bucket limiter options");
+  }
   // AUTONOMOUS-NEXT2-A adversarial: unvalidated options failed
   // open -- maxKeys:NaN made the distinct-key cap comparison
   // always false (unbounded map, the exact AUTONOMOUS-B bug),
@@ -72,7 +92,10 @@ export function createBucketLimiter({maxKeys = 10000, windowMs = 60000,
   };
   return { allowed, size: () => buckets.size };
 }
-const LOOPBACK = new Set(["127.0.0.1", "::1"]);
+// B96-A: bind classification lives in source-attribution.mjs
+// (bindAddressClass), shared with config.mjs ADDA_BIND_HOST
+// validation; loopback is the default, an exact private
+// bridge literal needs the explicit ack option below.
 const fail = (res, status, code) => send(res, status, {version: 1, error: {code}});
 function send(res, status, body) {
   const text = JSON.stringify(body);
@@ -81,6 +104,11 @@ function send(res, status, body) {
     "content-length": Buffer.byteLength(text),
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    // B97-B defence in depth (the Caddy edge sets these too):
+    // a JSON API response must never be framed or leak a
+    // referrer if a client/browser reaches it directly.
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
     "connection": "close",
   });
   res.end(text);
@@ -107,7 +135,73 @@ async function readJson(req) {
 function bearer(req) {
   return /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? "")?.[1];
 }
-export function createNetworkServer(session, {host = "127.0.0.1", port = 0, readiness = null, maxInflight = 256, flags = undefined, ceremony = null, trustedProxies = undefined, logger = null} = {}) {
+export function createNetworkServer(session, options = {}) {
+  // B51-C: options were destructured (a throwing getter crashed
+  // construction raw) and ceremony/flags/session methods were
+  // re-read per request, so swapping ceremony.begin or
+  // flags.enabled after wiring retargeted the auth routes /
+  // opened a flag-off route, and the enabled typeof-check and
+  // call could see different functions. Snapshot every option
+  // and wiring method exactly once (intrinsic bind); unreadable
+  // wiring fails closed (no ceremony, flags unavailable rather
+  // than the rpc lab default, trust nobody), never raw.
+  const flagsUnavailable = Object.freeze({
+    enabled: () => false, opEnabled: () => false });
+  const opt = (field, fallback) => {
+    try {
+      if (!options || typeof options !== "object" ||
+          Array.isArray(options)) return fallback;
+      const value = options[field];
+      return value === undefined ? fallback : value;
+    } catch { return fallback; }
+  };
+  const rawHost = opt("host", "127.0.0.1");
+  // Canonical form is what listen() and the Host-authority
+  // check below both use (mapped/expanded spellings collapse).
+  const host = typeof rawHost === "string" &&
+      rawHost === rawHost.trim() && !rawHost.includes("%")
+    ? normalizeIp(rawHost) ?? rawHost : rawHost;
+  const privateBindAck = opt("privateBindAck", false);
+  const port = opt("port", 0);
+  const readiness = opt("readiness", null);
+  const maxInflight = opt("maxInflight", 256);
+  // Explicit non-object options must not fall through to the
+  // rpc() lab-flag default; omitted options keep it (tests).
+  let flags;
+  if (!options || typeof options !== "object" ||
+      Array.isArray(options))
+    flags = options === undefined ? undefined : flagsUnavailable;
+  else {
+    // A throwing flags getter is unavailable, never the lab
+    // default opt() would fall back to.
+    try { flags = options.flags; } catch { flags = flagsUnavailable; }
+  }
+  const ceremony = opt("ceremony", null);
+  // B93-A: optional instrumentation, snapshot once + pinned.
+  // Unusable/throwing metrics pin to null or fail-open per call;
+  // no metrics route is exposed (snapshot is programmatic only,
+  // see app.metrics below) so this cannot leak to clients.
+  const metricsOpt = opt("metrics", null);
+  const m = pinMetrics(metricsOpt);
+  const trustedProxies = opt("trustedProxies", undefined);
+  const logger = opt("logger", null);
+  const pinMethod = (obj, name) => {
+    try {
+      // B63-C: array ceremony/flags/session pinned methods.
+      if (!obj || typeof obj !== "object" ||
+          Array.isArray(obj)) return null;
+      const fn = obj[name];
+      return typeof fn === "function"
+        ? Function.prototype.bind.call(fn, obj) : null;
+    } catch { return null; }
+  };
+  const ceremonyMethods = Object.freeze(Object.fromEntries(
+    ["begin", "finish", "requestDeviceApproval", "reviewDevice",
+     "decideDevice", "claimDevice", "recover"]
+      .map((name) => [name, pinMethod(ceremony, name)])));
+  const flagsEnabled = flags === undefined
+    ? null : pinMethod(flags, "enabled");
+  const sessionRotate = pinMethod(session, "rotate");
   // Codex HTTP lifecycle: configurable admission cap (default is
   // union's hardcoded 256); invalid values fail at construction.
   if (!Number.isSafeInteger(maxInflight) || maxInflight < 1 || maxInflight > 256)
@@ -127,7 +221,21 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     if (typeof logger !== "function") return;
     try { logger(safeLogLine("error", event, fields)); } catch { /* ignore */ }
   };
-  if (!LOOPBACK.has(host)) throw new Error("Refusing non-loopback bind in synthetic network lab");
+  // B96-A defence in depth: config.mjs already validated
+  // ADDA_BIND_HOST, but a direct caller must not widen the
+  // listener by passing a host alone. Loopback literals bind
+  // as before; an exact private literal binds only with
+  // privateBindAck === true (server.mjs passes the validated
+  // config.bindPrivate) AND a non-empty trusted-proxy set of
+  // loopback/private edge addresses. Wildcard, public,
+  // link-local, hostname and non-canonical forms are refused
+  // unconditionally, ack or not.
+  const bindClass = bindAddressClass(host);
+  if (bindClass !== "loopback" &&
+      !(bindClass === "private" && privateBindAck === true &&
+        trusted.size > 0 &&
+        [...trusted].every((ip) => bindAddressClass(ip))))
+    throw new Error("Refusing non-loopback bind in synthetic network lab");
   // REV-15 adversarial: a string port is a unix-socket path to
   // Node listen(), silently replacing the loopback TCP bind
   // above with an IPC socket (verified); null meant ephemeral.
@@ -139,7 +247,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   // keeps the rpc() lab-test default (env-derived, lab when
   // ADDA_MODE is unset) for embedded tests only; a deployed
   // caller must never rely on that re-derivation.
-  const dispatch = rpc(session, flags);
+  const dispatch = rpc(session, flags, metricsOpt);
   // INT-next4 SEC-02 ceremony wiring (synthetic, flag-off):
   // enrollment begin/finish + device-approval routes exist ONLY
   // when the entrypoint passes a ceremony object AND the
@@ -159,10 +267,9 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   // Any wiring defect is now simply "route does not exist".
   const ceremonyEnabled = (op) => {
     try {
-      return ceremony !== null && typeof ceremony === "object" &&
-        typeof ceremony[op.method] === "function" &&
-        flags !== undefined && typeof flags?.enabled === "function" &&
-        flags.enabled("oidc_ceremony") === true;
+      return typeof ceremonyMethods[op.method] === "function" &&
+        flagsEnabled !== null &&
+        flagsEnabled("oidc_ceremony") === true;
     } catch { return false; }
   };
   const tok = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{43}$/.test(v);
@@ -187,32 +294,32 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     [["/v1/auth/start", "/v1/enrollment/begin"],
       {method: "begin", bucket: "begin",
        fields: {spki: spkiShape},
-       fn: (access, d, source) => ceremony.begin(d.spki, undefined, source)}],
+       fn: (access, d, source) => ceremonyMethods.begin(d.spki, undefined, source)}],
     [["/v1/auth/callback", "/v1/enrollment/finish"],
       {method: "finish", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.finish(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.finish(d.handle, d.callback, d.signature)}],
     [["/v1/auth/approval/request", "/v1/enrollment/request-approval"],
       {method: "requestDeviceApproval", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.requestDeviceApproval(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.requestDeviceApproval(d.handle, d.callback, d.signature)}],
     [["/v1/auth/approval/review", "/v1/enrollment/review"],
       {method: "reviewDevice", bucket: "auth",
        protected: true, fields: {id: tok, spki: spkiShape},
-       fn: (access, d) => ceremony.reviewDevice(access, d.id, d.spki)}],
+       fn: (access, d) => ceremonyMethods.reviewDevice(access, d.id, d.spki)}],
     [["/v1/auth/approval/decide", "/v1/enrollment/decide"],
       {method: "decideDevice", bucket: "auth",
        protected: true,
        fields: {id: tok, handle: tok, approve: (v) => typeof v === "boolean", signature: sigShape},
-       fn: (access, d) => ceremony.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
+       fn: (access, d) => ceremonyMethods.decideDevice(access, d.id, d.handle, d.approve, d.signature)}],
     [["/v1/auth/approval/claim", "/v1/enrollment/claim"],
       {method: "claimDevice", bucket: "claim",
        fields: {id: tok, signature: sigShape},
-       fn: (access, d) => ceremony.claimDevice(d.id, d.signature)}],
+       fn: (access, d) => ceremonyMethods.claimDevice(d.id, d.signature)}],
     [["/v1/auth/recovery"],
       {method: "recover", bucket: "exchange",
        fields: {handle: tok, callback: callbackShape, signature: sigShape},
-       fn: (access, d) => ceremony.recover(d.handle, d.callback, d.signature)}],
+       fn: (access, d) => ceremonyMethods.recover(d.handle, d.callback, d.signature)}],
   ];
   const ceremonyOps = new Map(ceremonyOpDefs.flatMap(
     ([paths, op]) => paths.map((path) => [path, op])));
@@ -283,8 +390,20 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   const server = createServer(async (req, res) => {
     // A9: bound concurrent work so slow-drip/flood cannot queue
     // unboundedly behind the DB pool; excess gets a fast 503.
-    if (closingGate || inflight >= maxInflight) return fail(res, 503, "rate_limited");
+    if (closingGate || inflight >= maxInflight) {
+      // B93-A: rejected-before-admission counted by fixed
+      // reason only (no route parsing on the shed path).
+      if (m) m.inc("http_requests_rejected_total",
+        { reason: closingGate ? "closing" : "admission" });
+      return fail(res, 503, "rate_limited");
+    }
     inflight++;
+    if (m) m.gauge("http_inflight_requests", null, inflight);
+    const startedAt = m ? performance.now() : 0;
+    // B93-A route class: fixed enum, never the raw path. A
+    // flag-off ceremony path stays "unknown", preserving the
+    // route-does-not-exist indistinguishability in metrics too.
+    let routeClass = "unknown";
     sockets.set(req.socket, (sockets.get(req.socket) ?? 0) + 1);
     // Codex lifecycle: hold the admission slot (and socket handler
     // count) until the handler settles, not until res.close -- an
@@ -295,6 +414,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     const release = () => {
       if (released) return; released = true;
       inflight--;
+      if (m) m.gauge("http_inflight_requests", null, inflight);
       if (sockets.has(req.socket))
         sockets.set(req.socket, sockets.get(req.socket) - 1);
       if (inflight === 0 && drainResolve) {
@@ -304,13 +424,17 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
     res.on("close", () => { if (res.writableEnded) release(); });
     try {
       const address = server.address();
-      const expectedHost = `${host === "::1" ? "[::1]" : host}:${address.port}`;
+      const expectedHost =
+        `${host.includes(":") ? `[${host}]` : host}:${address.port}`;
       // Native test clients only. Reject DNS rebinding and browser-origin calls.
       if (req.headers.host !== expectedHost || req.headers.origin !== undefined)
         return fail(res, 403, "unavailable");
-      if (req.method === "GET" && req.url === "/healthz")
+      if (req.method === "GET" && req.url === "/healthz") {
+        routeClass = "healthz";
         return send(res, 200, {version: 1, ok: true});
+      }
       if (req.method === "GET" && req.url === "/readyz") {
+        routeClass = "readyz";
         // Cached 5s (success and failure, single-flight):
         // unauthenticated readiness must not hit DB per hit.
         const ready = await refreshReady();
@@ -321,6 +445,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       if (ceremonyOp) {
         // Flag-off (or no ceremony wired): route does not exist.
         if (!ceremonyEnabled(ceremonyOp)) return fail(res, 404, "not_found");
+        routeClass = "ceremony";
         if (req.method !== "POST") return fail(res, 405, "method_not_allowed");
         const access = bearer(req);
         if (ceremonyOp.protected && !access) return fail(res, 401, "sign_in");
@@ -370,6 +495,7 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       }
       if (req.url !== "/v1/rpc" && req.url !== "/v1/session/refresh")
         return fail(res, 404, "not_found");
+      routeClass = req.url === "/v1/rpc" ? "rpc" : "refresh";
       if (req.method !== "POST") return fail(res, 405, "method_not_allowed");
       const access = bearer(req);
       if (req.url === "/v1/rpc" && !access) return fail(res, 401, "sign_in");
@@ -379,9 +505,24 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
         if (!value || typeof value !== "object" || Array.isArray(value) ||
             Object.keys(value).length !== 1 || typeof value.refresh !== "string")
           return fail(res, 400, "invalid_request");
+        // B79-C BC79-1: shape-validate before throttling, as
+        // ceremony routes already do (only well-formed
+        // attempts count). A shape-invalid token can never
+        // rotate (sessions.valid is the same 43-char shape),
+        // so it must not consume a per-token bucket, the
+        // global refresh ceiling, or a hash of up to 64 KiB:
+        // 6000 junk/min previously 429'd every legitimate
+        // refresh. Generic sign_in, indistinguishable from an
+        // unknown/used/expired token (no shape oracle beyond
+        // the public token format).
+        if (!tok(value.refresh))
+          return fail(res, 401, "sign_in");
         if (!refreshAllowed(req.socket.remoteAddress ?? "unknown", value.refresh))
           return fail(res, 429, "rate_limited");
-        const pair = await session.rotate(value.refresh);
+        // B51-C: pinned at wiring; shapeless session fails
+        // sign_in, never a raw TypeError 500.
+        if (!sessionRotate) throw new NetworkFailure("sign_in");
+        const pair = await sessionRotate(value.refresh);
         return send(res, 200, {version: 1, result: pair});
       }
       const result = await dispatch(access, value);
@@ -404,7 +545,21 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
       // scrubbed message; no tokens, callback URLs or bodies).
       logError("http_internal_error", { error });
       return fail(res, 500, "internal_error");
-    } finally { release(); }
+    } finally {
+      // B93-A: per-route-class latency + count. Outcome is the
+      // status class only; an unfinished/destroyed response is
+      // "aborted", never the default 200. Fail-open via pin.
+      if (m) {
+        const outcome = res.writableEnded
+          ? "s" + String(res.statusCode)[0] + "xx" : "aborted";
+        m.inc("http_requests_total",
+          { route: routeClass, outcome });
+        m.observe("http_request_ms",
+          { route: routeClass, outcome },
+          performance.now() - startedAt);
+      }
+      release();
+    }
   });
   server.on("connection", (socket) => {
     if (!sockets.has(socket)) sockets.set(socket, 0);
@@ -421,6 +576,9 @@ export function createNetworkServer(session, {host = "127.0.0.1", port = 0, read
   server.maxConnections = 512;
   return {
     server,
+    // B93-A: programmatic snapshot only (null when no usable
+    // metrics wired). Deliberately NOT an HTTP route.
+    metrics: () => (m ? m.snapshot() : null),
     listen: () => new Promise((resolve, reject) => {
       const failed = error => reject(error);
       server.once("error", failed);

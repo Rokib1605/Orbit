@@ -90,6 +90,27 @@ const cases = [
     { ...staging, ADDA_REGISTRATION: "allowlist" }, "ADDA_REGISTRATION_ALLOWLIST"],
   ["malformed flag token refused", { ...staging, ADDA_FLAGS: "b05:on:extra" }, "invalid token"],
   ["unknown flag refused", { ...staging, ADDA_FLAGS: "zz9:on" }, "invalid token"],
+  // B96-A bind opt-in matrix (loopback default, private bridge
+  // only with ack + private trusted edge, wildcard never).
+  ["bind default loopback ok", staging, "ok"],
+  ["private bind without ack refused",
+    { ...staging, ADDA_BIND_HOST: "172.28.1.10",
+      ADDA_TRUSTED_PROXIES: "172.28.1.1" },
+    "ADDA_BIND_PRIVATE_ACK=1"],
+  ["private bind with ack + trusted edge ok",
+    { ...staging, ADDA_BIND_HOST: "172.28.1.10",
+      ADDA_BIND_PRIVATE_ACK: "1",
+      ADDA_TRUSTED_PROXIES: "172.28.1.1" }, "ok"],
+  ["wildcard bind refused even with ack + trusted edge",
+    { ...staging, ADDA_BIND_HOST: "0.0.0.0",
+      ADDA_BIND_PRIVATE_ACK: "1",
+      ADDA_TRUSTED_PROXIES: "172.28.1.1" },
+    "loopback or private IP literal"],
+  ["public bind refused even with ack + trusted edge",
+    { ...staging, ADDA_BIND_HOST: "8.8.8.8",
+      ADDA_BIND_PRIVATE_ACK: "1",
+      ADDA_TRUSTED_PROXIES: "172.28.1.1" },
+    "loopback or private IP literal"],
 ];
 
 const results = [];
@@ -144,6 +165,27 @@ for (const [name, pass] of [
   ["compose: db healthcheck pg_isready", compose.includes("pg_isready")],
   ["compose: placeholder OIDC issuer (.invalid), no real tenant",
     compose.includes("https://id.example.invalid")],
+  // B96-A hardening shape (both services unless noted).
+  ["compose: read_only + cap_drop ALL + no-new-privileges x2",
+    (compose.match(/read_only: true/g) ?? []).length === 2 &&
+    (compose.match(/cap_drop: \["ALL"\]/g) ?? []).length === 2 &&
+    (compose.match(/no-new-privileges:true/g) ?? []).length === 2],
+  ["compose: resource limits + log rotation x2",
+    (compose.match(/pids_limit:/g) ?? []).length === 2 &&
+    (compose.match(/memswap_limit:/g) ?? []).length === 2 &&
+    (compose.match(/max-size: "10m"/g) ?? []).length === 2],
+  ["compose: db internal network, app edge static bind address",
+    compose.includes("internal: true") &&
+    compose.includes("ipv4_address: 172.28.0.2") &&
+    compose.includes("ipv4_address: 172.28.1.10")],
+  ["compose: bind defaults loopback, ack/trusted default empty",
+    compose.includes("${ADDA_BIND_HOST:-127.0.0.1}") &&
+    compose.includes("${ADDA_BIND_PRIVATE_ACK:-}") &&
+    compose.includes("${ADDA_TRUSTED_PROXIES:-}")],
+  ["compose: no host networking, no privileged, no TLS ack",
+    !/network_mode:/.test(compose) &&
+    !/privileged:\s*true/.test(compose) &&
+    !compose.includes("ADDA_DB_TLS_ACK")],
   ["zitadel template: placeholders only (example.com/replace-with)",
     zitadelTpl.includes("example.com") && zitadelTpl.includes("replace-with")],
   ["zitadel template: ADDA_IDP=zitadel + App Links host present",
@@ -151,12 +193,81 @@ for (const [name, pass] of [
   ["openmls workflow: manual dispatch only", workflow.includes("workflow_dispatch")],
   ["openmls workflow: fail-closed crate check",
     workflow.includes("test -f spikes/openmls/Cargo.toml")],
-  ["openmls workflow: cargo audit is NON-GATING (|| true) — known gap",
-    workflow.includes("cargo audit") && workflow.includes("|| true")],
-  ["caddy template: placeholder host + HSTS + 64KB cap",
+  // B97-B: stale check updated -- the workflow's audit step is
+  // now fail-closed (--deny warnings, no || true silencing);
+  // pin that it stays gating.
+  ["openmls workflow: cargo audit is gating (fail closed)",
+    workflow.includes("cargo audit") &&
+    workflow.includes("--deny warnings") &&
+    !workflow.includes("|| true")],
+  // B97-B: 64KiB (65536) aligns with backend MAX_BODY; 64KB
+  // was 64000 at the edge. TLS floor, XFF replace-not-append,
+  // forwarded-header stripping and transport timeouts pinned.
+  ["caddy template: placeholder host + HSTS + 64KiB cap",
     caddy.includes("staging.example.invalid") &&
-    caddy.includes("Strict-Transport-Security") && caddy.includes("max_size 64KB")],
+    caddy.includes("Strict-Transport-Security") &&
+    caddy.includes("includeSubDomains") &&
+    caddy.includes("max_size 64KiB")],
+  ["caddy template: TLS 1.2 floor, no HTTP/3",
+    caddy.includes("protocols tls1.2 tls1.3") &&
+    caddy.includes("protocols h1 h2")],
+  ["caddy template: XFF replaced, forwarded identity stripped",
+    caddy.includes("header_up X-Forwarded-For {remote_host}") &&
+    caddy.includes("header_up -Forwarded") &&
+    caddy.includes("header_up -X-Real-IP") &&
+    caddy.includes("header_up -CF-Connecting-IP")],
+  ["caddy template: transport timeouts aligned with backend",
+    caddy.includes("dial_timeout 5s") &&
+    caddy.includes("response_header_timeout 30s")],
+  ["zitadel template: *_FILE secrets + DB TLS CA route documented",
+    zitadelTpl.includes("OIDC_CLIENT_SECRET_FILE=/run/secrets/") &&
+    zitadelTpl.includes("DATABASE_PASSWORD_FILE=/run/secrets/") &&
+    zitadelTpl.includes("sslmode=verify-full") &&
+    zitadelTpl.includes("NODE_EXTRA_CA_CERTS")],
 ]) results.push({ name, expect: "present", pass });
+
+// B97-B secret-file matrix against the real validator: file
+// sources validate identically to direct values; both-set and
+// unreadable files refuse. Synthetic temp files only.
+{
+  const { mkdtempSync, writeFileSync, rmSync } =
+    await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "adda-staging-secrets-"));
+  try {
+    const secretFile = join(dir, "oidc_secret");
+    const dbFile = join(dir, "database_url");
+    writeFileSync(secretFile, SECRET + "\n");
+    writeFileSync(dbFile, staging.DATABASE_URL + "\n");
+    const fileEnv = { ...staging };
+    delete fileEnv.OIDC_CLIENT_SECRET;
+    delete fileEnv.DATABASE_URL;
+    fileEnv.OIDC_CLIENT_SECRET_FILE = secretFile;
+    fileEnv.DATABASE_URL_FILE = dbFile;
+    for (const [name, env, expect] of [
+      ["secret files: staging validates from *_FILE only",
+        fileEnv, "ok"],
+      ["secret files: direct + *_FILE both set refused",
+        { ...fileEnv, OIDC_CLIENT_SECRET: SECRET },
+        "must not both be set"],
+      ["secret files: unreadable *_FILE refused",
+        { ...fileEnv, OIDC_CLIENT_SECRET_FILE: join(dir, "absent") },
+        "OIDC_CLIENT_SECRET_FILE must name"],
+      ["secret files: relative *_FILE path refused",
+        { ...fileEnv, DATABASE_URL_FILE: "secrets/db" },
+        "DATABASE_URL_FILE must name"],
+    ]) {
+      let got;
+      try { loadConfig(env); got = "ok"; }
+      catch (e) { got = e.message; }
+      const pass = expect === "ok" ? got === "ok" : got.includes(expect);
+      results.push({ name, expect, pass, ...(pass ? {} : { got }) });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 const failed = results.filter((r) => !r.pass);
 const report = {

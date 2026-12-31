@@ -12,8 +12,25 @@
 const PURE_MAX_AHEAD_MS = 366 * 86400_000;
 const pureId = (v) => typeof v === "string" && v.length >= 1 &&
   v.length <= 128;
+// B55-C: the pure helpers re-read job/input/roomState getter
+// fields across validation and use (a flipping rev validated
+// one revision and dispatched against another; throwing
+// getters crashed raw instead of the pinned refusals -- all
+// verified). Snapshot each field exactly once; unreadable
+// input fails closed with the existing pinned outcome.
+const pureSnap = (obj, fields) => {
+  try {
+    if (!obj || typeof obj !== "object") return null;
+    const out = {};
+    for (const f of fields) out[f] = obj[f];
+    return out;
+  } catch { return null; }
+};
 export function scheduleJob(input, now = Date.now()) {
-  const { id, room, rev, clientId, envelope, sendAt } = input ?? {};
+  const snap = pureSnap(input,
+    ["id", "room", "rev", "clientId", "envelope", "sendAt"]);
+  if (!snap) throw new Error("invalid_job");
+  const { id, room, rev, clientId, envelope, sendAt } = snap;
   // B26-B AV5: envelope was any <=16384-char string and rev any
   // integer, so a non-base64url envelope (refused by the
   // service queue and delivery at dispatch) or an
@@ -37,43 +54,58 @@ export function dueJobs(jobs, now = Date.now()) {
   if (!Array.isArray(jobs) || jobs.length > 10000 ||
       !Number.isFinite(now)) return [];
   return jobs
-    .filter((j) => j && j.status === "pending" &&
-      Number.isSafeInteger(j.sendAt) && j.sendAt <= now)
-    .sort((a, b) => a.sendAt - b.sendAt);
+    .map((j) => ({ job: j, snap: pureSnap(j, ["status", "sendAt"]) }))
+    .filter(({ snap }) => snap && snap.status === "pending" &&
+      Number.isSafeInteger(snap.sendAt) && snap.sendAt <= now)
+    .sort((a, b) => a.snap.sendAt - b.snap.sendAt)
+    .map(({ job }) => job);
 }
 
 /// Decide dispatch outcome against current room state.
 export function dispatchDecision(job, roomState, now = Date.now()) {
-  if (!job || typeof job !== "object") return { action: "fail", reason: "invalid_time" };
-  if (job.status !== "pending") return { action: "skip" };
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(job.sendAt))
+  const snap = pureSnap(job, ["status", "sendAt", "room", "rev"]);
+  if (!snap) return { action: "fail", reason: "invalid_time" };
+  if (snap.status !== "pending") return { action: "skip" };
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(snap.sendAt))
     return { action: "fail", reason: "invalid_time" };
-  if (now < job.sendAt) return { action: "skip" };
+  if (now < snap.sendAt) return { action: "skip" };
+  const room = pureSnap(roomState,
+    ["room", "closed", "member", "rev"]);
   // B35-C BE1: BB5 pinned the revision shape, but room equality
   // was raw -- job.room === roomState.room === undefined (or
   // ""/123/huge on both sides) decided send for a job bound to
   // no real room. The room id takes the scheduleJob shape.
-  if (!roomState || !pureId(job.room) || roomState.room !== job.room || roomState.closed !== false || roomState.member !== true) {
+  if (!room || !pureId(snap.room) || room.room !== snap.room || room.closed !== false || room.member !== true) {
     return { action: "fail", reason: "unavailable" };
   }
   // B32-B BB5: rev equality was the only check, so a shapeless
   // revision on both sides (undefined, "3", 0, unsafe integer)
   // decided send for a job that can never match a real room
   // revision (scheduleJob/rescheduleJob require safe rev >= 1).
-  if (!Number.isSafeInteger(job.rev) || job.rev < 1 ||
-      !Number.isSafeInteger(roomState.rev) || roomState.rev < 1 ||
-      roomState.rev !== job.rev) {
+  if (!Number.isSafeInteger(snap.rev) || snap.rev < 1 ||
+      !Number.isSafeInteger(room.rev) || room.rev < 1 ||
+      room.rev !== snap.rev) {
     return { action: "fail", reason: "roster_changed" };
   }
   return { action: "send" };
 }
 
 export function cancelJob(job) {
-  return job?.status === "pending" ? { ...job, status: "cancelled" } : job;
+  let snap = null;
+  try {
+    if (job && typeof job === "object") snap = { ...job };
+  } catch { snap = null; }
+  return snap?.status === "pending"
+    ? { ...snap, status: "cancelled" } : job;
 }
 
 export function rescheduleJob(job, sendAt, now = Date.now()) {
-  if (job?.status !== "pending") throw new Error("not_pending");
+  let snap = null;
+  try {
+    if (job && typeof job === "object") snap = { ...job };
+  } catch { snap = null; }
+  if (snap?.status !== "pending") throw new Error("not_pending");
+  job = snap;
   // B31-B BA5: only status was checked, so a shapeless pending
   // object (no id/room/clientId, a non-base64url envelope, an
   // unsafe rev) was rescheduled and retained as a device job
@@ -134,6 +166,66 @@ const scheduledView = (row) => ({
 
 export const MAX_SCHEDULED_ATTEMPTS=5;
 export function scheduledQueue(database, resolve, clock = Date.now) {
+  // B55-C: database.transaction was re-read per op (swapping
+  // it after wiring retargeted schedule/list/dispatchDue,
+  // verified EVIL; sessions passes a frozen facade, direct
+  // construction must pin too), a throwing/non-function clock
+  // crashed schedule/dispatchDue raw (verified), the resolved
+  // principal was re-read per use (a flipping accountId took
+  // the advisory lock as one account and inserted as another,
+  // verified), and schedule data fields were re-read inside
+  // the transaction (a flipping envelope/room stored values
+  // validation never saw). Pin transaction (intrinsic bind)
+  // + resolve, normalize a broken clock to NaN (every window
+  // check fails closed; dispatchDue keeps its pinned
+  // invalid-clock refusal), snapshot principal + data once.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    // dispatchDue without credentialsFor needs no resolve
+    // (worker path); ops that resolve check it themselves.
+    scheduledCheck(pinnedTx !== null, "unavailable");
+    return pinnedTx(fn);
+  };
+  const readClock = () => {
+    if (typeof clock !== "function") return NaN;
+    try { return clock(); } catch { return NaN; }
+  };
+  const snapPrincipal = (raw) => {
+    let principal;
+    try {
+      principal = { accountId: raw?.accountId,
+        deviceId: raw?.deviceId };
+    } catch { principal = {}; }
+    return principal;
+  };
+  const resolvePrincipal = async (db, access) => {
+    scheduledCheck(resolveFn !== null, "sign_in");
+    const principal = snapPrincipal(await resolveFn(db, access));
+    scheduledCheck(scheduledUuidOk(principal.accountId) &&
+      scheduledUuidOk(principal.deviceId), "sign_in");
+    return principal;
+  };
+  const snapData = (data, fields) => {
+    try {
+      if (!data || typeof data !== "object" ||
+          Array.isArray(data)) scheduledCheck(false);
+      const out = {};
+      for (const f of fields) out[f] = data[f];
+      return out;
+    } catch (e) {
+      if (e instanceof ScheduledFailure) throw e;
+      scheduledCheck(false);
+    }
+  };
   async function memberRoom(db, principal, room) {
     const r = await scheduledOne(db,
       "SELECT revision FROM orbit_rooms WHERE id=$1 AND NOT closed", [room]);
@@ -145,13 +237,16 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     scheduledCheck(member, "unavailable");
     return { revision: r.revision, floor: member.joined_after };
   }
-  async function schedule(access, data) {
-    scheduledCheck(data && scheduledUuidOk(data.room) &&
+  async function schedule(access, rawData) {
+    const data = snapData(rawData,
+      ["room", "clientId", "envelope", "reply", "sendAt"]);
+    scheduledCheck(scheduledUuidOk(data.room) &&
       scheduledUuidOk(data.clientId) && scheduledEnvelopeOk(data.envelope) &&
       (data.reply === undefined || data.reply === null || scheduledUuidOk(data.reply)));
     // D8: validated here, before the transaction/auth resolution,
     // preserving schedule's existing error ordering.
-    const nowMs = clock();
+    const nowMs = readClock();
+    scheduledCheck(Number.isFinite(nowMs));
     // B13-B AI1: grammar only here. The future window was
     // enforced before the clientId replay lookup below, so an
     // exact lost-response retry arriving after sendAt failed
@@ -161,8 +256,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     const sendAtMs = parseIsoInstantMs(data.sendAt);
     scheduledCheck(sendAtMs !== null);
     const sendAt = new Date(sendAtMs);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       // B-F6: serialize the pending-cap count per account so
       // concurrent schedules cannot both pass below the cap.
       await db.query(
@@ -258,10 +353,11 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       return { ...scheduledView(row), duplicate: false };
     });
   }
-  async function mutate(access, data, work) {
-    scheduledCheck(data && scheduledUuidOk(data.id));
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+  async function mutate(access, rawData, work) {
+    const data = snapData(rawData, ["id", "sendAt"]);
+    scheduledCheck(scheduledUuidOk(data.id));
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       const row = await scheduledOne(db,
         "SELECT * FROM orbit_scheduled WHERE id=$1 AND account_id=$2 FOR UPDATE",
         [data.id, principal.accountId]);
@@ -305,7 +401,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     // D8: validated here, after resolve + row lock + membership +
     // roster-revision check, preserving reschedule's existing
     // error ordering (unavailable/roster_changed mask a bad sendAt).
-    const sendAtMs = parseSendAt(data.sendAt, clock());
+    const sendAtMs = parseSendAt(data.sendAt, readClock());
     scheduledCheck(sendAtMs !== null);
     const sendAt = new Date(sendAtMs);
     // B5-B AA6: reschedule kept the old attempts/failure, so a
@@ -330,8 +426,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       [row.id]));
   });
   async function list(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolvePrincipal(db, access);
       const { rows } = await db.query(
         // B19-B AO6: pending ordered send_at DESC returned the
         // furthest-future jobs first and, past 100 pending rows
@@ -348,7 +444,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       return rows.map(scheduledView);
     });
   }
-  async function dispatchDue(credentialsFor, now = clock()) {
+  async function dispatchDue(credentialsFor, now) {
     // Recover unfinished claims left by older workers. The existing sender +
     // clientId constraint makes replay safe if an earlier append committed.
     // Deferral applies to pending retries only; 'sending' /
@@ -370,9 +466,15 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     // and the due query failed opaquely every tick; refuse
     // like reminders.claimDue (worker stage isolation surfaces
     // it, no job state is touched).
-    if (!Number.isFinite(now) || !Number.isFinite(clock()))
+    // B55-C: one clock reading per dispatchDue entry (the
+    // default argument plus finite/min checks read it three
+    // times, so a flipping clock cut off against a reading
+    // the finite check never saw).
+    const clockNow = readClock();
+    if (now === undefined) now = clockNow;
+    if (!Number.isFinite(now) || !Number.isFinite(clockNow))
       throw new Error("invalid clock");
-    const cutoff = new Date(Math.min(now, clock()));
+    const cutoff = new Date(Math.min(now, clockNow));
     // B10-B AF3: settle future-dated pending jobs (see schedule)
     // visibly as failed/invalid_clock, envelope dropped, in
     // bounded batches -- never silently sent years late and
@@ -380,7 +482,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     // caught by a backward clock step larger than the 60 s
     // skew after scheduling near the 366 d horizon (the same
     // fail-closed bound AE1/AE2 accept); it shows in list().
-    const future = await database.transaction(db => db.query(
+    const future = await transact(db => db.query(
       `UPDATE orbit_scheduled SET status='failed',
          failure='invalid_clock',envelope=NULL,
          settled_at=clock_timestamp(),
@@ -396,7 +498,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
     // A job that could still send is untouched: revision
     // match + open room + active member + live device is
     // exactly the dispatch viability set.
-    const doomed = await database.transaction(db => db.query(
+    const doomed = await transact(db => db.query(
       `UPDATE orbit_scheduled j SET status='failed',
          failure=CASE WHEN EXISTS (SELECT 1 FROM orbit_rooms r
              WHERE r.id=j.room_id AND NOT r.closed
@@ -415,7 +517,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
              AND r.revision=j2.revision)
          ORDER BY j2.send_at,j2.id LIMIT 50)
        RETURNING j.id, j.failure`));
-    const { rows } = await database.transaction(db => db.query(
+    const { rows } = await transact(db => db.query(
       `SELECT id,attempts,send_at::text AS send_at FROM orbit_scheduled WHERE ${due} ORDER BY send_at,id LIMIT 50`,
       [cutoff]));
     const results = future.rows.map(({ id }) =>
@@ -424,7 +526,7 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
       results.push({ id, status: "failed", failure });
     for (const { id,attempts,send_at } of rows) {
       try {
-        const result = await database.transaction(async db => {
+        const result = await transact(async db => {
           const job = await scheduledOne(db,
             `SELECT * FROM orbit_scheduled WHERE ${due} AND id=$2
              FOR UPDATE SKIP LOCKED`, [cutoff, id]);
@@ -439,7 +541,8 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
             // send still rechecks membership, revision and blocks.
             let principal;
             if (credentialsFor) {
-              principal = await resolve(db, await credentialsFor({ ...job }));
+              scheduledCheck(resolveFn !== null, "unavailable");
+              principal = snapPrincipal(await resolveFn(db, await credentialsFor({ ...job })));
             } else {
               const device = await scheduledOne(db,
                 `SELECT account_id FROM orbit_devices
@@ -530,9 +633,10 @@ export function scheduledQueue(database, resolve, clock = Date.now) {
           // transient internal error exhausted all 5 attempts
           // in 5 worker ticks (~25 s) and nulled the envelope.
           const backoffMs = Math.min(30_000 * 2 ** attempts, 900_000);
+          const retryClock = readClock();
           const retryAt = new Date(Math.max(cutoff.getTime(),
-            Number.isFinite(clock()) ? clock() : cutoff.getTime()) + backoffMs);
-          state=await database.transaction(db=>scheduledOne(db,
+            Number.isFinite(retryClock) ? retryClock : cutoff.getTime()) + backoffMs);
+          state=await transact(db=>scheduledOne(db,
             `UPDATE orbit_scheduled SET attempts=attempts+1,
                status=CASE WHEN attempts+1 >= $4 THEN 'failed' ELSE 'pending' END,
                failure=CASE WHEN attempts+1 >= $4 THEN 'retry_exhausted' ELSE 'internal_error' END,

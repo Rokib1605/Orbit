@@ -1,7 +1,9 @@
 // MB21 staging entrypoint. Fail-closed: deployed modes require the
 // full validated config (database, OIDC issuer/client/secret and
-// redirect URI) and bind loopback only, behind the TLS reverse
-// proxy in docs/staging/Caddyfile.template. This process serves
+// redirect URI) and bind loopback by default (B96-A: an exact
+// private bridge address only via the validated ADDA_BIND_HOST
+// opt-in in config.mjs, never wildcard/public), behind the TLS
+// reverse proxy in docs/staging/Caddyfile.template. This process serves
 // the RPC/refresh HTTP adapter and runs the worker tick; it does
 // perform enrollment/recovery only behind the oidc_ceremony flag
 // (INT-next4, default OFF everywhere; staging synthetic-ack
@@ -15,13 +17,35 @@ import { featureFlags } from "./flags.mjs";
 import { createNetworkServer } from "./http.mjs";
 import { startWorkerLoop } from "./worker-loop.mjs";
 import { createB37Integrator } from "./b37-integrator.mjs";
+import {
+  createMetrics, createEventLoopMonitor, collectProcessMetrics,
+} from "./metrics.mjs";
 
 const config = loadConfig(process.env);
+// B75-B startup refusal: the production image sets
+// NODE_ENV=production and excludes the fixture/SQLite lab, so
+// a lab mode (or the lab opt-in) inside it is a deployment
+// defect, refused before any database connection -- the lab
+// opt-in must never resurrect lab defaults in the image.
+if (process.env.NODE_ENV === "production" &&
+    (!config.deployed ||
+     process.env.ADDA_ALLOW_LAB_SERVER === "1")) {
+  console.error(logLine("error", "refusing_lab_server_in_production"));
+  process.exit(2);
+}
 if (!config.deployed && process.env.ADDA_ALLOW_LAB_SERVER !== "1") {
   console.error(logLine("error", "refusing_lab_server"));
   process.exit(2);
 }
-const database = postgres(config.databaseUrl);
+// B93-A instrumentation: one bounded, fail-open metrics
+// registry for DB pool/tx/query, HTTP in-flight/route latency
+// and per-RPC-op latency, plus process/event-loop gauges
+// refreshed on the worker tick below. Programmatic snapshot
+// only -- no metrics HTTP route is mounted, flags/gates are
+// untouched, and nothing here is a capacity claim.
+const metrics = createMetrics();
+const eventLoopMonitor = createEventLoopMonitor();
+const database = postgres(config.databaseUrl, { metrics });
 if (process.env.ADDA_MIGRATE === "1") await migrate(database);
 const ready = await readiness(database);
 if (!ready.ready) {
@@ -136,9 +160,29 @@ const session = sessions(database, Date.now, {
 // re-checks the flag per request.
 let ceremony = null;
 if (flags.enabled("oidc_ceremony")) {
-  const { createAuthCeremony } = await import("./auth-ceremony.mjs");
+  // B75-B: a missing ceremony module/package is a deployment
+  // defect (the isolated image must contain identity helpers
+  // + openid-client), refused at startup with a pinned code --
+  // distinct from an unreachable IdP, which stays per-request
+  // 503 auth_unavailable below.
+  let createAuthCeremony;
+  try {
+    ({ createAuthCeremony } = await import("./auth-ceremony.mjs"));
+  } catch {
+    console.error(logLine("error", "oidc_ceremony_unavailable"));
+    process.exit(2);
+  }
+  // B97-B: hand the ceremony the config-resolved secret
+  // (direct or OIDC_CLIENT_SECRET_FILE) instead of raw
+  // process.env, so the file is read once at startup and the
+  // validated value is the one in force; the *_FILE key is
+  // cleared so the ceremony's both-set refusal cannot trip on
+  // the already-resolved pair.
   ceremony = createAuthCeremony(database,
-    { env: process.env, fixture: false });
+    { env: { ...process.env,
+        OIDC_CLIENT_SECRET: config.oidcClientSecret || undefined,
+        OIDC_CLIENT_SECRET_FILE: undefined },
+      fixture: false });
   const status = ceremony.status();
   console.log(logLine("info",
     status.configured
@@ -168,7 +212,10 @@ const b37 = createB37Integrator({ flags, mode: config.mode,
       { count: open.length }));
 }
 const app = createNetworkServer(session, {
-  host: "127.0.0.1", port: config.port,
+  // B96-A: validated bind (loopback default; private bridge
+  // literal only with ack + trusted edge, see config.mjs).
+  host: config.bindHost, port: config.port,
+  privateBindAck: config.bindPrivate,
   readiness: () => readiness(database),
   ceremony,
   // P01: empty unless ADDA_TRUSTED_PROXIES configured (then XFF
@@ -178,6 +225,7 @@ const app = createNetworkServer(session, {
   // REV-11: validated-config flags, never env re-derivation in
   // http.mjs/rpc.mjs (lab default when ADDA_MODE is unset).
   flags,
+  metrics,
 });
 if (flags.enabled("f26_reminders"))
   console.log(logLine("info", "f26_reminders_enabled_synthetic"));
@@ -204,7 +252,12 @@ const tickMs = workerTickMs(process.env); // REV-05: NaN-safe, clamped
 // single-flight loop; stop() cancels the next tick and drains the
 // in-flight one, so shutdown never closes the DB under a tick.
 const worker = startWorkerLoop({
-  run: () => session.workers.runOnce({}),
+  run: () => {
+    // B93-A: refresh process/event-loop gauges each tick;
+    // fail-open, never blocks or fails the worker tick.
+    collectProcessMetrics(metrics, eventLoopMonitor);
+    return session.workers.runOnce({});
+  },
   intervalMs: tickMs,
   onError: () => console.error(logLine("error", "worker_tick_failed")),
 });
@@ -221,6 +274,7 @@ async function shutdown() {
     process.exit(1);
   }, 30_000);
   try {
+    eventLoopMonitor.stop();
     const results = await Promise.allSettled([worker.stop(), app.close()]);
     await database.close();
     if (results.some(r => r.status === "rejected")) throw Error("shutdown failed");

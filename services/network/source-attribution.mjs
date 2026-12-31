@@ -110,6 +110,32 @@ export function normalizeIp(value) {
     hex.slice(best + bestLen).join(":");
 }
 
+// B96-A bind classification on a normalizeIp() canonical form,
+// shared by config.mjs (ADDA_BIND_HOST validation) and http.mjs
+// (defence-in-depth at listen time) so the two can never drift.
+// Only loopback and RFC1918/ULA private literals are ever
+// bindable: wildcard (0.0.0.0/::), public, link-local (incl.
+// the cloud-metadata range), CGNAT, multicast, documentation
+// and reserved addresses classify null in every mode, so a
+// container bridge bind can never become a public bind by
+// configuration alone. Callers require an IP literal first:
+// a hostname's resolution is not a bind guarantee.
+export function bindAddressClass(ip) {
+  if (!ip || typeof ip !== "string") return null;
+  if (ip.includes(":")) {
+    if (ip === "::1") return "loopback";
+    return /^f[cd][0-9a-f]{2}:/.test(ip) ? "private" : null;
+  }
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const [a, b] = parts.map(Number);
+  if (a === 127) return "loopback";
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168))
+    return "private";
+  return null;
+}
+
 // Parse operator config (proposed env: ADDA_TRUSTED_PROXIES,
 // comma-separated IPs, e.g. "127.0.0.1,::1"). Empty/absent means
 // trust nobody -- the current overlay behaviour. Any invalid

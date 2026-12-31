@@ -63,15 +63,15 @@ test("aborted client cannot release admission slot while handler remains active"
     return {test:true};
   }});
   app.server.once("request",(_req,res)=>res.once("close",()=>disconnected.resolve()));
-  const client=disconnectRefresh(url,"first");
+  const client=disconnectRefresh(url,"1".repeat(43));
   try {
     await active.promise;client.destroy();await disconnected.promise;
-    const rejected=await post(url,"second");
+    const rejected=await post(url,"2".repeat(43));
     assert.equal(rejected.status,503);
     assert.deepEqual(await rejected.json(),{version:1,error:{code:"rate_limited"}});
     assert.equal(calls,1);
     gate.resolve();await sleep(20);
-    const allowed=await post(url,"third");assert.equal(allowed.status,200);await allowed.json();
+    const allowed=await post(url,"3".repeat(43));assert.equal(allowed.status,200);await allowed.json();
     assert.equal(calls,2);
   } finally {client.destroy();gate.resolve();await app.close();}
 });
@@ -80,7 +80,7 @@ test("HTTP close drains disconnected async handlers before database teardown",as
   const active=deferred(),gate=deferred(),disconnected=deferred();
   const {app,url}=await start({},{rotate:async()=>{active.resolve();await gate.promise;return {};}});
   app.server.once("request",(_req,res)=>res.once("close",()=>disconnected.resolve()));
-  const client=disconnectRefresh(url,"first");
+  const client=disconnectRefresh(url,"1".repeat(43));
   let closing;
   try {
     await active.promise;client.destroy();await disconnected.promise;

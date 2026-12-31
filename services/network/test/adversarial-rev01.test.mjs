@@ -4,11 +4,15 @@ import test from "node:test";
 import { featureFlags } from "../flags.mjs";
 import { loadConfig } from "../config.mjs";
 
+// B70-A fixture: DB password was the literal
+// placeholder word, now refused in production /
+// named-IdP staging (B68-A); use a generated-
+// looking synthetic value. Rule not weakened.
 const deployed = (mode, flags) => ({
   ADDA_MODE: mode, ADDA_FLAGS: flags,
-  DATABASE_URL: "postgres://adda:secret@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
+  DATABASE_URL: "postgres://adda:Xk9mQ2vR8tZp4wLn7sYd3f@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
   OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
-  OIDC_CLIENT_SECRET: "x".repeat(32),
+  OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
   OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
   // SEC-02 G2 fixture repoint: production pins App Links host.
   ADDA_APP_LINK_HOST: "app.adda-sec02-synthetic.com",

@@ -121,8 +121,18 @@ connected/reconnecting calls only; offer from caller, answer from
 callee, ICE from either. Signals are queued per call with
 sequence numbers and expire with the call. `call_signal_poll`
 data `{id, after?}` returns signals addressed to the caller after
-the cursor. `call_reconnect` data `{id}` moves connected →
-reconnecting → connected for a party. Signalling only: no media,
+the cursor. `call_reconnect` data `{id, reconnecting?}` moves connected →
+reconnecting → connected for a party; the optional boolean is a
+desired state, so a lost-response retry is idempotent (absent
+field keeps the legacy toggle). Multi-device arbitration
+(B91-C): first callee accept wins; the callee's other devices
+stop ringing and `call_state` from them reads
+`ended`/`answered_elsewhere` while the call is live (the real
+ended view afterwards), with no action/signal rights. An exact
+`call_invite` retry from the same caller device returns the
+live call instead of busy. Call state is in-memory only: a
+server restart loses live calls (state unavailable, parties
+freed, re-call). Signalling only: no media,
 NAT or TURN claim follows from these ops.
 
 ## REV-02 changes (2026-12-25, Muse 1 project head)

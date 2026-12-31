@@ -22,7 +22,7 @@ const PAIR = ["access", "accessUntil", "expiresAt", "refresh"];
 const deployed = (extra = {}) => ({
   DATABASE_URL: "postgres://u:p@db.internal:5432/adda?sslmode=verify-full",
   OIDC_ISSUER: "https://id.adda-sec02-synthetic.com", OIDC_CLIENT_ID: "adda",
-  OIDC_CLIENT_SECRET: "x".repeat(32),
+  OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
   OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback", ...extra,
   // SEC-02 G2 fixture repoint: production pins App Links host.
   ADDA_APP_LINK_HOST: "app.adda-sec02-synthetic.com",
@@ -184,7 +184,7 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
   // 27 -> 31, without updating this pin. Exact shape + counts
   // for this seed (1 account, 1 active device, 1 issued block,
   // everything else 0) so any future drift fails here.
-  assert.equal(Object.keys(exp.categories).length, 50) // +sky/focus (B47-B); // +universe/circle (B46-B) // +pushVault (B42-A) +fairmeet (B42-B) +datekeeper (B43-B) +digest (B44-B)
+  assert.equal(Object.keys(exp.categories).length, 90) // +layers/vault (B63-B) // +invisible/teleport (B52-B) // +echo/wrapped (B49-B) // +sky/focus (B47-B); // +universe/circle (B46-B) // +pushVault (B42-A) +fairmeet (B42-B) +datekeeper (B43-B) +digest (B44-B)
   assert.deepEqual(exp.categories, {
     devices: 1, activeDevices: 1, deviceKeys: 0, liveSessions: 0,
     friends: 0, blocksIssued: 1, activeMemberships: 0,
@@ -203,7 +203,19 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
     datesOwned: 0, dateReminders: 0, dateTimezone: 0,
     digestChanges: 0, digestState: 0, covers: 0,
     universeConsents: 0, universeAppearance: 0, homeCircles: 0,
-    circleCheckins: 0, skyPref: 0, focusSessions: 0, // +B47-B
+    circleCheckins: 0, skyPref: 0, focusSessions: 0,
+    pulseOptIn: 0, pulses: 0, echoAnswers: 0,
+    wrappedConsents: 0, thoughtConsents: 0, blindRounds: 0,
+    invisibleCallPref: 0, teleportHandovers: 0,
+    digitalTouches: 0, watchSessions: 0, ghostMessages: 0,
+    mutualWishes: 0, memoryEntries: 0,
+    memorySearches: 0, translationGlossary: 0,
+    draftHandovers: 0, switchProposals: 0,
+    saidSessions: 0, jokeEntries: 0,
+    micSessions: 0, minuteSessions: 0,
+    soundTables: 0, bluffRounds: 0, shieldPosts: 0,
+    verseSessions: 0, fusionSessions: 0, shotSessions: 0,
+    meshRelay: 0, mysterySessions: 0, surpriseSessions: 0, favourLoops: 0, splitLedgers: 0, promisePacts: 0, fairDraws: 0, borrowBoard: 0, momentPools: 0, xGateEvaluations: 0, doubleLockConsents: 0, messageLayerAudiences: 0, vaultConsents: 0, // +B60-B // +B59-B // +B58-B // +B57-B // +B56-B // +B55-B // +B54-B // +B53-B // +B52-B // +B50-B +B49-B +B48-B +B47-B
   });
   assert.ok(!("blocksReceived" in exp.categories));
   const del = await privacy.deletionPreview("good");
@@ -213,7 +225,7 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
   // Z6 downstream: wouldDelete 22 -> 28 (roomsOwned,
   // mlsRosterMemberships + the 4 new own-data rows). Exact
   // shape + counts for this seed, same rationale as above.
-  assert.equal(Object.keys(del.wouldDelete).length, 41) // +sky/focus (B47-B); // +B46-B // +pushVault (B42-A) +fairMeetReports (B42-B) +datekeeper (B43-B) +digestState (B44-B)
+  assert.equal(Object.keys(del.wouldDelete).length, 81) // +layers/vault (B63-B) // +invisible/teleport (B52-B) // +echo/wrapped (B49-B) // +sky/focus (B47-B); // +B46-B // +pushVault (B42-A) +fairMeetReports (B42-B) +datekeeper (B43-B) +digestState (B44-B)
   assert.deepEqual(del.wouldDelete, {
     account: 1, devices: 1, deviceKeys: 0, sessions: 0,
     friends: 0, blocksIssued: 1, memberships: 0, chatPrefs: 0,
@@ -227,7 +239,19 @@ test("REV-09B privacy shapes: exact keys, no blocksReceived/blocks", async (t) =
     availability: 0, moodPrefs: 0, pushVault: 0, fairMeetReports: 0,
     datesOwned: 0, dateReminders: 0, dateTimezone: 0,
     digestState: 0, universeConsents: 0, universeAppearance: 0,
-    circleCheckins: 0, skyPref: 0, focusSessions: 0, // +B47-B
+    circleCheckins: 0, skyPref: 0, focusSessions: 0,
+    pulseOptIn: 0, pulses: 0, echoAnswers: 0,
+    wrappedConsents: 0, thoughtConsents: 0, blindRounds: 0,
+    invisibleCallPref: 0, teleportHandovers: 0,
+    digitalTouches: 0, watchSessions: 0, ghostMessages: 0,
+    mutualWishes: 0, memoryEntries: 0,
+    memorySearches: 0, translationGlossary: 0,
+    draftHandovers: 0, switchProposals: 0,
+    saidSessions: 0, jokeEntries: 0,
+    micSessions: 0, minuteSessions: 0,
+    soundTables: 0, bluffRounds: 0, shieldPosts: 0,
+    verseSessions: 0, fusionSessions: 0, shotSessions: 0,
+    meshRelay: 0, mysterySessions: 0, surpriseSessions: 0, favourLoops: 0, splitLedgers: 0, promisePacts: 0, fairDraws: 0, borrowBoard: 0, momentPools: 0, xGateEvaluations: 0, doubleLockConsents: 0, messageLayerAudiences: 0, vaultConsents: 0, // +B60-B // +B59-B // +B58-B // +B57-B // +B56-B // +B55-B // +B54-B // +B53-B // +B52-B // +B50-B +B49-B +B48-B +B47-B
   });
   assert.ok(!("blocks" in del.wouldDelete));
   assert.deepEqual(del.retainedOrAnonymized, {

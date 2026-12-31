@@ -19,14 +19,59 @@ const text = (v, max) => typeof v === "string" && v.trim().length > 0 &&
   !/[\u0000-\u001f\u007f\p{Cf}]/u.test(v);
 // B1-A: remindersEnabled exact-true only (see meetups.mjs).
 export function polls(database, resolve, clock = Date.now,
-  { remindersEnabled = false, digestEnabled = false } = {}) {
+  options = {}) {
+  // B57-C: options were destructured in the signature,
+  // so a throwing getter / null crashed construction
+  // raw. Snapshot each field exactly once; unreadable
+  // or shapeless options keep every feature off.
+  let remindersEnabled = false;
+  let digestEnabled = false;
+  try {
+    if (options && typeof options === "object" &&
+        !Array.isArray(options)) {
+      remindersEnabled = options.remindersEnabled === true;
+      digestEnabled = options.digestEnabled === true;
+    }
+  } catch {
+    remindersEnabled = false;
+    digestEnabled = false;
+  }
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: a throwing / non-function clock crashed ops
+  // raw; normalize to NaN so the existing finite-clock
+  // guards fail closed.
+  const clockFn = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   // B6-B AB6: polls was a broken-clock fail-open -- with a NaN
   // clock, closed() compared closes_at <= NaN (false), so an
   // expired poll read as open and accepted votes (verified),
   // and close() would stamp an Invalid Date. Fail closed
   // like the sibling services.
   const nowMs = () => {
-    const now = clock();
+    const now = clockFn();
     check(Number.isFinite(now), "unavailable");
     return now;
   };
@@ -48,10 +93,10 @@ export function polls(database, resolve, clock = Date.now,
   // cast pre-fix cannot mint a meetup from a future poll.
   const MAX_POLL_MS = 90 * 86400_000 + 60_000;
   const futureDated = poll => poll.closes_at !== null &&
-    +poll.closes_at - clock() > MAX_POLL_MS;
+    +poll.closes_at - clockFn() > MAX_POLL_MS;
   const closed = poll => poll.closed_at !== null ||
     (poll.closes_at !== null &&
-      (+poll.closes_at <= clock() || futureDated(poll)));
+      (+poll.closes_at <= clockFn() || futureDated(poll)));
   async function results(db, poll, principal = null) {
     const {rows} = await db.query("SELECT option_index, count(*)::int AS n FROM orbit_poll_votes WHERE poll_id=$1 GROUP BY option_index", [poll.id]);
     const options = poll.options ?? [];
@@ -82,8 +127,8 @@ export function polls(database, resolve, clock = Date.now,
     const now = nowMs();
     check(deadline === null || (Number.isSafeInteger(deadline) && deadline <= now + 90*86400_000));
     const closesAt = deadline === null ? null : new Date(deadline);
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
+    return transact(async db => {
+      const principal = await resolveFn(db, credentials);
       const r = await room(db, principal, data.room);
       // B16-B AL6: create was not desired-state across a roster
       // move -- the revision check ran before the poll-id
@@ -159,8 +204,8 @@ export function polls(database, resolve, clock = Date.now,
   async function withPoll(credentials, data, mutating, work) {
     check(uuid(data.poll));
     nowMs(); // B6-B AB6: vote/close/get/convert fail closed
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
+    return transact(async db => {
+      const principal = await resolveFn(db, credentials);
       const ref = await one(db, "SELECT room_id FROM orbit_polls WHERE id=$1", [data.poll]);
       check(ref,"unavailable");
       const r = await room(db, principal, ref.room_id);
@@ -198,8 +243,8 @@ export function polls(database, resolve, clock = Date.now,
     exact(data,["poll"]);
     check(uuid(data.poll));
     nowMs();
-    return database.transaction(async db => {
-      const principal = await resolve(db, credentials);
+    return transact(async db => {
+      const principal = await resolveFn(db, credentials);
       const ref = await one(db, "SELECT room_id FROM orbit_polls WHERE id=$1", [data.poll]);
       check(ref,"unavailable");
       const r = await room(db, principal, ref.room_id);
@@ -220,7 +265,7 @@ export function polls(database, resolve, clock = Date.now,
       }
       check(poll.creator===principal.accountId || r.owner===principal.accountId,"unavailable");
       if (!poll.closed_at) {
-        poll=await one(db,"UPDATE orbit_polls SET closed_at=$2 WHERE id=$1 RETURNING *",[poll.id,new Date(clock())]);
+        poll=await one(db,"UPDATE orbit_polls SET closed_at=$2 WHERE id=$1 RETURNING *",[poll.id,new Date(clockFn())]);
         // B44-B F30: explicit close logs in-transaction;
         // deadline closes materialise lazily in digest_get.
         if (digestEnabled === true)
@@ -251,8 +296,8 @@ export function polls(database, resolve, clock = Date.now,
     check(Number.isInteger(data.option) && Number.isSafeInteger(data.startsAt));
     check(uuid(data.poll));
     nowMs();
-    return database.transaction(async db=>{
-      const principal = await resolve(db, credentials);
+    return transact(async db=>{
+      const principal = await resolveFn(db, credentials);
       const ref = await one(db, "SELECT room_id FROM orbit_polls WHERE id=$1", [data.poll]);
       check(ref,"unavailable");
       const r = await room(db, principal, ref.room_id);
@@ -319,8 +364,8 @@ export function polls(database, resolve, clock = Date.now,
         // skips both; votes cannot move after close, and the
         // stored option/startsAt equality below still guards
         // conflicting reuse with id_conflict).
-        check(data.startsAt > clock() &&
-          data.startsAt <= clock() + 90*86400_000);
+        check(data.startsAt > clockFn() &&
+          data.startsAt <= clockFn() + 90*86400_000);
         const res = await results(db,poll);
         check(res.counts[data.option] === Math.max(...res.counts) &&
           res.counts[data.option] > 0, "unavailable");
@@ -330,8 +375,8 @@ export function polls(database, resolve, clock = Date.now,
              AND cancelled_at IS NULL AND starts_at>$2
              AND starts_at<=$4`,
           // B10-B AF2: future-dated meetups do not burn cap slots.
-          [poll.room_id, new Date(clock()), r.revision,
-           new Date(clock() + 366 * 86400_000 + 60_000)]);
+          [poll.room_id, new Date(clockFn()), r.revision,
+           new Date(clockFn() + 366 * 86400_000 + 60_000)]);
         check(n < 50, "rate_limited");
         row = await one(db,
           `INSERT INTO orbit_meetups(id,room_id,poll_id,option_index,starts_at,created_by,revision)
@@ -350,7 +395,7 @@ export function polls(database, resolve, clock = Date.now,
           secondary: poll.id, kind: "plan_confirmed",
           revision: meetup.revision });
       if (remindersEnabled === true)
-        await syncMeetupReminders(db, meetup.id, clock());
+        await syncMeetupReminders(db, meetup.id, clockFn());
       return {id:meetup.id,room:meetup.room_id,poll:poll.id,
         option:meetup.option_index,startsAt:meetup.starts_at,
         cancelledAt:meetup.cancelled_at ?? null,

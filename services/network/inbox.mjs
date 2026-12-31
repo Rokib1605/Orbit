@@ -35,6 +35,50 @@ function decodeCursor(cursor) {
 
 export function inbox(database, resolve, deliveryApi = null,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), nowFn = Date.now) {
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: deliveryApi.sync was re-read per room, so
+  // swapping it after wiring fabricated sync pages
+  // (verified EVIL); pin it (intrinsic bind) exactly once.
+  // A throwing / non-function nowFn crashed syncAll raw:
+  // normalize to NaN so the finite-clock guard refuses.
+  // A non-function sleep refuses when a wait is needed
+  // instead of busy-looping.
+  let pinnedSync = null;
+  try {
+    // B63-C: array/function deliveryApi pinned sync.
+    const sync = deliveryApi &&
+      typeof deliveryApi === "object" &&
+      !Array.isArray(deliveryApi)
+      ? deliveryApi.sync : null;
+    if (typeof sync === "function")
+      pinnedSync = Function.prototype.bind.call(sync, deliveryApi);
+  } catch { pinnedSync = null; }
+  const nowFnFn = () => {
+    try { return typeof nowFn === "function" ? nowFn() : NaN; }
+    catch { return NaN; }
+  };
+  const sleepFn = typeof sleep === "function" ? sleep : null;
   // B-F2: concurrent long-polls per account are capped in-process.
   // With the 2s re-check interval below, one poll costs at most
   // ~13 sync rounds (was ~50 at 500ms) and an account can hold at
@@ -45,8 +89,8 @@ export function inbox(database, resolve, deliveryApi = null,
     const limit = data.limit === undefined ? 20 : data.limit;
     check(Number.isInteger(limit) && limit >= 1 && limit <= 50);
     const cursor = decodeCursor(data.cursor);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    return transact(async (db) => {
+      const principal = await resolveFn(db, access);
       const { rows } = await db.query(
         `WITH mine AS (
            SELECT r.id, r.kind, r.owner, r.revision, r.last_seq,
@@ -74,7 +118,7 @@ export function inbox(database, resolve, deliveryApi = null,
                     WHERE edit.room_id=e.room_id AND edit.target=e.id AND edit.kind='edit'
                     ORDER BY edit.seq DESC LIMIT 1),e.envelope) AS envelope, e.created_at
            FROM orbit_events e JOIN mine ON mine.id=e.room_id
-           WHERE e.kind='message' AND e.seq > mine.joined_after
+           WHERE e.kind IN ('message','interactive') AND e.seq > mine.joined_after
              AND NOT EXISTS (SELECT 1 FROM orbit_events d
                WHERE d.room_id=e.room_id AND d.kind='delete'
                  AND d.target=e.id)
@@ -87,7 +131,7 @@ export function inbox(database, resolve, deliveryApi = null,
                       WHERE member.room_id=mine.id AND member.active
                       ORDER BY member.account_id) AS members,
                 (SELECT COUNT(*)::int FROM orbit_events e
-                  WHERE e.room_id=mine.id AND e.kind='message'
+                  WHERE e.room_id=mine.id AND e.kind IN ('message','interactive')
                     AND e.sender<>$1
                     AND e.seq > GREATEST(mine.joined_after, mine.read_through)
                     AND NOT EXISTS (SELECT 1 FROM orbit_events d
@@ -174,7 +218,7 @@ export function inbox(database, resolve, deliveryApi = null,
   }
   // CP2 incremental sync across rooms with bounded long-poll.
   async function syncAll(access, data = {}) {
-    check(deliveryApi, "unavailable");
+    check(pinnedSync !== null, "unavailable");
     fields(data,["cursors","limit","waitMs"]);
     const cursors = data.cursors ?? {};
     check(cursors && typeof cursors === "object" && !Array.isArray(cursors));
@@ -187,7 +231,7 @@ export function inbox(database, resolve, deliveryApi = null,
     check(Number.isInteger(waitMs) && waitMs >= 0 && waitMs <= 25000);
     for (const [room, after] of entries)
       check(uuid(room) && Number.isInteger(after) && after >= 0 && after <= 2147483647);
-    const start=nowFn(), deadline=start+waitMs;
+    const start=nowFnFn(), deadline=start+waitMs;
     // B3-B: a non-finite clock made deadline/remaining NaN, so
     // the long-poll loop never exited (sleep(NaN) returns at
     // once: a busy loop holding a poll slot and hammering sync
@@ -200,7 +244,7 @@ export function inbox(database, resolve, deliveryApi = null,
     for (;;) {
       // Authenticate regardless of room count. Never return a partial success
       // or cached room data if the session expires/revokes mid-poll.
-      const principal = await database.transaction(db=>resolve(db,access));
+      const principal = await transact(db=>resolveFn(db,access));
       if (waitMs > 0 && pollKey === null) {
         pollKey = principal.accountId;
         check((activePolls.get(pollKey) ?? 0) < 2, "rate_limited");
@@ -210,7 +254,7 @@ export function inbox(database, resolve, deliveryApi = null,
       let ready = entries.length===0;
       for (const [room, after] of entries) {
         try {
-          const page = await deliveryApi.sync(access, { room, after, limit });
+          const page = await pinnedSync(access, { room, after, limit });
           // B11-B AG6: the adapter page was trusted verbatim, so
           // a page with more events than the requested limit
           // defeated the entries*limit <= 200 response bound
@@ -297,7 +341,7 @@ export function inbox(database, resolve, deliveryApi = null,
           ready=true; // removed or invalid rooms should wake a caller promptly
         }
       }
-      const remaining=deadline-nowFn();
+      const remaining=deadline-nowFnFn();
       check(Number.isFinite(remaining), "unavailable");
       // B18-B AN5: a start stamped while the clock was stepped
       // forward, then corrected, made remaining ~the step size,
@@ -309,10 +353,11 @@ export function inbox(database, resolve, deliveryApi = null,
       if (!ready && waitMs > 0 && remaining > 0)
         check(remaining <= waitMs + 5000, "unavailable");
       if (ready || remaining<=0) {
-        await database.transaction(db=>resolve(db,access));
-        return { rooms, waitedMs: Math.max(0,nowFn()-start) };
+        await transact(db=>resolveFn(db,access));
+        return { rooms, waitedMs: Math.max(0,nowFnFn()-start) };
       }
-      await sleep(Math.min(2000,remaining));
+      check(sleepFn !== null, "unavailable");
+      await sleepFn(Math.min(2000,remaining));
     }
     } finally {
       if (pollKey !== null) {

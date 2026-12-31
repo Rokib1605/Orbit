@@ -20,6 +20,45 @@ import { universeService } from "./universe.mjs";
 import { homeCircleService } from "./home-circle.mjs";
 import { skyClockService } from "./sky-clock.mjs";
 import { focusOrbitService } from "./focus-orbit.mjs";
+import { pulseService } from "./pulse.mjs";
+import { echoService } from "./echo.mjs";
+import { wrappedService } from "./wrapped.mjs";
+import { liveThoughtsService } from "./live-thoughts.mjs";
+import { blindTypingService } from "./blind-typing.mjs";
+import { invisibleCallService } from "./invisible-call.mjs";
+import { teleportService } from "./teleport.mjs";
+import { digitalTouchService } from "./digital-touch.mjs";
+import { parallelWatchService } from "./parallel-watch.mjs";
+import { ghostService } from "./ghost.mjs";
+import { doubleLockService } from "./double-lock.mjs";
+import { messageLayerService } from "./message-layers.mjs";
+import { friendshipVaultService } from "./friendship-vault.mjs";
+import { mutualWishesService } from "./mutual-wishes.mjs";
+import { memoryEngineService } from "./memory-engine.mjs";
+import { memorySearchService } from "./memory-search.mjs";
+import { liveTranslationService } from "./live-translation.mjs";
+import { messageTeleportService } from "./message-teleport.mjs";
+import { addaSwitchService } from "./adda-switch.mjs";
+import { whoSaidItService } from "./who-said-it.mjs";
+import { insideJokeService } from "./inside-joke.mjs";
+import { passTheMicService } from "./pass-the-mic.mjs";
+import { sameMinuteService } from "./same-minute.mjs";
+import { soundTablesService } from "./sound-tables.mjs";
+import { bluffMeterService } from "./bluff-meter.mjs";
+import { timeShieldService } from "./time-shield.mjs";
+import { multiverseService } from "./multiverse.mjs";
+import { fusionService } from "./fusion.mjs";
+import { groupShotService } from "./group-shot.mjs";
+import { nearbyMeshService } from "./nearby-mesh.mjs";
+import { mysteryService } from "./mystery.mjs";
+import { surpriseRoomService } from "./surprise-room.mjs";
+import { favourLoopService } from "./favour-loop.mjs";
+import { splitSettleService } from "./split-settle.mjs";
+import { promisePactService } from "./promise-pact.mjs";
+import { fairDrawService } from "./fair-draw.mjs";
+import { borrowBoardService } from "./borrow-board.mjs";
+import { momentPoolService } from "./moment-pool.mjs";
+import { xGateService } from "./x-gates.mjs";
 import { attachments } from "./attachments.mjs";
 import { mediaGrants as createMediaGrants } from "./media-grants.mjs";
 import { pushTokens } from "./push-tokens.mjs";
@@ -77,6 +116,115 @@ const refreshGraceMs = 10_000;
 // Any other sessions() construction stays off. Only the exact
 // boolean true enables it; a truthy non-boolean never does.
 export function sessions(database, clock = Date.now,
+  options = {}) {
+  // B52-C: options were destructured in the signature, so a
+  // throwing option getter crashed construction raw (the error
+  // may embed the guarded wiring value), and database.
+  // transaction/snapshot were re-read per op -- swapping either
+  // after wiring retargeted issue/scope/admissionIdentity and
+  // every sub-service handed the original database object
+  // (verified). Snapshot each option field exactly once and
+  // pin transaction/snapshot (intrinsic bind) into a frozen
+  // facade that is the only database the impl and its
+  // sub-services ever see. Unreadable wiring fails closed per
+  // field: feature gates off, TURN null (no minting), and the
+  // provider options become enabled-but-unwired (pushVault
+  // register refuses instead of hash-only, media complete
+  // refuses instead of metadata-only, pushDispatch wake-ups
+  // refuse instead of synthetic-settling, an unreadable
+  // reminderProvider is an invalid provider, never the
+  // synthetic default). A shapeless/unreadable transaction
+  // keeps today's pinned construction refusal (mlsService),
+  // never the raw getter error. No provider/credential claim;
+  // every gate default is unchanged (OFF).
+  const snap = (field, dflt, unreadable = dflt) => {
+    try {
+      // B62-C: array/function options honoured provider/gate
+      // fields; shapeless options are unreadable wiring
+      // (provider fields enabled-but-unwired, gates off).
+      if (Array.isArray(options) ||
+          typeof options === "function") return unreadable;
+      if (!options || typeof options !== "object") return dflt;
+      const value = options[field];
+      return value === undefined ? dflt : value;
+    } catch { return unreadable; }
+  };
+  let mlsRetention = snap("mlsRetention", null);
+  try {
+    // Nested policy snapshotted once too: cleanup.mjs reads
+    // these fields at construction, so a throwing/flipping
+    // getter there crashed sessions() raw / could arm pruning
+    // the validated shape never saw. Unreadable = pruning off.
+    if (mlsRetention && typeof mlsRetention === "object" &&
+        !Array.isArray(mlsRetention))
+      mlsRetention = { enabled: mlsRetention.enabled,
+        retentionDays: mlsRetention.retentionDays,
+        dryRun: mlsRetention.dryRun };
+  } catch { mlsRetention = null; }
+  const pinnedOptions = {
+    evictionNotice: snap("evictionNotice", false),
+    mlsRetention,
+    f26Reminders: snap("f26Reminders", false),
+    reminderProvider: snap("reminderProvider", null, {}),
+    durableAvailability: snap("durableAvailability", false),
+    webrtcSignalHardening: snap("webrtcSignalHardening", false),
+    turnConfig: snap("turnConfig", null),
+    pushVault: snap("pushVault", null,
+      { enabled: true, key: null }),
+    mediaGrants: snap("mediaGrants", null,
+      { enabled: true, mode: null, objectStore: null }),
+    f30SinceLeft: snap("f30SinceLeft", false),
+    f32ClaimCover: snap("f32ClaimCover", false),
+    f47FocusOrbit: snap("f47FocusOrbit", false),
+    pushDispatch: snap("pushDispatch", null,
+      { enabled: true, mode: null, provider: null }),
+    // Unreadable bound: NaN trips the impl's pinned
+    // reminderMaxAttempts refusal when f26 is on, inert off.
+    reminderMaxAttempts: snap("reminderMaxAttempts", 5, NaN),
+    // Unreadable replay window: 0 is the strict one-time rule.
+    attachmentRedeemReplayMs: snap("attachmentRedeemReplayMs", 0),
+  };
+  const pinDb = (name) => {
+    try {
+      // B62-C: array/function database pinned transaction/
+      // snapshot; plain-object database only.
+      if (!database || typeof database !== "object" ||
+          Array.isArray(database)) return null;
+      const fn = database[name];
+      return typeof fn === "function"
+        ? Function.prototype.bind.call(fn, database) : null;
+    } catch { return null; }
+  };
+  const pinnedDatabase = Object.freeze({
+    transaction: pinDb("transaction"),
+    snapshot: pinDb("snapshot"),
+  });
+  // B53-C: the clock argument was passed through
+  // unsnapshotted to the impl and every sub-service. A
+  // non-function clock crashed construction raw out of
+  // whichever sub-service checked first (mlsService), and a
+  // throwing clock crashed scope/issue raw out of nowMs
+  // instead of the pinned sign_in denial a non-finite clock
+  // already got (both verified). Snapshot it once behind a
+  // pinned wrapper: unreadable/non-function/throwing/
+  // non-number readings are the NaN broken clock every
+  // consumer already fails closed on (enrollment/
+  // device-approval readClock parity); finite readings pass
+  // through unchanged. The wrapper is the only clock the
+  // impl and its sub-services ever see.
+  const clockFn = clock === undefined ? Date.now
+    : typeof clock === "function" ? clock : null;
+  const pinnedClock = () => {
+    if (clockFn === null) return NaN;
+    try {
+      const value = clockFn();
+      return typeof value === "number" ? value : NaN;
+    } catch { return NaN; }
+  };
+  return sessionsImpl(pinnedDatabase, pinnedClock, pinnedOptions);
+}
+
+function sessionsImpl(database, clock = Date.now,
   { evictionNotice = false, mlsRetention = null,
     // B1-A F26/F09 wiring prep: exact-true only, entrypoint passes
     // flags.enabled("f26_reminders") && flags.enabled("b05")
@@ -249,12 +397,31 @@ export function sessions(database, clock = Date.now,
   async function issue(verified) {
     // Only an internal verified provider/device adapter may call this.
     // Never map untrusted request fields directly to this argument.
-    if (typeof verified?.issuer !== "string" || typeof verified?.subject !== "string" ||
-        !uuid(verified?.deviceId)) denied();
+    // B51-C: verified fields were re-read across awaits (deviceId
+    // seven times), so a flipping getter validated device proof
+    // for one device and minted the session for another device of
+    // the same account; a throwing getter crashed raw instead of
+    // sign_in. Snapshot exactly once, bound like enrollment
+    // (issuer/subject 1..512), and use only the snapshot. The
+    // account id is likewise snapshotted once before use.
+    let issuer, subject, deviceId;
+    try {
+      issuer = verified?.issuer;
+      subject = verified?.subject;
+      deviceId = verified?.deviceId;
+    } catch { denied(); }
+    if (typeof issuer !== "string" || issuer.length < 1 ||
+        issuer.length > 512 || typeof subject !== "string" ||
+        subject.length < 1 || subject.length > 512 ||
+        !uuid(deviceId)) denied();
     return database.transaction(async db => {
-      const account = await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
-        [verified.issuer,verified.subject]);
-      if (!account) denied();
+      const accountRow = await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",
+        [issuer,subject]);
+      let accountId;
+      try { accountId = accountRow?.id; } catch { denied(); }
+      if (typeof accountId !== "string" || accountId.length < 1 ||
+          accountId.length > 128) denied();
+      const account = { id: accountId };
       // REV-07A: serialize issue per account+device so the
       // family-cap eviction below cannot TOCTOU (concurrent
       // issues each keeping 4 and inserting, ending over cap or
@@ -271,8 +438,8 @@ export function sessions(database, clock = Date.now,
       // recheck) or its activeDevice FOR SHARE waits and sees
       // revoked_at. hashtext collisions only add serialization.
       await db.query("SELECT pg_advisory_xact_lock(246187109, hashtext($1))",
-        [account.id + ":" + verified.deviceId]);
-      if (!await activeDevice(db,account.id,verified.deviceId)) denied();
+        [account.id + ":" + deviceId]);
+      if (!await activeDevice(db,account.id,deviceId)) denied();
       const at=nowMs(), p=pair(at,at+familyMs), id=randomUUID();
       // B6-B AB1: reap broken-clock families (see futureDated)
       // so they neither count toward the cap below nor survive
@@ -281,7 +448,7 @@ export function sessions(database, clock = Date.now,
         `UPDATE orbit_sessions SET ended_at=$3,access_hash=NULL
          WHERE account_id=$1 AND device_id=$2 AND ended_at IS NULL
            AND expires_at>$4`,
-        [account.id,verified.deviceId,new Date(at),
+        [account.id,deviceId,new Date(at),
          new Date(at+familyMs+clockSkewMs)]);
       // A10: cap live session families per device (5). Issuing a
       // sixth ends the oldest family instead of accumulating
@@ -296,11 +463,11 @@ export function sessions(database, clock = Date.now,
           WHERE account_id=$1 AND device_id=$2 AND ended_at IS NULL
             AND expires_at>$3 ORDER BY expires_at DESC,id DESC OFFSET 4)
         RETURNING id`,
-        [account.id,verified.deviceId,new Date(at)]);
+        [account.id,deviceId,new Date(at)]);
       await db.query(`INSERT INTO orbit_sessions(id,account_id,device_id,access_hash,access_until,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6)`,[id,account.id,verified.deviceId,hash(p.access),p.accessUntil,p.expiresAt]);
+        VALUES($1,$2,$3,$4,$5,$6)`,[id,account.id,deviceId,hash(p.access),p.accessUntil,p.expiresAt]);
       await db.query("INSERT INTO orbit_refresh(hash,session_id) VALUES($1,$2)",[hash(p.refresh),id]);
-      await audit(db,"session_issued",account.id,verified.deviceId);
+      await audit(db,"session_issued",account.id,deviceId);
       for (const row of evicted)
         await audit(db,"session_evicted",account.id,row.id);
       return evictionNotice === true
@@ -380,7 +547,27 @@ export function sessions(database, clock = Date.now,
     return {accountId:row.account_id,deviceId:row.device_id};
   }
 
-  const presenceApi = presenceService(database, resolve, clock);
+  // B52-B F02: presence consults the call service's
+  // inCall for invisible-call hiding; callsApi is built
+  // just below, so pass a late-bound probe (absent until
+  // then = no hiding, construction order only).
+  // B53-A BA53-3: the probe re-read callsApiRef.inCall per
+  // roomState, so swapping session.calls.inCall after
+  // wiring retargeted hiding (verified: invisible in-call
+  // member exposed). Pin the function exactly once
+  // (intrinsic bind, B52-C parity) when callsApi is built;
+  // the exposed facade object is then inert for presence.
+  let inCallPinned = null, inCallPinFailed = false;
+  const presenceApi = presenceService(database, resolve, clock,
+    { inCall: (accountId) => {
+        if (inCallPinned) return inCallPinned(accountId);
+        // Pin failure fails closed in presence (BA53-3);
+        // the construction window before callsApi exists
+        // is unreachable from outside sessions().
+        if (inCallPinFailed)
+          throw new Error("inCall wiring unreadable");
+        return false;
+      } });
   // B44-A: a throwing turnConfig getter crashed sessions()
   // construction outright (media wiring parity, B43-A).
   // Unreadable TURN wiring fails closed: no minting.
@@ -391,6 +578,12 @@ export function sessions(database, clock = Date.now,
   const callsApi = callService(database, resolve, clock,
     { signalHardening: webrtcSignalHardening === true,
       turn: turnForCalls });
+  try {
+    if (typeof callsApi.inCall === "function")
+      inCallPinned = Function.prototype.bind.call(
+        callsApi.inCall, callsApi);
+  } catch { inCallPinned = null; }
+  if (!inCallPinned) inCallPinFailed = true;
   const availabilityApi = availabilityService(database, resolve, clock,
     { durable: durableAvailability === true });
   const mlsApi = mlsService(database, resolve, clock);
@@ -730,7 +923,11 @@ export function sessions(database, clock = Date.now,
   let vaultEnabled = false, vaultKey = null;
   try {
     vaultEnabled = pushVault?.enabled === true;
-    vaultKey = vaultEnabled ? pushVault.key : null;
+    // B62-C: array/function pushVault container supplied the
+    // vault key; shapeless is enabled-but-unwired.
+    vaultKey = vaultEnabled && pushVault &&
+        typeof pushVault === "object" &&
+        !Array.isArray(pushVault) ? pushVault.key : null;
   } catch { vaultEnabled = true; vaultKey = null; }
   const pushTokensApi = pushTokens(database, resolve,
     { vaultEnabled, vaultKey });
@@ -749,27 +946,47 @@ export function sessions(database, clock = Date.now,
   let storePut = null, storeGet = null, storeRemove = null;
   try {
     mediaEnabled = mediaGrants?.enabled === true;
-    mediaMode = mediaEnabled ? mediaGrants.mode : null;
+    // B62-C: array/function mediaGrants container and array
+    // object-store were laundered into the plain snapshot.
+    const mediaPlain = mediaGrants &&
+      typeof mediaGrants === "object" &&
+      !Array.isArray(mediaGrants);
+    mediaMode = mediaEnabled && mediaPlain ? mediaGrants.mode : null;
     injectedStore = mediaEnabled &&
       (mediaMode === "lab" || mediaMode === "staging")
       ? mediaGrants.objectStore : null;
-    storePut = injectedStore &&
-      typeof injectedStore === "object" ? injectedStore.put : null;
-    storeGet = injectedStore &&
-      typeof injectedStore === "object" ? injectedStore.get : null;
-    storeRemove = injectedStore &&
-      typeof injectedStore === "object" ? injectedStore.remove : null;
+    const storePlain = injectedStore &&
+      typeof injectedStore === "object" &&
+      !Array.isArray(injectedStore);
+    storePut = storePlain ? injectedStore.put : null;
+    storeGet = storePlain ? injectedStore.get : null;
+    storeRemove = storePlain ? injectedStore.remove : null;
   } catch {
     mediaEnabled = true; mediaMode = null; injectedStore = null;
     storePut = storeGet = storeRemove = null;
   }
-  const mediaStore = typeof storePut === "function" &&
-    typeof storeGet === "function" &&
-    typeof storeRemove === "function"
-    ? Object.freeze({ put: storePut.bind(injectedStore),
-        get: storeGet.bind(injectedStore),
-        remove: storeRemove.bind(injectedStore) })
-    : null;
+  // B51-C: bind outside the guard above -- a store method whose
+  // own bind throws crashed sessions() construction, and one
+  // whose bind returns a non-function/other function passed a
+  // truthy mediaStore into createMediaGrants, which then threw
+  // unavailable out of construction. Intrinsic bind, validated
+  // bound results; unreadable wiring is no store (mediaEnabled
+  // stays as read, so complete still fails closed).
+  let mediaStore = null;
+  try {
+    if (typeof storePut === "function" &&
+        typeof storeGet === "function" &&
+        typeof storeRemove === "function") {
+      const bound = Object.freeze({
+        put: Function.prototype.bind.call(storePut, injectedStore),
+        get: Function.prototype.bind.call(storeGet, injectedStore),
+        remove: Function.prototype.bind.call(storeRemove, injectedStore) });
+      if (typeof bound.put === "function" &&
+          typeof bound.get === "function" &&
+          typeof bound.remove === "function")
+        mediaStore = bound;
+    }
+  } catch { mediaStore = null; }
   const attachmentsApi = attachments(database, resolve, clock,
     { redeemReplayMs: attachmentRedeemReplayMs,
       mediaEnabled, mediaObjectStore: mediaStore });
@@ -786,17 +1003,26 @@ export function sessions(database, clock = Date.now,
   let pushEnabled = false, pushMode = null, pushProvider = null;
   try {
     pushEnabled = pushDispatch?.enabled === true;
-    pushMode = pushEnabled ? pushDispatch.mode : null;
+    // B62-C: array/function pushDispatch container and array
+    // provider were laundered into the plain snapshot.
+    const pushPlain = pushDispatch &&
+      typeof pushDispatch === "object" &&
+      !Array.isArray(pushDispatch);
+    pushMode = pushEnabled && pushPlain ? pushDispatch.mode : null;
     const injected = pushEnabled &&
       (pushMode === "lab" || pushMode === "staging")
       ? pushDispatch.provider : null;
-    const send = injected && typeof injected === "object"
+    const send = injected && typeof injected === "object" &&
+        !Array.isArray(injected)
       ? injected.send : null;
     if (typeof send === "function")
       pushProvider = Object.freeze({
+        // B88-C: pass declared single-provider kind through.
+        provider: ["fcm", "apns", "webpush"].includes(injected.provider)
+          ? injected.provider : undefined,
         synthetic: injected.synthetic === true,
-        send: send.bind(injected) });
-  } catch {
+        // B52-C: intrinsic bind (B51-C provider parity).
+        send: Function.prototype.bind.call(send, injected) });  } catch {
     pushEnabled = true; pushMode = null; pushProvider = null;
   }
   const pushWired = pushProvider !== null;
@@ -843,13 +1069,16 @@ export function sessions(database, clock = Date.now,
   if (f26Reminders === true && !pushWired && !pushEnabled &&
       reminderProvider != null) {
     try {
-      const send = typeof reminderProvider === "object"
+      // B62-C: array reminderProvider laundered likewise.
+      const send = reminderProvider &&
+          typeof reminderProvider === "object" &&
+          !Array.isArray(reminderProvider)
         ? reminderProvider.send : null;
       if (typeof send === "function")
         reminderSnapshot = Object.freeze({
           synthetic: reminderProvider.synthetic === true,
-          send: send.bind(reminderProvider) });
-    } catch { reminderSnapshot = null; }
+          // B52-C: intrinsic bind (see pushProvider above).
+          send: Function.prototype.bind.call(send, reminderProvider) });    } catch { reminderSnapshot = null; }
   }
   const dispatchProvider = pushWired ? pushProvider
     : pushEnabled ? null
@@ -966,6 +1195,109 @@ export function sessions(database, clock = Date.now,
     // B47-B F47 focus orbit (f47_focus_orbit default OFF; rpc
     // flag-gates focus_* ops, fail-closed if absent).
     focus: focusApi,
+    // B48-B F55 pulse (f55_pulse default OFF; rpc flag-gates
+    // pulse_* ops, fail-closed if absent). F11 history_jump
+    // rides deliveryApi.historyJump under p3_memory + core.
+    pulse: pulseService(database, resolve, clock),
+    // B49-B F46 daily echo (f46_daily_echo default OFF; rpc
+    // flag-gates echo_* ops, fail-closed if absent) + F15
+    // wrapped consent (p3_memory default OFF; consent rows
+    // only, generation on-device).
+    echo: echoService(database, resolve, clock),
+    wrapped: wrappedService(database, resolve, clock),
+    // B50-B F01 live thoughts (f01_live_thoughts default OFF;
+    // rpc flag-gates thoughts_* ops, fail-closed if absent;
+    // consent rows only, drafts process-memory only).
+    thoughts: liveThoughtsService(database, resolve, clock),
+    // B51-B F12 blind typing (f12_blind_typing default
+    // OFF; rpc flag-gates blind_* ops, fail-closed if
+    // absent; F19 rides deliveryApi.interactiveSend/
+    // interactiveRespond under f19_interactive).
+    blind: blindTypingService(database, resolve, clock),
+    // B52-B F02/F08 (both default OFF; rpc flag-gates,
+    // fail-closed if absent). Teleport rides callsApi's
+    // internal binding/move helpers.
+    invisibleCall: invisibleCallService(database, resolve,
+      clock),
+    teleport: teleportService(database, resolve, clock,
+      callsApi),
+    // B53-B F16/F17/F06/F18 (all default OFF; rpc
+    // flag-gates, fail-closed if absent).
+    digitalTouch: digitalTouchService(database, resolve,
+      clock),
+    parallelWatch: parallelWatchService(database, resolve,
+      clock),
+    ghost: ghostService(database, resolve, clock),
+    // B62-B F03 double-lock coordination (p3_double_lock
+    // default OFF; rpc flag-gates, fail-closed if absent).
+    doubleLock: doubleLockService(database, resolve, clock),
+    // B63-B F13/F24 coordination (f13_message_layers /
+    // p3_vault default OFF; rpc flag-gates, fail-closed if
+    // absent; no content/item/key/recovery, see modules).
+    messageLayers: messageLayerService(database, resolve,
+      clock),
+    vault: friendshipVaultService(database, resolve, clock),
+    mutualWishes: mutualWishesService(database, resolve,
+      clock),
+    // B54-B F05/F23/F25/F22 (all default OFF; rpc
+    // flag-gates, fail-closed if absent).
+    memoryEngine: memoryEngineService(database, resolve,
+      clock),
+    memorySearch: memorySearchService(database, resolve,
+      clock),
+    liveTranslation: liveTranslationService(database,
+      resolve, clock),
+    messageTeleport: messageTeleportService(database,
+      resolve, clock),
+    // B55-B F28/F35/F33/F34 (all default OFF; rpc
+    // flag-gates, fail-closed if absent).
+    addaSwitch: addaSwitchService(database, resolve,
+      clock),
+    whoSaidIt: whoSaidItService(database, resolve,
+      clock),
+    insideJoke: insideJokeService(database, resolve,
+      clock),
+    passTheMic: passTheMicService(database, resolve,
+      clock),
+    // B56-B F27/F29 (both default OFF; rpc flag-gates,
+    // fail-closed if absent).
+    sameMinute: sameMinuteService(database, resolve,
+      clock),
+    soundTables: soundTablesService(database, resolve,
+      clock),
+    // B57-B F56/F40 (both default OFF; rpc flag-gates,
+    // fail-closed if absent).
+    bluffMeter: bluffMeterService(database, resolve,
+      clock),
+    timeShield: timeShieldService(database, resolve,
+      clock),
+    // B58-B F37/F41/F48/F42/F38 (all default OFF; rpc
+    // flag-gates, fail-closed if absent).
+    multiverse: multiverseService(database, resolve,
+      clock),
+    fusion: fusionService(database, resolve, clock),
+    groupShot: groupShotService(database, resolve,
+      clock),
+    nearbyMesh: nearbyMeshService(database, resolve,
+      clock),
+    mystery: mysteryService(database, resolve, clock),
+    // B59-B F43/F39/F45/F50/F53/F54/F49 (all default
+    // OFF; rpc flag-gates, fail-closed if absent).
+    surpriseRoom: surpriseRoomService(database, resolve,
+      clock),
+    favourLoop: favourLoopService(database, resolve,
+      clock),
+    splitSettle: splitSettleService(database, resolve,
+      clock),
+    promisePact: promisePactService(database, resolve,
+      clock),
+    fairDraw: fairDrawService(database, resolve, clock),
+    borrowBoard: borrowBoardService(database, resolve,
+      clock),
+    momentPool: momentPoolService(database, resolve,
+      clock),
+    // B60-B X01/X02 gates (default OFF; rpc flag-gates).
+    xGates: xGateService(database, resolve, clock),
     calls: callsApi,
     availability: availabilityApi,
     mls: mlsApi,

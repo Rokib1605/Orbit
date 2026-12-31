@@ -61,6 +61,26 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
     try { return typeof clock === "function" ? clock() : NaN; }
     catch { return NaN; }
   };
+  // B53-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted request/review/
+  // decide/claim (verified: a swapped transaction minted a
+  // pending approval for a forged account row) and a
+  // throwing transaction getter crashed request raw
+  // (sessions B52-C parity). Pin it exactly once (intrinsic
+  // bind); unreadable/shapeless wiring refuses sign_in.
+  let pinnedTx = null;
+  try {
+    // B61-C: array/function database carrying transaction
+    // pinned it (B60-C residual); shapeless pins null.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const transact = (fn) => {
+    check(pinnedTx !== null);
+    return pinnedTx(fn);
+  };
   const pending=new Map();
   let starting=0;
   // INT-next5 adversarial: in-flight request reservations per
@@ -113,7 +133,14 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
   async function request(identity={},key,thumbprint,deadline) {
     // B47-C: snapshot identity once; unreadable = sign_in.
     let issuer, subject;
-    try { issuer=identity?.issuer; subject=identity?.subject; }
+    try {
+      // B61-C: array/function identity carrying issuer/subject
+      // requested approval like a plain object.
+      if (identity && typeof identity === "object" &&
+          !Array.isArray(identity)) {
+        issuer=identity.issuer; subject=identity.subject;
+      }
+    }
     catch { check(false); }
     sweep();
     check(typeof issuer==="string" && issuer.length>=1 &&
@@ -121,6 +148,18 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
       subject.length>=1 && subject.length<=512 &&
       typeof thumbprint==="string" && thumbprint.length>=1 &&
       thumbprint.length<=128);
+    // B78-B: key and thumbprint were trusted as a pair, so a
+    // request proving possession of key B could register key
+    // C's thumbprint at claim -- C then signed in as the
+    // account without ever being approved (verified). Bind
+    // them here: public EC P-256 key only, thumbprint must be
+    // exactly that key's JWK thumbprint.
+    try {
+      check(key && key.type==="public" &&
+        key.asymmetricKeyType==="ec" &&
+        key.asymmetricKeyDetails?.namedCurve==="prime256v1" &&
+        await calculateJwkThumbprint(key.export({format:"jwk"}))===thumbprint);
+    } catch { check(false); }
     check(inWindow(readClock(),deadline) && pending.size+starting<256);
     // A2: per-account pending cap so one account cannot fill all
     // approval slots. Account id is known only after the lookup
@@ -128,7 +167,7 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
     starting++;
     let reservedAccount=null;
     try {
-      const account=await database.transaction(async db=>{
+      const account=await transact(async db=>{
         await lockIdentity(db,issuer,subject);
         await lockThumbprint(db,thumbprint);
         const account=await one(db,"SELECT id FROM orbit_accounts WHERE issuer=$1 AND subject=$2",[issuer,subject]);
@@ -189,7 +228,7 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
     return exclusive(id,async item=>{
       check(item.status==="pending");
       const {key,thumbprint}=await publicKey(spki);
-      const principal=await database.transaction(async db=>{
+      const principal=await transact(async db=>{
         await lockAccountDevices(db,item.account);
         return actingDevice(db,access,item,thumbprint);
       });
@@ -209,7 +248,7 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
       const review=item.review;
       check(item.status==="pending" && review && token(handle) && handle===review.handle &&
         typeof approve==="boolean" && signed(review.key,approve?review.approveChallenge:review.denyChallenge,signature));
-      const principal=await database.transaction(async db=>{
+      const principal=await transact(async db=>{
         await lockAccountDevices(db,item.account);
         const principal=await actingDevice(db,access,item,review.thumbprint);
         check(principal.deviceId===review.principal.deviceId && principal.sessionId===review.principal.sessionId);
@@ -224,7 +263,7 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
       // only consume the review once it commits; an ambiguous
       // audit commit may duplicate the audit row on retry, never
       // the decision itself.
-      await database.transaction(db=>
+      await transact(db=>
         audit(db,"device_approval_decided",principal.accountId,principal.deviceId));
       delete item.review;
       if (!approve) {
@@ -243,7 +282,7 @@ export function deviceApprovals(database,clock=Date.now,options={}) {
       // A valid claim is single-use even if the transaction fails. An orphaned
       // half-registered device is avoided by issuing in the same transaction.
       pending.delete(id);
-      return database.transaction(async db=>{
+      return transact(async db=>{
         await lockIdentity(db,item.issuer,item.subject);
         await lockThumbprint(db,item.thumbprint);
         await lockAccountDevices(db,item.account);

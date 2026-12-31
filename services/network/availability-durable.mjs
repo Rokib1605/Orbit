@@ -39,6 +39,41 @@ const one = async (db, sql, params = []) =>
 
 export function durableAvailabilityService(database, resolve,
   clock = Date.now) {
+  // B54-C: database.transaction/resolve/clock were re-read /
+  // invoked raw per op (swap retargeted quiet-suppression
+  // writes, throwing clock crashed set raw -- both verified).
+  // Pin exactly once; broken clock is NaN (every consumer
+  // already fails closed), shapeless wiring is `unavailable`
+  // (quietInfo stays fail-closed quiet), principal snapshotted
+  // once (a flipping accountId getter locked/wrote different
+  // accounts).
+  let transact = null;
+  try {
+    // B63-C: array/function database pinned its transaction.
+    const fn = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof fn === "function")
+      transact = Function.prototype.bind.call(fn, database);
+  } catch { transact = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const clockFn = typeof clock === "function" ? clock : null;
+  clock = () => {
+    if (!clockFn) return NaN;
+    try { const v = clockFn(); return typeof v === "number" ? v : NaN; }
+    catch { return NaN; }
+  };
+  const principalId = async (db, access) => {
+    const principal = await resolveFn(db, access);
+    let accountId;
+    // B63-C: array/function principal bound identity.
+    try { accountId = principal &&
+      typeof principal === "object" &&
+      !Array.isArray(principal)
+      ? principal.accountId : null; }
+    catch { accountId = null; }
+    check(uuid(accountId), "sign_in");
+    return accountId;
+  };
   const checkClientAt = (value, now) => {
     if (value === undefined) return null;
     check(Number.isSafeInteger(value) && value > 0 &&
@@ -115,9 +150,11 @@ export function durableAvailabilityService(database, resolve,
     // before validation; the transaction re-read data.* after
     // the resolve await, so caller mutation bypassed the
     // ttl/status/quiet-window validation.
-    data = data && { status: data.status,
-      ttlMinutes: data.ttlMinutes, quietStart: data.quietStart,
-      quietEnd: data.quietEnd, clientAt: data.clientAt };
+    try {
+      data = data && { status: data.status,
+        ttlMinutes: data.ttlMinutes, quietStart: data.quietStart,
+        quietEnd: data.quietEnd, clientAt: data.clientAt };
+    } catch { check(false); }
     check(data && STATUSES.includes(data.status));
     check(Number.isInteger(data.ttlMinutes) &&
       data.ttlMinutes >= 5 && data.ttlMinutes <= 24 * 60);
@@ -132,8 +169,9 @@ export function durableAvailabilityService(database, resolve,
     const now = clock();
     check(Number.isFinite(now), "unavailable");
     const clientAt = checkClientAt(data.clientAt, now);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const principal = { accountId: await principalId(db, access) };
       await lockAccount(db, principal.accountId);
       let row = await rowOf(db, principal.accountId);
       let entry = null;
@@ -167,13 +205,21 @@ export function durableAvailabilityService(database, resolve,
   }
 
   async function clear(access, data = {}) {
-    check(data && typeof data === "object" && !Array.isArray(data) &&
-      Object.keys(data).every((k) => k === "clientAt"));
+    let clientAtRaw;
+    try {
+      check(data && typeof data === "object" && !Array.isArray(data) &&
+        Object.keys(data).every((k) => k === "clientAt"));
+      clientAtRaw = data.clientAt;
+    } catch (e) {
+      if (e?.code === "invalid_request") throw e;
+      check(false);
+    }
     const now = clock();
     check(Number.isFinite(now), "unavailable");
-    const clientAt = checkClientAt(data.clientAt, now);
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    const clientAt = checkClientAt(clientAtRaw, now);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const principal = { accountId: await principalId(db, access) };
       await lockAccount(db, principal.accountId);
       let row = await rowOf(db, principal.accountId);
       let entry = null;
@@ -207,8 +253,9 @@ export function durableAvailabilityService(database, resolve,
   // One query: no per-friend round trips, no version/clientAt/
   // quiet-window leakage to friends.
   async function friends(access) {
-    return database.transaction(async (db) => {
-      const principal = await resolve(db, access);
+    check(transact && resolveFn, "unavailable");
+    return transact(async (db) => {
+      const principal = { accountId: await principalId(db, access) };
       const now = clock();
       check(Number.isFinite(now), "unavailable");
       const { rows } = await db.query(
@@ -237,10 +284,12 @@ export function durableAvailabilityService(database, resolve,
 
   // Internal dispatch view (F26 reminders / notifications).
   // Fail closed: broken clock or malformed account reads quiet.
-  async function quietInfo(accountId, now = clock()) {
-    if (!Number.isFinite(now) || !uuid(accountId))
+  async function quietInfo(accountId, now) {
+    if (now === undefined) now = clock();
+    if (!Number.isFinite(now) || !uuid(accountId) || !transact)
       return { quiet: true, until: null };
-    return database.transaction(async (db) => {
+    check(transact, "unavailable");
+    return transact(async (db) => {
       await lockAccount(db, accountId);
       const row = await rowOf(db, accountId);
       if (!row) return { quiet: false, until: null };
@@ -257,9 +306,11 @@ export function durableAvailabilityService(database, resolve,
     });
   }
 
-  async function sweep(now = clock()) {
+  async function sweep(now) {
+    if (now === undefined) now = clock();
     if (!Number.isFinite(now)) return 0;
-    return database.transaction(async (db) => {
+    check(transact, "unavailable");
+    return transact(async (db) => {
       const { rows } = await db.query(
         `UPDATE orbit_availability SET status=NULL, expires_at=NULL,
            quiet_start=NULL, quiet_end=NULL, client_at=NULL,
@@ -286,7 +337,8 @@ export function durableAvailabilityService(database, resolve,
     processLocal: false, durable: true,
     versionOf: async (accountId) => {
       if (!uuid(accountId)) return 0;
-      const row = await database.transaction((db) => one(db,
+      check(transact, "unavailable");
+      const row = await transact((db) => one(db,
         "SELECT version FROM orbit_availability WHERE account_id=$1",
         [accountId]));
       return row ? Number(row.version) : 0;
@@ -296,7 +348,8 @@ export function durableAvailabilityService(database, resolve,
     disconnect: async (accountId) => {
       if (!uuid(accountId)) return false;
       const now = clock();
-      return database.transaction(async (db) => {
+      check(transact, "unavailable");
+    return transact(async (db) => {
         await lockAccount(db, accountId);
         const row = await rowOf(db, accountId);
         // B38-C adversarial: disconnecting an account that no

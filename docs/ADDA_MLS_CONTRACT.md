@@ -192,3 +192,55 @@ Flag `a05` remains default off outside lab; no cryptography added.
 - **C2 send assert:** server-internal `assertSendAllowed` is now
   sender-bound and in-transaction; no client shape change. Core
   send remains gated per X1 until CP02.
+
+## B82-B MLS promotion gate (2026-12-29)
+
+Flags `a05` and `b37_mls_adapter` remain OFF outside lab; no
+cryptography added, 0/56 production-promoted, production 48.
+`services/network/mls-promotion-gate.mjs` adds the pure,
+fail-closed `evaluateMlsGate(evidence, options)` checker for the
+evidence required before MLS may leave the lab. It never
+promotes: even complete evidence only returns
+`eligibleForOwnerPromotion: true` with `promoted: false` and
+`a05MayLeaveLab: false`; promotion remains an owner action
+outside the checker, after the owner verifies each artifact hash
+names a real artifact.
+
+Required evidence kinds (exact set, one entry each, exact plain
+-object shapes; any extra/waiver/symbol/non-enumerable field,
+duplicate or unknown kind fails closed). Every entry carries
+`{kind, environment, result: "pass", commit (40-hex),
+artifactHash (64-hex), at (ISO-8601 UTC)}` plus its pinned
+fields, all sharing one commit (optionally pinned via
+`options.expectedCommit`), fresh within 90 days and at most
+5 minutes future-dated against the injected `options.now` (the
+checker has no clock, network or fs of its own; `maxAgeDays` may
+only narrow the cap):
+
+- `library_pin` (`pinned_library`): `libraryName`,
+  `libraryVersion`, https `source` naming the library,
+  `lockfileHash`, and `ciphersuite` exactly `1` (0x0001) — no
+  other suite is eligible.
+- `test_vectors` (`official_test_vectors`): `vectorSet`,
+  `vectorsPassed` equal to `vectorsTotal` (> 0).
+- `interop` (`interop`): `peerImplementation` different from the
+  pinned library, `peerVersion`, `scenariosPassed` equal to
+  `scenariosTotal` (> 0).
+- `device_two_phone` (`physical_device` only — emulator, lab,
+  synthetic and staging-synthetic evidence is refused):
+  `deviceCount` exactly 2, `platform` `android` or `ios`.
+- `keystore_review` (`keystore_review`) and
+  `external_crypto_review` (`external_review`): `reviewer` (the
+  two reviewers must differ) and `findingsOpen` exactly 0.
+- `supply_chain` (`supply_chain`): `lockfileHash` identical to
+  the library pin's lockfile and a distinct `sbomHash`.
+- `owner_approval` (`owner`): `approver` independent of both
+  reviewers and `scope` exactly `mls_promotion`.
+
+Template/periodic/empty-hash sentinels and commit-derived
+artifact hashes are refused, and one artifact hash reused across
+kinds (or naming the lockfile/SBOM) poisons every slot sharing
+it. Result: `{eligibleForOwnerPromotion, promoted: false,
+a05MayLeaveLab: false, missing: [kinds], refused:
+["kind:reason"]}`. No evidence satisfying this gate exists yet;
+the gate being implemented changes no flag and no score.

@@ -65,7 +65,7 @@ test("A13 lab refuses remote DB; deployed remote DB requires TLS", () => {
 
 test("A1 garbage refresh flood does not block a valid refresh", async () => {
   const fake = { rotate: async (t) => {
-    if (t !== "valid-refresh-token") throw new NetworkFailure("sign_in");
+    if (t !== "V".repeat(43)) throw new NetworkFailure("sign_in");
     return { access: "a", refresh: "r" };
   } };
   const app = createNetworkServer(fake);
@@ -76,7 +76,7 @@ test("A1 garbage refresh flood does not block a valid refresh", async () => {
   }).then((r) => r.status);
   try {
     for (let i = 0; i < 700; i++) await post("garbage-" + i);
-    assert.equal(await post("valid-refresh-token"), 200);
+    assert.equal(await post("V".repeat(43)), 200);
   } finally { await app.close(); }
 });
 

@@ -9,6 +9,7 @@ import { scheduledQueue } from "../scheduled.mjs";
 import { sessions } from "../sessions.mjs";
 import { notificationDispatcher } from "../notifications.mjs";
 import { deviceApprovals } from "../device-approval.mjs";
+import { calculateJwkThumbprint } from "jose";
 import { presenceService } from "../presence.mjs";
 import { workers } from "../workers.mjs";
 
@@ -145,24 +146,32 @@ test("AQ4 device-approval NaN clock sweep does not delete pending",
     } }) };
     let now = Date.now();
     const approvals = deviceApprovals(fakeDb, () => now, {});
-    const key = generateKeyPairSync("ec",
-      { namedCurve: "prime256v1" }).publicKey;
+    // B80: B78-B binds key to its JWK thumbprint; distinct
+    // real P-256 pairs (was one key with "tp-N" thumbprints).
+    const pair = async () => {
+      const { publicKey } = generateKeyPairSync("ec",
+        { namedCurve: "prime256v1" });
+      return [publicKey, await calculateJwkThumbprint(
+        publicKey.export({ format: "jwk" }))];
+    };
+    const pairs = await Promise.all(
+      Array.from({ length: 7 }, pair));
     const verified = { issuer: "https://id.example", subject: "sub-1" };
     const deadline = now + 300000;
-    await approvals.request(verified, key, "tp-0", deadline);
+    await approvals.request(verified, ...pairs[0], deadline);
     // Broken clock: the request fails closed, but pre-fix its
     // entry sweep() deleted every live pending approval
     // (inWindow(NaN, deadline) is false read as expired), so
     // approvals vanished permanently instead of surviving
     // until the clock recovered -- the AP5 mirror.
     now = NaN;
-    await rejects(approvals.request(verified, key, "tp-x", deadline),
+    await rejects(approvals.request(verified, ...pairs[1], deadline),
       "sign_in");
     now = Date.now();
     // Per-account cap is 5 and the original approval still
     // holds its slot: only 4 of 5 further requests fit.
     const r = await Promise.allSettled(Array.from({ length: 5 },
-      (_, i) => approvals.request(verified, key, "tp-" + (i + 1), deadline)));
+      (_, i) => approvals.request(verified, ...pairs[i + 2], deadline)));
     assert.equal(r.filter((x) => x.status === "fulfilled").length, 4);
   });
 

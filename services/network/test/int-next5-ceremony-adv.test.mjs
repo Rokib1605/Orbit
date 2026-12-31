@@ -17,6 +17,7 @@ import { loadConfig } from "../config.mjs";
 import { enrollment } from "../enrollment.mjs";
 import { deviceApprovals } from "../device-approval.mjs";
 import { NetworkFailure } from "../delivery.mjs";
+import { calculateJwkThumbprint } from "jose";
 
 const tok = "a".repeat(43);
 const device = () => {
@@ -28,8 +29,13 @@ const device = () => {
       .toString("base64url"),
     sign: (c) => sign("sha256", Buffer.from(c), privateKey)
       .toString("base64url"),
+    // B80: B78-B binds key to its JWK thumbprint.
+    thumb: () => calculateJwkThumbprint(
+      publicKey.export({ format: "jwk" })),
   };
 };
+const pairs = async (n) => Promise.all(Array.from({ length: n },
+  async () => { const d = device(); return [d.key, await d.thumb()]; }));
 const session = { relationships: {}, delivery: {}, rotate: async () => ({}) };
 function fakeCeremony(calls) {
   return {
@@ -344,8 +350,8 @@ test("concurrent approval requests cannot bypass the per-account cap", async () 
   const approvals = deviceApprovals(fakeDb, Date.now, {});
   const verified = { issuer: "https://id.example", subject: "sub-1" };
   const deadline = Date.now() + 300000;
-  const r = await Promise.allSettled(Array.from({ length: 12 },
-    (_, i) => approvals.request(verified, device().key, "tp-" + i, deadline)));
+  const r = await Promise.allSettled((await pairs(12)).map(
+    (p) => approvals.request(verified, ...p, deadline)));
   assert.equal(r.filter((x) => x.status === "fulfilled").length, 5);
 });
 
@@ -376,8 +382,8 @@ test("approval reservation is rollback-safe and re-invocation-safe", async () =>
     // fail, and no reservation leaks -- a healthy DB then admits
     // exactly cap 5 of the next 12.
     const approvals = deviceApprovals(mkDb("rollback"), Date.now, {});
-    const r = await Promise.allSettled(Array.from({ length: 12 },
-      (_, i) => approvals.request(verified, device().key, "rb-" + i, deadline)));
+    const r = await Promise.allSettled((await pairs(12)).map(
+      (p) => approvals.request(verified, ...p, deadline)));
     assert.equal(r.filter((x) => x.status === "fulfilled").length, 0);
   }
   {
@@ -385,17 +391,17 @@ test("approval reservation is rollback-safe and re-invocation-safe", async () =>
     const db = { transaction: (w) => mkDb(mode).transaction(w) };
     const approvals = deviceApprovals(db, Date.now, {});
     await assert.rejects(
-      approvals.request(verified, device().key, "rb-x", deadline));
+      approvals.request(verified, ...(await pairs(1))[0], deadline));
     mode = "ok";
-    const r = await Promise.allSettled(Array.from({ length: 12 },
-      (_, i) => approvals.request(verified, device().key, "ok-" + i, deadline)));
+    const r = await Promise.allSettled((await pairs(12)).map(
+      (p) => approvals.request(verified, ...p, deadline)));
     assert.equal(r.filter((x) => x.status === "fulfilled").length, 5);
   }
   { // Callback re-invoked by a retrying wrapper: one reservation,
     // released once; cap still exactly 5 of 12, no leak/shrink.
     const approvals = deviceApprovals(mkDb("reinvoke"), Date.now, {});
-    const r = await Promise.allSettled(Array.from({ length: 12 },
-      (_, i) => approvals.request(verified, device().key, "ri-" + i, deadline)));
+    const r = await Promise.allSettled((await pairs(12)).map(
+      (p) => approvals.request(verified, ...p, deadline)));
     assert.equal(r.filter((x) => x.status === "fulfilled").length, 5);
   }
 });

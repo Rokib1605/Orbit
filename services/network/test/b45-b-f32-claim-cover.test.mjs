@@ -66,7 +66,7 @@ const meetup = (f, access, over = {}) => f.s.meetups.create(access, {
   location: "Park", clientId: uuid(), ...over });
 
 test("f32_claim_cover flag: default off everywhere, lab/staging-ack opt-in, production forced off + startup-refused", () => {
-  assert.equal(schemaVersion, 45); // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B)
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B) // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B)
   assert.equal(parseFlags("f32_claim_cover:on")
     .get("f32_claim_cover"), true);
   for (const mode of ["lab", "staging", "production"])
@@ -293,7 +293,7 @@ test("privacy counts + cleanup 180d", async (t) => {
   await f.s.claimCover.accept(f.B, { id: cover.id });
   const expPreview = await f.s.privacy.exportPreview(f.A);
   assert.equal(expPreview.categories.covers, 1);
-  assert.equal(Object.keys(expPreview.categories).length, 50) // +sky/focus (B47-B) // +B46-B;
+  assert.equal(Object.keys(expPreview.categories).length, 90) // +layers/vault (B63-B) // +B52-B // +echo/wrapped (B49-B) // +sky/focus (B47-B) // +B46-B;
   const del = await f.s.privacy.deletionPreview(f.A);
   assert.equal(del.retainedOrAnonymized.covers, 1);
   const manifest = await f.s.privacy.exportManifestPreview(f.A);
@@ -303,8 +303,12 @@ test("privacy counts + cleanup 180d", async (t) => {
   assert.ok(picked.includes("covers"));
   // Cleanup past 180d removes cover + audit (backdated rows;
   // a future JS clock is refused by the cleanup skew guard).
+  // B68-A: backdate from the fixed cleanup clock, not the
+  // real DB clock -- once real time passed NOW + 1d the
+  // row was only ~180d old at cleanup and survived.
   await f.query(`UPDATE orbit_covers
-    SET created_at = created_at - interval '181 days'`);
+    SET created_at = to_timestamp(${NOW / 1000})
+      - interval '181 days'`);
   const cleanup = databaseCleanup(f.db, () => NOW);
   const counts = await cleanup.runOnce();
   assert.equal(counts.coversExpired, 1);

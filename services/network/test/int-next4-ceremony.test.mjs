@@ -139,7 +139,7 @@ test("oidc_ceremony flag: default off everywhere, synthetic-only opt-in", () => 
 
 test("config: oidc_ceremony:on startup-refused outside lab/staging+ack", () => {
   const base = {
-    DATABASE_URL: "postgres://adda:secret@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
+    DATABASE_URL: "postgres://adda:Xk9mQ2vR8tZp4wLn7sYd3f@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
     OIDC_ISSUER: "https://id.adda-sec02-synthetic.com",
     OIDC_CLIENT_ID: "adda-client",
     OIDC_CLIENT_SECRET: "secret-value-0123456789",

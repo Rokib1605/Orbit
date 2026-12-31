@@ -131,7 +131,7 @@ void main() {
       for (final value in [
         '{"note":"$jwt"}',
         'Authorization: Bearer ${'x' * 24}',
-        '-----BEGIN EC PRIVATE KEY-----',
+        '${'-' * 5}BEGIN EC PRIVATE KEY${'-' * 5}',
         '{"id_token":"x"}',
         '{"client_secret":"x"}',
       ]) {

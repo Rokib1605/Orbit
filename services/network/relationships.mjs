@@ -30,7 +30,49 @@ export const MAX_BLOCKS=500;
 const all=async(db,sql,args=[]) => (await db.query(sql,args)).rows;
 
 export function relationships(database, resolve, clock=Date.now,
-  { digestEnabled = false } = {}) {
+  options = {}) {
+  // B57-C: options were destructured in the signature,
+  // so a throwing getter / null crashed construction
+  // raw. Snapshot each field exactly once; unreadable
+  // or shapeless options keep every feature off.
+  let digestEnabled = false;
+  try {
+    if (options && typeof options === "object" &&
+        !Array.isArray(options)) {
+      digestEnabled = options.digestEnabled === true;
+    }
+  } catch {
+    digestEnabled = false;
+  }
+  // B57-C: database.transaction was re-read per op, so
+  // swapping it after wiring retargeted every op (verified
+  // EVIL; sessions passes a frozen facade, direct
+  // construction must pin too -- delivery/invisible-call
+  // parity), and shapeless database/resolve crashed raw.
+  // Pin transaction (intrinsic bind) + resolve exactly
+  // once; shapeless wiring refuses pinned.
+  let pinnedTx = null;
+  try {
+    // B63-C: array/function database pinned its
+    // transaction; plain-object database only.
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function" ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
+  // B57-C: a throwing / non-function clock crashed ops
+  // raw; normalize to NaN so the existing finite-clock
+  // guards fail closed.
+  const clockFn = () => {
+    try { return typeof clock === "function" ? clock() : NaN; }
+    catch { return NaN; }
+  };
   // REV-03 finer-grained graph locks (docs/ADDA_LOCK_ORDERING.md):
   // the old single global lock serialized every invite/block/room
   // op for all users. Now each mutation locks only the accounts it
@@ -58,11 +100,11 @@ export function relationships(database, resolve, clock=Date.now,
   // and silently locked the wrong key, while the real pg driver
   // threw "Converting circular structure to JSON" (CI server job).
   async function transaction(access,accounts,work) {
-    return database.transaction(async db=>{
-      const first=await resolve(db,access);
+    return transact(async db=>{
+      const first=await resolveFn(db,access);
       const ids=await accounts(db,first.accountId);
       await lockAccounts(db,ids);
-      const principal=await resolve(db,access);
+      const principal=await resolveFn(db,access);
       return work(db,principal.accountId);
     });
   }
@@ -102,7 +144,7 @@ export function relationships(database, resolve, clock=Date.now,
   // 10-minute window (+60 s skew); both paths fail closed on
   // a non-finite clock.
   const INVITE_TTL_MS=10*60_000;
-  const saneNow=()=>{const now=clock();
+  const saneNow=()=>{const now=clockFn();
     check(Number.isFinite(now),"unavailable");return now;};
   function invite(access) {
     return transaction(access,(_db,uid)=>[uid],async(db,uid)=>{
@@ -272,8 +314,8 @@ export function relationships(database, resolve, clock=Date.now,
     });
   }
   function rooms(access) {
-    return database.transaction(async db=>{
-      const {accountId}=await resolve(db,access);
+    return transact(async db=>{
+      const {accountId}=await resolveFn(db,access);
       // A single statement provides a coherent membership snapshot. Message
       // sync still checks permissions and the current join floor.
       return all(db,`SELECT r.id AS room,r.kind,r.owner,r.revision AS rev,
@@ -379,8 +421,8 @@ export function relationships(database, resolve, clock=Date.now,
     // Shared graph lock: profile reads a coherent friends/blocked
     // pair without blocking other readers; mutations hold the
     // exclusive lock on this account and wait for readers.
-    profile: access=>database.transaction(async db=>{
-      const {accountId}=await resolve(db,access);
+    profile: access=>transact(async db=>{
+      const {accountId}=await resolveFn(db,access);
       await lockAccounts(db,[accountId],true);
       return profile(db,accountId);
     }),

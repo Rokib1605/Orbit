@@ -55,19 +55,57 @@ function dhakaDayStartMs(now) {
   return Date.UTC(get("year"), get("month") - 1, get("day")) -
     6 * 3600_000;
 }
+// B48-A BA48-3: a future-started row (server clock stepped
+// back after the write) is not active yet -- started_at must
+// be <= now + 60 s skew (home-circle BA47-4 parity) wherever
+// active/quiet is decided, or it suppresses notifications
+// for a session that has not begun.
+const START_SKEW_MS = 60000;
 const pub = (row, now) => ({
   id: row.id, minutes: row.minutes,
   startedAt: new Date(row.started_at).toISOString(),
   endsAt: new Date(row.ends_at).toISOString(),
   endedAt: row.ended_at
     ? new Date(row.ended_at).toISOString() : null,
-  active: !row.ended_at && +new Date(row.ends_at) > now,
+  active: !row.ended_at &&
+    +new Date(row.started_at) <= now + START_SKEW_MS &&
+    +new Date(row.ends_at) > now,
 });
 
 export function focusOrbitService(database, resolve, clock = Date.now) {
+  // B64-B: database.transaction was re-read per op, so
+  // swapping it after wiring -- or a getter/proxy flip
+  // after the first read -- retargeted every op to a
+  // substitute transaction, and shapeless/unreadable
+  // wiring pinned it or crashed raw (B63-C residual).
+  // Snapshot + pin it exactly once (intrinsic bind,
+  // polls parity); plain-object database only, shapeless
+  // wiring refuses unavailable, shapeless resolve
+  // sign_in, before any query.
+  let pinnedTx = null;
+  try {
+    const tx = database && typeof database === "object" &&
+      !Array.isArray(database) ? database.transaction : null;
+    if (typeof tx === "function")
+      pinnedTx = Function.prototype.bind.call(tx, database);
+  } catch { pinnedTx = null; }
+  const resolveFn = typeof resolve === "function"
+    ? resolve : null;
+  const transact = (fn) => {
+    check(pinnedTx !== null, "unavailable");
+    check(resolveFn !== null, "sign_in");
+    return pinnedTx(fn);
+  };
   const nowMs = () => {
-    const now = clock();
-    check(Number.isFinite(now), "unavailable");
+    // B65-A BA65-2: shapeless/throwing clock wiring
+    // crashed raw; broken clock is NaN -> unavailable
+    // (parity with the other B64-B services).
+    let now;
+    try { now = clock(); } catch { now = NaN; }
+    // B48-A BA48-4: an absurd finite clock must fail closed
+    // unavailable, not reach Date/pg/Intl as Invalid Date.
+    check(Number.isFinite(now) && Math.abs(now) <= 8.64e15,
+      "unavailable");
     return now;
   };
   // Lock order: resolve -> 120 (namespace 246187120, new; no
@@ -103,11 +141,18 @@ export function focusOrbitService(database, resolve, clock = Date.now) {
       clientMs = parseIsoInstantMs(input.clientAt);
       check(clientMs !== null);
     }
-    const now = nowMs();
-    if (clientMs !== null) check(clientMs <= now + FUTURE_MS);
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       await lock(db, principal.accountId);
+      // B48-A BA48-2: server time is captured at processing
+      // (after resolve + lock), never at receipt -- a receipt
+      // stamp back-dated sessions under auth/lock delay,
+      // shortened them, miscounted the Dhaka day at midnight
+      // and let a queued start pass the stale check at receipt
+      // while being >15 min old at creation.
+      const now = nowMs();
+      if (clientMs !== null)
+        check(clientMs <= now + FUTURE_MS);
       const replay = await one(db,
         `SELECT * FROM orbit_focus_sessions
          WHERE account_id=$1 AND client_id=$2`,
@@ -120,8 +165,10 @@ export function focusOrbitService(database, resolve, clock = Date.now) {
         check(now - clientMs <= STALE_MS, "id_conflict");
       const active = await one(db,
         `SELECT id FROM orbit_focus_sessions
-         WHERE account_id=$1 AND ended_at IS NULL AND ends_at>$2`,
-        [principal.accountId, new Date(now)]);
+         WHERE account_id=$1 AND ended_at IS NULL AND ends_at>$2
+           AND started_at<=$3`,
+        [principal.accountId, new Date(now),
+          new Date(now + START_SKEW_MS)]);
       check(!active, "id_conflict");
       const dayStart = dhakaDayStartMs(now);
       const today = await one(db,
@@ -157,18 +204,24 @@ export function focusOrbitService(database, resolve, clock = Date.now) {
       return { session: data.session };
     });
     check(uuid(input.session));
-    const now = nowMs();
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
       await lock(db, principal.accountId);
+      // B48-A BA48-5: stamp at processing time, not receipt,
+      // so an end processed after natural expiry still stamps
+      // the planned end.
+      const now = nowMs();
       const row = await one(db,
         `SELECT * FROM orbit_focus_sessions
          WHERE id=$1 AND account_id=$2 FOR UPDATE`,
         [input.session, principal.accountId]);
       check(row, "unavailable");
       if (row.ended_at) return pub(row, now);
-      const endedAt = new Date(
-        Math.min(now, +new Date(row.ends_at)));
+      // B48-A BA48-3: never stamp endedAt before startedAt
+      // (future-started row / clock stepped back).
+      const endedAt = new Date(Math.max(
+        +new Date(row.started_at),
+        Math.min(now, +new Date(row.ends_at))));
       const updated = await one(db,
         `UPDATE orbit_focus_sessions SET ended_at=$2
          WHERE id=$1 RETURNING *`,
@@ -182,14 +235,21 @@ export function focusOrbitService(database, resolve, clock = Date.now) {
   // id (null when inactive) so a second device can end it;
   // today counters are the Dhaka-day server counts.
   async function state(access) {
-    const now = nowMs();
-    return database.transaction(async (db) => {
+    return transact(async (db) => {
       const principal = await resolve(db, access);
+      // Same lock as mutations so active + counters are one
+      // consistent read, and B48-A BA48-6: now is processing
+      // time, so a session expiring during resolve/lock wait
+      // does not come back active with a past endsAt.
+      await lock(db, principal.accountId);
+      const now = nowMs();
       const active = await one(db,
         `SELECT * FROM orbit_focus_sessions
          WHERE account_id=$1 AND ended_at IS NULL AND ends_at>$2
+           AND started_at<=$3
          ORDER BY started_at DESC LIMIT 1`,
-        [principal.accountId, new Date(now)]);
+        [principal.accountId, new Date(now),
+          new Date(now + START_SKEW_MS)]);
       const dayStart = dhakaDayStartMs(now);
       const today = await one(db,
         `SELECT count(*)::int AS n,
@@ -213,14 +273,33 @@ export function focusOrbitService(database, resolve, clock = Date.now) {
   // is this account in focus right now, and until when? No
   // auth -- internal callers only, never an RPC op; a
   // malformed account id or broken clock fails closed quiet.
-  async function quietInfo(accountId, now = clock()) {
-    if (!uuid(accountId) || !Number.isFinite(now))
+  async function quietInfo(accountId, now) {
+    // B65-A BA65-2b: the default parameter invoked a
+    // shapeless/throwing clock raw into dispatch before
+    // the fail-closed check below could run.
+    if (now === undefined) {
+      try { now = clock(); } catch { now = NaN; }
+    }
+    // B48-A BA48-4: absurd finite clocks fail closed quiet
+    // like non-finite ones, instead of throwing Invalid Date
+    // into dispatch.
+    if (!uuid(accountId) || !Number.isFinite(now) ||
+        Math.abs(now) > 8.64e15)
       return { quiet: true, until: null };
-    const row = await database.transaction((db) => one(db,
+    // B64-B: shapeless/unreadable tx wiring likewise
+    // stays fail-closed quiet (durable-availability
+    // parity), never a raw throw into dispatch; this
+    // internal seam needs no resolve, so it uses the
+    // pinned tx directly, not transact's sign_in gate.
+    if (pinnedTx === null)
+      return { quiet: true, until: null };
+    const row = await pinnedTx((db) => one(db,
       `SELECT ends_at FROM orbit_focus_sessions
        WHERE account_id=$1 AND ended_at IS NULL AND ends_at>$2
+         AND started_at<=$3
        ORDER BY ends_at DESC LIMIT 1`,
-      [accountId, new Date(now)]));
+      [accountId, new Date(now),
+        new Date(now + START_SKEW_MS)]));
     return row
       ? { quiet: true, until: +new Date(row.ends_at) }
       : { quiet: false, until: null };

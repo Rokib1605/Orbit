@@ -17,7 +17,7 @@ const deployedEnv = (extra = {}) => ({
   DATABASE_URL: "postgres://u:p@db.adda-sec02-synthetic.com:5432/adda?sslmode=verify-full",
   OIDC_ISSUER: "https://idp.adda-sec02-synthetic.com",
   OIDC_CLIENT_ID: "adda",
-  OIDC_CLIENT_SECRET: "x".repeat(32),
+  OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
   OIDC_REDIRECT_URI: "https://app.adda-sec02-synthetic.com/callback",
   // SEC-02 G2 fixture repoint: production pins App Links host.
   ADDA_APP_LINK_HOST: "app.adda-sec02-synthetic.com",
@@ -47,7 +47,7 @@ test("REV-14 socket/unicode DB host: local, not remote", () => {
     DATABASE_URL: "postgres://u:p@127.0.0.1:54329/adda_staging",
     OIDC_ISSUER: "https://id.example.invalid",
     OIDC_CLIENT_ID: "fixture",
-    OIDC_CLIENT_SECRET: "x".repeat(32),
+    OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
     OIDC_REDIRECT_URI: "https://client.example.invalid/callback",
   };
   assert.equal(disposableStagingUrl(staging), staging.DATABASE_URL);

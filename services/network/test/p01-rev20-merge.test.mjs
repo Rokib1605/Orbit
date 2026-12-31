@@ -16,7 +16,7 @@ const production = {
   ADDA_APP_LINK_HOST: "app.synthetic.adda-sec02-synthetic.com",
   OIDC_ISSUER: "https://id.synthetic.adda-sec02-synthetic.com",
   OIDC_CLIENT_ID: "cid",
-  OIDC_CLIENT_SECRET: "x".repeat(32),
+  OIDC_CLIENT_SECRET: "s3cure-random-secret-value-123" /* B65-B realistic fixture */,
   OIDC_REDIRECT_URI: "https://app.synthetic.adda-sec02-synthetic.com/cb",
   DATABASE_URL: "postgres://u:p@db.synthetic.adda-sec02-synthetic.com:5432/" +
     "adda?sslmode=verify-full",

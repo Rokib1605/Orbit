@@ -22,6 +22,18 @@ test("BF1 presence snapshots room/visible across the resolve await", async () =>
       if (sql.includes("SELECT account_id FROM orbit_members"))
         return { rows: [{ account_id: A }, { account_id: B }] };
       if (sql.includes("orbit_blocks")) return { rows: [] };
+      // B52-A: B51-B F12 typing suppression queries
+      // orbit_blind_rounds; the stub must model an empty
+      // rounds table, not the [{}] catch-all (which read as
+      // a live blind round and suppressed all typing).
+      if (sql.includes("orbit_blind_rounds")) return { rows: [] };
+      // B99-A: B94-B batched the device-activity check into
+      // one orbit_devices query returning (id, account_id)
+      // pairs; the [{}] catch-all reads as no active device
+      // and purges all typing. Model both live devices.
+      if (sql.includes("orbit_devices"))
+        return { rows: [{ id: U(5), account_id: A },
+          { id: U(6), account_id: B }] };
       return { rows: [{}] };
     } };
     return presenceService(

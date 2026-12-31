@@ -79,7 +79,7 @@ test("f14_reactions flag: default off everywhere, lab/staging-ack opt-in, produc
 
 test("set/replace/remove fold by seq, one active per account+target, sync+history+syncAll carry reaction", async (t) => {
   const f = await fixture(t);
-  assert.equal(schemaVersion, 45); // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // 035 reactions + 036 branches (B41-B) + 037 push vault (B41-C) + 038 fair meet (B42-B) + 039 date keeper (B43-B) + 040 since-left (B44-B)
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B) // +044 sky +045 focus (B47-B) // +042 universe +043 home-circle (B46-B) // +041 claim-cover (B45-B) // 035 reactions + 036 branches (B41-B) + 037 push vault (B41-C) + 038 fair meet (B42-B) + 039 date keeper (B43-B) + 040 since-left (B44-B)
   const r1 = await f.react(f.B, "laugh", true);
   assert.equal(r1.duplicate, false);
   assert.equal(r1.event.kind, "reaction");

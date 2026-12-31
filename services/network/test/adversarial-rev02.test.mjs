@@ -38,10 +38,10 @@ test("REV-02 refresh throttle is per-token, not only per proxy IP", async () => 
       body: JSON.stringify({ refresh }),
     }).then((r) => r.status);
   try {
-    for (let i = 0; i < 30; i++) assert.equal(await post("tok-one"), 200);
-    assert.equal(await post("tok-one"), 429);
+    for (let i = 0; i < 30; i++) assert.equal(await post("1".repeat(43)), 200);
+    assert.equal(await post("1".repeat(43)), 429);
     // A different user behind the same proxy address is unaffected.
-    assert.equal(await post("tok-two"), 200);
+    assert.equal(await post("2".repeat(43)), 200);
   } finally { await app.close(); }
 });
 

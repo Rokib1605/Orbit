@@ -81,7 +81,7 @@ const friendNode = async (f, access, id) =>
     n.id === id);
 
 test("flags: default off everywhere, lab/staging-ack opt-in, production forced off + startup-refused", () => {
-  assert.equal(schemaVersion, 45); // +044/+045 (B47-B)
+  assert.equal(schemaVersion, 86); // +086 layers/vault (B63-B) // +071..075 (B58-B) // +069/070 (B57-B) // +067/068 (B56-B) // +063..066 (B55-B) // +059..062 (B54-B) // +055 touch +056 watch +057 ghost +058 wishes (B53-B) // +053 invisible +054 teleport (B52-B) // +051 blind +052 interactive (B51-B) // +050 thoughts (B50-B) // +048 echo +049 wrapped (B49-B) // +046 pulse +047 jump index (B48-B) // +044/+045 (B47-B)
   for (const [flag, ops] of [["f10_universe", F10],
       ["f36_home_circle", F36]]) {
     assert.equal(parseFlags(`${flag}:on`).get(flag), true);
