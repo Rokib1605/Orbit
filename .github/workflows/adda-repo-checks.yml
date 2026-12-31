@@ -1,0 +1,25 @@
+name: ADDA repository checks
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/load-soak-*.mjs'
+      - 'scripts/backup-manifest.mjs'
+      - 'services/network/test/load-soak-checks.test.mjs'
+      - 'services/network/test/b98-c-deploy.test.mjs'
+      - 'apps/mobile/test/**'
+permissions:
+  contents: read
+jobs:
+  repository:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: node --check scripts/load-soak-pg.mjs
+      - run: node --test services/network/test/b98-c-deploy.test.mjs services/network/test/load-soak-checks.test.mjs
