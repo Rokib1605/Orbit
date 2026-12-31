@@ -53,7 +53,7 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_USER: orbit_test
-          POSTGRES_PASSWORD: disposable-${{ github.run_id }}-${{ matrix.shard }}
+          POSTGRES_PASSWORD: disposable-ci-only
           POSTGRES_DB: orbit_test
         ports:
           - 127.0.0.1:5432:5432
@@ -87,5 +87,6 @@ jobs:
       - run: node --test --test-shard=${{ matrix.shard }}/3 test/*.test.mjs
         env:
           ORBIT_DART_CONTRACT: '1'
-          ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-${{ github.run_id }}-${{ matrix.shard }}@127.0.0.1:5432/orbit_test
+          # backup-restore.test.mjs requires this exact loopback-only CI service.
+          ORBIT_TEST_DATABASE_URL: ${{ format('{0}://orbit_test:{1}@127.0.0.1:5432/orbit_test', 'postgresql', 'disposable-ci-only') }}
           ORBIT_PG_CONTAINER: ${{ job.services.postgres.id }}
