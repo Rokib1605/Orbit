@@ -50,6 +50,7 @@ class LocationSharePolicy {
     }
     return (degrees * 100).roundToDouble() / 100;
   }
+
   String label(bool bangla) => bangla
       ? 'আনুমানিক অবস্থান শেয়ার করা হচ্ছে'
       : 'Sharing approximate location';
