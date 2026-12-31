@@ -1,0 +1,55 @@
+name: ADDA repeated PostgreSQL workload
+on:
+  push:
+    branches: [codex/adda-rev28-repeated-load]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefix services/network
+      - name: One reference run and three identical higher-rate trials
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          trap 'docker rm -fv db >/dev/null 2>&1 || true' EXIT
+          docker run -d --name db -e POSTGRES_PASSWORD -p 127.0.0.1:55432:5432 postgres:17-alpine
+          for i in {1..40}; do
+            if docker exec db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker exec db pg_isready -h 127.0.0.1 -U postgres
+          printf -v ORBIT_TEST_DATABASE_URL '%s://postgres:%s@127.0.0.1:55432/postgres' postgresql "$POSTGRES_PASSWORD"
+          export ORBIT_TEST_DATABASE_URL ADDA_DISPOSABLE_LOAD_ACK=1
+          nproc
+          node --version
+          docker exec db postgres --version
+          failed=0
+          trial=0
+          for interval in 8000 5000 5000 5000; do
+            trial=$((trial+1))
+            echo "Trial $trial at $interval ms"
+            node scripts/load-soak-pg.mjs --clients 500 --duration 120 --interval-ms "$interval" \
+              --refresh-every 2 --worker-ms 1000 --json "$RUNNER_TEMP/result-$trial.json" || failed=1
+            test -s "$RUNNER_TEMP/result-$trial.json"
+          done
+          node --input-type=module <<'JS' >> "$GITHUB_STEP_SUMMARY"
+          import {readFileSync} from "node:fs";
+          console.log("|Trial|Interval ms|Passed RPCs|Attempts|Send p95 ms|Send p99 ms|Limited|Readers|Worker ticks|");
+          console.log("|---|---|---|---|---|---|---|---|---|");
+          for (let i=1;i<=4;i++) {
+            const r=JSON.parse(readFileSync(process.env.RUNNER_TEMP+"/result-"+i+".json","utf8"));
+            console.log("|"+[i,r.intervalMs,r.successfulRpc,r.attemptedRpc,r.latencyMs.send.p95,r.latencyMs.send.p99,r.rateLimited,r.convergence.verifiedReaders,r.worker.ticks].join("|")+"|");
+          }
+          JS
+          exit "$failed"
