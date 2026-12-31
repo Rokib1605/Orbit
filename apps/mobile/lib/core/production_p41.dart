@@ -123,6 +123,8 @@ class LinkSafety {
 
   static bool _isPrivateIpv4(List<int> ip) {
     if (ip[0] == 10 || ip[0] == 127 || ip[0] == 0) return true;
+    if (ip[0] >= 224) return true;
+    if (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) return true;
     if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
     if (ip[0] == 192 && ip[1] == 168) return true;
     if (ip[0] == 169 && ip[1] == 254) return true;
