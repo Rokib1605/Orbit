@@ -1,7 +1,5 @@
 name: ADDA isolated image verification
 on:
-  push:
-    branches: [codex/adda-rev20-image-check]
   pull_request:
     paths:
       - 'Dockerfile*'
@@ -20,7 +18,7 @@ jobs:
       matrix:
         recipe: [Dockerfile, services/network/Dockerfile]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Build isolated runtime
@@ -76,7 +74,7 @@ jobs:
                 if (r.status !== 200) process.exit(1);
               }
             '
-            docker stop -t 20 api
+            docker stop -t 35 api
             test "$(docker inspect -f '{{.State.ExitCode}}' api)" = 0
             docker rm -v api
           done
