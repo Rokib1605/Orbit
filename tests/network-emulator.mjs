@@ -71,7 +71,7 @@ test("Android 14 direct conversation over adb reverse",async t=>{
     envelope:Buffer.from("Ready for the lake?").toString("base64url")});
   // adb reverse forwards bytes without rewriting the Host header. Pin both
   // ends to the port in the debug APK so the strict loopback check passes.
-  const service=createNetworkServer(s,{port:4197});
+  let service=createNetworkServer(s,{port:4197});
   const {port}=await service.listen();
   try {
     const health=await fetch("http://127.0.0.1:4197/healthz");
@@ -116,6 +116,9 @@ test("Android 14 direct conversation over adb reverse",async t=>{
     assert.equal((await s.calls.state(peer.access,{id:signal.id})).endReason,"declined");
     await find("Close",true);
     console.log("PASS incoming call signal and decline");
+    // Capture a valid pre-revocation operation without submitting it.
+    const pending={room,rev:1,clientId:uuid(),
+      envelope:Buffer.from("Queued before removal").toString("base64url")};
     await s.revokeDevice(controller.access,phone.deviceId);
     // Foreground polling must clear the revoked session without a tap.
     await find("Session ended");
@@ -127,6 +130,42 @@ test("Android 14 direct conversation over adb reverse",async t=>{
       e=>e.code==="last_device");
     assert.equal((await s.scope(controller.access)).deviceId,controllerId);
     console.log("PASS device revocation clears Android session; remaining device and last-device safeguard survive");
+
+    // Preserve application data. The consumed lab token must not be reused.
+    await shell("am","force-stop",app);
+    await service.close();
+    const fresh=sessions(db);
+    service=createNetworkServer(fresh,{port:4197});
+    await service.listen();
+    const restart=await shell("am","start","-W","-n",app+"/dev.orbit.friends.orbit.MainActivity");
+    assert.ok(!restart.includes("Error"));
+    await find("Test session required");
+    console.log("PASS cold app start requires a new test session without clearing app data");
+
+    const checkpoint=(await fresh.delivery.sync(controller.access,{room})).next;
+    const next=await fresh.delivery.send(peer.access,{room,rev:1,clientId:uuid(),
+      envelope:Buffer.from("After removal").toString("base64url")});
+    async function denied(path,payload,access) {
+      const headers={"content-type":"application/json"};
+      if (access) headers.authorization="Bearer "+access;
+      const response=await fetch("http://127.0.0.1:4197"+path,{
+        method:"POST",headers,body:JSON.stringify(payload),
+        redirect:"error",signal:AbortSignal.timeout(10000)
+      });
+      assert.equal(response.status,401);
+      const body=await response.json();
+      assert.equal(body.error?.code,"sign_in");
+      assert.equal(Object.hasOwn(body,"result"),false);
+    }
+    await denied("/v1/rpc",{version:1,op:"sync",data:{room,after:checkpoint,limit:50}},phone.access);
+    await denied("/v1/rpc",{version:1,op:"send",data:pending},phone.access);
+    await denied("/v1/session/refresh",{refresh:phone.refresh});
+    const tail=await fresh.delivery.sync(controller.access,{room,after:checkpoint});
+    assert.deepEqual(tail.events.map(e=>e.id),[next.event.id]);
+    await assert.rejects(fresh.revokeDevice(controller.access,controllerId),
+      e=>e.code==="last_device");
+    console.log("PASS fresh HTTP and session layers reject revoked sync, queued send and refresh");
+    console.log("PASS remaining device receives only the authorized message and retains last-device protection");
   } finally {
     await shell("pm","clear",app).catch(()=>{});
     await adb("reverse","--remove","tcp:4197").catch(()=>{});
