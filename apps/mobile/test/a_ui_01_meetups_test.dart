@@ -377,7 +377,17 @@ void main() {
     final c = MeetupBackendController(
       me: 'me',
       flags: const MeetupBackendFlags(backendMeetups: true),
-      repository: repo((o, d) async => [meetupJson()]),
+      repository: repo(
+        (o, d) async => [
+          // Panel filters against the real clock; keep the
+          // fixture in the future regardless of run date.
+          meetupJson()
+            ..['startsAt'] = DateTime.now()
+                .toUtc()
+                .add(const Duration(days: 2))
+                .toIso8601String(),
+        ],
+      ),
     );
     await c.refresh('room-1');
     await tester.pumpWidget(

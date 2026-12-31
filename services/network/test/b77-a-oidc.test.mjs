@@ -17,9 +17,8 @@ import {
 } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
-import * as oidc from "openid-client";
 import { provider } from "../../identity/provider.mjs";
-import { fixture } from "../../identity/fixture.mjs";
+import { fixture, fixtureFetchKey } from "../../identity/fixture.mjs";
 import { timedFetch } from "../../identity/idp-fetch.mjs";
 
 const b64u = (buf) => Buffer.from(buf).toString("base64url");
@@ -452,7 +451,7 @@ test("B77-A fixture: grant/client/params exactness + replay",
       { ...params, code_challenge_method: "plain" }, "Rokib"));
     assert.throws(() => f.redirect(
       { ...params, client_id: "evil" }, "Rokib"));
-    const fetchStub = f.config[oidc.customFetch];
+    const fetchStub = f.config[fixtureFetchKey];
     const exchange = (body) => fetchStub(
       "https://orbit.invalid/token",
       { body: new URLSearchParams(body).toString() });

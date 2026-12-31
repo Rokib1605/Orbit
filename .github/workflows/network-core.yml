@@ -10,7 +10,12 @@ permissions:
 jobs:
   embedded:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # Embedded runs initialize a fresh PGlite database for each scenario.
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     defaults:
       run:
         working-directory: services/network
@@ -33,12 +38,16 @@ jobs:
       - run: dart ../../packages/network_dart/test/attachment_contract.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
-      - run: npm test
+      - run: node --test --test-shard=${{ matrix.shard }}/3 test/*.test.mjs
         env:
           ORBIT_DART_CONTRACT: '1'
   server:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     services:
       postgres:
         image: postgres:17
@@ -75,7 +84,7 @@ jobs:
       - run: dart ../../packages/network_dart/test/attachment_contract.dart
       - run: npm ci --ignore-scripts --prefix ../..
       - run: npm ci --ignore-scripts
-      - run: npm test
+      - run: node --test --test-shard=${{ matrix.shard }}/3 test/*.test.mjs
         env:
           ORBIT_DART_CONTRACT: '1'
           ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-ci-only@127.0.0.1:5432/orbit_test

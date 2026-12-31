@@ -3,6 +3,9 @@ import { createHash } from "node:crypto";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import * as oidc from "openid-client";
 import { check, secret, digest } from "./provider-support.mjs";
+// Each installation of openid-client owns a distinct customFetch symbol.
+// Expose the fixture's own key to tests running under the network package.
+export const fixtureFetchKey = oidc.customFetch;
 export async function fixture(id, issuer) {
   // B48-C: id/issuer were trusted wholesale -- a non-string id
   // or an http/trailing-slash/path issuer silently minted a

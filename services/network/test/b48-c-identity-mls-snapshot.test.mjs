@@ -7,9 +7,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { request } from "node:http";
-import * as oidc from "openid-client";
 import { store, Rejected } from "../../identity/store.mjs";
-import { fixture } from "../../identity/fixture.mjs";
+import { fixture, fixtureFetchKey } from "../../identity/fixture.mjs";
 import { identity, listenLab } from "../../identity/server.mjs";
 import { mlsService, pruneMlsRetention, queueDeviceRevocation,
   rosterHash } from "../mls.mjs";
@@ -118,7 +117,7 @@ test("fixture: redirect params snapshotted, ctor/fetch pinned", async () => {
     (e) => e instanceof Rejected && e.message !== "getter boom");
   // Token fetch: missing code_verifier / unreadable options
   // are the pinned refusal, not a raw digest TypeError.
-  const fetchStub = f.config[oidc.customFetch];
+  const fetchStub = f.config[fixtureFetchKey];
   const code = url.searchParams.get("code");
   const body = new URLSearchParams({
     code, redirect_uri: "https://client.invalid/orbit/callback",
