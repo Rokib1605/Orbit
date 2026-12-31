@@ -14,6 +14,7 @@ class CallQualityPolicy {
     if (rttMs == null || jitterMs == null || lossPercent == null) {
       return CallQuality.unknown;
     }
+    if (!lossPercent.isFinite) return CallQuality.unknown;
     if (rttMs < 0 || jitterMs < 0 || lossPercent < 0 || lossPercent > 100) {
       return CallQuality.unknown;
     }
@@ -43,8 +44,13 @@ class LocationSharePolicy {
   static const maxDuration = Duration(hours: 8);
   bool mayShare({required bool consented, required Duration duration}) =>
       consented && duration > Duration.zero && duration <= maxDuration;
-  double coarse(double degrees) =>
-      (degrees * 100).roundToDouble() / 100; // ~1 km grid
+  double coarse(double degrees) {
+    if (!degrees.isFinite || degrees.abs() > 180) {
+      throw ArgumentError('Invalid coordinate');
+    }
+    return (degrees * 100).roundToDouble() / 100;
+  }
+
   String label(bool bangla) => bangla
       ? 'আনুমানিক অবস্থান শেয়ার করা হচ্ছে'
       : 'Sharing approximate location';
@@ -69,7 +75,8 @@ class DeviceListPolicy {
     final out = [...devices];
     out.sort((a, b) {
       if (a.current != b.current) return a.current ? -1 : 1;
-      return b.lastSeenAt.compareTo(a.lastSeenAt);
+      final recent = b.lastSeenAt.compareTo(a.lastSeenAt);
+      return recent != 0 ? recent : a.id.compareTo(b.id);
     });
     return out.take(32).toList();
   }

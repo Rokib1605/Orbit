@@ -80,23 +80,32 @@ class MessageEditPolicy {
 
 /// P43 — link safety check before any preview fetch. Only
 /// http/https, no embedded credentials, no private/loopback
-/// hosts, bounded length. This validates; it fetches nothing.
+/// hosts, bounded length. This is a syntax filter only. A future
+/// fetcher must independently check resolved addresses and redirects.
 class LinkSafety {
   static const maxUrlLength = 2048;
 
   static Uri? validate(String raw) {
+    if (raw.length > maxUrlLength) return null;
     final s = raw.trim();
-    if (s.isEmpty || s.length > maxUrlLength) return null;
+    if (s.isEmpty || RegExp(r'[\x00-\x20\x7f\\]').hasMatch(s)) return null;
     final uri = Uri.tryParse(s);
     if (uri == null) return null;
     if (uri.scheme != 'https' && uri.scheme != 'http') return null;
     if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return null;
     final host = uri.host.toLowerCase();
-    if (host == 'localhost' || host.endsWith('.local')) return null;
+    if (uri.port < 1 || uri.port > 65535 || host.length > 253) return null;
+    if (host.endsWith('.localhost') || host.endsWith('.local')) return null;
     final ip = _parseIpv4(host);
-    if (ip != null && _isPrivateIpv4(ip)) return null;
-    if (host.contains(':')) return null; // IPv6 literal: fail closed
-    if (!host.contains('.')) return null;
+    if (ip != null) return _isPrivateIpv4(ip) ? null : uri;
+    // Only canonical dotted IPv4 is accepted as a numeric address.
+    final labels = host.split('.');
+    if (labels.length < 2) return null;
+    final label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+    if (!labels.every(label.hasMatch)) return null;
+    if (RegExp(r'^(?:[0-9]+|0x[0-9a-f]*)$').hasMatch(labels.last)) {
+      return null;
+    }
     return uri;
   }
 
@@ -114,6 +123,8 @@ class LinkSafety {
 
   static bool _isPrivateIpv4(List<int> ip) {
     if (ip[0] == 10 || ip[0] == 127 || ip[0] == 0) return true;
+    if (ip[0] >= 224) return true;
+    if (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) return true;
     if (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) return true;
     if (ip[0] == 192 && ip[1] == 168) return true;
     if (ip[0] == 169 && ip[1] == 254) return true;

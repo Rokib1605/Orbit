@@ -45,7 +45,7 @@ class InvitePolicy {
     required int maxUses,
   }) {
     final life = expiresAt.difference(createdAt);
-    return !life.isNegative &&
+    return life > Duration.zero &&
         life <= maxLifetime &&
         maxUses >= 1 &&
         maxUses <= maxUsesCap;
@@ -59,7 +59,9 @@ class InvitePolicy {
     required bool revoked,
   }) {
     if (revoked || usedCount < 0 || maxUses < 1) return false;
-    return now.isBefore(expiresAt) && usedCount < maxUses;
+    return maxUses <= maxUsesCap &&
+        now.isBefore(expiresAt) &&
+        usedCount < maxUses;
   }
 
   static const expiredLabelEn = 'This invite is no longer valid';
@@ -86,7 +88,8 @@ class BackupManifestValidator {
       if (e.name.isEmpty ||
           e.name.length > 256 ||
           e.name.contains('..') ||
-          e.name.startsWith('/') ||
+          e.name.split('/').any((part) => part.isEmpty || part == '.') ||
+          RegExp(r'[\x00-\x1f\x7f:]').hasMatch(e.name) ||
           e.name.contains(r'\') ||
           !seen.add(e.name)) {
         return false;
