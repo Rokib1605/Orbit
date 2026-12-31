@@ -2,6 +2,12 @@
 # GitHub-hosted Linux runner only. Use a fresh disposable virtual phone.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" = true && "${RUNNER_OS:-}" = Linux ]]
+# Verify the downloaded package before starting or installing into a guest.
+if [[ "${ORBIT_AVD_NETWORK:-}" == 1 ]]; then
+  python3 scripts/check-debug-apk.py ORBIT-Network-Lab.apk
+else
+  python3 scripts/check-debug-apk.py ORBIT-Alpha-USB.apk
+fi
 export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 export ANDROID_USER_HOME="$RUNNER_TEMP/orbit-android"
 export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"

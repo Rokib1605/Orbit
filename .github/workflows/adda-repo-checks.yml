@@ -5,6 +5,8 @@ on:
       - '.github/workflows/**'
       - 'scripts/load-soak-*.mjs'
       - 'scripts/backup-manifest.mjs'
+      - 'scripts/*-debug-apk.py'
+      - 'tests/alpha-avd.sh'
       - 'services/network/test/load-soak-checks.test.mjs'
       - 'services/network/test/b98-c-deploy.test.mjs'
       - 'apps/mobile/test/**'
@@ -23,3 +25,5 @@ jobs:
           node-version: 24
       - run: node --check scripts/load-soak-pg.mjs
       - run: node --test services/network/test/b98-c-deploy.test.mjs services/network/test/load-soak-checks.test.mjs
+      - run: bash -n tests/alpha-avd.sh
+      - run: python3 scripts/test-debug-apk.py -v
