@@ -37,6 +37,7 @@ jobs:
           cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Alpha-M03-Preview.apk
           unzip -tq ORBIT-Alpha-M03-Preview.apk
           sha256sum ORBIT-Alpha-M03-Preview.apk | tee SHA256SUMS
+          python3 ../../scripts/check-debug-apk.py ORBIT-Alpha-M03-Preview.apk
       - uses: actions/upload-artifact@v4
         with:
           name: ORBIT-Alpha-M03-Preview
