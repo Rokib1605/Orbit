@@ -1,0 +1,16 @@
+name: Resolve public esbuild 0.28.1 integrity records
+on:
+  push:
+    branches: [codex/adda-rev22-public-package]
+permissions: {}
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Resolve only public package without checkout or install scripts
+        run: |
+          cd "$(mktemp -d)"
+          echo '{"private":true}' > package.json
+          npm install --save-dev --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund esbuild@0.28.1
+          node -e 'for(const [p,v] of Object.entries(require("./package-lock.json").packages)) if(p) console.log("PUBLIC_RECORD "+JSON.stringify([p,v]))'
