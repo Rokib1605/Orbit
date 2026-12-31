@@ -53,10 +53,10 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_USER: orbit_test
-          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_PASSWORD: disposable-${{ github.run_id }}-${{ matrix.shard }}
           POSTGRES_DB: orbit_test
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U orbit_test -d orbit_test"
           --health-interval 5s
@@ -87,5 +87,5 @@ jobs:
       - run: node --test --test-shard=${{ matrix.shard }}/3 test/*.test.mjs
         env:
           ORBIT_DART_CONTRACT: '1'
-          ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-ci-only@127.0.0.1:5432/orbit_test
+          ORBIT_TEST_DATABASE_URL: postgresql://orbit_test:disposable-${{ github.run_id }}-${{ matrix.shard }}@127.0.0.1:5432/orbit_test
           ORBIT_PG_CONTAINER: ${{ job.services.postgres.id }}
