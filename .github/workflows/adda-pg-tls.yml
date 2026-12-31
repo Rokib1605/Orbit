@@ -1,0 +1,74 @@
+name: ADDA PostgreSQL certificate checks
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/adda-pg-tls.yml'
+      - 'services/network/Dockerfile*'
+      - 'services/network/package*.json'
+      - 'services/network/database.mjs'
+      - 'services/network/config.mjs'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: docker build -f services/network/Dockerfile -t adda-ci .
+      - name: Verify local TLS and require certificate and hostname validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'docker rm -fv db >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=DisposableCA \
+            -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt 2>/dev/null
+          for domain in localhost wrong.invalid; do
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$domain" -keyout server.key -out server.csr 2>/dev/null
+            printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$domain" > ext
+            openssl x509 -req -days 1 -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -extfile ext -out server.crt
+            docker create --network none --name db -e POSTGRES_PASSWORD postgres:17-alpine \
+              sh -ec 'chown postgres:postgres /tmp/server.key; chmod 600 /tmp/server.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
+            docker cp server.key db:/tmp/server.key
+            docker cp server.crt db:/tmp/server.crt
+            docker start db
+            for i in {1..45}; do
+              if docker exec db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+              sleep 1
+            done
+            docker exec db pg_isready -h 127.0.0.1 -U postgres
+            for trust in untrusted trusted; do
+              args=()
+              if [ "$trust" = trusted ]; then
+                args=(-v "$tmp/ca.crt:/tmp/ca.crt:ro" -e NODE_EXTRA_CA_CERTS=/tmp/ca.crt)
+              fi
+              docker run --rm --network container:db "${args[@]}" -e POSTGRES_PASSWORD -e DOMAIN="$domain" -e TRUST="$trust" \
+                adda-ci node --dns-result-order=ipv4first --input-type=module -e '
+                  import { postgres } from "./services/network/database.mjs";
+                  import assert from "node:assert/strict";
+                  const url = new URL("postgresql://localhost:5432/postgres?sslmode=verify-full");
+                  url.username = "postgres";
+                  url.password = process.env.POSTGRES_PASSWORD;
+                  const db = postgres(url.href);
+                  try {
+                    const query = () => db.transaction(c => c.query("select ssl from pg_stat_ssl where pid=pg_backend_pid()"));
+                    if (process.env.TRUST === "untrusted") {
+                      await assert.rejects(query, e => ["UNABLE_TO_VERIFY_LEAF_SIGNATURE","UNABLE_TO_GET_ISSUER_CERT_LOCALLY","SELF_SIGNED_CERT_IN_CHAIN"].includes(e.code));
+                    } else if (process.env.DOMAIN !== "localhost") {
+                      await assert.rejects(query, {code:"ERR_TLS_CERT_ALTNAME_INVALID"});
+                    } else {
+                      const result = await query();
+                      assert.equal(result.rows[0].ssl, true);
+                    }
+                    console.log("PASS",process.env.TRUST,process.env.DOMAIN);
+                  } finally { await db.close(); }
+                '
+            done
+            docker rm -fv db
+          done

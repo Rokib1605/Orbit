@@ -139,9 +139,11 @@ test("F01 mutual opt-in: one-sided consent shares nothing, both sides unlock liv
   const dump = await f.query(
     `SELECT count(*)::int AS n FROM orbit_thought_consents`);
   assert.equal(dump[0].n, 2);
+  // Parallel PostgreSQL fixtures share a database but have separate schemas.
+  // Check every column of this fixture, including unexpected additions.
   const cols = await f.query(
     `SELECT column_name FROM information_schema.columns
-     WHERE table_name='orbit_thought_consents' ORDER BY 1`);
+     WHERE table_schema=current_schema() AND table_name='orbit_thought_consents' ORDER BY 1`);
   assert.deepEqual(cols.map((r) => r.column_name),
     ["account_id", "created_at", "device_id", "expires_at",
       "revision", "room_id"]);
