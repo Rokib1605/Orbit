@@ -1,0 +1,39 @@
+name: ADDA REV23 worker timing
+on:
+  push:
+    branches: [codex/adda-rev23-timing]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1000]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --prefix services/network
+      - name: Isolated mixed messaging, refresh and worker workload
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          trap 'docker rm -fv db >/dev/null 2>&1 || true' EXIT
+          docker run -d --name db -e POSTGRES_PASSWORD -p 127.0.0.1:55432:5432 postgres:17-alpine
+          for i in {1..40}; do
+            if docker exec db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker exec db pg_isready -h 127.0.0.1 -U postgres
+          printf -v ORBIT_TEST_DATABASE_URL '%s://postgres:%s@127.0.0.1:55432/postgres' postgresql "$POSTGRES_PASSWORD"
+          export ORBIT_TEST_DATABASE_URL
+          export ADDA_DISPOSABLE_LOAD_ACK=1
+          node scripts/load-soak-pg.mjs --clients 500 --duration 120 --interval-ms 5000 --refresh-every 2 --worker-ms ${{ matrix.worker }}
