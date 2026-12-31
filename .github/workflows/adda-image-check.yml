@@ -47,7 +47,8 @@ jobs:
           export OIDC_CLIENT_SECRET=$(openssl rand -hex 32)
           echo "::add-mask::$POSTGRES_PASSWORD"
           echo "::add-mask::$OIDC_CLIENT_SECRET"
-          export DATABASE_URL="postgresql://adda:$POSTGRES_PASSWORD@127.0.0.1:5432/adda_staging"
+          printf -v DATABASE_URL '%s://adda:%s@127.0.0.1:5432/adda_staging' postgresql "$POSTGRES_PASSWORD"
+          export DATABASE_URL
           docker run -d --name db --network none -e POSTGRES_USER=adda -e POSTGRES_DB=adda_staging \
             -e POSTGRES_PASSWORD postgres:17-alpine
           for i in {1..45}; do
