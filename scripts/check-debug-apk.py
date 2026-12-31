@@ -84,7 +84,10 @@ def audit(apk):
             ident = int(match.group(1), 0)
             require(re.search(r"resource 0x%08x .*:xml/alpha_network\b" % ident, resources),
                     "Manifest points to another resource")
-        network_checks(ET.fromstring(run(analyzer, "resources", "xml", "--file", configs[0], apk)), domain)
+        xml = run(analyzer, "resources", "xml", "--file", configs[0], apk)
+        print("Compiled lab rule", repr(xml[:700]), flush=True)
+        print("SDK resource tree", run(build / "aapt", "dump", "xmltree", apk, configs[0])[:700], flush=True)
+        network_checks(ET.fromstring(xml), domain)
     print("PASS", package, label, digest.hexdigest(), "local exception", domain or "none")
 
 
