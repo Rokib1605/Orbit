@@ -32,7 +32,7 @@ jobs:
           sdk: '3.10.7'
       - run: npm ci --no-audit --ignore-scripts --prefix services/network
       - run: |
-          dart format packages/network_dart/{lib,test}/session_management.dart
+          dart format packages/network_dart/{lib,test}/session_management.dart packages/network_dart/lib/client.dart
           git diff -- packages/network_dart
       - run: dart analyze packages/network_dart
       - run: node --test tests/dart-session-management.mjs

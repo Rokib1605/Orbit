@@ -397,5 +397,25 @@ final class NetworkClient {
     return list.cast<Json>();
   }
 
+  /// Invalidate local access before waiting for the network. Only a successful
+  /// return confirms account-wide logout. Erase persisted credentials separately.
+  Future<int> logoutAll() async {
+    final access = _access;
+    if (access == null) throw const NetworkFailure('sign_in');
+    close();
+    final request = NetworkClient(access, _transport);
+    try {
+      final result = await request.call('logout_all');
+      if (result is! Json) throw const NetworkFailure('bad_response');
+      final ended = result['ended'];
+      if (ended is! int || ended < 1) {
+        throw const NetworkFailure('bad_response');
+      }
+      return ended;
+    } finally {
+      request.close();
+    }
+  }
+
   void close() => _access = null;
 }

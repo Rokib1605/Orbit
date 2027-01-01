@@ -96,18 +96,4 @@ extension SessionManagement on NetworkClient {
     if (result is! Json || result['id'] != device.id) _bad();
     return _time(result['revokedAt']);
   }
-
-  /// Close this client even if confirmation is lost. Only a successful return
-  /// confirms global logout. The caller must also erase persisted credentials.
-  Future<int> logoutAll() async {
-    try {
-      final result = await call('logout_all');
-      if (result is! Json) _bad();
-      final ended = result['ended'];
-      if (ended is! int || ended < 1) _bad();
-      return ended;
-    } finally {
-      close();
-    }
-  }
 }

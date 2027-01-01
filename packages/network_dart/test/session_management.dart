@@ -37,7 +37,9 @@ Future<void> main() async {
   check(old.revokedAt == when);
   await fails('invalid_request', () => client.revokeOtherDevice(old));
   check((await client.listSessions()).length == 2);
-  check(await client.logoutAll() == 2);
+  // Revocation blocks access but retains the session row. Logout ends
+  // rows on all three devices, including the one already revoked.
+  check(await client.logoutAll() == 3);
   await fails('sign_in', client.listSessions);
   print('PASS real HTTP session list, device removal and logout-all');
 
@@ -52,11 +54,21 @@ Future<void> main() async {
   for (final bad in [
     [],
     [row, row],
-    [{...row, 'current': false}],
-    [{...row, 'current': 1}],
-    [{...row, 'id': 'bad'}],
-    [{...row, 'createdAt': '2026-02-30T00:00:00.000Z'}],
-    [{...row, 'expiresAt': row['createdAt']}],
+    [
+      {...row, 'current': false},
+    ],
+    [
+      {...row, 'current': 1},
+    ],
+    [
+      {...row, 'id': 'bad'},
+    ],
+    [
+      {...row, 'createdAt': '2026-02-30T00:00:00.000Z'},
+    ],
+    [
+      {...row, 'expiresAt': row['createdAt']},
+    ],
     [row, null],
   ]) {
     final broken = NetworkClient('test', (access, request) async {
@@ -69,9 +81,11 @@ Future<void> main() async {
   for (final lost in [true, false]) {
     var sent = 0;
     final delayed = Completer<Json>();
+    final release = Completer<void>();
     final fake = NetworkClient('test', (access, request) async {
       sent++;
       if (request['op'] == 'sessions_list') return delayed.future;
+      await release.future;
       if (lost) throw const NetworkFailure('network_unavailable');
       return {
         'version': 1,
@@ -79,12 +93,16 @@ Future<void> main() async {
       };
     });
     final lateReply = fake.listSessions();
-    await fails(lost ? 'network_unavailable' : 'bad_response', fake.logoutAll);
+    final logout = fake.logoutAll();
+    await fails('sign_in', fake.listDevices);
+    await fails('sign_in', fake.logoutAll);
     delayed.complete({
       'version': 1,
       'result': [row],
     });
     await fails('session_changed', () => lateReply);
+    release.complete();
+    await fails(lost ? 'network_unavailable' : 'bad_response', () => logout);
     await fails('sign_in', fake.listDevices);
     check(sent == 2);
   }
