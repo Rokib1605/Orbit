@@ -1,0 +1,34 @@
+name: Verify the release preflight rejects a genuine debug build
+on:
+  push:
+    branches: [codex/adda-rev33-debug-negative]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ORBIT-Alpha-M03-Preview
+          github-token: ${{ github.token }}
+          run-id: 53034014482
+          path: inputs
+      - run: |
+          set -euo pipefail
+          apk=inputs/ORBIT-Alpha-M03-Preview.apk
+          echo "3df0417194b8ab49a1a7250d26092bc3a904d0da3a1313b8e9b7c8637bc5e09b  $apk" | sha256sum -c -
+          echo '[]' > inputs/assetlinks.json
+          export ADDA_APP_LINK_HOST=login.example.org
+          export OIDC_REDIRECT_URI=https://login.example.org/auth/callback
+          pin=$(python3 -c 'print(":".join(["A1"]*32))')
+          rc=0
+          python3 scripts/check_android_links.py "$apk" inputs/assetlinks.json --approved "$pin" > result 2>&1 || rc=$?
+          cat result
+          test "$rc" = 1
+          grep -Fxq 'FAIL: Debug APK cannot pass release verification' result
