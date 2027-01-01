@@ -27,8 +27,6 @@ jobs:
           export ADDA_APP_LINK_HOST=login.example.org
           export OIDC_REDIRECT_URI=https://login.example.org/auth/callback
           pin=$(python3 -c 'print(":".join(["A1"]*32))')
-          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$signer" verify --print-certs "$apk" | grep -i 'sha-256'
           rc=0
           python3 scripts/check_android_links.py "$apk" inputs/assetlinks.json --approved "$pin" > result 2>&1 || rc=$?
           cat result

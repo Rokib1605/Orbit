@@ -1,7 +1,7 @@
 import json
 import unittest
 from xml.etree import ElementTree as ET
-from check_android_links import A, APP, RELATION, unique, verify
+from check_android_links import A, APP, RELATION, unique, verify, apk_signer
 
 CERT = ":".join(["A1"] * 32)
 OTHER = ":".join(["B2"] * 32)
@@ -29,6 +29,17 @@ class ReleaseCheck(unittest.TestCase):
 
     def check(self, approved=(CERT,)):
         verify(self.root, self.entries, "a1"*32, approved, HOST, self.redirect)
+
+    def test_sdk_signer_formats(self):
+        pin = "a1"*32
+        legacy = "Signer #1 certificate SHA-256 digest: " + pin.upper()
+        recent = "V2 Signer: certificate SHA-256 digest: " + pin
+        for output in (legacy, recent, recent + "\n" + recent.replace("V2", "V3")):
+            self.assertEqual(apk_signer(output), pin)
+        for bad in ("", recent.replace("certificate", "public key"),
+                    recent + "\n" + legacy.replace("A1", "B2"),
+                    recent.replace("V2 Signer", "Source Stamp")):
+            self.assertRaises(ValueError, apk_signer, bad)
 
     def test_matching(self):
         self.check()
