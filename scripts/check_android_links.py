@@ -84,6 +84,22 @@ def verify(root, statements, signer, approved, host, redirect):
             "Missing app association or extra unapproved certificate")
 
 
+def apk_signer(output):
+    # SDK releases label the signer by number or signature scheme.
+    # Never treat a public-key digest or source stamp as an app certificate.
+    pins = set()
+    for line in output.splitlines():
+        if "certificate SHA-256 digest:" not in line:
+            continue
+        match = re.fullmatch(
+            r"(?:Signer #\d+|V[1-4](?:\.\d+)? Signer:) certificate SHA-256 digest: ([a-fA-F0-9]{64})",
+            line.strip())
+        require(match, "Unrecognized signer metadata")
+        pins.add(match.group(1).lower())
+    require(len(pins) == 1, "Require a single verified APK signer")
+    return pins.pop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
@@ -97,13 +113,12 @@ def main():
     build = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
     certs = subprocess.check_output([build / "apksigner", "verify", "--print-certs", args.apk],
                                     text=True, timeout=90)
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})$", certs, re.M)
-    require(len(signers) == 1, "Require a single verified APK signer")
+    signer = apk_signer(certs)
     manifest = subprocess.check_output([sdk / "cmdline-tools/latest/bin/apkanalyzer",
                                         "manifest", "print", args.apk], timeout=90)
     require(args.assetlinks.stat().st_size <= 1024 * 1024, "Association file too large")
     statements = json.loads(args.assetlinks.read_text(encoding="utf-8"), object_pairs_hook=unique)
-    verify(ET.fromstring(manifest), statements, signers[0].lower(), args.approved,
+    verify(ET.fromstring(manifest), statements, signer, args.approved,
            os.environ["ADDA_APP_LINK_HOST"], os.environ["OIDC_REDIRECT_URI"])
     print("PASS offline release consistency only. Verify hosting and Android domain status separately.")
 
