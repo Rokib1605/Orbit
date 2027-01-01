@@ -1,0 +1,53 @@
+name: Android callback configuration
+on:
+  pull_request:
+    paths:
+      - 'apps/mobile/tool/prepare.sh'
+      - 'apps/mobile/tool/*app_link*.py'
+      - 'apps/mobile/lib/core/app_links.dart'
+      - '.github/workflows/adda-callback.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 tool/test_app_link.py -v
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.9
+          cache: true
+      - name: Switch domains and disable links without deleting the Android shell
+        run: |
+          set -euo pipefail
+          manifest=android/app/src/main/AndroidManifest.xml
+          ADDA_APP_LINK_HOST=first.example.org bash tool/prepare.sh
+          grep -Fq 'android:host="first.example.org"' "$manifest"
+          ADDA_APP_LINK_HOST=second.example.org bash tool/prepare.sh
+          grep -Fq 'android:host="second.example.org"' "$manifest"
+          grep -Fq 'android:path="/auth/callback"' "$manifest"
+          if grep -Fq first.example.org "$manifest"; then exit 1; fi
+          ADDA_APP_LINK_HOST='' bash tool/prepare.sh
+          if grep -Eq 'adda-app-link|first\.example\.org|second\.example\.org' "$manifest"; then exit 1; fi
+      - run: flutter analyze
+      - run: flutter test test/native_keystore_auth_test.dart
+      - run: flutter build apk --debug
+      - name: Verify packaged preview has no stale callback
+        run: |
+          set -euo pipefail
+          cp build/app/outputs/flutter-apk/app-debug.apk ORBIT-Alpha-M03-Preview.apk
+          sha256sum ORBIT-Alpha-M03-Preview.apk > SHA256SUMS
+          python3 ../../scripts/check-debug-apk.py ORBIT-Alpha-M03-Preview.apk
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print ORBIT-Alpha-M03-Preview.apk > "$RUNNER_TEMP/manifest.xml"
+          if grep -Eq 'first\.example\.org|second\.example\.org|/auth/callback' "$RUNNER_TEMP/manifest.xml"; then exit 1; fi
