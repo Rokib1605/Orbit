@@ -50,35 +50,9 @@ fi
 if ! grep -q 'USE_BIOMETRIC' "$manifest"; then
   sed -i 's#</manifest>#    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n</manifest>#' "$manifest"
 fi
-# App Link intent-filter only when a real verified host is
-# configured; no placeholder host is ever shipped. The host
-# must be a bare hostname and assetlinks.json must be served
-# by Muse 1's backend before autoVerify can succeed.
-if [[ -n "${ADDA_APP_LINK_HOST:-}" ]]; then
-  if ! [[ "$ADDA_APP_LINK_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-    echo "error: ADDA_APP_LINK_HOST is not a bare hostname" >&2
-    exit 1
-  fi
-  if ! grep -q 'adda-app-link' "$manifest"; then
-    python3 - "$manifest" "$ADDA_APP_LINK_HOST" <<'PY'
-import sys
-path, host = sys.argv[1], sys.argv[2]
-text = open(path).read()
-filter_xml = (
-    '            <!-- adda-app-link -->\n'
-    '            <intent-filter android:autoVerify="true">\n'
-    '                <action android:name="android.intent.action.VIEW"/>\n'
-    '                <category android:name="android.intent.category.DEFAULT"/>\n'
-    '                <category android:name="android.intent.category.BROWSABLE"/>\n'
-    '                <data android:scheme="https" android:host="%s"\n'
-    '                    android:pathPrefix="/auth/callback"/>\n'
-    '            </intent-filter>\n' % host)
-marker = '</activity>'
-assert marker in text, 'no </activity> in manifest'
-open(path, 'w').write(text.replace(marker, filter_xml + '        ' + marker, 1))
-PY
-  fi
-fi
+# Reconcile on every preparation, including removal of a previously set host.
+# Android domain verification still requires the owner's assetlinks.json.
+python3 tool/configure_app_link.py "$manifest" "${ADDA_APP_LINK_HOST:-}"
 # MA44 postconditions: fail loudly if the shell does not match
 # the expected preview identity (label, backup, icon, id).
 fail() { echo "error: prepare.sh postcondition failed: $1" >&2; exit 1; }
